@@ -1106,7 +1106,7 @@ function FinanceContent() {
     return { recv, real, debt, overdueCnt };
   }, [bills]);
 
-  const flowList = flows || [];
+  const flowList = useMemo(() => flows ?? [], [flows]);
   const pagedFlows = useMemo(() => {
     const start = (page - 1) * pageSize;
     return flowList.slice(start, start + pageSize);

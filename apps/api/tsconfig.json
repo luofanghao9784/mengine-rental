@@ -1,10 +1,17 @@
 {
+  // Resolve workspace packages from source so `pnpm typecheck` does not need a prior build.
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": ".",
     "noEmit": true,
     "experimentalDecorators": true,
-    "emitDecoratorMetadata": true
+    "emitDecoratorMetadata": true,
+    "baseUrl": ".",
+    "paths": {
+      "@mengine/contracts": ["../../packages/contracts/src/index.ts"],
+      "@mengine/domain-rules": ["../../packages/domain-rules/src/index.ts"],
+      "@mengine/database": ["../../packages/database/src/index.ts"],
+      "@mengine/database/*": ["../../packages/database/*"]
+    }
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

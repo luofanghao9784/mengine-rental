@@ -341,7 +341,7 @@ export function RegisterLandlordModal({
   const [helperMemberId, setHelperMemberId] = useState('');
   const [butlerMemberId, setButlerMemberId] = useState('');
   const [channelDicId, setChannelDicId] = useState('');
-  const [partners, setPartners] = useState<Array<{ partnerMemberId: string; ratioPct: number }>>([]);
+  const [partners] = useState<Array<{ partnerMemberId: string; ratioPct: number }>>([]);
 
   // Hosting terms
   const [hostingStartTime, setHostingStartTime] = useState(today);
@@ -581,6 +581,9 @@ export function RegisterLandlordModal({
         void fetchNextHouseCode(initStore, defaultBusinessType);
       }
     }
+    // Open/mode reset only. `communities`, `stores`, and `today` are read for the
+    // initial snapshot; re-running when they change would wipe an in-progress form.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, defaultBusinessType]);
 
   // Apply store default settings when loaded in create mode
@@ -696,8 +699,8 @@ export function RegisterLandlordModal({
     const initFixedDay = lc?.fixedDay ?? null;
     const initFreeRentType = (lc?.freeRentType ?? 0) as 0 | 1 | 2 | 3 | 4 | 5;
     const freeCfg = lc?.freeRentConfig || {};
-    let initFreeY = Number(freeCfg.freeRentYear ?? 0);
-    let initFreeM = Number(freeCfg.freeRentMonth ?? 0);
+    const initFreeY = Number(freeCfg.freeRentYear ?? 0);
+    const initFreeM = Number(freeCfg.freeRentMonth ?? 0);
     let initFreeD = Number(freeCfg.freeRentDay ?? 0);
     const initExtPreDays =
       freeCfg.externalPreFreeRentDays !== undefined && freeCfg.externalPreFreeRentDays !== null
@@ -850,6 +853,9 @@ export function RegisterLandlordModal({
       electricCardNo: initElec,
       gasCardNo: initGas,
     });
+    // Hydrate once when the landlord record opens. `today` / `defaultEnd` are
+    // fallbacks for that snapshot, not live inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, isEditOrPerfect, landlordDetail]);
 
   // Escape key handler

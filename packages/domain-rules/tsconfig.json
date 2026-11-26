@@ -1,8 +1,13 @@
 {
+  // Resolve workspace packages from source so `pnpm typecheck` does not need a prior build.
+  // tsconfig.build.json does not set these paths and still emits against dist.
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": ".",
-    "noEmit": true
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@mengine/contracts": ["../contracts/src/index.ts"]
+    }
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 
@@ -52,6 +52,7 @@ export function SearchableMemberSelect({
   'aria-label': ariaLabel,
   onSearch,
 }: SearchableMemberSelectProps) {
+  const listboxId = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [mounted, setMounted] = useState(false);
@@ -135,6 +136,7 @@ export function SearchableMemberSelect({
           role="combobox"
           aria-label={ariaLabel || placeholder}
           aria-expanded={open}
+          aria-controls={listboxId}
           aria-haspopup="listbox"
           disabled={disabled}
           onClick={() => {
@@ -174,6 +176,7 @@ export function SearchableMemberSelect({
         createPortal(
           <div
             ref={menuRef}
+            id={listboxId}
             role="listbox"
             style={{
               position: 'fixed',

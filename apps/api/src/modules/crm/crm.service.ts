@@ -6,7 +6,6 @@ import { encryptPii, hmacBlindIndex, maskPhone, toMoneyStr } from '@mengine/doma
 import { DomainHttpException } from '../../common/http-envelope';
 import {
   assertStoreIdInTenantScope,
-  isStoreIdInTenantScope,
   isUnrestrictedScope,
   resolveAllowedGroupIds,
   resolveAllowedStoreIds,

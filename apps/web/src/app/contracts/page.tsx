@@ -19,7 +19,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
   Trash2,
   Unlock,
 } from 'lucide-react';

@@ -120,7 +120,7 @@ export class FinanceService {
         merged.directDeleteFinance !== undefined
           ? Boolean(merged.directDeleteFinance)
           : merged.forbidDirectDeleteFlow !== undefined
-            ? !Boolean(merged.forbidDirectDeleteFlow)
+            ? !merged.forbidDirectDeleteFlow
             : true,
       pictureSet: Boolean(merged.pictureSet ?? false),
     };

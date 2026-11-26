@@ -227,7 +227,7 @@ export default function PatrolPage() {
     return m;
   }, [data?.rules]);
 
-  const filteredTasks = data?.tasks ?? [];
+  const filteredTasks = useMemo(() => data?.tasks ?? [], [data?.tasks]);
 
   const filteredRules = useMemo(() => {
     const q = keyword.trim().toLowerCase();

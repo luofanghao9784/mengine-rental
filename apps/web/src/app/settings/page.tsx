@@ -17,12 +17,7 @@ import {
   type StoreMetaMap,
 } from '@/components/org-architecture-tree';
 import { apiRequest } from '@/lib/api';
-import {
-  DATA_RANGE_LABELS,
-  QUOTA_LABELS,
-  RULE_DOMAIN_LABELS,
-  SCOPE_TIER_LABELS,
-} from '@/lib/labels';
+import { QUOTA_LABELS, RULE_DOMAIN_LABELS, SCOPE_TIER_LABELS } from '@/lib/labels';
 
 interface MemberRow {
   id: string;

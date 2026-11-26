@@ -4,8 +4,6 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
-  Building2,
-  CheckSquare,
   FolderTree,
   Plus,
   RefreshCw,
@@ -192,8 +190,8 @@ export function RbacUnassignedTab({
       setAssignModal(null);
       setSelectedIds([]);
       await refreshAll();
-    } catch (err: any) {
-      setErrorMsg(err.message || '分配失败');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '分配失败');
     } finally {
       setSubmitting(false);
     }
@@ -217,8 +215,8 @@ export function RbacUnassignedTab({
       setBatchDeptModal(false);
       setSelectedIds([]);
       await refreshAll();
-    } catch (err: any) {
-      setErrorMsg(err.message || '设置部门失败');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '设置部门失败');
     } finally {
       setSubmitting(false);
     }
@@ -242,8 +240,8 @@ export function RbacUnassignedTab({
       setBatchPosModal(false);
       setSelectedIds([]);
       await refreshAll();
-    } catch (err: any) {
-      setErrorMsg(err.message || '设置职位失败');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '设置职位失败');
     } finally {
       setSubmitting(false);
     }
@@ -262,8 +260,8 @@ export function RbacUnassignedTab({
       setBatchCloseConfirm(false);
       setSingleCloseTarget(null);
       await refreshAll();
-    } catch (err: any) {
-      onNotify(`关闭账号失败: ${err.message || '未知错误'}`);
+    } catch (err) {
+      onNotify(`关闭账号失败: ${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
       setSubmitting(false);
     }

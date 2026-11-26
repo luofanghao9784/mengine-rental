@@ -110,8 +110,7 @@ function pushToAging(acc: AgingBucketAccumulator, amountStr: string, overdueDays
   else acc.d10plusAmount = addMoney(acc.d10plusAmount, amountStr);
 }
 
-const BIZ_KEYS = ['WHOLE', 'JOINT', 'CENTRALIZED'] as const;
-type BizKey = (typeof BIZ_KEYS)[number];
+type BizKey = 'WHOLE' | 'JOINT' | 'CENTRALIZED';
 
 const WORK_ORDER_STATUS_LABELS: Record<string, string> = {
   SUBMITTED: '待派单',
@@ -326,7 +325,6 @@ export class WorkbenchService {
       ]);
 
       const scopedRoomIds = new Set(rooms.map((r) => r.id));
-      const roomById = new Map(rooms.map((r) => [r.id, r]));
       const memberNameMap = new Map(members.map((m) => [m.id, m.displayName]));
       const deliveryRoomSet = new Set(deliveries.map((d) => d.roomId));
 
@@ -653,12 +651,6 @@ export class WorkbenchService {
       const expiredTenantList = expiredScopeContracts.filter(
         (c) =>
           c.rentType === 'TENANT_RECEIVABLE' &&
-          (c.contractStatus === 'ACTIVE' || c.contractStatus === 'CHECKING_OUT') &&
-          toShanghaiDateStr(c.contractEnd) < todayStr,
-      );
-      const expiredLandlordList = expiredScopeContracts.filter(
-        (c) =>
-          c.rentType === 'LANDLORD_PAYABLE' &&
           (c.contractStatus === 'ACTIVE' || c.contractStatus === 'CHECKING_OUT') &&
           toShanghaiDateStr(c.contractEnd) < todayStr,
       );

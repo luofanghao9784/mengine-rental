@@ -23,7 +23,7 @@ export function generateChineseIdCard(
   const refDay = referenceDate.getUTCDate();
 
   const birthYear = refYear - Math.floor(ageYears);
-  let birthMonth = refMonth;
+  const birthMonth = refMonth;
   let birthDay = refDay;
 
   // Handle Feb 29 on non-leap birth years safely

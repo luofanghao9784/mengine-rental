@@ -8,7 +8,6 @@ import {
   ArrowLeftRight,
   ArrowUpDown,
   Building2,
-  CalendarPlus,
   Check,
   ChevronDown,
   ChevronRight,
@@ -17,17 +16,12 @@ import {
   Download,
   Edit3,
   EyeOff,
-  Gift,
   HelpCircle,
-  KeyRound,
   LayoutGrid,
   List,
   Lock,
-  LogOut,
   Plus,
   QrCode,
-  Receipt,
-  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -75,14 +69,7 @@ import { SearchableMemberSelect, type SearchableOption } from '@/components/prop
 import { TransferStoreModal } from '@/components/property/transfer-store-modal';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
-import {
-  BUSINESS_TYPE_LABELS,
-  IOT_DEVICE_TYPE_LABELS,
-  IOT_METER_EVENT_LABELS,
-  ONLINE_STATE_LABELS,
-  ROOM_AUDIT_ACTION_LABELS,
-  ROOM_LEASE_BADGES,
-} from '@/lib/labels';
+import { BUSINESS_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
 
 interface RoomRow {
   id: string;
@@ -296,13 +283,6 @@ const QFT_WHOLE_COLUMNS = [
   { key: 'auditStatus', label: '审核', visible: false },
   { key: 'verifyStatus', label: '核验状态', visible: false },
 ];
-
-const CARD_ACCENT_STYLES: Record<RoomRow['leaseState'], { bar: string; cardBg: string; border: string }> = {
-  VACANT: { bar: 'bg-[#216c54]', cardBg: 'bg-[#edf8f2]/55 hover:bg-[#edf8f2]', border: 'border-[#bfe5d2]' },
-  RESERVED: { bar: 'bg-[#9a5b10]', cardBg: 'bg-[#fef7ec]/65 hover:bg-[#fef7ec]', border: 'border-[#f3d9a8]' },
-  LEASED: { bar: 'bg-[#245ce5]', cardBg: 'bg-[#e4eeff]/55 hover:bg-[#e4eeff]/85', border: 'border-[#bfd6ff]' },
-  EXPIRED: { bar: 'bg-[#a43e42]', cardBg: 'bg-[#fff6f5]/75 hover:bg-[#fff6f5]', border: 'border-[#f3c9cb]' },
-};
 
 function formatQftLeaseDuration(start?: string | null, end?: string | null): string {
   if (!start || !end) return '';
@@ -557,7 +537,7 @@ function PropertyContent() {
     } else {
       setColumns(baseColumns);
     }
-  }, [savedViews, businessType]);
+  }, [savedViews, businessType, baseColumns]);
 
   // M4 Modals: Landlord Registration/Edit, Tenant Registration/Edit, Butler Assign, Batch Salesman, Store/Group Transfer
   const [modalError, setModalError] = useState<string | null>(null);
@@ -1559,14 +1539,6 @@ function PropertyContent() {
     );
   };
 
-  const toggleCollapseAllHousings = () => {
-    if (collapsedHousingIds.length >= groupedHousings.length && groupedHousings.length > 0) {
-      setCollapsedHousingIds([]);
-    } else {
-      setCollapsedHousingIds(groupedHousings.map((g) => g.housingId));
-    }
-  };
-
   const saveCurrentFilterView = () => {
     const label = newViewName.trim() || `自定义视图 ${customViews.length + 1}`;
     const next = [
@@ -1618,28 +1590,6 @@ function PropertyContent() {
     } catch (err) {
       setModalError(err instanceof Error ? err.message : '批量调价失败');
     }
-  };
-
-  const ROOM_ACTION_META: Record<
-    string,
-    { label: string; group: '租客签约' | '退转续换' | '账务与运维'; tone?: 'primary' | 'amber' | 'danger' }
-  > = {
-    register_tenant: { label: '登记租客签约', group: '租客签约', tone: 'primary' },
-    register_deposit: { label: '登记定金锁房', group: '租客签约', tone: 'amber' },
-    refund_deposit: { label: '申请退定金', group: '租客签约', tone: 'danger' },
-    tenant_bill: { label: '租客账单明细', group: '账务与运维' },
-    checkout: { label: '办理退房结算', group: '退转续换', tone: 'danger' },
-    renew: { label: '续约重签', group: '退转续换' },
-    extend: { label: '合同延期', group: '退转续换' },
-    exchange: { label: '办理换房', group: '退转续换' },
-    transfer: { label: '转租承接', group: '退转续换', tone: 'amber' },
-    cash_coupon: { label: '发放代金券', group: '账务与运维', tone: 'amber' },
-    add_arrears: { label: '添欠费', group: '账务与运维', tone: 'danger' },
-    edit_room: { label: '房间改价', group: '账务与运维' },
-    delivery_assets: { label: '交割物品清单', group: '账务与运维' },
-    repair: { label: '登记维修', group: '账务与运维' },
-    clean: { label: '登记保洁', group: '账务与运维' },
-    quick_bill: { label: '快速做账', group: '账务与运维' },
   };
 
   const runRoomAction = (targetRoom: RoomRow, action: string) => {
@@ -1786,7 +1736,6 @@ function PropertyContent() {
     }
   };
 
-  const colVisible = (key: string) => columns.find((c) => c.key === key)?.visible !== false;
   const COL_WIDTHS: Record<string, number> = {
     entrustMode: 68,
     storeName: 108,

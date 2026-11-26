@@ -8,7 +8,6 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
-  Edit3,
   FolderPlus,
   KeyRound,
   MoreHorizontal,

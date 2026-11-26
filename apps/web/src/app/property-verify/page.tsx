@@ -82,7 +82,7 @@ export default function PropertyVerifyPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [notice, setNotice] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [detailItem, setDetailItem] = useState<VerifyItem | null>(null);
 
@@ -196,7 +196,7 @@ export default function PropertyVerifyPage() {
 
   const canOperate =
     hasPermission(AUTH_CODES.LEASE_BATCH_CHECK_OPERATE) || hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE);
-  const items = data?.items ?? [];
+  const items = useMemo(() => data?.items ?? [], [data?.items]);
   const pagedItems = useMemo(() => {
     const start = (page - 1) * pageSize;
     return items.slice(start, start + pageSize);

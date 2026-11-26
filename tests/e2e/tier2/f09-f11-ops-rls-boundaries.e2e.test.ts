@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, it } from 'vitest';
 import { assertApiError, assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
 import { DEMO_IDS, EXT_IDS } from '../lib/env.js';

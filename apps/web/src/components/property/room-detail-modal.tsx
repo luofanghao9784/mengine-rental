@@ -25,7 +25,6 @@ import {
   Sparkles,
   Trash2,
   UserCheck,
-  Users,
   Wrench,
   X,
 } from 'lucide-react';
@@ -665,7 +664,6 @@ export function RoomDetailModal({
   canStateChange,
   canEditTenant = true,
   canAssignButler,
-  canEditStaff,
   canLookHousingInfo,
   canLookTenantInfo,
   hasOverlayOpen = false,
@@ -679,7 +677,6 @@ export function RoomDetailModal({
   onProfileChanged,
   onOpenEditTenant,
   onAssignRoomButler,
-  onEditRoomStaff,
 }: RoomDetailModalProps) {
   const { hasPermission } = useAuth();
   const queryClient = useQueryClient();
@@ -1014,13 +1011,6 @@ export function RoomDetailModal({
       : bizType === 'JOINT'
         ? hasPermission(AUTH_CODES.ADD_JOINT_BURLER)
         : hasPermission(AUTH_CODES.ADD_FOCUS_BURLER));
-  const allowEditStaff =
-    canEditStaff ??
-    (bizType === 'WHOLE'
-      ? hasPermission(AUTH_CODES.WHOLE_EDIT_HOUSING_SALEMAN)
-      : bizType === 'JOINT'
-        ? hasPermission(AUTH_CODES.JOINT_EDIT_HOUSING_SALEMAN)
-        : hasPermission(AUTH_CODES.FOCUS_EDIT_HOUSING_SALEMAN));
   const allowLookHousingInfo =
     canLookHousingInfo ??
     (bizType === 'WHOLE'

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ApiClient, assertApiError, assertApiSuccess } from '../lib/api-client.js';
+import { ApiClient, assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
 import { DEMO_IDS } from '../lib/env.js';
 import {

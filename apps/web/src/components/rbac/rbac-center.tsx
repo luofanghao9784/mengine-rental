@@ -4,11 +4,9 @@ import React, { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
-  Clock,
   History,
   ScanFace,
   Shield,
-  ShieldAlert,
   ShieldCheck,
   UserCheck,
   Users,

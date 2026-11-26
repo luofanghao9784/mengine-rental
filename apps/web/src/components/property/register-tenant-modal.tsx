@@ -490,6 +490,8 @@ export function RegisterTenantModal({
       setInitialTenantSnap(null);
       setLockedFields({});
     }
+    // Reset when the dialog target changes. `today` is only the initial date seed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, propRoomId, crmPrefill]);
 
   // Apply room pricing & default sets in create mode
@@ -502,6 +504,9 @@ export function RegisterTenantModal({
     if (precheck?.availableDeposits?.[0]?.helperMemberId && !helperMemberId) {
       setHelperMemberId(precheck.availableDeposits[0].helperMemberId);
     }
+    // Seed helper from the precheck once. Including `helperMemberId` would
+    // re-apply the server default over a value the user already chose.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, precheck]);
 
   useEffect(() => {
@@ -719,12 +724,12 @@ export function RegisterTenantModal({
     return parseChineseIdCard(idCard, refDate);
   }, [identityType, idCard, leaseStarttime]);
 
-  const ageLimitConfig = (defaultSets?.tenantAgeLimit || {}) as {
-    tenantAgeLimitStatus?: boolean;
-    minAge?: number;
-    maxAge?: number;
-  };
   const ageWarning = useMemo(() => {
+    const ageLimitConfig = (defaultSets?.tenantAgeLimit || {}) as {
+      tenantAgeLimitStatus?: boolean;
+      minAge?: number;
+      maxAge?: number;
+    };
     if (!idCardParsed?.valid || idCardParsed.age === null) return null;
     if (!ageLimitConfig.tenantAgeLimitStatus) return null;
     const min = ageLimitConfig.minAge ?? 18;
@@ -733,7 +738,7 @@ export function RegisterTenantModal({
       return `当前租客年龄 ${idCardParsed.age} 岁，超出门店年龄限制 (${min}~${max}岁)`;
     }
     return null;
-  }, [idCardParsed, ageLimitConfig]);
+  }, [idCardParsed, defaultSets?.tenantAgeLimit]);
 
   if (!open) return null;
 

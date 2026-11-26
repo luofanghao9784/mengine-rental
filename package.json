@@ -8,16 +8,22 @@
     "db:down": "docker compose down",
     "db:bootstrap": "pnpm --filter @mengine/database run bootstrap",
     "db:generate": "pnpm --filter @mengine/database run generate",
-    "typecheck": "pnpm -r --if-present run typecheck",
+    "lint": "eslint . --max-warnings 0",
+    "typecheck": "DATABASE_URL=\"${DATABASE_URL:-postgresql://mengine_app:mengine_app_dev@127.0.0.1:5432/mengine_rental}\" pnpm --filter @mengine/database run generate && pnpm -r --if-present run typecheck",
     "test": "pnpm --filter @mengine/domain-rules test && pnpm --filter @mengine/database test && pnpm --filter @mengine/api test",
     "build": "pnpm --filter @mengine/contracts build && pnpm --filter @mengine/domain-rules build && pnpm --filter @mengine/database build && pnpm --filter @mengine/api build && pnpm --filter @mengine/web build",
     "dev:api": "pnpm --filter @mengine/api dev",
     "dev:web": "pnpm --filter @mengine/web dev"
   },
   "devDependencies": {
+    "@eslint/eslintrc": "3",
     "@types/node": "^22.10.0",
+    "eslint": "9",
+    "eslint-config-next": "15.5.29",
+    "globals": "15",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
+    "typescript-eslint": "8",
     "vitest": "^3.0.5"
   }
 }
