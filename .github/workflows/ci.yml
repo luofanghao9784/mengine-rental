@@ -159,18 +159,26 @@ jobs:
       - name: Start API and web
         run: |
           set -euo pipefail
+          # 只有 HTTP 2xx 算就绪。GET /api/v1/health 成功时为 200；5xx 不能放行 e2e。
+          is_2xx() {
+            case "$1" in
+              2[0-9][0-9]) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
           # setsid detaches the servers from this step so later steps can call them.
           setsid pnpm --filter @mengine/api start > /tmp/mengine-api.log 2>&1 < /dev/null &
           setsid pnpm --filter @mengine/web start > /tmp/mengine-web.log 2>&1 < /dev/null &
           for _ in $(seq 1 60); do
-            api_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/api/v1/auth/me || true)
+            api_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/api/v1/health || true)
             web_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)
-            if [ "$api_code" != "000" ] && [ "$web_code" != "000" ]; then
+            if is_2xx "$api_code" && is_2xx "$web_code"; then
               echo "api=$api_code web=$web_code"
               exit 0
             fi
             sleep 2
           done
+          echo "api=$api_code web=$web_code"
           echo '--- api log ---'
           cat /tmp/mengine-api.log || true
           echo '--- web log ---'
@@ -187,22 +195,29 @@ jobs:
           E2E_CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
         run: |
           set -euo pipefail
-          api_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/api/v1/auth/me || true)
+          is_2xx() {
+            case "$1" in
+              2[0-9][0-9]) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          api_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/api/v1/health || true)
           web_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)
-          if [ "$api_code" = "000" ] || [ "$web_code" = "000" ]; then
+          if ! is_2xx "$api_code" || ! is_2xx "$web_code"; then
             setsid pnpm --filter @mengine/api start > /tmp/mengine-api.log 2>&1 < /dev/null &
             setsid pnpm --filter @mengine/web start > /tmp/mengine-web.log 2>&1 < /dev/null &
             ready=0
             for _ in $(seq 1 60); do
-              api_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/api/v1/auth/me || true)
+              api_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/api/v1/health || true)
               web_code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)
-              if [ "$api_code" != "000" ] && [ "$web_code" != "000" ]; then
+              if is_2xx "$api_code" && is_2xx "$web_code"; then
                 ready=1
                 break
               fi
               sleep 2
             done
             if [ "$ready" != "1" ]; then
+              echo "api=$api_code web=$web_code"
               echo '--- api log ---'
               cat /tmp/mengine-api.log || true
               echo '--- web log ---'

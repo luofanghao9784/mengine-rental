@@ -3,6 +3,7 @@ import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtAuthGuard, RbacGuard } from './common/auth.guards';
 import { GlobalHttpExceptionFilter, ResponseEnvelopeInterceptor } from './common/http-envelope';
 import { TenantPrismaService } from './common/tenant-prisma.service';
+import { HealthController } from './health.controller';
 import { ContractController } from './modules/contract/contract.controller';
 import { ContractService } from './modules/contract/contract.service';
 import { CrmController } from './modules/crm/crm.controller';
@@ -33,6 +34,7 @@ import { RoomMediaService } from './modules/property/room-media.service';
 
 @Module({
   controllers: [
+    HealthController,
     IamController,
     PropertyController,
     ContractController,
