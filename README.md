@@ -181,11 +181,11 @@ pnpm --filter @mengine/web start
 | `pnpm test:all` | **从干净库跑完全部测试的唯一入口**：`db:bootstrap --reset`、`seed:qft`、`pnpm test`，再启动已编译 API 与 Web，跑完 Tier 1–5。需要本机 PostgreSQL、Redis，以及 `E2E_CHROME_PATH` 或 PATH 上的 Chrome/Chromium |
 | `pnpm build` | 按依赖顺序编译全部共享包、后端服务与 Next.js 前端生产包 |
 | `E2E_CHROME_PATH=<chrome> ./node_modules/.bin/vitest run --config tests/e2e/vitest.config.ts` | 只跑 Tier 1–5（需已启动 DB、`:4000` 的编译后 API、`:3000` Web）。API 请用 `node apps/api/dist/main.js`：`tsx` 不发射装饰器元数据，守卫注入会失败 |
-| `pnpm db:migrate` | 部署迁移：执行尚未应用的版本化 SQL（`prisma migrate deploy`）。不写种子数据 |
+| `pnpm db:migrate` | 部署迁移：执行尚未应用的版本化 SQL（`prisma migrate deploy`）。不写种子数据。加 `-- --sync-password` 时，即使 `mengine_app` 已能登录也会按 `APP_DB_PASSWORD`（或 `DATABASE_URL`）同步口令 |
 | `pnpm db:migrate:dev -- --name <name>` | 本地开发：把 `schema.prisma` 的结构差异起草成新迁移并应用到本机库。RLS 需手写进同一支 SQL |
-| `pnpm db:migrate:baseline` | 已有库打基线：不执行基线 SQL、不删数据，只把基线记为已应用，再部署其后的迁移 |
+| `pnpm db:migrate:baseline` | 已有库打基线：不执行基线 SQL、不删数据，只把基线记为已应用，再部署其后的迁移。同样支持 `-- --sync-password` |
 | `pnpm db:seed` | 仅种子：平台目录 + 演示租户。与迁移分开 |
-| `pnpm db:bootstrap` | 空库便捷入口 = `db:migrate` + `db:seed`。已有未打基线的库会直接拒绝 |
+| `pnpm db:bootstrap` | 空库便捷入口 = `db:migrate` + `db:seed`。已有未打基线的库会直接拒绝。`-- --sync-password` 会在角色已能登录时仍同步 `mengine_app` 口令 |
 | `pnpm db:down` | 停止本地 Docker 数据库与 Redis 容器 |
 
 ### 分层 E2E 测试覆盖
@@ -205,7 +205,7 @@ pnpm --filter @mengine/web start
 | 变量名 | 默认示例（仅限本地开发） | 说明 |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql://mengine_app:...@127.0.0.1:5432/mengine_rental` | 运行时数据库连接（非超级用户 `NOBYPASSRLS` 角色）。生产环境拒绝密码 `mengine_app_dev` |
-| `APP_DB_PASSWORD` | `mengine_app_dev` | `mengine_app` 角色口令。优先于 `DATABASE_URL` 中的口令；两者都设置时必须一致。未设置时从 `DATABASE_URL` 读取 |
+| `APP_DB_PASSWORD` | `mengine_app_dev` | `mengine_app` 角色口令。优先于 `DATABASE_URL` 中的口令；两者都设置时必须一致。未设置时从 `DATABASE_URL` 读取。角色已能登录时，只有 `db:bootstrap`、`db:migrate` 或 `db:migrate:baseline` 带上 `--sync-password` 才会改口令 |
 | `MIGRATOR_DATABASE_URL` | `postgresql://mengine_migrator:...@127.0.0.1:5432/mengine_rental` | 仅 Prisma Migrate 使用的高权限连接（`directUrl`）。需要能建角色和执行 DDL |
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 缓存与会话存储地址 |
 | `JWT_SECRET` | `32+ 字节随机密钥` | Access Token 签名密钥。生产环境必填，且不能使用仓库中的开发默认值 |

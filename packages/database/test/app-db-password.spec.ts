@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { alterMengineAppPasswordStatement, resolveAppDbPassword } from '../src/app-db-password';
+import {
+  alterMengineAppPasswordStatement,
+  resolveAppDbPassword,
+  resolveAppRoleLoginPassword,
+} from '../src/app-db-password';
 
 const silent = () => {};
 
@@ -65,5 +69,43 @@ describe('mengine_app password', () => {
 
   it('rejects a password that contains the dollar-quote tag', () => {
     expect(() => alterMengineAppPasswordStatement('bad$mengine_pw$tag')).toThrow(/delimiter/);
+  });
+
+  it('prefers APP_DB_PASSWORD when it matches DATABASE_URL for the app role', () => {
+    expect(
+      resolveAppRoleLoginPassword(
+        {
+          NODE_ENV: 'production',
+          APP_DB_PASSWORD: 'rotated-app-secret',
+          DATABASE_URL: 'postgresql://mengine_app:rotated-app-secret@127.0.0.1:5432/mengine_rental',
+        },
+        silent,
+      ),
+    ).toBe('rotated-app-secret');
+  });
+
+  it('refuses to copy a non-app role password onto mengine_app', () => {
+    expect(() =>
+      resolveAppRoleLoginPassword(
+        {
+          NODE_ENV: 'production',
+          DATABASE_URL: 'postgresql://mengine_migrator:migrator-secret@127.0.0.1:5432/mengine_rental',
+        },
+        silent,
+      ),
+    ).toThrow(/mengine_app/);
+  });
+
+  it('rejects an APP_DB_PASSWORD that disagrees with DATABASE_URL', () => {
+    expect(() =>
+      resolveAppRoleLoginPassword(
+        {
+          NODE_ENV: 'test',
+          APP_DB_PASSWORD: 'from-env',
+          DATABASE_URL: 'postgresql://mengine_app:from-url@127.0.0.1:5432/mengine_rental',
+        },
+        silent,
+      ),
+    ).toThrow(/does not match/);
   });
 });

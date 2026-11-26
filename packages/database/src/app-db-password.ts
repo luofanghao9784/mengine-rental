@@ -48,6 +48,36 @@ export function resolveAppDbPassword(
   return password || DEV_APP_DB_PASSWORD;
 }
 
+/**
+ * Password `ensureAppRoleLogin` writes onto role `mengine_app`.
+ * `APP_DB_PASSWORD` wins; if `DATABASE_URL` also has a password they must match.
+ * `DATABASE_URL`, when set, must be the `mengine_app` user so another role's
+ * password is not copied onto the runtime role.
+ */
+export function resolveAppRoleLoginPassword(
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = (message) => {
+    console.warn(`[mengine-security] WARNING: ${message}`);
+  },
+): string {
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (databaseUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(databaseUrl);
+    } catch {
+      throw new Error('DATABASE_URL is not a valid URL');
+    }
+    const username = decodeURIComponent(parsed.username);
+    if (username !== 'mengine_app') {
+      throw new Error(
+        `DATABASE_URL must connect as mengine_app (found ${username || 'no username'}). Refusing to copy another role's password onto mengine_app.`,
+      );
+    }
+  }
+  return resolveAppDbPassword(env, warn);
+}
+
 /** Dollar-quoted so a password cannot escape the ALTER ROLE statement. */
 export function alterMengineAppPasswordStatement(password: string): string {
   if (password.length === 0) {

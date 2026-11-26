@@ -2,6 +2,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import dotenv from 'dotenv';
 import { Client } from 'pg';
+import { resolveAppRoleLoginPassword } from '../src/app-db-password';
 
 const PACKAGE_DIR = path.resolve(__dirname, '..');
 const ROOT_DIR = path.resolve(PACKAGE_DIR, '../..');
@@ -34,23 +35,8 @@ function migratorUrl(): string {
   return url;
 }
 
-function appPasswordFromEnv(): string | null {
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(databaseUrl);
-  } catch {
-    throw new Error('DATABASE_URL is not a valid URL');
-  }
-  const username = decodeURIComponent(parsed.username);
-  if (username !== 'mengine_app') {
-    throw new Error(
-      `DATABASE_URL must connect as mengine_app (found ${username || 'no username'}). Refusing to copy another role's password onto mengine_app.`,
-    );
-  }
-  if (!parsed.password) return null;
-  return decodeURIComponent(parsed.password);
+export function syncPasswordRequested(argv: string[]): boolean {
+  return argv.includes('--sync-password');
 }
 
 async function withMigrator<T>(fn: (client: Client) => Promise<T>): Promise<T> {
@@ -196,17 +182,16 @@ function assertBaselineMatchesBootstrappedSchema(state: SchemaState): void {
   }
 }
 
-async function ensureAppRoleLogin(client: Client, state: SchemaState, syncPassword: boolean): Promise<void> {
-  const password = appPasswordFromEnv();
+export async function ensureAppRoleLogin(
+  client: Pick<Client, 'query'>,
+  state: Pick<SchemaState, 'appRoleLogin'>,
+  syncPassword: boolean,
+): Promise<void> {
   const mustSetPassword = !state.appRoleLogin || syncPassword;
   if (!mustSetPassword) {
     console.log('[db:migrate] mengine_app can already log in; leaving its password unchanged.');
   } else {
-    if (!password) {
-      throw new Error(
-        'mengine_app cannot log in yet (or --sync-password was set) and DATABASE_URL has no password for mengine_app.',
-      );
-    }
+    const password = resolveAppRoleLoginPassword();
     await client.query('BEGIN');
     try {
       await client.query(`SELECT set_config('mengine.app_role_password', $1, true)`, [password]);
@@ -226,7 +211,7 @@ async function ensureAppRoleLogin(client: Client, state: SchemaState, syncPasswo
       await client.query('ROLLBACK');
       throw error;
     }
-    console.log('[db:migrate] Set mengine_app LOGIN password from DATABASE_URL.');
+    console.log('[db:migrate] Set mengine_app LOGIN password from APP_DB_PASSWORD or DATABASE_URL.');
   }
 
   const role = await client.query<{
@@ -329,14 +314,10 @@ export async function devMigrations(extraArgs: string[], options?: { syncPasswor
   });
 }
 
-function flagValue(argv: string[], flag: string): boolean {
-  return argv.includes(flag);
-}
-
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const [command, ...rest] = argv;
-  const syncPassword = flagValue(argv, '--sync-password');
+  const syncPassword = syncPasswordRequested(argv);
   const extra = rest.filter((arg) => arg !== '--sync-password');
 
   if (command === 'deploy') {
