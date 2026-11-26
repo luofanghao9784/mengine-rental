@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { AUTH_CODES } from '../../../packages/contracts/src/auth-codes.js';
 import { ApiClient, assertApiSuccess } from '../lib/api-client.js';
+import { signThroughAfterAudit } from '../lib/contract-activation.js';
 import { loginAs, clientFor } from '../lib/auth.js';
 import { API_BASE_URL, DEMO_IDS, EXT_IDS, SEED_PASSWORD } from '../lib/env.js';
 import {
@@ -607,13 +608,12 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       [200, 201],
     );
     tracker.trackContract(oldSubC.id, adminClient);
-    const signedOld = assertApiSuccess(
-      await adminClient.post<Record<string, any>>(`/api/v1/contracts/${oldSubC.id}/sign`, {
-        signMode: 'ELECTRONIC_CA',
-        paperFileUrls: [],
-      }),
-      200,
-    );
+    const { signed: signedOld, active: activeOld } = await signThroughAfterAudit(adminClient, oldSubC.id, {
+      signMode: 'ELECTRONIC_CA',
+      paperFileUrls: [],
+    });
+    expect(signedOld.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(activeOld.contractStatus).toBe('ACTIVE');
     const newSubC = assertApiSuccess(
       await adminClient.post<Record<string, any>>(`/api/v1/contracts/${oldSubC.id}/sublease`, {
         subleaseDate: '2027-01-01',
@@ -622,7 +622,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
         newRentPrice: '2900.00',
         newDepositMoney: '2900.00',
         markOnly: false,
-        version: signedOld.version,
+        version: activeOld.version,
       }),
       [200, 201],
     );
@@ -790,23 +790,18 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
     );
     tracker.trackContract(created.id, adminClient);
 
-    const signed = assertApiSuccess(
-      await adminClient.post<{ id: string; version: number; contractStatus: string }>(
-        `/api/v1/contracts/${created.id}/sign`,
-        {
-          signMode: 'ELECTRONIC_CA',
-          paperFileUrls: [],
-        },
-      ),
-      [200, 201],
-    );
-    expect(signed.contractStatus).toBe('ACTIVE');
+    const { signed, active } = await signThroughAfterAudit(adminClient, created.id, {
+      signMode: 'ELECTRONIC_CA',
+      paperFileUrls: [],
+    });
+    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(active.contractStatus).toBe('ACTIVE');
 
     const checkout1 = await adminClient.post(`/api/v1/contracts/${created.id}/checkout`, {
       actualCheckoutDate: '2026-06-01',
       checkoutTypeCode: 'NORMAL',
       bypassApprovalGate: true,
-      version: signed.version,
+      version: active.version,
     });
     expect(checkout1.status).toBeLessThan(300);
 
@@ -1314,18 +1309,17 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
     );
     tracker.trackContract(created.id, adminClient);
 
-    const signed = assertApiSuccess(
-      await adminClient.post<{ id: string; version: number }>(`/api/v1/contracts/${created.id}/sign`, {
-        signMode: 'ELECTRONIC_CA',
-        paperFileUrls: [],
-      }),
-      [200, 201],
-    );
+    const { signed, active } = await signThroughAfterAudit(adminClient, created.id, {
+      signMode: 'ELECTRONIC_CA',
+      paperFileUrls: [],
+    });
+    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(active.contractStatus).toBe('ACTIVE');
     await adminClient.post(`/api/v1/contracts/${created.id}/checkout`, {
       actualCheckoutDate: '2026-06-01',
       checkoutTypeCode: 'NORMAL',
       bypassApprovalGate: true,
-      version: signed.version,
+      version: active.version,
     });
 
     const closed = assertApiSuccess(
@@ -1426,13 +1420,12 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       [200, 201],
     );
     tracker.trackContract(pudongDraft.id, adminClient);
-    assertApiSuccess(
-      await adminClient.post(`/api/v1/contracts/${pudongDraft.id}/sign`, {
-        signMode: 'ELECTRONIC_CA',
-        paperFileUrls: [],
-      }),
-      [200, 201],
-    );
+    const pudongSigned = await signThroughAfterAudit(adminClient, pudongDraft.id, {
+      signMode: 'ELECTRONIC_CA',
+      paperFileUrls: [],
+    });
+    expect(pudongSigned.signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(pudongSigned.active.contractStatus).toBe('ACTIVE');
 
     // 2. Xuhui housing & contract owned by selfUserA
     const { housing: xuhuiHousingA, primaryRoom: xuhuiRoomA } = await createTempHousingAndRoom(
@@ -1466,13 +1459,16 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       [200, 201],
     );
     tracker.trackContract(xuhuiDraftA.id, adminClient);
-    assertApiSuccess(
-      await selfUserA.client.post(`/api/v1/contracts/${xuhuiDraftA.id}/sign`, {
+    const xuhuiSignedA = await signThroughAfterAudit(
+      selfUserA.client,
+      xuhuiDraftA.id,
+      {
         signMode: 'ELECTRONIC_CA',
         paperFileUrls: [],
-      }),
-      [200, 201],
+      },
+      adminClient,
     );
+    expect(xuhuiSignedA.active.contractStatus).toBe('ACTIVE');
 
     // 3. Xuhui housing & contract owned by colleague selfUserB
     const { housing: xuhuiHousingB, primaryRoom: xuhuiRoomB } = await createTempHousingAndRoom(
@@ -1506,13 +1502,16 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       [200, 201],
     );
     tracker.trackContract(xuhuiDraftB.id, adminClient);
-    assertApiSuccess(
-      await selfUserB.client.post(`/api/v1/contracts/${xuhuiDraftB.id}/sign`, {
+    const xuhuiSignedB = await signThroughAfterAudit(
+      selfUserB.client,
+      xuhuiDraftB.id,
+      {
         signMode: 'ELECTRONIC_CA',
         paperFileUrls: [],
-      }),
-      [200, 201],
+      },
+      adminClient,
     );
+    expect(xuhuiSignedB.active.contractStatus).toBe('ACTIVE');
 
     interface OperationAnalyticsResp {
       liability: { byStore: Array<{ storeId: string; storeName: string }> };

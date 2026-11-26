@@ -136,6 +136,7 @@ export class CdpBrowser {
 
     const proc = spawn(executablePath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
     });
 
     let stderrBuf = '';
@@ -360,25 +361,36 @@ export class CdpBrowser {
       if (!el) throw new Error(`Element not found: ${sel}`);
       el.scrollIntoView({ block: 'center', inline: 'center' });
       const rect = el.getBoundingClientRect();
-      return {
-        x: rect.left + rect.width / 2,
-        y: rect.top + rect.height / 2,
-      };
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      const top = document.elementFromPoint(x, y);
+      // Next.js dev indicator (`nextjs-portal`) sits over the collapsed sidebar toggle.
+      // A coordinate click lands on the portal; the control's own click still runs the handler.
+      if (top && top !== el && !el.contains(top)) {
+        el.click();
+        return null;
+      }
+      return { x, y };
     }, selector);
+    if (!point) return;
 
     await this.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x: point.x,
       y: point.y,
       button: 'left',
+      buttons: 1,
       clickCount: 1,
+      pointerType: 'mouse',
     });
     await this.send('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
       x: point.x,
       y: point.y,
       button: 'left',
+      buttons: 0,
       clickCount: 1,
+      pointerType: 'mouse',
     });
   }
 
@@ -488,7 +500,25 @@ export class CdpBrowser {
       // ignore
     }
 
+    const pid = this.proc.pid;
+    const signalGroup = (signal: NodeJS.Signals) => {
+      if (!pid) return;
+      try {
+        process.kill(-pid, signal);
+      } catch {
+        try {
+          this.proc.kill(signal);
+        } catch {
+          // process already exited
+        }
+      }
+    };
+
     await new Promise<void>((resolve) => {
+      if (this.proc.exitCode !== null || this.proc.signalCode) {
+        resolve();
+        return;
+      }
       let settled = false;
       const finish = () => {
         if (!settled) {
@@ -497,21 +527,28 @@ export class CdpBrowser {
         }
       };
       this.proc.once('exit', finish);
-      try {
-        this.proc.kill('SIGTERM');
-      } catch {
-        finish();
-      }
+      signalGroup('SIGTERM');
       setTimeout(() => {
-        try {
-          this.proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
+        signalGroup('SIGKILL');
         finish();
       }, 2000);
     });
 
-    rmSync(this.userDataDir, { recursive: true, force: true });
+    // Chrome helper processes can recreate profile files while the parent is exiting.
+    let removed = false;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        rmSync(this.userDataDir, { recursive: true, force: true });
+        removed = true;
+        break;
+      } catch (err) {
+        lastError = err;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+    if (!removed && lastError) {
+      throw lastError;
+    }
   }
 }

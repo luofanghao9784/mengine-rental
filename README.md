@@ -119,9 +119,10 @@ pnpm --filter @mengine/web start
 | 命令 | 说明 |
 | --- | --- |
 | `pnpm typecheck` | 全仓 TypeScript 类型检查（全部 5 个子包） |
-| `pnpm test` | 运行领域规则单元测试、PostgreSQL RLS 租户隔离测试与 API 单元测试 |
+| `pnpm test` | 运行领域规则单元测试、PostgreSQL RLS 租户隔离测试与 API 集成测试。每套数据库测试开始前会把演示库截断并重放到 bootstrap 种子；API 文件串行执行，避免共享 `AUDIT_GATE` 与唯一键互相覆盖 |
+| `pnpm test:all` | **从干净库跑完全部测试的唯一入口**：`db:bootstrap --reset`、`seed:qft`、`pnpm test`，再启动已编译 API 与 Web，跑完 Tier 1–5。需要本机 PostgreSQL、Redis，以及 `E2E_CHROME_PATH` 或 PATH 上的 Chrome/Chromium |
 | `pnpm build` | 按依赖顺序编译全部共享包、后端服务与 Next.js 前端生产包 |
-| `./node_modules/.bin/vitest run --config tests/e2e/vitest.config.ts` | 运行完整 Tier 1–5 端到端回归套件（需提前启动 DB、`:4000` API 与 `:3000` Web） |
+| `E2E_CHROME_PATH=<chrome> ./node_modules/.bin/vitest run --config tests/e2e/vitest.config.ts` | 只跑 Tier 1–5（需已启动 DB、`:4000` 的编译后 API、`:3000` Web）。API 请用 `node apps/api/dist/main.js`：`tsx` 不发射装饰器元数据，守卫注入会失败 |
 | `pnpm db:down` | 停止本地 Docker 数据库与 Redis 容器 |
 
 ### 分层 E2E 测试覆盖
@@ -131,6 +132,8 @@ pnpm --filter @mengine/web start
 - **Tier 3**：跨模块数据一致性联动验证
 - **Tier 4**：真实经营闭环场景 + 无头 Chrome 前端页面渲染与视觉规范检查
 - **Tier 5**：白盒安全对抗与权限绕过防护门禁
+
+演示种子 `seed_company_defaults()` 的 `AUDIT_GATE.contract_gates` 为 `tenantsAfter: true`、`housingAfter: true`。签署进入 `PENDING_AFTER_AUDIT`（审核中）；审批通过后合同才是 `ACTIVE`（在租中）。续租、延期、退房、转租都要求在租中。端到端用例在签署后完成签后审批，再断言在租中或已退租。签后审核保持种子里的开启状态。
 
 ---
 

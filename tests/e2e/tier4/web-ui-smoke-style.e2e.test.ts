@@ -14,11 +14,18 @@ async function assertMengineVisualStyle(browser: CdpBrowser, contextLabel: strin
     const tabularEl = document.querySelector('.tabular-nums');
     const tabularStyle = tabularEl ? window.getComputedStyle(tabularEl) : null;
     const bodyText = document.body?.innerText ?? '';
+    const portalRoot = document.querySelector('nextjs-portal')?.shadowRoot ?? null;
+    // The dev indicator's stylesheet mentions these selectors. Only a real overlay element counts.
+    const hasErrorOverlay = Boolean(
+      portalRoot?.querySelector(
+        '[data-nextjs-dialog], .nextjs-container-errors-header, [data-nextjs-error-overlay]',
+      ),
+    );
     const hasNextError =
       bodyText.includes('Application error: a client-side exception') ||
       bodyText.includes('Unhandled Runtime Error') ||
       bodyText.includes('This page could not be found') ||
-      Boolean(document.querySelector('nextjs-portal'));
+      hasErrorOverlay;
 
     return {
       mwPrimaryVar: rootStyle.getPropertyValue('--mw-primary').trim().toLowerCase(),

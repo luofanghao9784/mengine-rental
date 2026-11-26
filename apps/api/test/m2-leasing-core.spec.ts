@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { UpdateHousingLandlordSchema, UpdateTenantSchema } from '@mengine/contracts';
 import { hashPassword } from '@mengine/domain-rules';
 import type { PrismaClient } from '@mengine/database';
@@ -188,75 +188,84 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     financeToken = finLogin.json.data.tokens.accessToken;
   });
 
+  async function restoreSnapshottedRules(): Promise<void> {
+    if (!tenantPrisma) return;
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      if (origContractGates) {
+        await tx.businessRuleConfig.updateMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'AUDIT_GATE',
+            ruleKey: 'contract_gates',
+          },
+          data: { rulePayload: origContractGates as never },
+        });
+      }
+      if (origReservePolicy) {
+        await tx.businessRuleConfig.updateMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'CRM_PROTECT',
+            ruleKey: 'reserve_protect_policy',
+          },
+          data: { rulePayload: origReservePolicy as never },
+        });
+      }
+      if (origRentalWhole) {
+        await tx.businessRuleConfig.updateMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'RENTAL_DEFAULT',
+            ruleKey: 'rental_defaults:WHOLE',
+          },
+          data: { rulePayload: origRentalWhole as never },
+        });
+      } else {
+        await tx.businessRuleConfig.deleteMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'RENTAL_DEFAULT',
+            ruleKey: 'rental_defaults:WHOLE',
+          },
+        });
+      }
+      if (origCoreFieldsConfig) {
+        await tx.businessRuleConfig.updateMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'CRM_PROTECT',
+            ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+          },
+          data: { rulePayload: origCoreFieldsConfig as never },
+        });
+      } else {
+        await tx.businessRuleConfig.deleteMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'CRM_PROTECT',
+            ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+          },
+        });
+      }
+    });
+  }
+
+  afterEach(async () => {
+    await restoreSnapshottedRules();
+  });
+
   afterAll(async () => {
     try {
+      await restoreSnapshottedRules();
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
-        // Restore AUDIT_GATE & CRM_PROTECT to original payloads
-        if (origContractGates) {
-          await tx.businessRuleConfig.updateMany({
-            where: {
-              companyId: DEMO_IDS.companyAlpha,
-              ruleDomain: 'AUDIT_GATE',
-              ruleKey: 'contract_gates',
-            },
-            data: { rulePayload: origContractGates as never },
-          });
-        }
-        if (origReservePolicy) {
-          await tx.businessRuleConfig.updateMany({
-            where: {
-              companyId: DEMO_IDS.companyAlpha,
-              ruleDomain: 'CRM_PROTECT',
-              ruleKey: 'reserve_protect_policy',
-            },
-            data: { rulePayload: origReservePolicy as never },
-          });
-        }
-        if (origRentalWhole) {
-          await tx.businessRuleConfig.updateMany({
-            where: {
-              companyId: DEMO_IDS.companyAlpha,
-              scopeType: 'COMPANY',
-              scopeId: DEMO_IDS.companyAlpha,
-              ruleDomain: 'RENTAL_DEFAULT',
-              ruleKey: 'rental_defaults:WHOLE',
-            },
-            data: { rulePayload: origRentalWhole as never },
-          });
-        } else {
-          await tx.businessRuleConfig.deleteMany({
-            where: {
-              companyId: DEMO_IDS.companyAlpha,
-              scopeType: 'COMPANY',
-              scopeId: DEMO_IDS.companyAlpha,
-              ruleDomain: 'RENTAL_DEFAULT',
-              ruleKey: 'rental_defaults:WHOLE',
-            },
-          });
-        }
-        if (origCoreFieldsConfig) {
-          await tx.businessRuleConfig.updateMany({
-            where: {
-              companyId: DEMO_IDS.companyAlpha,
-              scopeType: 'COMPANY',
-              scopeId: DEMO_IDS.companyAlpha,
-              ruleDomain: 'CRM_PROTECT',
-              ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
-            },
-            data: { rulePayload: origCoreFieldsConfig as never },
-          });
-        } else {
-          await tx.businessRuleConfig.deleteMany({
-            where: {
-              companyId: DEMO_IDS.companyAlpha,
-              scopeType: 'COMPANY',
-              scopeId: DEMO_IDS.companyAlpha,
-              ruleDomain: 'CRM_PROTECT',
-              ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
-            },
-          });
-        }
-
         if (createdCheckoutReqIds.length > 0) {
           await tx.checkoutSubleaseRequest.deleteMany({ where: { id: { in: createdCheckoutReqIds } } });
         }
@@ -4017,8 +4026,11 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       body: { signMode: 'PAPER_UPLOAD', paperFileUrls: [] },
     });
     expect(signRes.status).toBe(200);
+    // Seeded AUDIT_GATE.contract_gates.tenantsAfter is true, so sign stops in
+    // PENDING_AFTER_AUDIT. Renew requires ACTIVE (在租中), which the after-sign approval produces.
+    expect(signRes.json.data.contractStatus).toBe('PENDING_AFTER_AUDIT');
 
-    // Check activeContract masking while signed contract (with otherPhoneMasked + idAddress + helper) is active
+    // Check activeContract masking while the signed contract (with otherPhoneMasked + idAddress + helper) is attached
     const adminSignedRoomRes = await req('GET', `/api/v1/rooms/${roomId}`, { token: adminToken });
     expect(adminSignedRoomRes.status).toBe(200);
     expect(adminSignedRoomRes.json.data.activeContract.counterpartyName).toBe('钱租客三密');
@@ -4043,6 +4055,25 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       expect(ac.helperName).not.toBe('徐汇示例店长');
     }
 
+    const pendingApprovals = await req(
+      'GET',
+      '/api/v1/approvals?bizScene=TENANT_AFTER_SIGN&auditStatus=PENDING&pageSize=100',
+      { token: adminToken },
+    );
+    expect(pendingApprovals.status).toBe(200);
+    const afterSign = (pendingApprovals.json.data as Array<{ id: string; bizEntityId: string; version: number }>).find(
+      (row) => row.bizEntityId === tcId,
+    );
+    expect(afterSign).toBeTruthy();
+    const approveAfterSign = await req('POST', `/api/v1/approvals/${afterSign!.id}/decision`, {
+      token: adminToken,
+      body: { decision: 'APPROVE', comment: '签后复核通过，进入在租中', version: afterSign!.version },
+    });
+    expect(approveAfterSign.status).toBe(200);
+    const activeContract = await req('GET', `/api/v1/contracts/${tcId}`, { token: adminToken });
+    expect(activeContract.status).toBe(200);
+    expect(activeContract.json.data.contractStatus).toBe('ACTIVE');
+
     const renewRes = await req('POST', `/api/v1/contracts/${tcId}/renew`, {
       token: adminToken,
       body: {
@@ -4051,7 +4082,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         newDepositMoney: '5100.00',
         paymentMethodCode: 'monthly',
         freeRentDays: 0,
-        version: signRes.json.data.version,
+        version: activeContract.json.data.version,
       },
     });
     expect(renewRes.status).toBe(201);

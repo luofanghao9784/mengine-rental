@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
+import { signThroughAfterAudit } from '../lib/contract-activation.js';
 import { DEMO_IDS } from '../lib/env.js';
 import {
   ResourceTracker,
@@ -578,13 +579,12 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     const initial = assertApiSuccess(initialRes, [200, 201]);
     tracker.trackContract(initial.id, client);
 
-    const signed = assertApiSuccess(
-      await client.post<Record<string, any>>(`/api/v1/contracts/${initial.id}/sign`, {
-        signMode: 'ELECTRONIC_CA',
-        paperFileUrls: [],
-      }),
-      200,
-    );
+    const { signed, active } = await signThroughAfterAudit(client, initial.id, {
+      signMode: 'ELECTRONIC_CA',
+      paperFileUrls: [],
+    });
+    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(active.contractStatus).toBe('ACTIVE');
 
     const renewRes = await client.post<Record<string, any>>(`/api/v1/contracts/${initial.id}/renew`, {
       newContractEnd: '2028-10-31',
@@ -592,7 +592,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       newDepositMoney: '2950.00',
       paymentMethodCode: 'monthly',
       freeRentDays: 0,
-      version: signed.version,
+      version: active.version,
     });
     const renewed = assertApiSuccess(renewRes, [200, 201]);
     tracker.trackContract(renewed.id, client);
@@ -634,13 +634,12 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     const contract = assertApiSuccess(contractRes, [200, 201]);
     tracker.trackContract(contract.id, client);
 
-    const signed = assertApiSuccess(
-      await client.post<Record<string, any>>(`/api/v1/contracts/${contract.id}/sign`, {
-        signMode: 'ELECTRONIC_CA',
-        paperFileUrls: [],
-      }),
-      200,
-    );
+    const { signed, active } = await signThroughAfterAudit(client, contract.id, {
+      signMode: 'ELECTRONIC_CA',
+      paperFileUrls: [],
+    });
+    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(active.contractStatus).toBe('ACTIVE');
 
     const previewRes = await client.get<Record<string, any>>(`/api/v1/contracts/${contract.id}/checkout-preview`, {
       query: { actualCheckoutDate: '2026-11-20' },
@@ -658,7 +657,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       refundAccountNo: '6222021001113334444',
       adjustments: [],
       bypassApprovalGate: true,
-      version: signed.version,
+      version: active.version,
     });
     const closed = assertApiSuccess(checkoutRes, 200);
     expect(closed.contractStatus).toBe('SETTLED_CLOSED');
