@@ -9,6 +9,22 @@ export const DEV_JWT_SECRET = 'dev-clean-room-jwt-secret-change-in-production-32
 export const DEV_IOT_WEBHOOK_HMAC_SECRET = 'dev-iot-webhook-hmac-change-in-production';
 export const DEV_CORS_ORIGINS = ['http://localhost:3000', 'http://127.0.0.1:3000'] as const;
 
+/**
+ * Trust only the socket peer (hop 0). Further `X-Forwarded-For` entries are ignored,
+ * so a client cannot rotate the left side of that header to dodge the login IP limiter.
+ * Fastify 5 treats a numeric `trustProxy` as trust-nobody, so a hop callback is used
+ * instead of `trustProxy: 1`.
+ */
+export function resolveTrustProxy(
+  env: NodeJS.ProcessEnv = process.env,
+): false | ((address: string, hop: number) => boolean) {
+  const raw = env.TRUST_PROXY?.trim().toLowerCase() ?? '';
+  if (raw === 'true' || raw === '1') {
+    return (_address, hop) => hop === 0;
+  }
+  return false;
+}
+
 const warned = new Set<string>();
 
 function warnOnce(message: string): void {

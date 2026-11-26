@@ -13,6 +13,35 @@ export function accountLockoutMs(failedAttemptsAfterThisFailure: number): number
   return Math.min(ACCOUNT_LOCKOUT_BASE_MS * 2 ** steps, ACCOUNT_LOCKOUT_MAX_MS);
 }
 
+export type LoginCredentialAssessment =
+  | { action: 'reject'; persistFailure: false; lockMs: null }
+  | { action: 'reject'; persistFailure: true; lockMs: number | null }
+  | { action: 'accept' };
+
+/**
+ * Missing accounts, wrong passwords, and locked accounts all reject.
+ * Callers must map every rejection to the same status and message.
+ * A correct password during a lock still rejects and does not clear the lock.
+ * Failures are persisted only for a real account that is not already locked.
+ */
+export function assessLoginCredentials(input: {
+  userFound: boolean;
+  passwordOk: boolean;
+  lockedUntil: Date | null;
+  failedLoginAttempts: number;
+  now: Date;
+}): LoginCredentialAssessment {
+  const lock = evaluateAccountLock(input.lockedUntil, input.now);
+  if (!input.userFound || !input.passwordOk || lock.locked) {
+    if (input.userFound && !input.passwordOk && !lock.locked) {
+      const nextAttempts = input.failedLoginAttempts + 1;
+      return { action: 'reject', persistFailure: true, lockMs: accountLockoutMs(nextAttempts) };
+    }
+    return { action: 'reject', persistFailure: false, lockMs: null };
+  }
+  return { action: 'accept' };
+}
+
 export function evaluateAccountLock(
   lockedUntil: Date | null,
   now: Date,

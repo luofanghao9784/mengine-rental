@@ -5,17 +5,21 @@ import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import { AppModule } from './app.module';
 import { applyHttpSecurity } from './common/http-security';
-import { assertProcessSecurity } from './common/security-env';
+import { assertProcessSecurity, resolveTrustProxy } from './common/security-env';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 async function bootstrap() {
   assertProcessSecurity();
 
-  const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
   const app = await NestFactory.create<NestFastifyApplication>(
     AppModule,
-    new FastifyAdapter({ logger: false, bodyLimit: 20 * 1024 * 1024, maxParamLength: 2048, trustProxy }),
+    new FastifyAdapter({
+      logger: false,
+      bodyLimit: 20 * 1024 * 1024,
+      maxParamLength: 2048,
+      trustProxy: resolveTrustProxy(),
+    }),
     // Nest stores the exact JSON bytes on req.rawBody. The IoT webhook HMAC is over those bytes.
     { rawBody: true },
   );

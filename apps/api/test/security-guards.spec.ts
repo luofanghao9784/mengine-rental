@@ -9,7 +9,7 @@ import { getJwtSecret } from '../src/common/auth.guards';
 import { DomainHttpException, GlobalHttpExceptionFilter } from '../src/common/http-envelope';
 import { applyHttpSecurity } from '../src/common/http-security';
 import { assertIotWebhookRequest, signIotWebhook, verifyIotWebhookSignature } from '../src/common/iot-webhook-signature';
-import { LoginThrottle, accountLockoutMs, evaluateAccountLock } from '../src/common/login-throttle';
+import { LoginThrottle, accountLockoutMs, assessLoginCredentials, evaluateAccountLock } from '../src/common/login-throttle';
 import {
   DEV_JWT_SECRET,
   assertProcessSecurity,
@@ -18,6 +18,7 @@ import {
   resolveCorsAllowlist,
   resolveIotWebhookSecret,
   resolveJwtSecret,
+  resolveTrustProxy,
 } from '../src/common/security-env';
 
 const PROD_KEY_A = 'ab'.repeat(32);
@@ -110,6 +111,126 @@ describe('startup secrets', () => {
     expect(warnings.join('\n')).toMatch(/mengine_app_dev/);
     expect(collectDevSecretWarnings({ NODE_ENV: 'test' })).toEqual([]);
     expect(() => assertProcessSecurity({ NODE_ENV: 'development' })).not.toThrow();
+  });
+});
+
+describe('trust proxy hops', () => {
+  it('trusts only the adjacent hop when TRUST_PROXY is enabled', () => {
+    for (const raw of ['true', '1', ' TRUE ']) {
+      const trust = resolveTrustProxy({ TRUST_PROXY: raw });
+      expect(typeof trust).toBe('function');
+      if (typeof trust !== 'function') continue;
+      expect(trust('10.0.0.8', 0)).toBe(true);
+      expect(trust('203.0.113.5', 1)).toBe(false);
+      expect(trust('9.9.9.9', 2)).toBe(false);
+    }
+  });
+
+  it('does not trust X-Forwarded-For unless TRUST_PROXY is enabled', () => {
+    expect(resolveTrustProxy({})).toBe(false);
+    expect(resolveTrustProxy({ TRUST_PROXY: 'false' })).toBe(false);
+    expect(resolveTrustProxy({ TRUST_PROXY: '0' })).toBe(false);
+    expect(resolveTrustProxy({ TRUST_PROXY: 'yes' })).toBe(false);
+  });
+
+  it('uses the address added by the adjacent proxy and ignores earlier hops', async () => {
+    const app = Fastify({ trustProxy: resolveTrustProxy({ TRUST_PROXY: 'true' }) });
+    app.get('/whoami', async (request) => ({ ip: request.ip }));
+    await app.ready();
+    const proxied = await app.inject({
+      method: 'GET',
+      url: '/whoami',
+      remoteAddress: '10.0.0.8',
+      headers: { 'x-forwarded-for': '9.9.9.9, 203.0.113.5' },
+    });
+    expect(proxied.json()).toEqual({ ip: '203.0.113.5' });
+
+    const direct = Fastify({ trustProxy: resolveTrustProxy({}) });
+    direct.get('/whoami', async (request) => ({ ip: request.ip }));
+    await direct.ready();
+    const untrusted = await direct.inject({
+      method: 'GET',
+      url: '/whoami',
+      remoteAddress: '198.51.100.4',
+      headers: { 'x-forwarded-for': '9.9.9.9' },
+    });
+    expect(untrusted.json()).toEqual({ ip: '198.51.100.4' });
+    await app.close();
+    await direct.close();
+  });
+});
+
+describe('login credential responses', () => {
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const lockedUntil = new Date('2026-01-01T00:02:00.000Z');
+
+  it('rejects a missing account and a locked account the same way', () => {
+    const missing = assessLoginCredentials({
+      userFound: false,
+      passwordOk: false,
+      lockedUntil: null,
+      failedLoginAttempts: 0,
+      now,
+    });
+    const lockedWrongPassword = assessLoginCredentials({
+      userFound: true,
+      passwordOk: false,
+      lockedUntil,
+      failedLoginAttempts: 5,
+      now,
+    });
+    const lockedRightPassword = assessLoginCredentials({
+      userFound: true,
+      passwordOk: true,
+      lockedUntil,
+      failedLoginAttempts: 5,
+      now,
+    });
+    expect(missing).toEqual({ action: 'reject', persistFailure: false, lockMs: null });
+    expect(lockedWrongPassword).toEqual(missing);
+    expect(lockedRightPassword).toEqual(missing);
+  });
+
+  it('keeps counting failures and arms the lock without changing the rejection', () => {
+    expect(
+      assessLoginCredentials({
+        userFound: true,
+        passwordOk: false,
+        lockedUntil: null,
+        failedLoginAttempts: 3,
+        now,
+      }),
+    ).toEqual({ action: 'reject', persistFailure: true, lockMs: null });
+    expect(
+      assessLoginCredentials({
+        userFound: true,
+        passwordOk: false,
+        lockedUntil: null,
+        failedLoginAttempts: 4,
+        now,
+      }),
+    ).toEqual({ action: 'reject', persistFailure: true, lockMs: 60_000 });
+  });
+
+  it('accepts a correct password only when the account is not locked', () => {
+    expect(
+      assessLoginCredentials({
+        userFound: true,
+        passwordOk: true,
+        lockedUntil: null,
+        failedLoginAttempts: 2,
+        now,
+      }),
+    ).toEqual({ action: 'accept' });
+    expect(
+      assessLoginCredentials({
+        userFound: true,
+        passwordOk: true,
+        lockedUntil: new Date('2025-12-31T23:00:00.000Z'),
+        failedLoginAttempts: 5,
+        now,
+      }),
+    ).toEqual({ action: 'accept' });
   });
 });
 

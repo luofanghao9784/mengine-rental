@@ -25,7 +25,7 @@ import * as jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { getJwtSecret } from '../../common/auth.guards';
 import { DomainHttpException } from '../../common/http-envelope';
-import { accountLockoutMs, evaluateAccountLock, loginIpThrottle } from '../../common/login-throttle';
+import { assessLoginCredentials, loginIpThrottle } from '../../common/login-throttle';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
@@ -38,6 +38,12 @@ function loginRateLimited(retryAfterSeconds: number): DomainHttpException {
     undefined,
     { retryAfterSeconds },
   );
+}
+
+const UNKNOWN_ACCOUNT_PASSWORD_PAD = hashPassword('mengine-unknown-account-pad');
+
+function invalidCredentials(): DomainHttpException {
+  return new DomainHttpException(HttpStatus.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED, 'Invalid account or password');
 }
 
 @Injectable()
@@ -73,27 +79,31 @@ export class IamService {
       },
     });
 
-    if (user) {
-      const accountGate = evaluateAccountLock(user.lockedUntil, new Date());
-      if (accountGate.locked) {
-        throw loginRateLimited(accountGate.retryAfterSeconds);
-      }
-    }
-
-    if (!user || !verifyPassword(input.password, user.passwordHash)) {
-      if (user) {
-        const nextAttempts = user.failedLoginAttempts + 1;
-        const lockMs = accountLockoutMs(nextAttempts);
+    const passwordMatches = verifyPassword(input.password, user?.passwordHash ?? UNKNOWN_ACCOUNT_PASSWORD_PAD);
+    const decision = assessLoginCredentials({
+      userFound: Boolean(user),
+      passwordOk: Boolean(user) && passwordMatches,
+      lockedUntil: user?.lockedUntil ?? null,
+      failedLoginAttempts: user?.failedLoginAttempts ?? 0,
+      now: new Date(),
+    });
+    if (decision.action === 'reject') {
+      if (user && decision.persistFailure) {
         await this.prisma.runtime.userAccount.update({
           where: { id: user.id },
           data: {
             failedLoginAttempts: { increment: 1 },
-            lockedUntil: lockMs === null ? null : new Date(Date.now() + lockMs),
+            lockedUntil: decision.lockMs === null ? null : new Date(Date.now() + decision.lockMs),
           },
         });
       }
-      loginIpThrottle.recordFailure(loginIp);
-      throw new DomainHttpException(HttpStatus.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED, 'Invalid account or password');
+      if (!passwordMatches) {
+        loginIpThrottle.recordFailure(loginIp);
+      }
+      throw invalidCredentials();
+    }
+    if (!user) {
+      throw invalidCredentials();
     }
     if (user.status !== 'ACTIVE') {
       throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, 'User account is locked or disabled');

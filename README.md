@@ -213,10 +213,10 @@ pnpm --filter @mengine/web start
 | `PII_ENCRYPTION_KEY` / `PII_BLIND_INDEX_KEY` | `64 位十六进制密钥` | 敏感字段 AES-256-GCM 与盲索引 HMAC 的原始 32 字节密钥。生产环境必填且不能使用开发默认值 |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | 允许携带凭证的浏览器来源白名单（逗号分隔）。禁止 `*`。生产环境必填 |
 | `IOT_WEBHOOK_HMAC_SECRET` | 开发默认字符串 | `POST /api/v1/iot/webhooks/:brandNo` 的 HMAC 密钥。请求头 `X-Iot-Timestamp`（Unix 秒，允许偏差 300 秒）与 `X-Iot-Signature`（`HMAC-SHA256(secret, "{timestamp}.{原始请求体}")` 的十六进制，可带 `sha256=` 前缀）。生产环境必填且至少 32 字符，不能使用开发默认值 |
-| `TRUST_PROXY` | 未设置（关闭） | 设为 `true` 或 `1` 时信任 `X-Forwarded-For`，登录限流使用客户端 IP |
+| `TRUST_PROXY` | 未设置（关闭） | 设为 `true` 或 `1` 时只信任紧邻的一跳反向代理。`X-Forwarded-For` 里更靠左的地址会被忽略，客户端不能靠改写整条头绕过登录 IP 限流 |
 | `DEPLOYMENT_MODE` | `multi_tenant` | 部署模式 |
 | `API_PORT` | `4000` | 后端 API 监听端口 |
 | `API_INTERNAL_URL` | `http://127.0.0.1:4000` | Next.js 服务端代理后端 API 地址 |
 | `MENGINE_ALLOW_DEMO_DB_RESET` | 未设置 | 设为 `1` 时，测试重置允许连接非本机或非 `mengine_rental` 的库。默认只接受 `localhost` / `127.0.0.1` 上的 `mengine_rental` |
 
-登录失败会按来源 IP 计数（进程内内存，多实例不共享），并在账号连续失败 5 次后写入 `locked_until`（60 秒起、逐次翻倍、最长 15 分钟）。锁定或触发 IP 退避时返回 `429`，错误码 `RATE_LIMITED`，并带 `Retry-After`。成功登录清零该账号的失败次数。API 同时发送 Helmet 安全响应头（`X-Content-Type-Options`、`X-Frame-Options: DENY`、`Content-Security-Policy`、`Referrer-Policy: no-referrer`；仅生产环境启用 HSTS）。
+登录失败会按来源 IP 计数（进程内内存，多实例不共享）。同一 IP 超过阈值时返回 `429`，错误码 `RATE_LIMITED`，并带 `Retry-After`。账号连续失败 5 次后写入 `locked_until`（60 秒起、逐次翻倍、最长 15 分钟），但账号不存在、密码错误、以及锁定中（无论密码对错）对外都是同一条 `401`：`Invalid account or password`。锁定期间不会签发会话。成功登录清零该账号的失败次数。API 同时发送 Helmet 安全响应头（`X-Content-Type-Options`、`X-Frame-Options: DENY`、`Content-Security-Policy`、`Referrer-Policy: no-referrer`；仅生产环境启用 HSTS）。
