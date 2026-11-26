@@ -45,10 +45,10 @@ mengine-rental/
 │   └── web/                 # Next.js 15 App Router 前端工作台（默认端口 3000）
 ├── packages/
 │   ├── contracts/           # 共享权限码、RBAC 目录与 Zod 请求/响应契约
-│   ├── database/            # Prisma Schema、数据库初始化/迁移脚本与 RLS 隔离测试
+│   ├── database/            # Prisma Schema（唯一模型）、版本化迁移（含 RLS/角色/GRANT）与种子脚本
 │   └── domain-rules/        # 核心租赁、合同、财务与数据范围业务规则引擎
 ├── docs/
-│   └── architecture/        # 数据库架构 SQL、RLS 约束与参考种子定义
+│   └── architecture/        # 架构说明、参考种子 SQL；可执行 DDL 在 packages/database/prisma/migrations
 ├── tests/
 │   └── e2e/                 # Tier 1–5 分层端到端集成、安全对抗与无头浏览器测试套件
 ├── docker-compose.yml       # 本地 PostgreSQL 16 与 Redis 7 编排文件
@@ -74,7 +74,9 @@ cp .env.example .env
 
 > 生产部署时请务必替换 `.env` 中的 `JWT_SECRET`、`JWT_REFRESH_SECRET`、`PII_ENCRYPTION_KEY` 与 `PII_BLIND_INDEX_KEY`。
 
-### 3. 启动数据库与初始化数据
+### 3. 启动数据库、迁移与种子
+
+结构迁移和种子数据是两条命令。迁移只改 schema（含 RLS、角色和 GRANT）；`db:seed` 才写入平台目录和演示租户。
 
 ```bash
 # 启动 PostgreSQL 16 (127.0.0.1:5432) 与 Redis 7 (127.0.0.1:6379)
@@ -83,8 +85,62 @@ pnpm db:up
 # 生成 Prisma Client
 pnpm db:generate
 
-# 初始化数据库表结构、RLS 策略与演示租户数据
-pnpm db:bootstrap
+# 空库：按版本顺序执行迁移（部署用这条，不会交互，也不会写演示数据）
+pnpm db:migrate
+
+# 平台权限/IoT 目录 + Clean-Room 演示租户（可重复执行；不要对正式生产库执行）
+pnpm db:seed
+```
+
+`pnpm db:bootstrap` 只是空库上的 `db:migrate` + `db:seed`。它不再在“表已经存在”时跳过 DDL。已经按旧脚本初始化过的库请走下面的升级步骤，不要再跑 bootstrap。
+
+本地根据 `schema.prisma` 起草下一支迁移（会连影子库做 diff）：
+
+```bash
+pnpm db:migrate:dev -- --name <change_name>
+```
+
+`db:migrate:dev` 只会生成 Prisma 能表达的表、列和索引。新建租户表时，必须在同一支 `migration.sql` 里补上 `ENABLE` + `FORCE ROW LEVEL SECURITY` 和 `tenant_isolation_*` 策略。`20251126000100_index_names_and_default_privileges` 已为 `mengine_migrator` 之后新建的表和序列预授予 `mengine_app` 的 DML，但不会自动创建 RLS 策略；追加写的表还要再 `REVOKE UPDATE, DELETE`。
+
+为什么用 Prisma Migrate，而不是另写一套迁移器：仓库已经依赖 Prisma 6；`migrate deploy` 和 `migrate resolve --applied` 就是版本历史和“已有库打基线、不重放 SQL”的现成能力。对当前 schema 实测，Prisma 6.19 的 diff 不会删除迁移 SQL 里的 RLS 策略、CHECK、部分唯一索引、触发器或函数，所以这些对象写在 `migration.sql` 里会随历史回放保留。应用角色的口令不是 schema，不进迁移文件。
+
+### 3.1 已有部署升级（含当前测试环境）
+
+适用于已经用旧 `pnpm db:bootstrap` 初始化、数据要保留的 PostgreSQL 16 库（测试环境即 `ba1b885` 上 bootstrap 的结果：`01-schema.sql` + `02-rls-and-constraints.sql` + `03-seed-reference.sql` + 演示种子）。基线 SQL 与该结果相同，因此只登记、不重放。
+
+不要 `DROP DATABASE`，不要 `db:bootstrap --reset`，不要在未打基线时执行 `pnpm db:migrate`（它会拒绝，避免把 `CREATE TABLE` 再跑一遍）。
+
+```bash
+# 1. 拉下含 prisma/migrations 的代码，安装依赖
+pnpm install
+cp -n .env.example .env   # 已有 .env 就不要覆盖
+
+# 2. .env 里两套连接都要在：
+#    DATABASE_URL          = mengine_app（NOBYPASSRLS，运行时）
+#    MIGRATOR_DATABASE_URL = mengine_migrator（只跑迁移；需能 CREATE ROLE / DDL）
+
+# 3. 生成 Client
+pnpm db:generate
+
+# 4. 打基线并部署基线之后的迁移（索引改名 + 默认权限，不改业务行）
+pnpm db:migrate:baseline
+```
+
+`db:migrate:baseline` 会先检查库是否真是这份基线（`companies`、`housings.trust_type`、`butler_assignment_records`、`app_current_company_id()`、`seed_company_defaults(uuid)`、`companies` 上的 FORCE RLS、`mengine_app` 为非超级用户且 `NOBYPASSRLS`）。通过后执行：
+
+1. `prisma migrate resolve --applied 20251126000000_baseline` — 只往 `_prisma_migrations` 插入记录，不执行基线 SQL。
+2. `prisma migrate deploy` — 只跑其后的 `20251126000100_index_names_and_default_privileges`（`ALTER INDEX RENAME`、重复 GRANT、`ALTER DEFAULT PRIVILEGES`）。
+3. 若 `mengine_app` 还是 `NOLOGIN`，用 `DATABASE_URL` 里的口令把它改成 `LOGIN`。已经能登录则不改口令。需要强制把口令改成 `DATABASE_URL` 中的值时，加 `--sync-password`。
+
+已有演示数据不用重灌。`pnpm db:seed` 是幂等的，但会在库里没有 Demo Alpha 时插入演示公司，正式库不要跑。
+
+若基线检查报缺少 M1 对象，说明这库早于 `ba1b885` 的全量 DDL。用 migrator 手动执行一次 `docs/architecture/database/04-m1-leasing-parity.sql`，再跑 `pnpm db:migrate:baseline`。
+
+之后的版本只使用：
+
+```bash
+pnpm db:migrate          # 生产 / CI：应用未执行的迁移
+pnpm db:migrate:dev -- --name <change_name>   # 本地起草下一支
 ```
 
 ### 4. 启动前后端服务
@@ -123,6 +179,11 @@ pnpm --filter @mengine/web start
 | `pnpm test:all` | **从干净库跑完全部测试的唯一入口**：`db:bootstrap --reset`、`seed:qft`、`pnpm test`，再启动已编译 API 与 Web，跑完 Tier 1–5。需要本机 PostgreSQL、Redis，以及 `E2E_CHROME_PATH` 或 PATH 上的 Chrome/Chromium |
 | `pnpm build` | 按依赖顺序编译全部共享包、后端服务与 Next.js 前端生产包 |
 | `E2E_CHROME_PATH=<chrome> ./node_modules/.bin/vitest run --config tests/e2e/vitest.config.ts` | 只跑 Tier 1–5（需已启动 DB、`:4000` 的编译后 API、`:3000` Web）。API 请用 `node apps/api/dist/main.js`：`tsx` 不发射装饰器元数据，守卫注入会失败 |
+| `pnpm db:migrate` | 部署迁移：执行尚未应用的版本化 SQL（`prisma migrate deploy`）。不写种子数据 |
+| `pnpm db:migrate:dev -- --name <name>` | 本地开发：把 `schema.prisma` 的结构差异起草成新迁移并应用到本机库。RLS 需手写进同一支 SQL |
+| `pnpm db:migrate:baseline` | 已有库打基线：不执行基线 SQL、不删数据，只把基线记为已应用，再部署其后的迁移 |
+| `pnpm db:seed` | 仅种子：平台目录 + 演示租户。与迁移分开 |
+| `pnpm db:bootstrap` | 空库便捷入口 = `db:migrate` + `db:seed`。已有未打基线的库会直接拒绝 |
 | `pnpm db:down` | 停止本地 Docker 数据库与 Redis 容器 |
 
 ### 分层 E2E 测试覆盖
@@ -142,7 +203,7 @@ pnpm --filter @mengine/web start
 | 变量名 | 默认示例（仅限本地开发） | 说明 |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql://mengine_app:...@127.0.0.1:5432/mengine_rental` | 运行时数据库连接（非超级用户 `NOBYPASSRLS` 角色） |
-| `MIGRATOR_DATABASE_URL` | `postgresql://mengine_migrator:...@127.0.0.1:5432/mengine_rental` | 仅用于 Schema 初始化与迁移的高权限连接 |
+| `MIGRATOR_DATABASE_URL` | `postgresql://mengine_migrator:...@127.0.0.1:5432/mengine_rental` | 仅 Prisma Migrate 使用的高权限连接（`directUrl`）。需要能建角色和执行 DDL |
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 缓存与会话存储地址 |
 | `JWT_SECRET` / `JWT_REFRESH_SECRET` | `32+ 字节随机密钥` | Access / Refresh Token 签名密钥 |
 | `PII_ENCRYPTION_KEY` / `PII_BLIND_INDEX_KEY` | `64 位十六进制密钥` | 敏感字段对称加密与盲索引密钥 |

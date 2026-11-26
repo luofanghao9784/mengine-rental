@@ -19,10 +19,9 @@
 | 交付文件 | 内容说明 | 对应阶段 |
 | :--- | :--- | :--- |
 | [system-design.md](./system-design.md) | 系统拓扑、多租户 RLS 事务机制、三层权限引擎（RBAC + 16 维房态范围 + 列级脱敏）、三级配置继承链、核心状态机、Outbox/异步读模型与财务安全护栏 | Phase 1 核心设计 |
-| [database/schema.prisma](./database/schema.prisma) | 覆盖全 9 大业务域（54 张表、全量枚举与外键索引约束）的 Prisma 关系数据模型 | 全域数据库基线 |
-| [database/01-schema.sql](./database/01-schema.sql) | 由 `prisma migrate diff` 确定性生成的纯 PostgreSQL DDL 建表与索引脚本 | 全域数据库基线 |
-| [database/02-rls-and-constraints.sql](./database/02-rls-and-constraints.sql) | 100% 租户表 `ENABLE`/`FORCE ROW LEVEL SECURITY`、事务级 `app_current_company_id()`、`SECURITY DEFINER` 跨企登录函数、`CHECK` 金额/租期守恒约束与部分唯一索引 | 全域安全与完整性 |
-| [database/03-seed-reference.sql](./database/03-seed-reference.sql) | 幂等平台公共权限树（10 大模块 `authCode`）、32 家 IoT 厂商编码目录及租户初始化过程 `seed_company_defaults()`（7 大字典分类 / 29 项 `dict_code` + 7 组财务费用科目树 + 默认规则） | 全域参考种子 |
+| [`packages/database/prisma/schema.prisma`](../../packages/database/prisma/schema.prisma) | 唯一 Prisma 关系数据模型（ORM 源）。`docs/architecture/database/schema.prisma` 已删除，避免双份漂移 | 全域数据库基线 |
+| [`packages/database/prisma/migrations/`](../../packages/database/prisma/migrations/) | 版本化迁移。基线文件含原 `01-schema.sql`、`02-rls-and-constraints.sql`（RLS / 角色 / GRANT / CHECK / 部分唯一索引）以及 `seed_company_defaults()` | 可执行结构历史 |
+| [database/03-seed-reference.sql](./database/03-seed-reference.sql) | 幂等平台权限树与 IoT 品牌目录（仅数据）。由 `pnpm db:seed` 执行，不进入迁移 | 参考种子 |
 | [openapi/openapi.yaml](./openapi/openapi.yaml) | 经 Redocly Lint 通过的 OpenAPI 3.1.0 契约：完整定义核心 5 域全部端点 + `x-phase: 2` 预留 IoT/工单扩展端点 | Phase 1 核心契约 |
 
 ---

@@ -94,7 +94,7 @@ flowchart TD
    - `mengine_app`：**非 Superuser 且显式关闭 `BYPASSRLS`**，所有 NestJS 在线 API 与 Worker 均使用 `mengine_app` 连接池运行。
 2. **全域表隔离边界明确化**：
    - 仅 4 张**平台全局表**不挂载 `company_id` 与 RLS：`user_accounts`（跨企业登录账号）、`refresh_sessions`（关联登录会话）、`platform_permission_catalog`（平台统一 10 大菜单与 `authCode` 目录）、`platform_iot_brands`（平台支持 32 家硬件品牌元数据）。
-   - 其余 **50 张租户业务表**全部强制包含 `company_id`（`companies` 自身以 `id` 判定），并在 [02-rls-and-constraints.sql](./database/02-rls-and-constraints.sql) 中启用 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`。
+   - 其余租户业务表全部强制包含 `company_id`（`companies` 自身以 `id` 判定），并在基线迁移 [`20251126000000_baseline`](../../packages/database/prisma/migrations/20251126000000_baseline/migration.sql) 中启用 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`。新表必须在同一支迁移里补上策略，不能只靠 Prisma 生成的建表 SQL。
 3. **事务本地变量注入（兼容 PgBouncer Transaction Pooling）**：
    - 统一经由 NestJS `TenantPrismaService.runInTenantTx()` 包装数据库访问，进入事务第一条语句必执行：
      `SELECT set_config('app.current_company_id', $1, true);`

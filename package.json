@@ -6,7 +6,11 @@
   "scripts": {
     "db:up": "docker compose up -d",
     "db:down": "docker compose down",
-    "db:bootstrap": "pnpm --filter @mengine/database run bootstrap",
+    "db:migrate": "pnpm --filter @mengine/database exec tsx scripts/migrate.ts deploy",
+    "db:migrate:dev": "pnpm --filter @mengine/database exec tsx scripts/migrate.ts dev",
+    "db:migrate:baseline": "pnpm --filter @mengine/database exec tsx scripts/migrate.ts baseline",
+    "db:seed": "pnpm --filter @mengine/database exec tsx scripts/seed.ts",
+    "db:bootstrap": "pnpm --filter @mengine/database exec tsx scripts/bootstrap-db.ts",
     "db:generate": "pnpm --filter @mengine/database run generate",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "DATABASE_URL=\"${DATABASE_URL:-postgresql://mengine_app:mengine_app_dev@127.0.0.1:5432/mengine_rental}\" pnpm --filter @mengine/database run generate && pnpm -r --if-present run typecheck",

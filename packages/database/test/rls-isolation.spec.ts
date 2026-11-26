@@ -401,9 +401,16 @@ describe('PostgreSQL 16+ FORCE ROW LEVEL SECURITY Isolation Proof (mengine_app N
       'platform_permission_catalog',
       'platform_iot_brands',
     ]);
+    // Prisma Migrate bookkeeping. It has no company_id and must stay unreachable
+    // from mengine_app (the baseline migration revokes its grants).
+    const infrastructureTables = new Set(['_prisma_migrations']);
 
     expect(rows.length).toBeGreaterThanOrEqual(90);
     for (const row of rows) {
+      if (infrastructureTables.has(row.table_name)) {
+        expect(row.rls_enabled, `${row.table_name} is migration history, not a tenant table`).toBe(false);
+        continue;
+      }
       if (globalTables.has(row.table_name)) {
         expect(row.rls_enabled).toBe(false);
       } else {

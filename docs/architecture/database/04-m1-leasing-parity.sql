@@ -1,4 +1,12 @@
 -- ============================================================================
+-- SUPERSEDED for the normal path.
+-- At ba1b885 this incremental DDL is already inside 01-schema.sql and therefore
+-- inside packages/database/prisma/migrations/20251126000000_baseline/migration.sql.
+-- Do not run this file on a database created or baselined from that migration.
+-- The only remaining use is a pre-M1 database that `pnpm db:migrate:baseline`
+-- refuses (missing butler_assignment_records or housings.trust_type). Apply this
+-- file once as mengine_migrator, then baseline. There is no package script.
+-- ============================================================================
 -- mengine-rental: M1 Leasing Parity Incremental DDL (Idempotent)
 -- Safely applies all M1 schema additions, 6 new RLS-isolated tables, indexes,
 -- foreign keys, CHECK constraints, updated_at triggers, and mengine_app grants

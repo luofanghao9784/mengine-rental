@@ -10,7 +10,10 @@ generator client {
 
 datasource db {
   provider = "postgresql"
-  url      = env("DATABASE_URL")
+  // Runtime pool. Prisma Client uses this URL (mengine_app, NOBYPASSRLS).
+  url       = env("DATABASE_URL")
+  // Prisma Migrate and introspection only. mengine_migrator, never the app role.
+  directUrl = env("MIGRATOR_DATABASE_URL")
 }
 
 // ============================================================================

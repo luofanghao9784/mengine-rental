@@ -6,8 +6,11 @@
   "types": "./dist/index.d.ts",
   "scripts": {
     "generate": "prisma generate --schema=prisma/schema.prisma",
+    "migrate": "tsx scripts/migrate.ts deploy",
+    "migrate:dev": "tsx scripts/migrate.ts dev",
+    "migrate:baseline": "tsx scripts/migrate.ts baseline",
+    "seed": "tsx scripts/seed.ts",
     "bootstrap": "tsx scripts/bootstrap-db.ts",
-    "migrate:m1": "tsx scripts/apply-m1-ddl.ts",
     "seed:qft": "tsx scripts/seed-qft-extensions.ts",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",

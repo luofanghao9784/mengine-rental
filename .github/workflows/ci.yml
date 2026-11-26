@@ -132,7 +132,11 @@ jobs:
         run: pnpm build
 
       - name: Bootstrap database
-        run: pnpm db:bootstrap
+        run: |
+          # Empty database: versioned SQL via prisma migrate deploy, then seed.
+          # Do not use bootstrap --reset here; that drops _prisma_migrations.
+          pnpm db:migrate
+          pnpm db:seed
 
       - name: Database RLS tests
         run: pnpm --filter @mengine/database test
@@ -151,7 +155,7 @@ jobs:
           "${{ steps.chrome.outputs.chrome-path }}" --version
 
       - name: Reset database before e2e
-        run: pnpm --filter @mengine/database run bootstrap -- --reset
+        run: pnpm exec tsx tests/support/reset-demo-database.ts
 
       - name: Start API and web
         run: |
