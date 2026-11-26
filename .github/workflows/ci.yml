@@ -137,10 +137,7 @@ jobs:
       - name: Database RLS tests
         run: pnpm --filter @mengine/database test
 
-      # TODO: shared-DB test isolation (in-flight separate PR) — 12 api failures
-      # stay non-blocking so lint, typecheck, and build can gate merges now.
       - name: API tests
-        continue-on-error: true
         run: pnpm --filter @mengine/api test
 
       - name: Install Chrome
@@ -185,11 +182,8 @@ jobs:
           cat /tmp/mengine-web.log || true
           exit 1
 
-      # TODO: shared-DB test isolation (in-flight separate PR) — 7 e2e failures
-      # stay non-blocking so lint, typecheck, and build can gate merges now.
       # Restarts the servers in this step if the runner reaped them after the health check.
       - name: E2E tests
-        continue-on-error: true
         timeout-minutes: 20
         env:
           E2E_CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}

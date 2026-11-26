@@ -7,9 +7,10 @@ import path from 'node:path';
  */
 export default function setup(): void {
   const root = path.resolve(__dirname, '../..');
-  const tsxCli = path.join(root, 'node_modules/tsx/dist/cli.mjs');
   const script = path.join(root, 'tests/support/reset-demo-database.ts');
-  const result = spawnSync(process.execPath, [tsxCli, script], {
+  // `pnpm exec` resolves workspace dependencies such as dotenv. A bare
+  // `node tsx` spawn from tests/support does not.
+  const result = spawnSync('pnpm', ['exec', 'tsx', script], {
     cwd: root,
     stdio: 'inherit',
     env: process.env,
