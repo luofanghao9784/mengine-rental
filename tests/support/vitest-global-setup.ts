@@ -20,13 +20,18 @@ export default function setup(): void {
   warmApiAfterReset();
 }
 
+const API_WARMUP_MS = 30_000;
+const API_WARMUP_INTERVAL_SEC = '0.5';
+
 function warmApiAfterReset(): void {
   const body = JSON.stringify({
     account: 'admin@demo.local',
     password: 'DemoPass123!',
     companyId: '11111111-1111-4111-8111-111111111111',
   });
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+  const deadline = Date.now() + API_WARMUP_MS;
+  let sawHttp = false;
+  while (Date.now() < deadline) {
     const probe = spawnSync(
       'curl',
       [
@@ -35,6 +40,8 @@ function warmApiAfterReset(): void {
         '/dev/null',
         '-w',
         '%{http_code}',
+        '--max-time',
+        '5',
         '-X',
         'POST',
         'http://127.0.0.1:4000/api/v1/auth/login',
@@ -46,7 +53,18 @@ function warmApiAfterReset(): void {
       { encoding: 'utf8' },
     );
     const code = (probe.stdout || '').trim();
-    if (code === '200' || code === '000' || code === '') return;
-    spawnSync('sleep', ['0.25']);
+    if (code === '200') return;
+    if (code === '000' || code === '') {
+      if (!sawHttp) return;
+    } else {
+      sawHttp = true;
+    }
+    if (Date.now() >= deadline) break;
+    spawnSync('sleep', [API_WARMUP_INTERVAL_SEC]);
+  }
+  if (sawHttp) {
+    throw new Error(
+      `API on :4000 answered login with a non-200 status for ${API_WARMUP_MS / 1000}s after the demo database reset.`,
+    );
   }
 }

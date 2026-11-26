@@ -119,7 +119,7 @@ pnpm --filter @mengine/web start
 | 命令 | 说明 |
 | --- | --- |
 | `pnpm typecheck` | 全仓 TypeScript 类型检查（全部 5 个子包） |
-| `pnpm test` | 运行领域规则单元测试、PostgreSQL RLS 租户隔离测试与 API 集成测试。每套数据库测试开始前会把演示库截断并重放到 bootstrap 种子；API 文件串行执行，避免共享 `AUDIT_GATE` 与唯一键互相覆盖 |
+| `pnpm test` | 运行领域规则单元测试、PostgreSQL RLS 租户隔离测试与 API 集成测试。每套数据库测试开始前会把本机 `mengine_rental` 的业务表截断并重放到 bootstrap 种子（保留 `_prisma_migrations`）；API 文件串行执行，避免共享 `AUDIT_GATE` 与唯一键互相覆盖 |
 | `pnpm test:all` | **从干净库跑完全部测试的唯一入口**：`db:bootstrap --reset`、`seed:qft`、`pnpm test`，再启动已编译 API 与 Web，跑完 Tier 1–5。需要本机 PostgreSQL、Redis，以及 `E2E_CHROME_PATH` 或 PATH 上的 Chrome/Chromium |
 | `pnpm build` | 按依赖顺序编译全部共享包、后端服务与 Next.js 前端生产包 |
 | `E2E_CHROME_PATH=<chrome> ./node_modules/.bin/vitest run --config tests/e2e/vitest.config.ts` | 只跑 Tier 1–5（需已启动 DB、`:4000` 的编译后 API、`:3000` Web）。API 请用 `node apps/api/dist/main.js`：`tsx` 不发射装饰器元数据，守卫注入会失败 |
@@ -149,3 +149,4 @@ pnpm --filter @mengine/web start
 | `DEPLOYMENT_MODE` | `multi_tenant` | 部署模式 |
 | `API_PORT` | `4000` | 后端 API 监听端口 |
 | `API_INTERNAL_URL` | `http://127.0.0.1:4000` | Next.js 服务端代理后端 API 地址 |
+| `MENGINE_ALLOW_DEMO_DB_RESET` | 未设置 | 设为 `1` 时，测试重置允许连接非本机或非 `mengine_rental` 的库。默认只接受 `localhost` / `127.0.0.1` 上的 `mengine_rental` |
