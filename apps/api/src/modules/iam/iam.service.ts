@@ -25,9 +25,20 @@ import * as jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { getJwtSecret } from '../../common/auth.guards';
 import { DomainHttpException } from '../../common/http-envelope';
+import { accountLockoutMs, evaluateAccountLock, loginIpThrottle } from '../../common/login-throttle';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+
+function loginRateLimited(retryAfterSeconds: number): DomainHttpException {
+  return new DomainHttpException(
+    HttpStatus.TOO_MANY_REQUESTS,
+    'RATE_LIMITED',
+    'Too many login attempts. Try again later.',
+    undefined,
+    { retryAfterSeconds },
+  );
+}
 
 @Injectable()
 export class IamService {
@@ -48,6 +59,12 @@ export class IamService {
     clientIp?: string,
   ) {
     const cleanAccount = input.account.trim();
+    const loginIp = clientIp || '127.0.0.1';
+    const ipGate = loginIpThrottle.check(loginIp);
+    if (!ipGate.allowed) {
+      throw loginRateLimited(ipGate.retryAfterSeconds);
+    }
+
     const accountHash = hmacBlindIndex(cleanAccount);
 
     const user = await this.prisma.runtime.userAccount.findFirst({
@@ -56,13 +73,26 @@ export class IamService {
       },
     });
 
+    if (user) {
+      const accountGate = evaluateAccountLock(user.lockedUntil, new Date());
+      if (accountGate.locked) {
+        throw loginRateLimited(accountGate.retryAfterSeconds);
+      }
+    }
+
     if (!user || !verifyPassword(input.password, user.passwordHash)) {
       if (user) {
+        const nextAttempts = user.failedLoginAttempts + 1;
+        const lockMs = accountLockoutMs(nextAttempts);
         await this.prisma.runtime.userAccount.update({
           where: { id: user.id },
-          data: { failedLoginAttempts: { increment: 1 } },
+          data: {
+            failedLoginAttempts: { increment: 1 },
+            lockedUntil: lockMs === null ? null : new Date(Date.now() + lockMs),
+          },
         });
       }
+      loginIpThrottle.recordFailure(loginIp);
       throw new DomainHttpException(HttpStatus.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED, 'Invalid account or password');
     }
     if (user.status !== 'ACTIVE') {
@@ -83,7 +113,6 @@ export class IamService {
     }
 
     const terminalMode = input.terminalMode || 'PC';
-    const loginIp = clientIp || '127.0.0.1';
 
     await this.prisma.withTenant(target.company_id, async (tx) => {
       const member = await tx.companyMember.findUnique({ where: { id: target.member_id } });
@@ -126,7 +155,7 @@ export class IamService {
 
     await this.prisma.runtime.userAccount.update({
       where: { id: user.id },
-      data: { lastLoginAt: new Date(), lastLoginIp: loginIp, failedLoginAttempts: 0 },
+      data: { lastLoginAt: new Date(), lastLoginIp: loginIp, failedLoginAttempts: 0, lockedUntil: null },
     });
 
     const { accessToken, expiresInSeconds } = this.signAccessToken({

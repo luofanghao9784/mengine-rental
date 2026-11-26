@@ -17,16 +17,19 @@ import { ZodError } from 'zod';
 export class DomainHttpException extends HttpException {
   readonly errorCode: ErrorCode | string;
   readonly details?: Record<string, unknown>[];
+  readonly retryAfterSeconds?: number;
 
   constructor(
     status: number,
     errorCode: ErrorCode | string,
     message: string,
     details?: Record<string, unknown>[],
+    options?: { retryAfterSeconds?: number },
   ) {
     super({ code: errorCode, message, details }, status);
     this.errorCode = errorCode;
     this.details = details;
+    this.retryAfterSeconds = options?.retryAfterSeconds;
   }
 }
 
@@ -105,6 +108,9 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
       code = exception.errorCode;
       message = exception.message;
       details = exception.details;
+      if (exception.retryAfterSeconds !== undefined) {
+        reply.header('retry-after', String(exception.retryAfterSeconds));
+      }
     } else if (exception instanceof ZodError) {
       status = HttpStatus.BAD_REQUEST;
       code = ERROR_CODES.VALIDATION_ERROR;

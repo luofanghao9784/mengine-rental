@@ -5,12 +5,15 @@ import { useRouter } from 'next/navigation';
 import { Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '@/components/auth-provider';
 import { MengineLogo } from '@/components/mengine-logo';
+import { demoLoginPrefill } from '@/lib/demo-credentials';
+
+const showDemoLogin = process.env.NODE_ENV !== 'production';
 
 export default function LoginPage() {
   const { login } = useAuth();
   const router = useRouter();
-  const [account, setAccount] = useState('admin@demo.local');
-  const [password, setPassword] = useState('DemoPass123!');
+  const [account, setAccount] = useState(showDemoLogin ? demoLoginPrefill.account : '');
+  const [password, setPassword] = useState(showDemoLogin ? demoLoginPrefill.password : '');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -101,41 +104,43 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <div className="mt-6 border-t border-[#dce4ec] pt-5">
-          <div className="text-center text-[12px] text-[#647189]">体验账号快捷填充</div>
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setAccount('admin@demo.local');
-                setPassword('DemoPass123!');
-              }}
-              className={`rounded-[10px] border px-3 py-2 text-left text-[12px] transition ${
-                account === 'admin@demo.local'
-                  ? 'border-[#245ce5]/40 bg-[#e4eeff]/70 text-[#185bb1]'
-                  : 'border-[#dce4ec] bg-[#f8fbff] text-[#4f5368] hover:border-[#245ce5]/30'
-              }`}
-            >
-              <div className="font-semibold">多企超管</div>
-              <div className="truncate text-[11px] opacity-80">admin@demo.local</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAccount('agent@demo.local');
-                setPassword('DemoPass123!');
-              }}
-              className={`rounded-[10px] border px-3 py-2 text-left text-[12px] transition ${
-                account === 'agent@demo.local'
-                  ? 'border-[#245ce5]/40 bg-[#e4eeff]/70 text-[#185bb1]'
-                  : 'border-[#dce4ec] bg-[#f8fbff] text-[#4f5368] hover:border-[#245ce5]/30'
-              }`}
-            >
-              <div className="font-semibold">受限脱敏管家</div>
-              <div className="truncate text-[11px] opacity-80">agent@demo.local</div>
-            </button>
+        {showDemoLogin && demoLoginPrefill.showShortcuts ? (
+          <div className="mt-6 border-t border-[#dce4ec] pt-5">
+            <div className="text-center text-[12px] text-[#647189]">体验账号快捷填充</div>
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAccount(demoLoginPrefill.account);
+                  setPassword(demoLoginPrefill.password);
+                }}
+                className={`rounded-[10px] border px-3 py-2 text-left text-[12px] transition ${
+                  account === demoLoginPrefill.account
+                    ? 'border-[#245ce5]/40 bg-[#e4eeff]/70 text-[#185bb1]'
+                    : 'border-[#dce4ec] bg-[#f8fbff] text-[#4f5368] hover:border-[#245ce5]/30'
+                }`}
+              >
+                <div className="font-semibold">多企超管</div>
+                <div className="truncate text-[11px] opacity-80">{demoLoginPrefill.account}</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAccount('agent@demo.local');
+                  setPassword(demoLoginPrefill.password);
+                }}
+                className={`rounded-[10px] border px-3 py-2 text-left text-[12px] transition ${
+                  account === 'agent@demo.local'
+                    ? 'border-[#245ce5]/40 bg-[#e4eeff]/70 text-[#185bb1]'
+                    : 'border-[#dce4ec] bg-[#f8fbff] text-[#4f5368] hover:border-[#245ce5]/30'
+                }`}
+              >
+                <div className="font-semibold">受限脱敏管家</div>
+                <div className="truncate text-[11px] opacity-80">agent@demo.local</div>
+              </button>
+            </div>
           </div>
-        </div>
+        ) : null}
       </div>
     </div>
   );

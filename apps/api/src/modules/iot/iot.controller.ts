@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req } from '@nestjs/common';
+import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   AUTH_CODES,
@@ -14,6 +15,7 @@ import {
   UpsertUtilityRuleRequestSchema,
 } from '@mengine/contracts';
 import { DomainHttpException, paginated } from '../../common/http-envelope';
+import { assertIotWebhookRequest } from '../../common/iot-webhook-signature';
 import { CurrentTenant, Public, RequirePermission, type TenantContext } from '../../common/tenant.context';
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { IotService } from './iot.service';
@@ -259,7 +261,8 @@ export class IotController {
   @Public()
   @Post('webhooks/:brandNo')
   @HttpCode(HttpStatus.OK)
-  receiveWebhook(@Param('brandNo') brandNo: string) {
+  receiveWebhook(@Req() req: FastifyRequest, @Param('brandNo') brandNo: string) {
+    assertIotWebhookRequest(req);
     return this.iotService.receiveWebhook(brandNo);
   }
 }

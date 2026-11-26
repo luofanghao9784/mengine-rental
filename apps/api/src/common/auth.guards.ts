@@ -4,6 +4,7 @@ import { ERROR_CODES, type VisibleRangePolicyDto } from '@mengine/contracts';
 import type { FastifyRequest } from 'fastify';
 import * as jwt from 'jsonwebtoken';
 import { DomainHttpException } from './http-envelope';
+import { resolveJwtSecret } from './security-env';
 import { IS_PUBLIC_KEY, REQUIRED_PERMISSIONS_KEY, type TenantContext } from './tenant.context';
 import { TenantPrismaService } from './tenant-prisma.service';
 
@@ -15,7 +16,7 @@ export interface AccessJwtPayload {
 }
 
 export function getJwtSecret(): string {
-  return process.env.JWT_SECRET || 'dev-clean-room-jwt-secret-change-in-production-32bytes';
+  return resolveJwtSecret();
 }
 
 const DEFAULT_VISIBLE_RANGE: VisibleRangePolicyDto = {
