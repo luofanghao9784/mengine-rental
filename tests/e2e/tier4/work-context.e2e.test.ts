@@ -26,12 +26,13 @@ describe('顶栏工作城市与门店切换', () => {
 
       await browser.loginWebUi('admin@demo.local');
       await browser.waitForSelector('[aria-label="工作城市"]');
+      const selectedStore = () => browser.evaluate(
+        () => document.querySelector('[aria-label="工作门店"]')?.textContent?.trim(),
+      );
       await browser.selectMwOption('工作城市', cityName);
-      await browser.waitForText('该城市全部门店');
+      await expect.poll(selectedStore, { timeout: 15_000 }).toBe('该城市全部门店');
       await browser.selectMwOption('工作门店', storeName);
-      await browser.waitForText(storeName);
-      expect(await browser.evaluate(() => document.querySelector('[aria-label="工作门店"]')?.textContent?.trim()))
-        .toBe(storeName);
+      await expect.poll(selectedStore, { timeout: 15_000 }).toBe(storeName);
 
       await browser.evaluate(() => localStorage.clear());
       await browser.loginWebUi('agent@demo.local');

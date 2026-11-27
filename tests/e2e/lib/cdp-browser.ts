@@ -399,43 +399,24 @@ export class CdpBrowser {
     await this.click(triggerSelector);
 
     const deadline = Date.now() + 8000;
-    let clicked = false;
     while (Date.now() < deadline) {
-      const point = await this.evaluate((targetText: string) => {
-        const options = Array.from(document.querySelectorAll('div[role="listbox"] button[role="option"]')) as HTMLElement[];
-        const exact = options.find((o) => (o.textContent ?? '').trim() === targetText);
-        const partial = options.find((o) => (o.textContent ?? '').trim().includes(targetText));
-        const match = exact ?? partial;
-        if (!match) return null;
-        match.scrollIntoView({ block: 'nearest' });
-        const rect = match.getBoundingClientRect();
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-      }, optionText);
-
-      if (point) {
-        await this.send('Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: point.x,
-          y: point.y,
-          button: 'left',
-          clickCount: 1,
-        });
-        await this.send('Input.dispatchMouseEvent', {
-          type: 'mouseReleased',
-          x: point.x,
-          y: point.y,
-          button: 'left',
-          clickCount: 1,
-        });
-        clicked = true;
-        break;
-      }
+      const clicked = await this.evaluate((selector: string, targetText: string) => {
+        const listboxId = document.querySelector(selector)?.getAttribute('aria-controls');
+        const listbox = listboxId ? document.getElementById(listboxId) : null;
+        if (!listbox) return false;
+        const options = Array.from(listbox.querySelectorAll<HTMLButtonElement>('button[role="option"]'));
+        const match = options.find((option) => option.textContent?.trim() === targetText)
+          ?? options.find((option) => option.textContent?.trim().includes(targetText));
+        if (!match || match.disabled) return false;
+        // 下拉菜单会在打开后重新定位，在同一次浏览器调用中点击匹配的选项。
+        match.click();
+        return true;
+      }, triggerSelector, optionText);
+      if (clicked) return;
       await new Promise((r) => setTimeout(r, 100));
     }
 
-    if (!clicked) {
-      throw new Error(`Timed out selecting MwSelect("${ariaLabel}") option "${optionText}"`);
-    }
+    throw new Error(`Timed out selecting MwSelect("${ariaLabel}") option "${optionText}"`);
   }
 
   async loginWebUi(
