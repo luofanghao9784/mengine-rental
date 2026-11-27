@@ -4441,7 +4441,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     expect(alignUpd.json.data.contractEnd).toBe('2029-11-30');
   });
 
-  it('M6 Phase 1 Fix: masks PAYABLE bill amounts on classic-bundle & rooms/:id/profile, masks LANDLORD_PAYABLE helperName, and hides contracts of soft-deleted housings', async () => {
+  it('M6 Phase 1 Fix: masks PAYABLE bill amounts on classic-bundle & rooms/:id/profile, masks LANDLORD_PAYABLE helperName, and shows the deleted housing status on retained landlord contracts', async () => {
     const stamp = Date.now().toString().slice(-6);
     const restrictSlice = {
       landlordFields: {
@@ -4969,7 +4969,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       expect.objectContaining({ costName: '门禁卡押金', costMoney: '150.00' }),
     ]);
 
-    // 5. Soft-deleted housing hides associated LANDLORD_PAYABLE contract from list & export while preserving DB record for restore
+    // 5. 房源软删后，房东合同仍出现在列表和导出中，并显示「房源已删除」
     const softHouseCode = `M6SOFT-${stamp}`;
     const softH = await req('POST', '/api/v1/housings/register', {
       token: adminToken,
@@ -4983,7 +4983,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         roomCount: 1,
         defaultPricingAmount: '3500.00',
         landlordNature: 'PERSONAL',
-        landlordName: '软删过滤房东',
+        landlordName: '软删状态测试房东',
         landlordPhone: '13800009911',
         hostingStartTime: '2026-12-01',
         hostingEndTime: '2027-11-30',
@@ -4996,7 +4996,8 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     const softHousingId = softH.json.data.id as string;
     createdHousingIds.push(softHousingId);
     createdRoomIds.push(softH.json.data.rooms[0].id as string);
-    createdContractIds.push(softH.json.data.landlordContractId as string);
+    const softContractId = softH.json.data.landlordContractId as string;
+    createdContractIds.push(softContractId);
 
     const beforeSoftList = await req(
       'GET',
@@ -5004,7 +5005,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       { token: adminToken },
     );
     expect(beforeSoftList.status).toBe(200);
-    expect(beforeSoftList.json.data.length).toBe(1);
+    expect(beforeSoftList.json.data).toEqual([expect.objectContaining({ id: softContractId })]);
 
     const softDelRes = await req('POST', `/api/v1/housings/${softHousingId}/soft-delete`, { token: adminToken });
     expect(softDelRes.status).toBe(200);
@@ -5015,7 +5016,13 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       { token: adminToken },
     );
     expect(afterSoftList.status).toBe(200);
-    expect(afterSoftList.json.data.length).toBe(0);
+    expect(afterSoftList.json.data).toEqual([
+      expect.objectContaining({
+        id: softContractId,
+        displayStatus: '房源已删除',
+        tabStatus: beforeSoftList.json.data[0].tabStatus,
+      }),
+    ]);
 
     const afterSoftExport = await app.inject({
       method: 'GET',
@@ -5027,7 +5034,10 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     const softRows = XLSX.utils.sheet_to_json<Array<string | number>>(softWb.Sheets[softWb.SheetNames[0]!]!, {
       header: 1,
     });
-    expect(softRows.length).toBe(1);
+    expect(softRows).toHaveLength(2);
+    const contractStatusColumn = softRows[0]!.indexOf('合同状态');
+    expect(contractStatusColumn).toBeGreaterThanOrEqual(0);
+    expect(softRows[1]![contractStatusColumn]).toBe('房源已删除');
 
     const restoreRes = await req('POST', `/api/v1/recycle-bin/housings/${softHousingId}/restore`, {
       token: adminToken,
@@ -5040,7 +5050,8 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       { token: adminToken },
     );
     expect(afterRestoreList.status).toBe(200);
-    expect(afterRestoreList.json.data.length).toBe(1);
+    expect(afterRestoreList.json.data).toEqual([expect.objectContaining({ id: softContractId })]);
+    expect(afterRestoreList.json.data[0].displayStatus).not.toBe('房源已删除');
   });
 
   it('M6 Phase 1 Fix (ENTERPRISE): masks enterpriseInfo, contractExtrasJson.enterpriseInfo, refundBank, cohabitants & landlord-detail enterpriseName', async () => {
