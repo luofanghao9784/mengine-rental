@@ -283,7 +283,7 @@ describe('多门店工作上下文 API', () => {
     }
   });
 
-  it.each(['城市', '分组'] as const)('%s白名单授权的门店支持列表、默认登记和记录操作', async (kind) => {
+  it.each(['城市', '分组'] as const)('%s白名单按授权粒度限制门店记录的读写', async (kind) => {
     await prisma.withTenant(companyId, async (tx) => {
       await tx.positionRole.update({ where: { id: testPositionId }, data: { dataRange: 'STORE' } });
       const policy = {
@@ -295,9 +295,9 @@ describe('多门店工作上下文 API', () => {
         create: { companyId, positionId: testPositionId, ...policy },
         update: policy,
       });
-      const codes = [AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.LEASE_HOUSING_WRITE];
+      const codes = [AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.LEASE_HOUSING_WRITE, AUTH_CODES.FINANCE_BILL_CREATE];
       const permissions = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: codes } } });
-      expect(permissions).toHaveLength(2);
+      expect(permissions).toHaveLength(codes.length);
       await tx.positionPermission.createMany({
         data: permissions.map(({ id, authCode }) => ({ companyId, positionId: testPositionId, permissionId: id, authCode })),
         skipDuplicates: true,
@@ -306,26 +306,45 @@ describe('多门店工作上下文 API', () => {
 
     const route = '/crm/reserve-housings';
     const linkedId = reserveIds.get(storeB);
-    const unlisted = await prisma.withTenant(companyId, (tx) => tx.reserveHousing.create({
-      data: {
-        companyId, storeId: storeB, businessType: 'WHOLE', propertyAddress: '测试未分组地址',
-        deletedAt: kind === '城市' ? new Date() : null,
-      },
-    }));
+    const unlisted = await prisma.withTenant(companyId, async (tx) => {
+      const group = await tx.storeGroup.create({
+        data: { companyId, storeId: storeB, groupName: `测试非白名单分组-${kind}` },
+      });
+      return tx.reserveHousing.create({
+        data: {
+          companyId, storeId: storeB, groupId: group.id,
+          businessType: 'WHOLE', propertyAddress: '测试非白名单分组地址',
+          deletedAt: kind === '城市' ? new Date() : null,
+        },
+      });
+    });
     expect((await request('PUT', '/auth/work-context', { mode: 'STORE', storeId: storeB }, testToken)).status).toBe(200);
     const list = await request('GET', route, undefined, testToken);
     expect(list.status).toBe(200);
     expect(list.body.data.map((row: { id: string }) => row.id)).toEqual([linkedId]);
     expect((await request('PATCH', `${route}/${linkedId}`, { propertyAddress: '测试白名单修改地址' }, testToken)).status).toBe(200);
 
-    const created = await request('POST', route, {
+    const registration = {
       businessType: 'WHOLE', plateType: 'PRIVATE', propertyAddress: '测试白名单默认登记地址',
-    }, testToken);
-    expect(created.status).toBe(201);
-    expect(created.body.data.storeId).toBe(storeB);
-    const after = await request('GET', route, undefined, testToken);
-    expect(after.body.data.map((row: { id: string }) => row.id)).toContain(created.body.data.id);
-    expect((await request('DELETE', `${route}/${created.body.data.id}`, undefined, testToken)).status).toBe(204);
+    };
+    if (kind === '城市') {
+      const created = await request('POST', route, registration, testToken);
+      expect(created.status).toBe(201);
+      expect(created.body.data.storeId).toBe(storeB);
+      const after = await request('GET', route, undefined, testToken);
+      expect(after.body.data.map((row: { id: string }) => row.id)).toContain(created.body.data.id);
+      expect((await request('DELETE', `${route}/${created.body.data.id}`, undefined, testToken)).status).toBe(204);
+    } else {
+      expect((await request('POST', route, { ...registration, storeId: storeB }, testToken)).status).toBe(403);
+      expect((await request('POST', route, registration, testToken)).status).toBe(403);
+      const bill = {
+        sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE',
+        counterpartyType: 'TENANT', counterpartyName: '测试白名单客户', tradeDate: '2032-01-01',
+        items: [{ feeSubjectId, itemTradeDate: '2032-01-01', amount: '12.34' }],
+      };
+      expect((await request('POST', '/finance/bills', { ...bill, storeId: storeB }, testToken)).status).toBe(403);
+      expect((await request('POST', '/finance/bills', bill, testToken)).status).toBe(403);
+    }
 
     expect((await request('DELETE', `${route}/${reserveIds.get(storeA)}`, undefined, testToken)).status).toBe(404);
     expect((await request('DELETE', `${route}/${unlisted.id}`, undefined, testToken)).status).toBe(404);

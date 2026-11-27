@@ -6,7 +6,6 @@ import {
   type WorkContextOptionsDto,
   type WorkStoreDto,
 } from '@mengine/contracts';
-import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from './http-envelope';
 import type { TenantContext } from './tenant.context';
 
@@ -92,28 +91,51 @@ export function workStoreWhere(tenant: TenantContext, storeId?: string): { store
   return { storeId: ids.length === 1 ? ids[0] : { in: ids } };
 }
 
+export function isUnrestrictedScope(tenant: TenantContext): boolean {
+  return tenant.isSuperManager || tenant.dataRange === 'COMPANY';
+}
+
+/**
+ * 返回当前工作范围内有业务权限的门店。全公司范围返回 `null`。
+ * 跨店只读房态配置不授予业务操作权限。
+ */
+export function resolveAllowedStoreIds(tenant: TenantContext): string[] | null {
+  const options = tenant.workContextOptions;
+  if (!options || options.context.workScopeMode === 'COMPANY') return resolvePrimaryStoreIds(tenant);
+  const allowed = tenant.primaryVisibleStoreIds ?? resolvePrimaryStoreIds(tenant);
+  return workStoresInContext(options)
+    .map((store) => store.id)
+    .filter((id) => allowed === null || allowed.includes(id));
+}
+
+function resolvePrimaryStoreIds(tenant: TenantContext): string[] | null {
+  if (isUnrestrictedScope(tenant)) return null;
+  if (tenant.primaryVisibleStoreIds) return tenant.primaryVisibleStoreIds;
+  const p = tenant.visibleRangePolicy;
+  const canSeeStores = Array.isArray(p?.canSeeStoreIds) ? p.canSeeStoreIds : [];
+  if (tenant.dataRange === 'CITY') {
+    return Array.from(new Set([tenant.storeId, ...(tenant.cityStoreIds || []), ...canSeeStores]));
+  }
+  if (tenant.dataRange === 'STORE') {
+    return Array.from(new Set([tenant.storeId, ...canSeeStores]));
+  }
+  return [tenant.storeId];
+}
+
+export function assertWorkStoreWritable(tenant: TenantContext, storeId: string): void {
+  const allowed = resolveAllowedStoreIds(tenant);
+  if (allowed !== null && !allowed.includes(storeId)) {
+    throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '当前工作范围无权在此门店新建记录');
+  }
+}
+
 export function defaultWorkStoreId(tenant: TenantContext): string {
   const options = tenant.workContextOptions;
   if (!options) return tenant.storeId;
-  const stores = workStoresInContext(options);
-  const storeId = stores.find((store) => store.id === tenant.storeId)?.id ?? stores[0]?.id;
+  const ids = resolveAllowedStoreIds(tenant) ?? options.stores.map((store) => store.id);
+  const storeId = ids.includes(tenant.storeId) ? tenant.storeId : ids[0];
   if (!storeId) {
     throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '当前工作范围没有可用门店');
   }
   return storeId;
-}
-
-export async function defaultWorkStoreGroupId(
-  tx: Pick<Prisma.TransactionClient, 'storeGroup'>,
-  tenant: TenantContext,
-  storeId: string,
-): Promise<string | null> {
-  if (storeId === tenant.storeId) return tenant.groupId;
-  if (!tenant.primaryVisibleStoreIds || tenant.primaryVisibleStoreIds.includes(storeId)) return null;
-  const group = await tx.storeGroup.findFirst({
-    where: { storeId, id: { in: tenant.visibleRangePolicy.canSeeStoreGroupIds }, deletedAt: null },
-    orderBy: { id: 'asc' },
-    select: { id: true },
-  });
-  return group?.id ?? null;
 }

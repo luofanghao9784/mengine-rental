@@ -28,7 +28,7 @@ import {
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
+import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 @Injectable()
@@ -444,7 +444,7 @@ export class FinanceService {
   ) {
     const storeId = input.storeId ?? defaultWorkStoreId(tenant);
     const linkedStore = workStoreWhere(tenant, storeId);
-    assertStoreIdInTenantScope(tenant, storeId, '目标门店不存在或超出数据权限范围');
+    assertWorkStoreWritable(tenant, storeId);
 
     const billId = await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
@@ -1382,7 +1382,7 @@ export class FinanceService {
     const idempotencyKey = this.assertIdempotencyKey(idempotencyKeyHeader);
     const storeId = input.storeId ?? defaultWorkStoreId(tenant);
     workStoreWhere(tenant, storeId);
-    assertStoreIdInTenantScope(tenant, storeId, '目标门店不存在或超出数据权限范围');
+    assertWorkStoreWritable(tenant, storeId);
 
     let fourStage;
     try {

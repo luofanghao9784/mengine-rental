@@ -22,11 +22,11 @@ import {
   toMoneyStr,
   type LandlordBillPreviewInput,
 } from '@mengine/domain-rules';
-import { assertHousingOperationalInScope, assertStoreIdInTenantScope, resolveAllowedStoreIds } from '../../common/data-scope.helper';
+import { assertHousingOperationalInScope, resolveAllowedStoreIds } from '../../common/data-scope.helper';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { defaultWorkStoreGroupId, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
+import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import type { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid, assertRequiredUuid } from '../../common/zod-validation.pipe';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
@@ -436,7 +436,10 @@ export async function assertHousingInScope(
     creatorMemberId: string | null;
   },
 ): Promise<void> {
-  if (tenant.workContextOptions) assertStoreIdInTenantScope(tenant, housing.storeId, '房源不存在或超出可见范围');
+  const { storeId } = workStoreWhere(tenant);
+  if (storeId && (typeof storeId === 'string' ? storeId !== housing.storeId : !storeId.in.includes(housing.storeId))) {
+    throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房源不存在或超出可见范围');
+  }
   if (tenant.isSuperManager || tenant.dataRange === 'COMPANY') return;
 
   const totalRoomCount = await tx.room.count({
@@ -1205,7 +1208,7 @@ export class PropertyRegistrationService {
       );
     }
     const storeId = assertRequiredUuid(rawInput.storeId ?? defaultWorkStoreId(tenant), 'storeId');
-    if (tenant.workContextOptions) workStoreWhere(tenant, storeId);
+    if (tenant.workContextOptions) assertWorkStoreWritable(tenant, storeId);
     const communityId = assertRequiredUuid(rawInput.communityId, 'communityId');
     if (rawInput.groupId !== undefined && rawInput.groupId !== null) {
       assertOptionalUuid(rawInput.groupId, 'groupId');
@@ -1492,8 +1495,6 @@ export class PropertyRegistrationService {
           select: { id: true },
         });
         groupId = grp ? grp.id : null;
-      } else if (storeId !== tenant.storeId) {
-        groupId = await defaultWorkStoreGroupId(tx, tenant, storeId);
       }
 
       const housingSalesmanId =

@@ -2,34 +2,9 @@ import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
 import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from './http-envelope';
-import { workStoresInContext, workStoreWhere } from './work-context';
+import { isUnrestrictedScope, resolveAllowedStoreIds, workStoreWhere } from './work-context';
+export { isUnrestrictedScope, resolveAllowedStoreIds } from './work-context';
 import type { TenantContext } from './tenant.context';
-
-export function isUnrestrictedScope(tenant: TenantContext): boolean {
-  return tenant.isSuperManager || tenant.dataRange === 'COMPANY';
-}
-
-/**
- * 返回当前工作范围内有业务权限的门店。全公司范围返回 `null`。
- * 跨店只读房态配置不授予业务操作权限。
- */
-export function resolveAllowedStoreIds(tenant: TenantContext): string[] | null {
-  const options = tenant.workContextOptions;
-  if (options && options.context.workScopeMode !== 'COMPANY') {
-    return workStoresInContext(options).map((store) => store.id);
-  }
-  if (isUnrestrictedScope(tenant)) return null;
-  if (tenant.primaryVisibleStoreIds) return tenant.primaryVisibleStoreIds;
-  const p = tenant.visibleRangePolicy;
-  const canSeeStores = Array.isArray(p?.canSeeStoreIds) ? p.canSeeStoreIds : [];
-  if (tenant.dataRange === 'CITY') {
-    return Array.from(new Set([tenant.storeId, ...(tenant.cityStoreIds || []), ...canSeeStores]));
-  }
-  if (tenant.dataRange === 'STORE') {
-    return Array.from(new Set([tenant.storeId, ...canSeeStores]));
-  }
-  return [tenant.storeId];
-}
 
 export function resolveAllowedGroupIds(tenant: TenantContext): string[] {
   const p = tenant.visibleRangePolicy;

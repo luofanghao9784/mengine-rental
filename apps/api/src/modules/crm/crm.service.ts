@@ -5,14 +5,13 @@ import { Prisma } from '@mengine/database';
 import { encryptPii, hmacBlindIndex, maskPhone, toMoneyStr } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
-  assertStoreIdInTenantScope,
   isUnrestrictedScope,
   resolveAllowedGroupIds,
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { defaultWorkStoreGroupId, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
+import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 @Injectable()
@@ -209,7 +208,7 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-      assertStoreIdInTenantScope(tenant, storeId, '所属门店不存在或超出数据权限范围');
+      assertWorkStoreWritable(tenant, storeId);
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
       if (!store) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
@@ -223,7 +222,7 @@ export class CrmService {
         data: {
           companyId: tenant.companyId,
           storeId,
-          groupId: input.groupId ?? await defaultWorkStoreGroupId(tx, tenant, storeId),
+          groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
           businessType: input.businessType,
           plateType: input.plateType,
           auditStatus: 'PENDING',
@@ -581,7 +580,7 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-      assertStoreIdInTenantScope(tenant, storeId, '所属门店不存在或超出数据权限范围');
+      assertWorkStoreWritable(tenant, storeId);
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
       if (!store) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
@@ -630,7 +629,7 @@ export class CrmService {
         data: {
           companyId: tenant.companyId,
           storeId,
-          groupId: input.groupId ?? await defaultWorkStoreGroupId(tx, tenant, storeId),
+          groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
           clientSurname: input.clientSurname,
           salutation: input.salutation ?? null,
           phoneEncrypted: encryptPii(input.phone),

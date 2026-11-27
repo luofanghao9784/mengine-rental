@@ -60,24 +60,24 @@ describe('工作范围', () => {
     expect(resolveWorkSelection(options, { mode: 'COMPANY' })).toBeUndefined();
   });
 
-  it('城市范围只包含有权门店，筛选和登记默认值使用工作范围', () => {
+  it('分组白名单门店可作为城市筛选条件，门店级操作仍需门店授权', () => {
     const saved: WorkContextDto = { workScopeMode: 'CITY', currentWorkCityId: '样例市', currentWorkStoreId: null };
     const { options, primaryVisibleStoreIds } = buildWorkContextOptions({
       ...member,
       dataRange: 'CITY',
       visibleRangePolicy: { ...policy, canSeeStoreGroupIds: ['测试组'] },
     }, stores, saved);
-    const tenant = { ...member, workContextOptions: options };
+    const tenant = { ...member, primaryVisibleStoreIds, workContextOptions: options };
     expect(primaryVisibleStoreIds).toEqual(['测试一店', '测试二店']);
     expect(workStoresInContext(options).map((store) => store.id)).toEqual(['测试三店']);
     expect(workStoreWhere(tenant)).toEqual({ storeId: '测试三店' });
     expect(workStoreWhere(tenant, '测试三店')).toEqual({ storeId: '测试三店' });
     expect(() => workStoreWhere(tenant, '测试四店')).toThrow('筛选门店超出当前工作范围');
     expect(() => workStoreWhere(tenant, '测试一店')).toThrow('筛选门店超出当前工作范围');
-    expect(defaultWorkStoreId(tenant)).toBe('测试三店');
+    expect(() => defaultWorkStoreId(tenant)).toThrow('当前工作范围没有可用门店');
     expect(tenant.storeId).toBe('测试一店');
-    expect(resolveAllowedStoreIds(tenant)).toEqual(['测试三店']);
-    expect(isStoreIdInTenantScope(tenant, '测试三店')).toBe(true);
+    expect(resolveAllowedStoreIds(tenant)).toEqual([]);
+    expect(isStoreIdInTenantScope(tenant, '测试三店')).toBe(false);
     expect(isStoreIdInTenantScope(tenant, '测试一店')).toBe(false);
     expect(isStoreIdInTenantScope(tenant, '测试四店')).toBe(false);
   });
