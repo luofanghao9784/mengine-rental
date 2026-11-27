@@ -872,12 +872,15 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
     const movedGwo = gwoList.find((g) => g.id === gwo.id);
     expect(movedGwo?.storeId).toBe(targetStore.storeId);
 
-    const patrolOverview = assertApiSuccess(await client.get<Record<string, any>>('/api/v1/patrol/overview'), 200);
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', {
+      mode: 'STORE', storeId: targetStore.storeId,
+    }), 200);
+    const patrolOverview = assertApiSuccess(await client.get<Record<string, any>>('/api/v1/patrol/overview', { query: { storeId: targetStore.storeId } }), 200);
     const movedPatrol = (patrolOverview.tasks as Array<Record<string, any>>).find((t) => t.id === patrol.id);
     expect(movedPatrol?.storeId).toBe(targetStore.storeId);
 
     const woList = assertApiSuccess(
-      await client.get<Array<Record<string, any>>>('/api/v1/work-orders', { query: { pageSize: 50 } }),
+      await client.get<Array<Record<string, any>>>('/api/v1/work-orders', { query: { storeId: targetStore.storeId, pageSize: 50 } }),
       200,
     );
     const movedWo = woList.find((w) => w.id === wo.id);

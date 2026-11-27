@@ -212,9 +212,12 @@ describe('Tier 1 — F6: Landlord & Centralized Project Registration Lifecycle (
     expect(room201?.pricingAmount).toBe('3800.00');
 
     // SELF_OWNED project must NOT generate LANDLORD_PAYABLE contract
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', {
+      mode: 'STORE', storeId: DEMO_IDS.storeXuhui,
+    }), 200);
     const contracts = assertApiSuccess(
       await client.get<Array<Record<string, any>>>('/api/v1/contracts', {
-        query: { rentType: 'LANDLORD_PAYABLE', keyword: houseCode, pageSize: 20 },
+        query: { rentType: 'LANDLORD_PAYABLE', storeId: DEMO_IDS.storeXuhui, keyword: houseCode, pageSize: 20 },
       }),
       200,
     );
@@ -277,9 +280,12 @@ describe('Tier 1 — F6: Landlord & Centralized Project Registration Lifecycle (
     const created = assertApiSuccess(res, [200, 201]);
     tracker.trackHousing(created.id, client);
 
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', {
+      mode: 'STORE', storeId: DEMO_IDS.storeXuhui,
+    }), 200);
     const contracts = assertApiSuccess(
       await client.get<Array<Record<string, any>>>('/api/v1/contracts', {
-        query: { rentType: 'LANDLORD_PAYABLE', keyword: houseCode, pageSize: 20 },
+        query: { rentType: 'LANDLORD_PAYABLE', storeId: DEMO_IDS.storeXuhui, keyword: houseCode, pageSize: 20 },
       }),
       200,
     );
@@ -676,6 +682,8 @@ describe('Tier 1 — F8: Room State Views, Panoramic Profiles & Saved Views (5 t
 
   it('F8-01: lists rooms across WHOLE/JOINT/CENTRALIZED and fetches consistent GET /rooms/statistics', async () => {
     const { client } = await clientFor('adminAlpha');
+
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
     const [wholeRooms, jointRooms, centRooms, stats] = await Promise.all([
       client.get<Array<Record<string, any>>>('/api/v1/rooms', { query: { businessType: 'WHOLE', pageSize: 50 } }).then((r) => assertApiSuccess(r, 200)),

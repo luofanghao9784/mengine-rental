@@ -542,11 +542,24 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
     expect(brandsRes.status).toBe(200);
     expect(brandsRes.json.data.length).toBeGreaterThanOrEqual(30);
 
-    const iotList = await req('GET', '/api/v1/iot/devices', { token: adminAlphaToken });
+    const companyScope = await req('PUT', '/api/v1/auth/work-context', {
+      token: adminAlphaToken,
+      body: { mode: 'COMPANY' },
+    });
+    expect(companyScope.status).toBe(200);
+
+    const [iotList, iotSummary] = await Promise.all([
+      req('GET', '/api/v1/iot/devices', { token: adminAlphaToken }),
+      req('GET', '/api/v1/iot/devices/summary', { token: adminAlphaToken }),
+    ]).finally(async () => {
+      const restored = await req('PUT', '/api/v1/auth/work-context', {
+        token: adminAlphaToken,
+        body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+      });
+      expect(restored.status).toBe(200);
+    });
     expect(iotList.status).toBe(200);
     expect(iotList.json.data.length).toBeGreaterThanOrEqual(5);
-
-    const iotSummary = await req('GET', '/api/v1/iot/devices/summary', { token: adminAlphaToken });
     expect(iotSummary.status).toBe(200);
     expect(iotSummary.json.data.total).toBeGreaterThanOrEqual(5);
 
