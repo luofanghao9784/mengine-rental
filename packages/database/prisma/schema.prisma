@@ -518,18 +518,27 @@ model UserAccount {
   @@map("user_accounts")
 }
 
-/// GLOBAL AUTH SESSION TABLE (no RLS; bound strictly to userId + currentCompanyId)
+enum WorkScopeMode {
+  STORE
+  CITY
+  COMPANY
+}
+
+/// 全局认证会话，以用户和当前公司为边界。
 model RefreshSession {
-  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId           String    @map("user_id") @db.Uuid
-  currentCompanyId String?   @map("current_company_id") @db.Uuid
-  tokenHash        String    @unique @map("token_hash") @db.Char(64)
-  terminalMode     String    @default("PC") @map("terminal_mode") @db.VarChar(24)
-  ipAddress        String?   @map("ip_address") @db.VarChar(64)
-  userAgent        String?   @map("user_agent") @db.VarChar(500)
-  expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
-  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6)
-  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId             String         @map("user_id") @db.Uuid
+  currentCompanyId   String?        @map("current_company_id") @db.Uuid
+  currentWorkCityId  String?        @map("current_work_city_id") @db.Uuid
+  currentWorkStoreId String?        @map("current_work_store_id") @db.Uuid
+  workScopeMode      WorkScopeMode? @map("work_scope_mode")
+  tokenHash          String         @unique @map("token_hash") @db.Char(64)
+  terminalMode       String         @default("PC") @map("terminal_mode") @db.VarChar(24)
+  ipAddress          String?        @map("ip_address") @db.VarChar(64)
+  userAgent          String?        @map("user_agent") @db.VarChar(500)
+  expiresAt          DateTime       @map("expires_at") @db.Timestamptz(6)
+  revokedAt          DateTime?      @map("revoked_at") @db.Timestamptz(6)
+  createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user UserAccount @relation(fields: [userId], references: [id], onDelete: Cascade)
 

@@ -8,6 +8,7 @@ import {
   buildDefaultPositionCorePermissions,
   normalizeCoreField3BizMatrix,
   syncLegacyFieldMaskingFromCore,
+  type SwitchWorkContextRequest,
   type UpsertPositionRequestSchema,
   type VisibleRangePolicyDto,
 } from '@mengine/contracts';
@@ -28,6 +29,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 import { assessLoginCredentials, loginIpThrottle } from '../../common/login-throttle';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { resolveWorkSelection, workStoresInContext } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 function loginRateLimited(retryAfterSeconds: number): DomainHttpException {
@@ -207,6 +209,11 @@ export class IamService {
       where: { id: tenant.sessionId },
       data: {
         currentCompanyId: target.company_id,
+        ...(target.company_id !== tenant.companyId ? {
+          currentWorkCityId: null,
+          currentWorkStoreId: null,
+          workScopeMode: null,
+        } : {}),
         tokenHash: sha256Hex(nextRefresh),
         expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
       },
@@ -273,6 +280,32 @@ export class IamService {
     });
   }
 
+  async switchWorkContext(tenant: TenantContext, input: SwitchWorkContextRequest) {
+    const options = tenant.workContextOptions;
+    const context = options && resolveWorkSelection(options, input);
+    if (!context) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '无权切换到该工作范围');
+    }
+    const result = await this.prisma.runtime.refreshSession.updateMany({
+      where: {
+        id: tenant.sessionId,
+        userId: tenant.userId,
+        currentCompanyId: tenant.companyId,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      data: context,
+    });
+    if (!result.count) {
+      throw new DomainHttpException(HttpStatus.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED, '当前会话已失效');
+    }
+    return { ...options, context };
+  }
+
+  listWorkStores(tenant: TenantContext) {
+    return tenant.workContextOptions ? workStoresInContext(tenant.workContextOptions) : [];
+  }
+
   async getSessionProfile(tenant: TenantContext) {
     const availableCompanies = await this.prisma.listUserCompanies(tenant.userId);
     return {
@@ -282,6 +315,7 @@ export class IamService {
       displayName: tenant.displayName,
       phoneMasked: tenant.phoneMasked,
       storeId: tenant.storeId,
+      workContext: tenant.workContextOptions?.context,
       groupId: tenant.groupId,
       positionId: tenant.positionId,
       isSuperManager: tenant.isSuperManager,

@@ -94,6 +94,7 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { forWorkList, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
@@ -435,7 +436,7 @@ export class ContractService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const housingFilter: Prisma.HousingWhereInput = {
         deletedAt: null,
@@ -454,7 +455,7 @@ export class ContractService {
         ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
         ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
         ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...(filters.storeId ? { storeId: filters.storeId } : {}),
+        ...workStoreWhere(tenant, filters.storeId),
         ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
         ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
         ...(filters.keyword?.trim()
@@ -572,7 +573,7 @@ export class ContractService {
     };
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const housingFilter: Prisma.HousingWhereInput = {
         deletedAt: null,
@@ -591,7 +592,7 @@ export class ContractService {
         ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
         ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
         ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...(filters.storeId ? { storeId: filters.storeId } : {}),
+        ...workStoreWhere(tenant, filters.storeId),
         ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
         ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
         ...(filters.keyword?.trim()
@@ -748,11 +749,12 @@ export class ContractService {
 
   async getSummaryCounts(tenant: TenantContext, rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE') {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const all = await tx.contractTreaty.findMany({
         where: {
           deletedAt: null,
+          ...workStoreWhere(tenant),
           rentType,
           housing: {
             deletedAt: null,

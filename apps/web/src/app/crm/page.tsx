@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
+import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
@@ -248,7 +249,7 @@ function CrmContent() {
   });
 
   const { data: customers } = useQuery({
-    queryKey: ['reserve-customers', profile?.companyId, poolFilter, clientStateFilter, demandTypeFilter, onlyMineFilter],
+    queryKey: ['reserve-customers', profile?.companyId, poolFilter, clientStateFilter, demandTypeFilter, onlyMineFilter, storeFilter],
     enabled: Boolean(profile),
     queryFn: async () => {
       const p = new URLSearchParams({ pageSize: '100' });
@@ -256,6 +257,7 @@ function CrmContent() {
       if (clientStateFilter) p.set('clientState', clientStateFilter);
       if (demandTypeFilter) p.set('demandTypeCode', demandTypeFilter);
       if (onlyMineFilter) p.set('onlyMine', 'true');
+      if (storeFilter) p.set('storeId', storeFilter);
       return (await apiRequest<ReserveCustomerRow[]>(`/api/v1/crm/reserve-customers?${p.toString()}`)).data;
     },
   });
@@ -335,7 +337,6 @@ function CrmContent() {
     const list = customers || [];
     const q = keyword.trim().toLowerCase();
     return list.filter((rc) => {
-      if (storeFilter && rc.storeId !== storeFilter) return false;
       if (urgencyFilter && (rc.urgencyLevel || 'MEDIUM') !== urgencyFilter) return false;
       if (!q) return true;
       return [
@@ -347,7 +348,7 @@ function CrmContent() {
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
-  }, [customers, storeFilter, keyword, urgencyFilter]);
+  }, [customers, keyword, urgencyFilter]);
 
   const pagedHousings = useMemo(() => {
     const start = (page - 1) * pageSize;
@@ -373,11 +374,7 @@ function CrmContent() {
     setPage(1);
   };
 
-  const { data: stores } = useQuery({
-    queryKey: ['crm-stores', profile?.companyId],
-    enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<{ id: string; storeName: string }[]>('/api/v1/org/stores')).data,
-  });
+  const { data: stores } = useWorkStores();
 
   const { data: communities } = useQuery({
     queryKey: ['crm-communities', profile?.companyId],
@@ -431,7 +428,7 @@ function CrmContent() {
       await apiRequest('/api/v1/crm/reserve-housings', {
         method: 'POST',
         body: {
-          storeId: rhForm.storeId || stores?.[0]?.id || profile?.storeId,
+          storeId: rhForm.storeId || undefined,
           businessType: rhForm.businessType,
           plateType: rhForm.plateType,
           propertyAddress: rhForm.propertyAddress.trim(),
@@ -571,7 +568,7 @@ function CrmContent() {
         method: 'POST',
         body: {
           ...rcForm,
-          storeId: rcForm.storeId || stores?.[0]?.id || profile?.storeId,
+          storeId: rcForm.storeId || undefined,
           clientSurname: rcForm.clientSurname.trim(),
           phone: rcForm.phone.trim(),
           seekRentAddress: rcForm.seekRentAddress.trim() || null,

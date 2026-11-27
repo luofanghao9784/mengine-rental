@@ -6,12 +6,12 @@ import {
   buildFinanceBillScopeWhere,
   buildFinanceFlowScopeWhere,
   buildPrimaryRoomOperationalScopeWhere,
-  resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { buildQftExcelBuffer, normalizeExcelDateString, parseUploadedExcelRows } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { forWorkList, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { FinanceService } from './finance.service';
 
@@ -253,9 +253,9 @@ export class FinanceExcelService {
       const kw = (query.keyword || '').trim();
       const where: Prisma.FinanceBillWhereInput = {
         AND: [
-          buildFinanceBillScopeWhere(tenant),
+          buildFinanceBillScopeWhere(forWorkList(tenant)),
           quickWhere,
-          ...(query.storeId ? [{ storeId: query.storeId }] : []),
+          workStoreWhere(tenant, query.storeId),
           ...(kw
             ? [
                 {
@@ -428,11 +428,11 @@ export class FinanceExcelService {
       const flows = await tx.financeFlowRecord.findMany({
         where: {
           AND: [
-            buildFinanceFlowScopeWhere(tenant),
+            buildFinanceFlowScopeWhere(forWorkList(tenant)),
             ...(query.finalAuditStatus
               ? [{ finalAuditStatus: query.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
               : []),
-            ...(query.storeId ? [{ storeId: query.storeId }] : []),
+            workStoreWhere(tenant, query.storeId),
             ...(query.tradeDirection
               ? [{ tradeDirection: query.tradeDirection as Prisma.EnumTradeDirectionFilter }]
               : []),
@@ -697,29 +697,20 @@ export class FinanceExcelService {
 
   async importBillsFromExcel(tenant: TenantContext, input: { fileName: string; dataBase64: string }) {
     const { rows } = parseUploadedExcelRows(input.dataBase64, 1000);
-    const allowedStores = resolveAllowedStoreIds(tenant);
-    const { subjects, stores, rooms } = await this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const [s, st, r] = await Promise.all([
+    const { subjects, rooms } = await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const [subjects, rooms] = await Promise.all([
         tx.feeSubject.findMany({ where: { isActive: true }, orderBy: { sortOrder: 'asc' } }),
-        tx.storeFront.findMany({
-          where: {
-            deletedAt: null,
-            ...(allowedStores ? { id: allowedStores.length === 1 ? allowedStores[0] : { in: allowedStores } } : {}),
-          },
-          orderBy: { sortOrder: 'asc' },
-        }),
         tx.room.findMany({
           where: buildPrimaryRoomOperationalScopeWhere(tenant),
           include: { housing: { include: { community: true } } },
         }),
       ]);
-      return { subjects: s, stores: st, rooms: r };
+      return { subjects, rooms };
     });
 
-    const fallbackStoreId = tenant.storeId || stores[0]?.id;
     const fallbackSubject = subjects[0];
-    if (!fallbackStoreId || !fallbackSubject) {
-      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '企业缺少门店或费用科目字典');
+    if (!fallbackSubject) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '企业缺少费用科目字典');
     }
 
     const roomByCode = new Map(rooms.map((r) => [r.houseCode.trim().toUpperCase(), r]));
@@ -778,7 +769,7 @@ export class FinanceExcelService {
 
       try {
         const created = await this.financeService.createBill(tenant, {
-          storeId: matchedRoom?.storeId || fallbackStoreId,
+          storeId: matchedRoom?.storeId,
           housingId: matchedRoom?.housingId ?? null,
           roomId: matchedRoom?.id ?? null,
           tradeDirection,

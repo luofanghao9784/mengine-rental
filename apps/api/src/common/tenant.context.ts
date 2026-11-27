@@ -1,4 +1,5 @@
 import { createParamDecorator, ExecutionContext, SetMetadata } from '@nestjs/common';
+import type { WorkContextOptionsDto } from '@mengine/contracts';
 import type { MemberScopeContext } from '@mengine/domain-rules';
 
 export const IS_PUBLIC_KEY = 'isPublic';
@@ -16,6 +17,8 @@ export interface TenantContext extends MemberScopeContext {
   displayName: string;
   phoneMasked: string;
   requestId: string;
+  workContextOptions?: WorkContextOptionsDto;
+  workPrimaryStoreIds?: string[];
 }
 
 export const CurrentTenant = createParamDecorator((_data: unknown, ctx: ExecutionContext): TenantContext => {

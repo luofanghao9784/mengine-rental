@@ -28,6 +28,7 @@ import {
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { defaultWorkStoreId, forWorkList, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 @Injectable()
@@ -270,7 +271,7 @@ export class FinanceService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = buildFinanceBillScopeWhere(tenant);
+      const scopeWhere = buildFinanceBillScopeWhere(forWorkList(tenant));
       const quickWhere: Prisma.FinanceBillWhereInput = {};
       if (filters.quickFilter === 'UNSETTLED') {
         quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
@@ -296,7 +297,7 @@ export class FinanceService {
           quickWhere,
           ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
           ...(filters.billStatus ? [{ billStatus: filters.billStatus as Prisma.EnumBillStatusFilter }] : []),
-          ...(filters.storeId ? [{ storeId: filters.storeId }] : []),
+          workStoreWhere(tenant, filters.storeId),
           ...(filters.sourceType ? [{ sourceType: filters.sourceType as Prisma.EnumBillSourceTypeFilter }] : []),
           ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
           ...(filters.businessType ? [{ housing: { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } }] : []),
@@ -411,7 +412,7 @@ export class FinanceService {
   async createBill(
     tenant: TenantContext,
     input: {
-      storeId: string;
+      storeId?: string;
       housingId?: string | null;
       roomId?: string | null;
       contractId?: string | null;
@@ -441,18 +442,39 @@ export class FinanceService {
       }>;
     },
   ) {
-    assertStoreIdInTenantScope(tenant, input.storeId, '目标门店不存在或超出数据权限范围');
+    const storeId = input.storeId ?? defaultWorkStoreId(tenant);
+    const storeTenant = input.storeId ? tenant : forWorkList(tenant);
+    const linkedStore = input.storeId ? {} : { storeId };
+    assertStoreIdInTenantScope(storeTenant, storeId, '目标门店不存在或超出数据权限范围');
 
     const billId = await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
+      if (!store) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
+      }
       if (input.roomId) {
-        await assertRoomOperationalInScope(tx, tenant, input.roomId);
+        const room = await tx.room.findFirst({
+          where: { id: input.roomId, ...linkedStore, deletedAt: null },
+          select: { id: true },
+        });
+        if (!room) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房间不存在');
+        }
+        await assertRoomOperationalInScope(tx, tenant, room.id);
       }
       if (input.housingId) {
-        await assertHousingOperationalInScope(tx, tenant, input.housingId);
+        const housing = await tx.housing.findFirst({
+          where: { id: input.housingId, ...linkedStore, deletedAt: null },
+          select: { id: true },
+        });
+        if (!housing) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房源不存在');
+        }
+        await assertHousingOperationalInScope(tx, tenant, housing.id);
       }
       if (input.contractId) {
         const contract = await tx.contractTreaty.findFirst({
-          where: { id: input.contractId, deletedAt: null },
+          where: { id: input.contractId, ...linkedStore, deletedAt: null },
           select: { id: true, storeId: true, roomId: true, housingId: true },
         });
         if (!contract) {
@@ -489,7 +511,7 @@ export class FinanceService {
         data: {
           companyId: tenant.companyId,
           billCode: `ZD-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
-          storeId: input.storeId,
+          storeId,
           housingId: input.housingId ?? null,
           roomId: input.roomId ?? null,
           contractId: input.contractId ?? null,
@@ -546,8 +568,8 @@ export class FinanceService {
     });
 
     if (input.settleImmediately) {
-      const created = await this.getBillDetail(tenant, billId);
-      await this.settleBill(tenant, billId, `auto-settle-${billId}`, {
+      const created = await this.getBillDetail(storeTenant, billId);
+      await this.settleBill(storeTenant, billId, `auto-settle-${billId}`, {
         paymentMethodCode: input.paymentMethodCode || 'wechat_pay',
         tradeAmount: created.debtAmount,
         transactionAt: input.transactionAt || new Date().toISOString(),
@@ -556,7 +578,7 @@ export class FinanceService {
       });
     }
 
-    return this.getBillDetail(tenant, billId);
+    return this.getBillDetail(storeTenant, billId);
   }
 
   private assertIdempotencyKey(idempotencyKey?: string): string {
@@ -802,7 +824,7 @@ export class FinanceService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
+      const flowScopeWhere = buildFinanceFlowScopeWhere(forWorkList(tenant));
       const natureWhere: Prisma.FinanceFlowRecordWhereInput =
         filters.natureCode === 'REVERSAL'
           ? { OR: [{ isReversed: true }, { natureCode: 'REVERSAL' }] }
@@ -817,7 +839,7 @@ export class FinanceService {
           ...(filters.finalAuditStatus
             ? [{ finalAuditStatus: filters.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
             : []),
-          ...(filters.storeId ? [{ storeId: filters.storeId }] : []),
+          workStoreWhere(tenant, filters.storeId),
           ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
           ...(filters.paymentMethodCode ? [{ paymentMethodCode: filters.paymentMethodCode }] : []),
           ...(filters.startDate || filters.endDate
@@ -1292,11 +1314,12 @@ export class FinanceService {
     });
   }
 
-  async listPayouts(tenant: TenantContext, filters: { orderStatus?: string; batchNo?: string }, page = 1, pageSize = 20) {
+  async listPayouts(tenant: TenantContext, filters: { orderStatus?: string; batchNo?: string; storeId?: string }, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = buildEntrustPayoutScopeWhere(tenant);
+      const scopeWhere = buildEntrustPayoutScopeWhere(forWorkList(tenant));
       const where: Prisma.EntrustPayoutOrderWhereInput = {
         AND: [
+          workStoreWhere(tenant, filters.storeId),
           scopeWhere,
           ...(filters.orderStatus ? [{ orderStatus: filters.orderStatus as Prisma.EnumPayoutOrderStatusFilter }] : []),
           ...(filters.batchNo ? [{ batchNo: filters.batchNo }] : []),
@@ -1455,10 +1478,10 @@ export class FinanceService {
     });
   }
 
-  async getPayoutSummary(tenant: TenantContext) {
+  async getPayoutSummary(tenant: TenantContext, storeId?: string) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const orders = await tx.entrustPayoutOrder.findMany({
-        where: buildEntrustPayoutScopeWhere(tenant),
+        where: { AND: [workStoreWhere(tenant, storeId), buildEntrustPayoutScopeWhere(forWorkList(tenant))] },
         select: { shouldAmount: true, platformFee: true, channelFee: true, finalNetAmount: true },
       });
       let s = '0.00';
@@ -1652,7 +1675,8 @@ export class FinanceService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const billWhere: Prisma.FinanceBillWhereInput = {
         AND: [
-          buildFinanceBillScopeWhere(tenant),
+          workStoreWhere(tenant),
+          buildFinanceBillScopeWhere(forWorkList(tenant)),
           ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
           ...(filters.billStatus ? [{ billStatus: filters.billStatus as Prisma.EnumBillStatusFilter }] : []),
           ...(filters.startDate || filters.endDate
@@ -1715,7 +1739,8 @@ export class FinanceService {
       const bills = await tx.financeBill.findMany({
         where: {
           AND: [
-            buildFinanceBillScopeWhere(tenant),
+            workStoreWhere(tenant),
+            buildFinanceBillScopeWhere(forWorkList(tenant)),
             { billStatus: { in: ['PENDING', 'OVERDUE', 'PARTIAL'] } },
             ...(filters.counterpartyType ? [{ counterpartyType: filters.counterpartyType }] : []),
           ],
@@ -1770,7 +1795,8 @@ export class FinanceService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const where: Prisma.FinanceBillWhereInput = {
         AND: [
-          buildFinanceBillScopeWhere(tenant),
+          workStoreWhere(tenant),
+          buildFinanceBillScopeWhere(forWorkList(tenant)),
           { billStatus: { not: 'CANCELLED' } },
           ...(hasHousing === 'true' ? [{ housingId: { not: null } }] : hasHousing === 'false' ? [{ housingId: null }] : []),
         ],

@@ -12,6 +12,7 @@ import {
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { defaultWorkStoreId, forWorkList, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 @Injectable()
@@ -23,26 +24,29 @@ export class CrmService {
     const allowedStores = resolveAllowedStoreIds(tenant)!;
     const storeFilter: Prisma.StringFilter<'ReserveHousing'> =
       allowedStores.length === 1 ? { equals: allowedStores[0] } : { in: allowedStores };
+    const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
+    const storeScope = visibleGroups.length > 0
+      ? { OR: [{ storeId: storeFilter }, { groupId: { in: visibleGroups } }] }
+      : { storeId: storeFilter };
     const selfOr: Prisma.ReserveHousingWhereInput[] = [
       { plateType: 'PUBLIC' },
       { salesmanMemberId: tenant.memberId },
       { followerMemberId: tenant.memberId },
     ];
     if (tenant.dataRange === 'SELF') {
-      return { deletedAt: null, storeId: tenant.storeId, OR: selfOr };
+      return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
     }
     if (tenant.dataRange === 'GROUP') {
       const allowedGroups = resolveAllowedGroupIds(tenant);
       return {
         deletedAt: null,
-        storeId: tenant.storeId,
-        OR: [...(allowedGroups.length > 0 ? [{ groupId: { in: allowedGroups } }] : []), ...selfOr],
+        AND: [storeScope, { OR: [...(allowedGroups.length > 0 ? [{ groupId: { in: allowedGroups } }] : []), ...selfOr] }],
       };
     }
     if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
-      return { deletedAt: null, storeId: storeFilter, OR: selfOr };
+      return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
     }
-    return { deletedAt: null, storeId: storeFilter };
+    return { deletedAt: null, ...storeScope };
   }
 
   private buildReserveCustomerScopeWhere(tenant: TenantContext): Prisma.ReserveCustomerWhereInput {
@@ -50,26 +54,29 @@ export class CrmService {
     const allowedStores = resolveAllowedStoreIds(tenant)!;
     const storeFilter: Prisma.StringFilter<'ReserveCustomer'> =
       allowedStores.length === 1 ? { equals: allowedStores[0] } : { in: allowedStores };
+    const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
+    const storeScope = visibleGroups.length > 0
+      ? { OR: [{ storeId: storeFilter }, { groupId: { in: visibleGroups } }] }
+      : { storeId: storeFilter };
     const selfOr: Prisma.ReserveCustomerWhereInput[] = [
       { publicOrPrivate: 2 },
       { salesmanMemberId: tenant.memberId },
       { followerMemberId: tenant.memberId },
     ];
     if (tenant.dataRange === 'SELF') {
-      return { deletedAt: null, storeId: tenant.storeId, OR: selfOr };
+      return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
     }
     if (tenant.dataRange === 'GROUP') {
       const allowedGroups = resolveAllowedGroupIds(tenant);
       return {
         deletedAt: null,
-        storeId: tenant.storeId,
-        OR: [...(allowedGroups.length > 0 ? [{ groupId: { in: allowedGroups } }] : []), ...selfOr],
+        AND: [storeScope, { OR: [...(allowedGroups.length > 0 ? [{ groupId: { in: allowedGroups } }] : []), ...selfOr] }],
       };
     }
     if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
-      return { deletedAt: null, storeId: storeFilter, OR: selfOr };
+      return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
     }
-    return { deletedAt: null, storeId: storeFilter };
+    return { deletedAt: null, ...storeScope };
   }
 
   private async assertReserveHousingInScope(
@@ -130,14 +137,14 @@ export class CrmService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
+      const scopeWhere = this.buildReserveHousingScopeWhere(forWorkList(tenant));
       const where: Prisma.ReserveHousingWhereInput = {
         AND: [
           scopeWhere,
           ...(filters.plateType ? [{ plateType: filters.plateType }] : []),
           ...(filters.auditStatus ? [{ auditStatus: filters.auditStatus as Prisma.EnumAuditGateStatusFilter }] : []),
           ...(filters.businessType ? [{ businessType: filters.businessType as Prisma.EnumBusinessTypeFilter }] : []),
-          ...(filters.storeId ? [{ storeId: filters.storeId }] : []),
+          workStoreWhere(tenant, filters.storeId),
         ],
       };
 
@@ -180,7 +187,7 @@ export class CrmService {
   async createReserveHousing(
     tenant: TenantContext,
     input: {
-      storeId: string;
+      storeId?: string;
       groupId?: string | null;
       businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
       plateType: 'PRIVATE' | 'PUBLIC';
@@ -193,12 +200,23 @@ export class CrmService {
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      assertStoreIdInTenantScope(tenant, input.storeId, '所属门店不存在或超出数据权限范围');
+      const storeId = input.storeId ?? defaultWorkStoreId(tenant);
+      const storeTenant = input.storeId ? tenant : forWorkList(tenant);
+      assertStoreIdInTenantScope(storeTenant, storeId, '所属门店不存在或超出数据权限范围');
+      const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
+      if (!store) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
+      }
+      if (input.groupId && !(await tx.storeGroup.findFirst({
+        where: { id: input.groupId, storeId, deletedAt: null }, select: { id: true },
+      }))) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联分组不存在');
+      }
       const created = await tx.reserveHousing.create({
         data: {
           companyId: tenant.companyId,
-          storeId: input.storeId,
-          groupId: input.groupId ?? tenant.groupId,
+          storeId,
+          groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
           businessType: input.businessType,
           plateType: input.plateType,
           auditStatus: 'PENDING',
@@ -448,15 +466,17 @@ export class CrmService {
       urgencyLevel?: string;
       demandTypeCode?: string;
       salesmanMemberId?: string;
+      storeId?: string;
     },
     page = 1,
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveCustomerScopeWhere(tenant);
+      const scopeWhere = this.buildReserveCustomerScopeWhere(forWorkList(tenant));
       const where: Prisma.ReserveCustomerWhereInput = {
         AND: [
           scopeWhere,
+          workStoreWhere(tenant, filters.storeId),
           ...(filters.publicOrPrivate ? [{ publicOrPrivate: filters.publicOrPrivate }] : []),
           ...(filters.clientState ? [{ clientState: filters.clientState }] : []),
           ...(filters.urgencyLevel ? [{ urgencyLevel: filters.urgencyLevel }] : []),
@@ -536,7 +556,7 @@ export class CrmService {
   async createReserveCustomer(
     tenant: TenantContext,
     input: {
-      storeId: string;
+      storeId?: string;
       groupId?: string | null;
       clientSurname: string;
       salutation?: string | null;
@@ -553,7 +573,18 @@ export class CrmService {
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      assertStoreIdInTenantScope(tenant, input.storeId, '所属门店不存在或超出数据权限范围');
+      const storeId = input.storeId ?? defaultWorkStoreId(tenant);
+      const storeTenant = input.storeId ? tenant : forWorkList(tenant);
+      assertStoreIdInTenantScope(storeTenant, storeId, '所属门店不存在或超出数据权限范围');
+      const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
+      if (!store) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
+      }
+      if (input.groupId && !(await tx.storeGroup.findFirst({
+        where: { id: input.groupId, storeId, deletedAt: null }, select: { id: true },
+      }))) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联分组不存在');
+      }
       const policy = await this.loadProtectPolicyInTx(tx, tenant.companyId);
       const pHash = hmacBlindIndex(input.phone);
 
@@ -592,8 +623,8 @@ export class CrmService {
       const created = await tx.reserveCustomer.create({
         data: {
           companyId: tenant.companyId,
-          storeId: input.storeId,
-          groupId: input.groupId ?? tenant.groupId,
+          storeId,
+          groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
           clientSurname: input.clientSurname,
           salutation: input.salutation ?? null,
           phoneEncrypted: encryptPii(input.phone),
@@ -758,26 +789,27 @@ export class CrmService {
           ? { storeId: allowedStores[0] }
           : { storeId: { in: allowedStores } }
         : {};
+      const contextWhere = workStoreWhere(tenant);
       const [members, reserveHousings, reserveCustomers, housings, rooms] = await Promise.all([
         tx.companyMember.findMany({
-          where: { ...storeWhere, employmentStatus: { in: ['ACTIVE', 'PROBATION'] }, isDisabled: false },
+          where: { AND: [contextWhere, storeWhere], employmentStatus: { in: ['ACTIVE', 'PROBATION'] }, isDisabled: false },
           include: { store: { select: { storeName: true } } },
           orderBy: [{ createdAt: 'asc' }],
         }),
         tx.reserveHousing.findMany({
-          where: storeWhere,
+          where: { AND: [contextWhere, storeWhere] },
           select: { salesmanMemberId: true, deletedAt: true, renovationState: true },
         }),
         tx.reserveCustomer.findMany({
-          where: { deletedAt: null, ...storeWhere },
+          where: { deletedAt: null, AND: [contextWhere, storeWhere] },
           select: { salesmanMemberId: true, clientState: true, publicOrPrivate: true },
         }),
         tx.housing.findMany({
-          where: { deletedAt: null, ...storeWhere },
+          where: { deletedAt: null, AND: [contextWhere, storeWhere] },
           select: { salesmanMemberId: true },
         }),
         tx.room.findMany({
-          where: { deletedAt: null, ...storeWhere },
+          where: { deletedAt: null, AND: [contextWhere, storeWhere] },
           select: { salesmanMemberId: true, leaseState: true },
         }),
       ]);

@@ -663,6 +663,7 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
     const hAfter = assertApiSuccess(await client.get<Record<string, any>>(`/api/v1/housings/${housing.id}`), 200);
     expect(hAfter.storeId).toBe(storeB.id);
 
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const woList = assertApiSuccess(
       await client.get<Array<Record<string, any>>>('/api/v1/work-orders', {
         query: { storeId: storeB.id, pageSize: 50 },

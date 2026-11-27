@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { AppShell } from '@/components/app-shell';
+import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
@@ -288,11 +289,7 @@ export default function IotPage() {
     queryFn: async () => (await apiRequest<AbnormalStatsData>('/api/v1/iot/devices/abnormal-stats')).data,
   });
 
-  const { data: stores } = useQuery({
-    queryKey: ['iot-stores', profile?.companyId],
-    enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<Array<{ id: string; storeName: string }>>('/api/v1/org/stores?pageSize=100')).data,
-  });
+  const { data: stores } = useWorkStores();
 
   const { data: notifyTargets, isLoading: notifyLoading } = useQuery({
     queryKey: ['iot-notify-targets', notifyPreviewDev?.id],

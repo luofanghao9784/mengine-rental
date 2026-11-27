@@ -155,6 +155,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
     );
     tracker.trackContract(xhContract.id, adminClient);
 
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const adminSummary = assertApiSuccess(
       await adminClient.get<Record<string, any>>('/api/v1/contracts/summary-counts', {
         query: { rentType: 'TENANT_RECEIVABLE' },
@@ -1804,6 +1805,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       }),
       [200, 201],
     );
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const [xuhuiDevices, pudongDevices] = await Promise.all([
       adminClient
         .get<Array<{ id: string; storeName: string | null }>>(

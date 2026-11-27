@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
+import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
@@ -375,11 +376,7 @@ function FinanceContent() {
     invoiceAmount: '2800.00',
   });
 
-  const { data: stores } = useQuery({
-    queryKey: ['finance-stores', profile?.companyId],
-    enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<{ id: string; storeName: string }[]>('/api/v1/org/stores')).data,
-  });
+  const { data: stores } = useWorkStores();
 
   const { data: orgMembers } = useQuery({
     queryKey: ['finance-members', profile?.companyId],
@@ -461,13 +458,13 @@ function FinanceContent() {
   });
 
   const { data: payouts } = useQuery({
-    queryKey: ['finance-payouts', profile?.companyId],
+    queryKey: ['finance-payouts', profile?.companyId, payoutStoreFilter],
     enabled: Boolean(profile && tab === 'payouts' && hasPermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE)),
-    queryFn: async () => (await apiRequest<PayoutRow[]>('/api/v1/finance/payouts?pageSize=100')).data,
+    queryFn: async () => (await apiRequest<PayoutRow[]>(`/api/v1/finance/payouts?pageSize=100${payoutStoreFilter ? `&storeId=${payoutStoreFilter}` : ''}`)).data,
   });
 
   const { data: payoutSummary } = useQuery({
-    queryKey: ['finance-payout-summary', profile?.companyId],
+    queryKey: ['finance-payout-summary', profile?.companyId, payoutStoreFilter],
     enabled: Boolean(profile && tab === 'payouts' && hasPermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE)),
     queryFn: async () =>
       (
@@ -477,7 +474,7 @@ function FinanceContent() {
           totalPlatformFee: string;
           totalChannelFee: string;
           totalFinalNetAmount: string;
-        }>('/api/v1/finance/payouts/summary')
+        }>(`/api/v1/finance/payouts/summary${payoutStoreFilter ? `?storeId=${payoutStoreFilter}` : ''}`)
       ).data,
   });
 
@@ -1015,7 +1012,6 @@ function FinanceContent() {
           channelFee: normalizeMoneyInput(payoutForm.channelFee),
           financeFlowId: flowId,
           walletId,
-          storeId: profile?.storeId,
           publicTag: 'PRIVATE_PERSON',
         },
       });
@@ -1185,12 +1181,11 @@ function FinanceContent() {
 
   const filteredPayouts = useMemo(() => {
     return (payouts || []).filter((p) => {
-      if (payoutStoreFilter && p.storeName !== payoutStoreFilter) return false;
       if (payoutPayeeFilter.trim() && !p.payeeName.toLowerCase().includes(payoutPayeeFilter.trim().toLowerCase())) return false;
       if (payoutBankFilter.trim() && !(p.bankName || '').toLowerCase().includes(payoutBankFilter.trim().toLowerCase())) return false;
       return true;
     });
-  }, [payouts, payoutStoreFilter, payoutPayeeFilter, payoutBankFilter]);
+  }, [payouts, payoutPayeeFilter, payoutBankFilter]);
 
   const pagedPayouts = useMemo(() => {
     const start = (page - 1) * pageSize;
@@ -2805,7 +2800,7 @@ function FinanceContent() {
                   >
                     <option value="">全部店面</option>
                     {(stores || []).map((s) => (
-                      <option key={s.id} value={s.storeName}>
+                      <option key={s.id} value={s.id}>
                         {s.storeName}
                       </option>
                     ))}

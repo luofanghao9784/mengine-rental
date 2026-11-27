@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { useAuth } from '@/components/auth-provider';
+import { useWorkStores } from '@/lib/work-stores';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Building2,
@@ -250,6 +252,8 @@ export function RegisterLandlordModal({
   onSuccess,
 }: RegisterLandlordModalProps) {
   const queryClient = useQueryClient();
+  const { profile } = useAuth();
+  const { data: workStores } = useWorkStores();
   const isEditOrPerfect = mode === 'edit' || mode === 'perfect';
   const isPerfect = mode === 'perfect';
 
@@ -477,7 +481,10 @@ export function RegisterLandlordModal({
     queryFn: async () => (await apiRequest<LandlordDetailResp>(`/api/v1/housings/${housingId}/landlord-detail`)).data,
   });
 
-  const { stores, groups, members } = useMemo(() => flattenOrgTree(orgTree), [orgTree]);
+  const { stores: orgStores, groups, members } = useMemo(() => flattenOrgTree(orgTree), [orgTree]);
+  const stores = mode === 'create' ? workStores : orgStores;
+  const defaultStoreId = profile?.workContext?.currentWorkStoreId ??
+    stores?.find((store) => store.id === profile?.storeId)?.id ?? stores?.[0]?.id ?? '';
   const memberOptions: SearchableOption[] = useMemo(
     () =>
       members.map((m) => ({
@@ -518,7 +525,7 @@ export function RegisterLandlordModal({
     if (mode === 'create') {
       setBusinessType(defaultBusinessType);
       setTrustType('LEASED_FROM_LANDLORD');
-      const initStore = stores[0]?.id || '';
+      const initStore = defaultStoreId;
       setStoreId(initStore);
       setGroupId('');
       setCommunityId(communities?.[0]?.id || '');
@@ -602,14 +609,14 @@ export function RegisterLandlordModal({
   // Ensure initial store & community once loaded
   useEffect(() => {
     if (!open || mode !== 'create') return;
-    if (!storeId && stores.length > 0) {
-      setStoreId(stores[0].id);
-      void fetchNextHouseCode(stores[0].id, businessType);
+    if (!storeId && defaultStoreId) {
+      setStoreId(defaultStoreId);
+      void fetchNextHouseCode(defaultStoreId, businessType);
     }
     if (!communityId && communities && communities.length > 0) {
       setCommunityId(communities[0].id);
     }
-  }, [open, mode, stores, communities, storeId, communityId, businessType]);
+  }, [open, mode, defaultStoreId, communities, storeId, communityId, businessType]);
 
   // Populate edit/perfect form from landlordDetail
   useEffect(() => {
@@ -1972,7 +1979,7 @@ export function RegisterLandlordModal({
                       className="w-full"
                     >
                       <option value="">请选择门店</option>
-                      {stores.map((s) => (
+                      {stores?.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.storeName}
                         </option>

@@ -506,6 +506,7 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
     expect(hAfter.storeId).toBe(targetStore.storeId);
     expect(hAfter.butlerMemberId).toBe(butler.id);
 
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const srcStats = assertApiSuccess(
       await client.get<Record<string, any>>('/api/v1/rooms/statistics', {
         query: { storeId: sourceStore.storeId, businessType: 'WHOLE' },

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
+import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
@@ -215,11 +216,7 @@ function WorkOrdersContent() {
   if (statusFilter) params.set('orderStatus', statusFilter);
   if (creditPostFilter) params.set('creditPostStatus', creditPostFilter);
 
-  const { data: stores } = useQuery({
-    queryKey: ['wo-stores', profile?.companyId],
-    enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<Array<{ id: string; storeName: string }>>('/api/v1/org/stores?pageSize=100')).data,
-  });
+  const { data: stores } = useWorkStores();
 
   const { data: members } = useQuery({
     queryKey: ['wo-members', profile?.companyId],

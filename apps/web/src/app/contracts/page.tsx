@@ -24,13 +24,12 @@ import {
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
+import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
 import {
   COUNTERPARTY_NATURE_LABELS,
-  flattenOrgTree,
-  type OrgTreeNode,
 } from '@/components/property/property-labels';
 import { RegisterLandlordModal } from '@/components/property/register-landlord-modal';
 import { RegisterTenantModal } from '@/components/property/register-tenant-modal';
@@ -323,12 +322,7 @@ function ContractsContent() {
 
   const [modalError, setModalError] = useState<string | null>(null);
 
-  const { data: orgTree } = useQuery({
-    queryKey: ['org-tree', profile?.companyId],
-    enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<OrgTreeNode[]>('/api/v1/org/tree')).data,
-  });
-  const stores = useMemo(() => flattenOrgTree(orgTree ?? []).stores, [orgTree]);
+  const { data: stores } = useWorkStores();
 
   const rentType = tab === 'landlord' ? 'LANDLORD_PAYABLE' : 'TENANT_RECEIVABLE';
   const contractSearchParams = new URLSearchParams({ rentType });

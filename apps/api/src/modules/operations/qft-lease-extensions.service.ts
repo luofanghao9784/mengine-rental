@@ -15,6 +15,7 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { defaultWorkStoreId, forWorkList, workStoresInContext, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -73,9 +74,10 @@ export class QftLeaseExtensionsService {
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const allowedStoreIds = resolveAllowedStoreIds(tenant);
+      const allowedStoreIds = resolveAllowedStoreIds(forWorkList(tenant));
+      const storeWhere = workStoreWhere(tenant, query.storeId);
       const scopedRoomWhere: Prisma.RoomWhereInput = {
-        AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { deletedAt: null }],
+        AND: [storeWhere, buildPrimaryRoomOperationalScopeWhere(forWorkList(tenant)), { deletedAt: null }],
       };
       const scopedRoomIds =
         !isUnrestrictedScope(tenant) && tenant.dataRange === 'SELF'
@@ -104,12 +106,12 @@ export class QftLeaseExtensionsService {
 
       const [rules, tasks, rooms, stores] = await Promise.all([
         tx.patrolRule.findMany({
-          where: ruleScopeWhere,
+          where: { AND: [storeWhere, ruleScopeWhere] },
           include: { butler: { select: { displayName: true } } },
           orderBy: [{ createdAt: 'desc' }],
         }),
         tx.patrolTask.findMany({
-          where: taskScopeWhere,
+          where: { AND: [storeWhere, taskScopeWhere] },
           include: { butler: { select: { displayName: true } } },
           orderBy: [{ scheduledDate: 'desc' }, { createdAt: 'desc' }],
         }),
@@ -122,7 +124,9 @@ export class QftLeaseExtensionsService {
         tx.storeFront.findMany({
           where: {
             deletedAt: null,
-            ...(allowedStoreIds ? { id: { in: allowedStoreIds } } : {}),
+            ...(tenant.workContextOptions
+              ? { id: { in: workStoresInContext(tenant.workContextOptions).map((store) => store.id) } }
+              : allowedStoreIds ? { id: { in: allowedStoreIds } } : {}),
           },
           orderBy: [{ createdAt: 'asc' }],
         }),
@@ -290,13 +294,7 @@ export class QftLeaseExtensionsService {
       if (!input.ruleName.trim() || !input.assigneeName.trim()) {
         throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '规则名称与巡房人不能为空或纯空格');
       }
-      const allowedStoreIds = resolveAllowedStoreIds(tenant);
-      const effectiveStoreId =
-        input.storeId !== undefined
-          ? input.storeId
-          : !isUnrestrictedScope(tenant)
-            ? (tenant.storeId ?? allowedStoreIds?.[0] ?? null)
-            : null;
+      const effectiveStoreId = input.storeId !== undefined ? input.storeId : defaultWorkStoreId(tenant);
       if (effectiveStoreId) {
         assertStoreIdInTenantScope(tenant, effectiveStoreId, '关联门店不存在');
       } else if (!isUnrestrictedScope(tenant)) {
@@ -566,7 +564,7 @@ export class QftLeaseExtensionsService {
         }
       }
 
-      const resolvedStoreId = store?.id ?? room?.storeId ?? housing?.storeId ?? tenant.storeId ?? null;
+      const resolvedStoreId = store?.id ?? room?.storeId ?? housing?.storeId ?? defaultWorkStoreId(tenant);
       if (!isUnrestrictedScope(tenant)) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '关联门店不存在');
       }

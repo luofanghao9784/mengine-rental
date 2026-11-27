@@ -8,6 +8,7 @@ export interface MemberScopeContext {
   storeId: string;
   groupId: string | null;
   cityStoreIds?: string[];
+  primaryVisibleStoreIds?: string[];
   isSuperManager: boolean;
   dataRange: 'SELF' | 'GROUP' | 'STORE' | 'CITY' | 'COMPANY';
   visibleRangePolicy: VisibleRangePolicyDto;
@@ -23,12 +24,12 @@ export function buildRoomDataScopeWhere(ctx: MemberScopeContext): Record<string,
 
   const p = ctx.visibleRangePolicy;
   const allowedStoreIds = Array.isArray(p.canSeeStoreIds) ? p.canSeeStoreIds : [];
-  const primaryStoreIds =
+  const primaryStoreIds = ctx.primaryVisibleStoreIds ?? (
     ctx.dataRange === 'CITY'
       ? Array.from(new Set([ctx.storeId, ...(ctx.cityStoreIds || []), ...allowedStoreIds]))
       : ctx.dataRange === 'STORE'
         ? Array.from(new Set([ctx.storeId, ...allowedStoreIds]))
-        : [ctx.storeId];
+        : [ctx.storeId]);
   const primaryStoreFilter =
     primaryStoreIds.length === 1 ? { storeId: primaryStoreIds[0] } : { storeId: { in: primaryStoreIds } };
 
@@ -60,7 +61,7 @@ export function buildRoomDataScopeWhere(ctx: MemberScopeContext): Record<string,
                 { housing: { helperMemberId: ctx.memberId } },
               ],
             };
-    const selfHousingAnd: Record<string, unknown>[] = [{ storeId: ctx.storeId }, selfHousingMatcher];
+    const selfHousingAnd: Record<string, unknown>[] = [primaryStoreFilter, selfHousingMatcher];
     if (!p.canSeeOtherDepositStatus) selfHousingAnd.push({ leaseState: { not: 'RESERVED' } });
     if (!p.canSeeOtherTreatCheckOut) selfHousingAnd.push({ treatCheckOut: false });
     if (!p.canSeeOtherTreatBarter) selfHousingAnd.push({ treatBarter: false });
@@ -77,12 +78,23 @@ export function buildRoomDataScopeWhere(ctx: MemberScopeContext): Record<string,
         new Set([...(ctx.groupId ? [ctx.groupId] : []), ...p.canSeeStoreGroupIds]),
       );
       if (allowedGroups.length > 0) {
-        scopeAndConditions.push({ storeId: ctx.storeId, groupId: { in: allowedGroups } });
+        scopeAndConditions.push({
+          OR: [
+            { ...primaryStoreFilter, groupId: { in: allowedGroups } },
+            ...(ctx.primaryVisibleStoreIds && p.canSeeStoreGroupIds.length > 0
+              ? [{ groupId: { in: p.canSeeStoreGroupIds } }]
+              : []),
+          ],
+        });
       } else {
-        scopeAndConditions.push({ storeId: ctx.storeId, salesmanMemberId: ctx.memberId });
+        scopeAndConditions.push({ ...primaryStoreFilter, salesmanMemberId: ctx.memberId });
       }
     } else {
-      scopeAndConditions.push(primaryStoreFilter);
+      scopeAndConditions.push(
+        ctx.primaryVisibleStoreIds && p.canSeeStoreGroupIds.length > 0
+          ? { OR: [primaryStoreFilter, { groupId: { in: p.canSeeStoreGroupIds } }] }
+          : primaryStoreFilter,
+      );
     }
 
     if (p.primaryScopeMode === 'SELF_RELATED') {

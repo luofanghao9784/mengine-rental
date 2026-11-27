@@ -126,6 +126,7 @@ export class CrmController {
     @Query('urgencyLevel') urgencyLevel?: string,
     @Query('demandTypeCode') demandTypeCode?: string,
     @Query('onlyMine') onlyMine?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -139,6 +140,7 @@ export class CrmController {
         clientState,
         urgencyLevel,
         demandTypeCode,
+        storeId,
         salesmanMemberId: onlyMine === 'true' ? tenant.memberId : undefined,
       },
       page,

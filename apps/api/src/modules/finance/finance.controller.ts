@@ -250,6 +250,7 @@ export class FinanceController {
     @CurrentTenant() tenant: TenantContext,
     @Query('orderStatus') orderStatus?: string,
     @Query('batchNo') batchNo?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -257,7 +258,7 @@ export class FinanceController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.financeService.listPayouts(
       tenant,
-      { orderStatus, batchNo },
+      { orderStatus, batchNo, storeId },
       page,
       pageSize,
     );
@@ -277,8 +278,11 @@ export class FinanceController {
 
   @Get('payouts/summary')
   @RequirePermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE)
-  getPayoutSummary(@CurrentTenant() tenant: TenantContext) {
-    return this.financeService.getPayoutSummary(tenant);
+  getPayoutSummary(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    return this.financeService.getPayoutSummary(tenant, storeId);
   }
 
   @Get('payouts/export')

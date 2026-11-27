@@ -447,6 +447,7 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
       [200, 201],
     );
 
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const srcStats = assertApiSuccess(
       await client.get<Record<string, any>>('/api/v1/rooms/statistics', {
         query: { storeId: sourceStore.storeId, businessType: 'CENTRALIZED' },
@@ -732,6 +733,7 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
     );
     await approvePendingByEntity(client, contract.id, 'TENANT_AFTER_SIGN');
 
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const bills = assertApiSuccess(
       await client.get<Array<Record<string, any>>>('/api/v1/finance/bills', {
         query: { storeId: sourceStore.storeId, pageSize: 50 },

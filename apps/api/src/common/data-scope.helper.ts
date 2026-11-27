@@ -15,6 +15,7 @@ export function isUnrestrictedScope(tenant: TenantContext): boolean {
  */
 export function resolveAllowedStoreIds(tenant: TenantContext): string[] | null {
   if (isUnrestrictedScope(tenant)) return null;
+  if (tenant.primaryVisibleStoreIds) return tenant.primaryVisibleStoreIds;
   const p = tenant.visibleRangePolicy;
   const canSeeStores = Array.isArray(p?.canSeeStoreIds) ? p.canSeeStoreIds : [];
   if (tenant.dataRange === 'CITY') {
@@ -72,7 +73,7 @@ export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Pr
   if (tenant.dataRange === 'SELF') {
     return {
       deletedAt: null,
-      storeId: tenant.storeId,
+      ...storeFilter,
       OR: selfOr,
     };
   }
@@ -82,18 +83,14 @@ export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Pr
     if (allowedGroups.length > 0) {
       return {
         deletedAt: null,
-        storeId: tenant.storeId,
-        OR: [{ groupId: { in: allowedGroups } }, ...selfOr],
+        OR: [
+          { ...storeFilter, OR: [{ groupId: { in: allowedGroups } }, ...selfOr] },
+          ...(tenant.primaryVisibleStoreIds
+            ? [{ groupId: { in: tenant.visibleRangePolicy.canSeeStoreGroupIds } }]
+            : []),
+        ],
       };
     }
-    return {
-      deletedAt: null,
-      storeId: tenant.storeId,
-      OR: selfOr,
-    };
-  }
-
-  if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
     return {
       deletedAt: null,
       ...storeFilter,
@@ -101,9 +98,20 @@ export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Pr
     };
   }
 
+  const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
+  const primaryScope = visibleGroups.length > 0
+    ? { OR: [storeFilter, { groupId: { in: visibleGroups } }] }
+    : storeFilter;
+  if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
+    return {
+      deletedAt: null,
+      AND: [primaryScope, { OR: selfOr }],
+    };
+  }
+
   return {
     deletedAt: null,
-    ...storeFilter,
+    ...primaryScope,
   };
 }
 
@@ -123,21 +131,33 @@ export function buildPrimaryHousingOperationalScopeWhere(tenant: TenantContext):
   ];
 
   if (tenant.dataRange === 'SELF') {
-    return { deletedAt: null, storeId: tenant.storeId, OR: selfOr };
+    return { deletedAt: null, ...storeFilter, OR: selfOr };
   }
 
   if (tenant.dataRange === 'GROUP') {
     const allowedGroups = resolveAllowedGroupIds(tenant);
     return allowedGroups.length > 0
-      ? { deletedAt: null, storeId: tenant.storeId, OR: [{ groupId: { in: allowedGroups } }, ...selfOr] }
-      : { deletedAt: null, storeId: tenant.storeId, OR: selfOr };
+      ? {
+          deletedAt: null,
+          OR: [
+            { ...storeFilter, OR: [{ groupId: { in: allowedGroups } }, ...selfOr] },
+            ...(tenant.primaryVisibleStoreIds
+            ? [{ groupId: { in: tenant.visibleRangePolicy.canSeeStoreGroupIds } }]
+            : []),
+          ],
+        }
+      : { deletedAt: null, ...storeFilter, OR: selfOr };
   }
 
+  const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
+  const primaryScope = visibleGroups.length > 0
+    ? { OR: [storeFilter, { groupId: { in: visibleGroups } }] }
+    : storeFilter;
   if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
-    return { deletedAt: null, ...storeFilter, OR: selfOr };
+    return { deletedAt: null, AND: [primaryScope, { OR: selfOr }] };
   }
 
-  return { deletedAt: null, ...storeFilter };
+  return { deletedAt: null, ...primaryScope };
 }
 
 export async function assertRoomOperationalInScope(
@@ -193,7 +213,7 @@ export function buildFinanceBillScopeWhere(tenant: TenantContext): Prisma.Financ
   if (tenant.dataRange === 'SELF') {
     return {
       deletedAt: null,
-      storeId: tenant.storeId,
+      storeId: storeFilter,
       OR: selfOr,
     };
   }
@@ -203,7 +223,7 @@ export function buildFinanceBillScopeWhere(tenant: TenantContext): Prisma.Financ
     if (allowedGroups.length > 0) {
       return {
         deletedAt: null,
-        storeId: tenant.storeId,
+        storeId: storeFilter,
         OR: [
           { room: { groupId: { in: allowedGroups }, deletedAt: null } },
           { housing: { groupId: { in: allowedGroups }, deletedAt: null } },
@@ -213,7 +233,7 @@ export function buildFinanceBillScopeWhere(tenant: TenantContext): Prisma.Financ
     }
     return {
       deletedAt: null,
-      storeId: tenant.storeId,
+      storeId: storeFilter,
       OR: selfOr,
     };
   }
@@ -250,7 +270,7 @@ export function buildFinanceFlowScopeWhere(tenant: TenantContext): Prisma.Financ
 
   if (tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP') {
     return {
-      storeId: tenant.storeId,
+      storeId: storeFilter,
       OR: selfOr,
     };
   }
@@ -279,7 +299,7 @@ export function buildEntrustPayoutScopeWhere(tenant: TenantContext): Prisma.Entr
     tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED'
   ) {
     return {
-      storeId: tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP' ? tenant.storeId : storeFilter,
+      storeId: storeFilter,
       financeFlow: buildFinanceFlowScopeWhere(tenant),
     };
   }

@@ -36,6 +36,7 @@ import {
   ResetEmployeePasswordRequestSchema,
   ResignTransferRequestSchema,
   SwitchCompanyRequestSchema,
+  SwitchWorkContextRequestSchema,
   ToggleEmployeeStatusRequestSchema,
   TransferDepartmentMembersRequestSchema,
   UpdateDepartmentRequestSchema,
@@ -94,6 +95,25 @@ export class IamController {
   @Get('auth/me')
   me(@CurrentTenant() tenant: TenantContext) {
     return this.iamService.getSessionProfile(tenant);
+  }
+
+  @Get('auth/work-context')
+  getWorkContext(@CurrentTenant() tenant: TenantContext) {
+    return tenant.workContextOptions;
+  }
+
+  @Put('auth/work-context')
+  switchWorkContext(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(SwitchWorkContextRequestSchema))
+    body: ReturnType<typeof SwitchWorkContextRequestSchema.parse>,
+  ) {
+    return this.iamService.switchWorkContext(tenant, body);
+  }
+
+  @Get('auth/work-context/stores')
+  listWorkStores(@CurrentTenant() tenant: TenantContext) {
+    return this.iamService.listWorkStores(tenant);
   }
 
   @Get('tenant/quotas')

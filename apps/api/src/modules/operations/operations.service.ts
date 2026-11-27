@@ -29,6 +29,7 @@ import {
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { forWorkList, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -105,7 +106,7 @@ export class OperationsService {
   async getWorkOrderSummary(tenant: TenantContext) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const orders = await tx.repairWorkOrder.findMany({
-        where: this.buildWorkOrderScopeWhere(tenant),
+        where: { AND: [workStoreWhere(tenant), this.buildWorkOrderScopeWhere(forWorkList(tenant))] },
         select: {
           source: true,
           kind: true,
@@ -174,18 +175,18 @@ export class OperationsService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildWorkOrderScopeWhere(tenant);
+      const scopeWhere = this.buildWorkOrderScopeWhere(forWorkList(tenant));
       const kw = filters.keyword?.trim();
       const where: Prisma.RepairWorkOrderWhereInput = {
         AND: [
           scopeWhere,
           ...(filters.source ? [{ source: filters.source as Prisma.EnumWorkOrderSourceFilter }] : []),
+          workStoreWhere(tenant, filters.storeId),
           ...(filters.kind ? [{ kind: filters.kind as Prisma.EnumWorkOrderKindFilter }] : []),
           ...(filters.orderStatus ? [{ orderStatus: filters.orderStatus as Prisma.EnumWorkOrderStatusFilter }] : []),
           ...(filters.creditPostStatus
             ? [{ creditPostStatus: filters.creditPostStatus as Prisma.EnumCreditPostStatusFilter }]
             : []),
-          ...(filters.storeId ? [{ storeId: filters.storeId }] : []),
           ...(filters.butlerMemberId ? [{ butlerMemberId: filters.butlerMemberId }] : []),
           ...(kw
             ? [

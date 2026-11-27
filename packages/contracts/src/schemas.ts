@@ -150,6 +150,34 @@ export const LoginRequestSchema = z.object({
   companyId: uuidSchema.nullable().optional(),
   terminalMode: z.string().default('PC'),
 });
+export const SwitchWorkContextRequestSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('STORE'), storeId: uuidSchema }).strict(),
+  z.object({ mode: z.literal('CITY'), cityId: uuidSchema }).strict(),
+  z.object({ mode: z.literal('COMPANY') }).strict(),
+]);
+
+export type SwitchWorkContextRequest = z.infer<typeof SwitchWorkContextRequestSchema>;
+
+export interface WorkContextDto {
+  workScopeMode: SwitchWorkContextRequest['mode'];
+  currentWorkCityId: string | null;
+  currentWorkStoreId: string | null;
+}
+
+export interface WorkStoreDto {
+  id: string;
+  storeName: string;
+  cityId: string;
+  cityName: string;
+}
+
+export interface WorkContextOptionsDto {
+  context: WorkContextDto;
+  stores: WorkStoreDto[];
+  canSelectCity: boolean;
+  canSelectCompany: boolean;
+}
+
 export const SwitchCompanyRequestSchema = z.object({
   companyId: uuidSchema,
 });
@@ -216,7 +244,7 @@ export const CreateCommunityRequestSchema = z.object({
   address: z.string().min(1).max(255),
 });
 export const CreateHousingRequestSchema = z.object({
-  storeId: uuidSchema,
+  storeId: uuidSchema.optional(),
   communityId: uuidSchema,
   businessType: BusinessTypeSchema,
   houseCode: z.string().min(1).max(64),
@@ -420,7 +448,7 @@ export const CreateFinanceBillItemInputSchema = z.object({
   remark: z.string().max(255).optional(),
 });
 export const CreateFinanceBillRequestSchema = z.object({
-  storeId: uuidSchema,
+  storeId: uuidSchema.optional(),
   housingId: uuidSchema.nullable().optional(),
   roomId: uuidSchema.nullable().optional(),
   contractId: uuidSchema.nullable().optional(),
@@ -615,7 +643,7 @@ export const BatchRemindBillsRequestSchema = z.object({
 
 // CRM: Reserve Housings & Reserve Customers
 export const CreateReserveHousingRequestSchema = z.object({
-  storeId: uuidSchema,
+  storeId: uuidSchema.optional(),
   groupId: uuidSchema.nullable().optional(),
   businessType: BusinessTypeSchema,
   plateType: z.enum(['PRIVATE', 'PUBLIC']).default('PRIVATE'),
@@ -648,7 +676,7 @@ export const ConvertReserveHousingRequestSchema = z.object({
   ownerFloorPrice: decimalMoneySchema.nullable().optional(),
 });
 export const CreateReserveCustomerRequestSchema = z.object({
-  storeId: uuidSchema,
+  storeId: uuidSchema.optional(),
   groupId: uuidSchema.nullable().optional(),
   clientSurname: z.string().min(1).max(64),
   salutation: z.string().max(24).nullable().optional(),

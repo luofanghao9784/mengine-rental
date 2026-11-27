@@ -6,6 +6,7 @@ import * as jwt from 'jsonwebtoken';
 import { DomainHttpException } from './http-envelope';
 import { resolveJwtSecret } from './security-env';
 import { IS_PUBLIC_KEY, REQUIRED_PERMISSIONS_KEY, type TenantContext } from './tenant.context';
+import { buildWorkContextOptions } from './work-context';
 import { TenantPrismaService } from './tenant-prisma.service';
 
 export interface AccessJwtPayload {
@@ -115,9 +116,14 @@ export class JwtAuthGuard implements CanActivate {
         return null;
       }
 
-      const cityStores = await tx.storeFront.findMany({
-        where: { cityId: member.store.cityId, deletedAt: null },
-        select: { id: true },
+      const stores = await tx.storeFront.findMany({
+        where: { deletedAt: null },
+        select: {
+          id: true, cityId: true, storeName: true,
+          city: { select: { cityName: true } },
+          groups: { where: { deletedAt: null }, select: { id: true } },
+        },
+        orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
       });
 
       const vr = member.position.visibleRangePolicy;
@@ -147,7 +153,17 @@ export class JwtAuthGuard implements CanActivate {
           }
         : DEFAULT_VISIBLE_RANGE;
 
+      const { options: workContextOptions, primaryVisibleStoreIds } = buildWorkContextOptions({
+        storeId: member.storeId,
+        cityId: member.store.cityId,
+        dataRange: member.position.dataRange,
+        isSuperManager: member.position.isSuperManager,
+        visibleRangePolicy,
+      }, stores.map(({ city, ...store }) => ({ ...store, cityName: city.cityName })), session);
+
       return {
+        workContextOptions,
+        workPrimaryStoreIds: primaryVisibleStoreIds,
         userId: payload.sub,
         memberId: member.id,
         companyId: payload.cid,
@@ -155,7 +171,7 @@ export class JwtAuthGuard implements CanActivate {
         storeId: member.storeId,
         groupId: member.groupId,
         cityId: member.store.cityId,
-        cityStoreIds: cityStores.map((s) => s.id),
+        cityStoreIds: stores.filter((s) => s.cityId === member.store.cityId).map((s) => s.id),
         positionId: member.positionId,
         isSuperManager: member.position.isSuperManager,
         dataRange: member.position.dataRange,

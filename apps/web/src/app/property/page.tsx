@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
+import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
@@ -874,7 +875,7 @@ function PropertyContent() {
     queryFn: async () => (await apiRequest<OrgTreeNode[]>('/api/v1/org/tree')).data,
   });
   const flattenedOrg = useMemo(() => flattenOrgTree(orgTree ?? []), [orgTree]);
-  const stores = flattenedOrg.stores;
+  const { data: stores } = useWorkStores();
   const orgMembers = flattenedOrg.members;
   const memberFilterOptions: SearchableOption[] = useMemo(
     () =>

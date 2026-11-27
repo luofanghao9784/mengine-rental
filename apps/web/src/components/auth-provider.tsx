@@ -2,7 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import type { VisibleRangePolicyDto } from '@mengine/contracts';
+import type { VisibleRangePolicyDto, WorkContextDto } from '@mengine/contracts';
 import { apiRequest, clearStoredTokens, getStoredTokens, setStoredTokens } from '@/lib/api';
 
 export interface CompanyChoice {
@@ -19,6 +19,7 @@ export interface SessionProfile {
   displayName: string;
   phoneMasked: string;
   storeId: string;
+  workContext: WorkContextDto;
   groupId: string | null;
   positionId: string;
   isSuperManager: boolean;

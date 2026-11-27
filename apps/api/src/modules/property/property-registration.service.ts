@@ -26,6 +26,7 @@ import { assertHousingOperationalInScope } from '../../common/data-scope.helper'
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import { defaultWorkStoreId } from '../../common/work-context';
 import type { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid, assertRequiredUuid } from '../../common/zod-validation.pipe';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
@@ -704,7 +705,7 @@ export class PropertyRegistrationService {
 
   async getNextHouseCode(tenant: TenantContext, storeId?: string, businessType?: BizType) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      return this.resolveNextHouseCodeInTx(tx, tenant.companyId, storeId?.trim() || tenant.storeId || undefined, businessType);
+      return this.resolveNextHouseCodeInTx(tx, tenant.companyId, storeId?.trim() || defaultWorkStoreId(tenant), businessType);
     });
   }
 
@@ -885,7 +886,7 @@ export class PropertyRegistrationService {
 
   async registerLandlordCheck(tenant: TenantContext, rawInput: Record<string, unknown>) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const storeId = typeof rawInput.storeId === 'string' ? rawInput.storeId : tenant.storeId;
+      const storeId = typeof rawInput.storeId === 'string' ? rawInput.storeId : defaultWorkStoreId(tenant);
       const houseCode = typeof rawInput.houseCode === 'string' ? rawInput.houseCode.trim() : '';
       const communityId = typeof rawInput.communityId === 'string' ? rawInput.communityId : undefined;
       const doorNumber = typeof rawInput.doorNumber === 'string' ? rawInput.doorNumber.trim() : undefined;
@@ -1205,7 +1206,7 @@ export class PropertyRegistrationService {
         'storeId, communityId, businessType 为必填项',
       );
     }
-    const storeId = assertRequiredUuid(rawInput.storeId, 'storeId');
+    const storeId = assertRequiredUuid(rawInput.storeId ?? defaultWorkStoreId(tenant), 'storeId');
     const communityId = assertRequiredUuid(rawInput.communityId, 'communityId');
     if (rawInput.groupId !== undefined && rawInput.groupId !== null) {
       assertOptionalUuid(rawInput.groupId, 'groupId');
