@@ -60,6 +60,10 @@ export const positiveRateSchema = decimalRateSchema.refine((v) => !v.startsWith(
 export const dateStringSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD');
 
 export const BusinessTypeSchema = z.enum(['CENTRALIZED', 'WHOLE', 'JOINT']);
+// 用于合同列表与导出的主状态筛选，房东用「合约中」。
+export const ContractTabStatusSchema = z.enum(['待签字', '在租中', '合约中', '已被续约', '已退房']);
+export type ContractTabStatus = z.infer<typeof ContractTabStatusSchema>;
+
 export const RentTypeSchema = z.enum(['TENANT_RECEIVABLE', 'LANDLORD_PAYABLE']);
 export const RoomLeaseStateSchema = z.enum(['VACANT', 'RESERVED', 'LEASED', 'EXPIRED']);
 export const DataRangeScopeSchema = z.enum(['SELF', 'GROUP', 'STORE', 'CITY', 'COMPANY']);

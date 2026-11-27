@@ -196,7 +196,7 @@ pnpm --filter @mengine/web start
 - **Tier 4**：真实经营闭环场景 + 无头 Chrome 前端页面渲染与视觉规范检查
 - **Tier 5**：白盒安全对抗与权限绕过防护门禁
 
-演示种子 `seed_company_defaults()` 的 `AUDIT_GATE.contract_gates` 为 `tenantsAfter: true`、`housingAfter: true`。签署进入 `PENDING_AFTER_AUDIT`（审核中）；审批通过后合同才是 `ACTIVE`（在租中）。续租、延期、退房、转租都要求在租中。端到端用例在签署后完成签后审批，再断言在租中或已退租。签后审核保持种子里的开启状态。
+新公司通过 `seed_company_defaults()` 初始化 `AUDIT_GATE.contract_gates`，租客和房东的租前、租后审核默认关闭。启用租后审核后，签字进入 `PENDING_AFTER_AUDIT`，审批通过后进入 `ACTIVE`。签字时租客房间即设为已租。用例需要审核时会显式开启对应开关。
 
 ---
 

@@ -184,7 +184,7 @@ export async function finalizeCheckoutInTx(
       : undefined;
 
   await tx.contractTreaty.update({
-    where: { id: c.id },
+    where: { id: c.id, version: c.version },
     data: {
       contractStatus: 'SETTLED_CLOSED',
       checkoutAt: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
@@ -195,8 +195,8 @@ export async function finalizeCheckoutInTx(
   });
 
   if (c.rentType === 'TENANT_RECEIVABLE' && c.roomId) {
-    await tx.room.update({
-      where: { id: c.roomId },
+    await tx.room.updateMany({
+      where: { id: c.roomId, OR: [{ activeContractId: c.id }, { activeContractId: null }] },
       data: {
         leaseState: 'VACANT',
         activeContractId: null,

@@ -1392,6 +1392,7 @@ model ContractTreaty {
   externalEnvelopeId   String?            @map("external_envelope_id") @db.VarChar(128)
   signStatus           ContractSignStatus @default(PENDING_SIGN) @map("sign_status")
   contractStatus       ContractStatus     @default(DRAFT) @map("contract_status")
+  lifecycleVersion     Int                @default(1) @map("lifecycle_version")
   beforeAuditStatus    AuditGateStatus    @default(NOT_REQUIRED) @map("before_audit_status")
   afterAuditStatus     AuditGateStatus    @default(NOT_REQUIRED) @map("after_audit_status")
 

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ContractStatusSchema, ERROR_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { addMoney, maskPhone, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
+import { addMoney, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
   isStoreIdInTenantScope,
@@ -334,9 +334,24 @@ export class GovernanceService {
       // Propagate outcome cleanly across all 13 QFT approval scenes
       const snap = (a.payloadSnapshot || {}) as Record<string, unknown>;
       if (a.bizEntityType === 'ContractTreaty') {
+        const isSignAudit = ['TENANT_BEFORE_SIGN', 'LANDLORD_BEFORE_SIGN', 'TENANT_AFTER_SIGN', 'LANDLORD_AFTER_SIGN']
+          .includes(a.bizScene);
+        if (isSignAudit && nextStatus !== 'IN_REVIEW' && await tx.contractTreaty.count({
+          where: { id: a.bizEntityId, lifecycleVersion: NEW_CONTRACT_LIFECYCLE_VERSION, contractStatus: 'CHECKING_OUT' },
+        })) {
+          throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '请先完成退房审批');
+        }
         if (a.bizScene === 'TENANT_BEFORE_SIGN' || a.bizScene === 'LANDLORD_BEFORE_SIGN') {
           await tx.contractTreaty.updateMany({
-            where: { id: a.bizEntityId },
+            where: {
+              id: a.bizEntityId,
+              OR: [
+                { lifecycleVersion: { not: NEW_CONTRACT_LIFECYCLE_VERSION } },
+                ...(nextStatus === 'IN_REVIEW' ? [] : [{
+                  contractStatus: 'PENDING_BEFORE_AUDIT' as const, deletedAt: null,
+                }]),
+              ],
+            },
             data:
               nextStatus === 'APPROVED'
                 ? { beforeAuditStatus: 'APPROVED', contractStatus: 'TO_BE_SIGNED', version: { increment: 1 } }
@@ -344,14 +359,26 @@ export class GovernanceService {
           });
         } else if (a.bizScene === 'TENANT_AFTER_SIGN' || a.bizScene === 'LANDLORD_AFTER_SIGN') {
           await tx.contractTreaty.updateMany({
-            where: { id: a.bizEntityId },
+            where: {
+              id: a.bizEntityId,
+              OR: [
+                { lifecycleVersion: { not: NEW_CONTRACT_LIFECYCLE_VERSION } },
+                ...(nextStatus === 'IN_REVIEW' ? [] : [{
+                  contractStatus: 'PENDING_AFTER_AUDIT' as const, deletedAt: null,
+                }]),
+              ],
+            },
             data:
               nextStatus === 'APPROVED'
                 ? { afterAuditStatus: 'APPROVED', contractStatus: 'ACTIVE', isFrozen: false, version: { increment: 1 } }
                 : { afterAuditStatus: 'REJECTED', contractStatus: 'RECTIFYING', isFrozen: true, version: { increment: 1 } },
           });
         } else if (a.bizScene === 'TENANT_CHECKOUT' || a.bizScene === 'LANDLORD_CHECKOUT') {
-          if (nextStatus === 'APPROVED') {
+          const c = await tx.contractTreaty.findFirst({ where: { id: a.bizEntityId, deletedAt: null } });
+          const isCurrentCheckout = c && (
+            c.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION || c.contractStatus === 'CHECKING_OUT'
+          );
+          if (isCurrentCheckout && nextStatus === 'APPROVED') {
             await finalizeCheckoutInTx(tx, tenant.companyId, tenant.memberId, tenant.requestId, {
               contractId: a.bizEntityId,
               actualCheckoutDate: String(snap.actualCheckoutDate || new Date().toISOString().slice(0, 10)),
@@ -362,15 +389,16 @@ export class GovernanceService {
               refundAccountEncrypted: snap.refundAccountEncrypted ? String(snap.refundAccountEncrypted) : null,
               refundAccountMasked: snap.refundAccountMasked ? String(snap.refundAccountMasked) : null,
             });
-          } else if (nextStatus === 'REJECTED') {
-            const c = await tx.contractTreaty.findFirst({ where: { id: a.bizEntityId } });
+          } else if (isCurrentCheckout && nextStatus === 'REJECTED') {
+            const previousStatus = ContractStatusSchema.safeParse(snap.previousContractStatus);
+            const restoredStatus = previousStatus.success ? previousStatus.data : 'ACTIVE';
             await tx.contractTreaty.updateMany({
-              where: { id: a.bizEntityId },
-              data: { contractStatus: 'ACTIVE', version: { increment: 1 } },
+              where: { id: c.id, version: c.version },
+              data: { contractStatus: restoredStatus, version: { increment: 1 } },
             });
-            if (c?.roomId) {
+            if (c.roomId) {
               await tx.room.updateMany({
-                where: { id: c.roomId },
+                where: { id: c.roomId, OR: [{ activeContractId: c.id }, { activeContractId: null }] },
                 data: { treatCheckOut: false, version: { increment: 1 } },
               });
             }

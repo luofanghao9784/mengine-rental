@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AUTH_CODES,
   ContractSignRequestSchema,
+  ContractTabStatusSchema,
   CreateBlacklistRequestSchema,
   CreateCaChannelRequestSchema,
   CreateContractTemplateRequestSchema,
@@ -35,6 +36,8 @@ export class ContractController {
     @Query('rentType', new ZodValidationPipe(RentTypeSchema)) rentType: ReturnType<typeof RentTypeSchema.parse>,
     @Query('businessType') businessType?: string,
     @Query('contractStatus') contractStatus?: string,
+    @Query('tabStatus', new ZodValidationPipe(ContractTabStatusSchema.optional()))
+    tabStatus?: z.infer<typeof ContractTabStatusSchema>,
     @Query('contractType') contractType?: string,
     @Query('contractNature') contractNature?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
@@ -48,7 +51,7 @@ export class ContractController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.contractService.listContracts(
       tenant,
-      { rentType, businessType, contractStatus, contractType, contractNature, storeId, startDate, endDate, keyword },
+      { rentType, businessType, contractStatus, tabStatus, contractType, contractNature, storeId, startDate, endDate, keyword },
       page,
       pageSize,
     );
@@ -63,6 +66,8 @@ export class ContractController {
     @Query('rentType', new ZodValidationPipe(RentTypeSchema)) rentType: ReturnType<typeof RentTypeSchema.parse>,
     @Query('businessType') businessType?: string,
     @Query('contractStatus') contractStatus?: string,
+    @Query('tabStatus', new ZodValidationPipe(ContractTabStatusSchema.optional()))
+    tabStatus?: z.infer<typeof ContractTabStatusSchema>,
     @Query('contractType') contractType?: string,
     @Query('contractNature') contractNature?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
@@ -74,6 +79,7 @@ export class ContractController {
       rentType,
       businessType,
       contractStatus,
+      tabStatus,
       contractType,
       contractNature,
       storeId,

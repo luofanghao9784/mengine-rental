@@ -5,6 +5,7 @@ import { Prisma } from '@mengine/database';
 import {
   addMoney,
   computeAndValidateFourStagePayout,
+  contractAuditRestriction,
   encryptPii,
   evaluateFlowAuditTransition,
   maskBankAccount,
@@ -30,6 +31,24 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+
+const contractAuditSelect = {
+  lifecycleVersion: true, contractStatus: true, signStatus: true, rentType: true,
+  isRenewed: true, signedAt: true, beforeAuditStatus: true, afterAuditStatus: true,
+} satisfies Prisma.ContractTreatySelect;
+
+const contractRentSubjects = ['rent', 'overdue_rent', 'landlord_rent'];
+
+function assertContractAllowsFinance(
+  contract: Prisma.ContractTreatyGetPayload<{ select: typeof contractAuditSelect }> | null,
+  subjectCodes: string[],
+) {
+  if (!contract) return;
+  const restriction = contractAuditRestriction(contract, new Date(), subjectCodes.some((code) => contractRentSubjects.includes(code)));
+  if (restriction) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, restriction);
+  }
+}
 
 @Injectable()
 export class FinanceService {
@@ -471,10 +490,13 @@ export class FinanceService {
         }
         await assertHousingOperationalInScope(tx, tenant, housing.id);
       }
+      const subjectIds = Array.from(new Set(input.items.map((i) => i.feeSubjectId)));
+      const subjects = await tx.feeSubject.findMany({ where: { id: { in: subjectIds } } });
+      const subjMap = new Map(subjects.map((s) => [s.id, s]));
       if (input.contractId) {
         const contract = await tx.contractTreaty.findFirst({
           where: { id: input.contractId, ...linkedStore, deletedAt: null },
-          select: { id: true, storeId: true, roomId: true, housingId: true },
+          select: { ...contractAuditSelect, storeId: true, roomId: true, housingId: true },
         });
         if (!contract) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联合同不存在');
@@ -485,10 +507,8 @@ export class FinanceService {
         } else if (contract.housingId) {
           await assertHousingOperationalInScope(tx, tenant, contract.housingId, '关联合同不存在或超出数据权限范围');
         }
+        assertContractAllowsFinance(contract, subjects.map((subject) => subject.subjectCode));
       }
-      const subjectIds = Array.from(new Set(input.items.map((i) => i.feeSubjectId)));
-      const subjects = await tx.feeSubject.findMany({ where: { id: { in: subjectIds } } });
-      const subjMap = new Map(subjects.map((s) => [s.id, s]));
 
       let totalReceivable = toDecimal('0.00');
       let totalLate = toDecimal('0.00');
@@ -628,11 +648,12 @@ export class FinanceService {
 
       const bill = await tx.financeBill.findFirst({
         where: { AND: [billScopeWhere, { id: billId }] },
-        include: { items: true },
+        include: { items: { include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
       });
       if (!bill) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
       }
+      assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
       if (bill.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
       }
@@ -746,7 +767,7 @@ export class FinanceService {
       const billScopeWhere = buildFinanceBillScopeWhere(tenant);
       const bills = await tx.financeBill.findMany({
         where: { AND: [billScopeWhere, { id: { in: input.billIds } }] },
-        include: { items: true },
+        include: { items: { include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
       });
       if (bills.length === 0) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'No matching bills found to settle');
@@ -764,6 +785,7 @@ export class FinanceService {
           continue;
         }
 
+        assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
         const flow = await tx.financeFlowRecord.create({
           data: {
             companyId: tenant.companyId,
@@ -933,11 +955,12 @@ export class FinanceService {
       const scopeWhere = buildFinanceBillScopeWhere(tenant);
       const bill = await tx.financeBill.findFirst({
         where: { AND: [scopeWhere, { id: billId }] },
-        include: { items: { orderBy: { createdAt: 'asc' } } },
+        include: { items: { orderBy: { createdAt: 'asc' }, include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
       });
       if (!bill) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
       }
+      assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
       if (bill.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
       }
@@ -1036,10 +1059,14 @@ export class FinanceService {
   async deleteBill(tenant: TenantContext, billId: string, input: { reason: string; version: number }) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = buildFinanceBillScopeWhere(tenant);
-      const bill = await tx.financeBill.findFirst({ where: { AND: [scopeWhere, { id: billId }] } });
+      const bill = await tx.financeBill.findFirst({
+        where: { AND: [scopeWhere, { id: billId }] },
+        include: { items: { include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
+      });
       if (!bill) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
       }
+      assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
       if (bill.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
       }

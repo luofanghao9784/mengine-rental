@@ -8,21 +8,7 @@ export interface SignedContractState {
   [key: string]: unknown;
 }
 
-/**
- * Company defaults from `seed_company_defaults()` turn on after-sign audit:
- * `AUDIT_GATE.contract_gates.tenantsAfter = true` and `housingAfter = true`.
- *
- * That is the rule `ContractService.signContract` implements, matching the
- * state machine in docs/architecture/system-design.md §6.2:
- *   TO_BE_SIGNED --sign, gate on--> PENDING_AFTER_AUDIT
- *   PENDING_AFTER_AUDIT --approval APPROVE--> ACTIVE (在租中)
- *   TO_BE_SIGNED --sign, gate off--> ACTIVE
- *
- * Renew, extend, checkout, and sublease require ACTIVE. Signing alone sets
- * the room to LEASED, but the contract stays 审核中 until the after-sign
- * approval. Tests that assert a leased / 在租中 outcome drive that approval
- * instead of turning the gate off.
- */
+// 签字先更新房态；用例显式开启租后审核时，再推动审批直到合同生效。
 export async function signThroughAfterAudit(
   client: ApiClient,
   contractId: string,

@@ -614,7 +614,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       signMode: 'ELECTRONIC_CA',
       paperFileUrls: [],
     });
-    expect(signedOld.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(signedOld.contractStatus).toBe('ACTIVE');
     expect(activeOld.contractStatus).toBe('ACTIVE');
     const newSubC = assertApiSuccess(
       await adminClient.post<Record<string, any>>(`/api/v1/contracts/${oldSubC.id}/sublease`, {
@@ -796,7 +796,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       signMode: 'ELECTRONIC_CA',
       paperFileUrls: [],
     });
-    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(signed.contractStatus).toBe('ACTIVE');
     expect(active.contractStatus).toBe('ACTIVE');
 
     const checkout1 = await adminClient.post(`/api/v1/contracts/${created.id}/checkout`, {
@@ -1317,7 +1317,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       signMode: 'ELECTRONIC_CA',
       paperFileUrls: [],
     });
-    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(signed.contractStatus).toBe('ACTIVE');
     expect(active.contractStatus).toBe('ACTIVE');
     await adminClient.post(`/api/v1/contracts/${created.id}/checkout`, {
       actualCheckoutDate: '2026-06-01',
@@ -1429,7 +1429,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       signMode: 'ELECTRONIC_CA',
       paperFileUrls: [],
     });
-    expect(pudongSigned.signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(pudongSigned.signed.contractStatus).toBe('ACTIVE');
     expect(pudongSigned.active.contractStatus).toBe('ACTIVE');
 
     // 2. Xuhui housing & contract owned by selfUserA

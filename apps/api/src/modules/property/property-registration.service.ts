@@ -7,7 +7,9 @@ import {
 } from '@mengine/contracts';
 import type { Prisma, TenantTxClient } from '@mengine/database';
 import {
+  automaticallySignedContract,
   buildRoomDataScopeWhere,
+  NEW_CONTRACT_LIFECYCLE_VERSION,
   computeTotalVacancyDays,
   defaultcomputedRentFree,
   encryptPii,
@@ -29,6 +31,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import type { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid, assertRequiredUuid } from '../../common/zod-validation.pipe';
+import { enqueueContractSignAudit, loadContractAuditGates } from '../contract/contract-audit.helper';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
 
 function maskIdCard(val: string): string {
@@ -1900,8 +1903,11 @@ export class PropertyRegistrationService {
                     ? computeTotalVacancyDays(parsedFreeRentYear, parsedFreeRentMonth, parsedFreeRentDay)
                     : Number(preview.postFreeRentDays ?? 0);
 
+        const gates = await loadContractAuditGates(tx, tenant.companyId);
+        const contractState = automaticallySignedContract('LANDLORD_PAYABLE', gates, new Date());
         const contract = await tx.contractTreaty.create({
           data: {
+            lifecycleVersion: NEW_CONTRACT_LIFECYCLE_VERSION,
             companyId: tenant.companyId,
             contractNo: buildRandomCode('LD'),
             rentType: 'LANDLORD_PAYABLE',
@@ -1918,10 +1924,7 @@ export class PropertyRegistrationService {
             housingId: housing.id,
             roomId: createdRooms.length === 1 ? createdRooms[0].id : null,
             templateId: typeof rawInput.templateId === 'string' ? rawInput.templateId : null,
-            signStatus: 'SIGNED',
-            contractStatus: 'ACTIVE',
-            beforeAuditStatus: 'NOT_REQUIRED',
-            afterAuditStatus: 'NOT_REQUIRED',
+            ...contractState,
             propertyAddressSnapshot: addrSnapshot.slice(0, 255),
             houseCodeSnapshot: houseCode,
             roomNumberSnapshot: createdRooms.length === 1 ? createdRooms[0].roomNumber : null,
@@ -1936,7 +1939,6 @@ export class PropertyRegistrationService {
             contractEnd: parseIsoDate(hostingEndTime, 'hostingEndTime'),
             leaseStart: parseIsoDate(hostingStartTime, 'hostingStartTime'),
             leaseEnd: parseIsoDate(hostingEndTime, 'hostingEndTime'),
-            signedAt: new Date(),
             rentPrice: ownerFloorPrice ?? '0.00',
             depositMoney,
             paymentMethodCode: String(parsedPaymentMethod),
@@ -2002,6 +2004,7 @@ export class PropertyRegistrationService {
           },
         });
         landlordContractId = contract.id;
+        await enqueueContractSignAudit(tx, tenant, contract);
 
         for (const stage of preview.stages) {
           const bill = await tx.financeBill.create({

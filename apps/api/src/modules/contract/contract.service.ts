@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, type ContractTabStatus } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   addMoney,
   alignLandlordEndDate,
+  automaticallySignedContract,
   buildRoomDataScopeWhere,
   calculateCheckoutPreview,
+  contractAfterSigning,
+  contractAllowedActions,
+  contractBeforeSigning,
+  contractTabStorageStatuses,
+  deriveContractDisplay,
   encryptPii,
   evaluateFieldPermissions,
   generateContractRentStages,
@@ -14,6 +20,9 @@ import {
   maskBankAccount,
   maskPersonName,
   maskPhone,
+  NEW_CONTRACT_LIFECYCLE_VERSION,
+  shanghaiContractToday,
+  summarizeContractStatuses,
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
@@ -100,6 +109,7 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
 import { computeAccruedUnpaidBills, finalizeCheckoutInTx } from './checkout-finalizer';
+import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
 import {
   assertHasAnyContractPermission,
   assertMembersExistInCompany,
@@ -116,6 +126,55 @@ import {
   type ContractCoreFieldContext,
 } from './tenant-registration.helper';
 
+function contractTabWhere(tab: ContractTabStatus, rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'): Prisma.ContractTreatyWhereInput {
+  if (tab === '已被续约') return { isRenewed: true };
+  if (tab === '已退房') return { isRenewed: false, contractStatus: { in: [...contractTabStorageStatuses.已退房] } };
+  if (tab === '待签字') {
+    return {
+      isRenewed: false,
+      OR: [
+        { contractStatus: { in: [...contractTabStorageStatuses.待签字] } },
+        { contractStatus: 'RECTIFYING', signStatus: { not: 'SIGNED' } },
+      ],
+    };
+  }
+  const leaseTab = rentType === 'LANDLORD_PAYABLE' ? '合约中' : '在租中';
+  return {
+    isRenewed: false,
+    OR: tab === leaseTab ? [
+      { contractStatus: { in: [...contractTabStorageStatuses.在租中] } },
+      { contractStatus: 'RECTIFYING', signStatus: 'SIGNED' },
+    ] : [],
+  };
+}
+
+// 房源回收时也会软删除房间，历史合同仍沿用原有人员和门店可见范围。
+function contractRoomReadScope(tenant: TenantContext): Prisma.RoomWhereInput {
+  const scope = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
+  const { AND, ...otherScope } = scope;
+  const conditions = Array.isArray(AND) ? AND : AND ? [AND] : [];
+  const visibility = conditions.filter((condition) =>
+    !(condition.deletedAt === null && Object.keys(condition).length === 1));
+  return {
+    ...otherScope,
+    deletedAt: undefined,
+    AND: [...visibility, { OR: [{ deletedAt: null }, { housing: { deletedAt: { not: null } } }] }],
+  };
+}
+
+function contractReadWhere(
+  tenant: TenantContext,
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
+  storeId?: string,
+): Prisma.ContractTreatyWhereInput {
+  const base = { deletedAt: null, rentType, ...workStoreWhere(tenant, storeId) };
+  if (tenant.isSuperManager || tenant.dataRange === 'COMPANY') return base;
+  const roomScope = contractRoomReadScope(tenant);
+  return rentType === 'LANDLORD_PAYABLE'
+    ? { ...base, housing: { rooms: { some: roomScope } } }
+    : { ...base, room: roomScope };
+}
+
 @Injectable()
 export class ContractService {
   constructor(private readonly prisma: TenantPrismaService) {}
@@ -123,11 +182,17 @@ export class ContractService {
   private async assertContractInScope(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    contract: { rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'; storeId: string; roomId?: string | null; housingId: string },
+    contract: {
+      rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
+      storeId: string;
+      roomId?: string | null;
+      housingId: string;
+      housing?: { deletedAt: Date | null };
+    },
   ): Promise<void> {
     if (tenant.workContextOptions) assertStoreIdInTenantScope(tenant, contract.storeId, '合同不存在或超出数据权限范围');
     if (tenant.isSuperManager || tenant.dataRange === 'COMPANY') return;
-    const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
+    const scopeRoomWhere = contractRoomReadScope(tenant);
     if (contract.rentType === 'TENANT_RECEIVABLE' && contract.roomId) {
       const inScopeRoom = await tx.room.findFirst({
         where: { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: contract.roomId }] },
@@ -137,6 +202,14 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
       }
       return;
+    }
+    if (contract.housing?.deletedAt) {
+      const inScopeRoom = await tx.room.findFirst({
+        where: { AND: [workStoreWhere(tenant), scopeRoomWhere, { housingId: contract.housingId }] },
+        select: { id: true },
+      });
+      if (inScopeRoom) return;
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
     }
     const housing = await tx.housing.findFirst({
       where: { id: contract.housingId, deletedAt: null },
@@ -318,6 +391,8 @@ export class ContractService {
       contractType: string;
       contractNature?: string;
       contractStatus: string;
+      lifecycleVersion: number;
+      housing: { deletedAt: Date | null };
       signStatus: string;
       beforeAuditStatus: string;
       afterAuditStatus: string;
@@ -352,6 +427,7 @@ export class ContractService {
     },
     tenant: TenantContext,
     coreCtx?: ContractCoreFieldContext,
+    now = new Date(),
   ) {
     const access = this.computeContractFieldAccess(c, tenant, coreCtx);
     const {
@@ -378,6 +454,9 @@ export class ContractService {
       contractType: c.contractType,
       contractNature: canSeeContractNature ? (c.contractNature ?? 'NEW_SIGN') : '***',
       contractStatus: c.contractStatus,
+      lifecycleVersion: c.lifecycleVersion,
+      ...deriveContractDisplay({ ...c, housingDeletedAt: c.housing.deletedAt }, shanghaiContractToday(now)),
+      allowedActions: contractAllowedActions(c, now),
       signStatus: c.signStatus,
       beforeAuditStatus: c.beforeAuditStatus,
       afterAuditStatus: c.afterAuditStatus,
@@ -427,6 +506,7 @@ export class ContractService {
       rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
       businessType?: string;
       contractStatus?: string;
+      tabStatus?: ContractTabStatus;
       contractType?: string;
       contractNature?: string;
       storeId?: string;
@@ -438,26 +518,13 @@ export class ContractService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
-      const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
-      const housingFilter: Prisma.HousingWhereInput = {
-        deletedAt: null,
-        ...(useVisibleRange && filters.rentType === 'LANDLORD_PAYABLE'
-          ? { rooms: { some: scopeRoomWhere } }
-          : {}),
-      };
       const where: Prisma.ContractTreatyWhereInput = {
-        deletedAt: null,
-        rentType: filters.rentType,
-        housing: housingFilter,
-        ...(useVisibleRange && filters.rentType === 'TENANT_RECEIVABLE'
-          ? { room: scopeRoomWhere }
-          : {}),
+        ...contractReadWhere(tenant, filters.rentType, filters.storeId),
         ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
         ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
+        ...(filters.tabStatus ? { AND: [contractTabWhere(filters.tabStatus, filters.rentType)] } : {}),
         ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
         ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...workStoreWhere(tenant, filters.storeId),
         ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
         ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
         ...(filters.keyword?.trim()
@@ -480,6 +547,7 @@ export class ContractService {
         tx.contractTreaty.findMany({
           where,
           include: {
+            housing: { select: { deletedAt: true } },
             store: { select: { storeName: true } },
             salesman: { select: { displayName: true } },
             helper: { select: { displayName: true } },
@@ -492,8 +560,9 @@ export class ContractService {
         loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
       ]);
 
+      const now = new Date();
       return {
-        items: items.map((c) => this.serializeContractSummary(c, tenant, coreCtx)),
+        items: items.map((c) => this.serializeContractSummary(c, tenant, coreCtx, now)),
         total,
       };
     });
@@ -505,6 +574,7 @@ export class ContractService {
       rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
       businessType?: string;
       contractStatus?: string;
+      tabStatus?: ContractTabStatus;
       contractType?: string;
       contractNature?: string;
       storeId?: string;
@@ -564,37 +634,14 @@ export class ContractService {
       SUBLEASE: '转租合同',
       ROOM_EXCHANGE: '换房合同',
     };
-    const statusText = (c: { isRenewed: boolean; contractStatus: string; signStatus: string }) => {
-      if (c.isRenewed) return '已被续约';
-      if (c.contractStatus === 'ACTIVE') return '在租中';
-      if (c.contractStatus === 'TO_BE_SIGNED' || c.signStatus === 'PENDING_SIGN') return '待签字';
-      if (c.contractStatus === 'SETTLED_CLOSED' || c.contractStatus === 'TERMINATED') return '已退房';
-      if (c.contractStatus === 'CHECKING_OUT') return '退房中';
-      if (c.contractStatus === 'PENDING_BEFORE_AUDIT' || c.contractStatus === 'PENDING_AFTER_AUDIT') return '审核中';
-      return c.contractStatus;
-    };
-
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
-      const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
-      const housingFilter: Prisma.HousingWhereInput = {
-        deletedAt: null,
-        ...(useVisibleRange && filters.rentType === 'LANDLORD_PAYABLE'
-          ? { rooms: { some: scopeRoomWhere } }
-          : {}),
-      };
       const where: Prisma.ContractTreatyWhereInput = {
-        deletedAt: null,
-        rentType: filters.rentType,
-        housing: housingFilter,
-        ...(useVisibleRange && filters.rentType === 'TENANT_RECEIVABLE'
-          ? { room: scopeRoomWhere }
-          : {}),
+        ...contractReadWhere(tenant, filters.rentType, filters.storeId),
         ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
         ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
+        ...(filters.tabStatus ? { AND: [contractTabWhere(filters.tabStatus, filters.rentType)] } : {}),
         ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
         ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...workStoreWhere(tenant, filters.storeId),
         ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
         ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
         ...(filters.keyword?.trim()
@@ -616,14 +663,16 @@ export class ContractService {
       const [rowsRaw, coreCtx] = await Promise.all([
         tx.contractTreaty.findMany({
           where,
-          include: { store: true, salesman: true },
+          include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
           orderBy: { createdAt: 'desc' },
           take: 3000,
         }),
         loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
       ]);
 
+      const today = shanghaiContractToday(new Date());
       const rows = rowsRaw.map((c) => {
+        const { displayStatus } = deriveContractDisplay({ ...c, housingDeletedAt: c.housing.deletedAt }, today);
         const selfMatch = {
           isCreator: c.creatorMemberId === tenant.memberId,
           isSalesman: c.salesmanMemberId === tenant.memberId,
@@ -705,7 +754,7 @@ export class ContractService {
         if (isTenant) {
           return [
             c.store.storeName,
-            statusText(c),
+            displayStatus,
             '双方合同',
             '租赁合同',
             typeMap[c.contractType] || '电子合同',
@@ -724,7 +773,7 @@ export class ContractService {
         }
         return [
           c.store.storeName,
-          statusText(c),
+          displayStatus,
           '租赁合同',
           typeMap[c.contractType] || '电子合同',
           natureCell,
@@ -751,55 +800,18 @@ export class ContractService {
 
   async getSummaryCounts(tenant: TenantContext, rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE') {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
-      const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const all = await tx.contractTreaty.findMany({
-        where: {
-          deletedAt: null,
-          ...workStoreWhere(tenant),
-          rentType,
-          housing: {
-            deletedAt: null,
-            ...(useVisibleRange && rentType === 'LANDLORD_PAYABLE' ? { rooms: { some: scopeRoomWhere } } : {}),
-          },
-          ...(useVisibleRange && rentType === 'TENANT_RECEIVABLE' ? { room: scopeRoomWhere } : {}),
+        where: contractReadWhere(tenant, rentType),
+        select: {
+          contractStatus: true, signStatus: true, contractStart: true, contractEnd: true,
+          isRenewed: true, rentType: true, lifecycleVersion: true, housing: { select: { deletedAt: true } },
         },
-        select: { contractStatus: true, signStatus: true, contractEnd: true, isRenewed: true },
       });
-      const now = new Date();
-      const in30Days = new Date(now.getTime() + 30 * 86_400_000);
-
-      let toBeSignCount = 0;
-      let signedCount = 0;
-      let activeCount = 0;
-      let checkingOutCount = 0;
-      let settledCount = 0;
-      let willExpireCount = 0;
-      let expiredCount = 0;
-      let renewedCount = 0;
-
-      for (const c of all) {
-        if (c.signStatus === 'PENDING_SIGN' || c.contractStatus === 'TO_BE_SIGNED') toBeSignCount += 1;
-        if (c.signStatus === 'SIGNED') signedCount += 1;
-        if (c.contractStatus === 'ACTIVE') activeCount += 1;
-        if (c.contractStatus === 'CHECKING_OUT') checkingOutCount += 1;
-        if (c.contractStatus === 'SETTLED_CLOSED' || c.contractStatus === 'TERMINATED') settledCount += 1;
-        if (c.contractStatus === 'ACTIVE' && c.contractEnd <= in30Days && c.contractEnd >= now) willExpireCount += 1;
-        if (c.contractStatus === 'ACTIVE' && c.contractEnd < now) expiredCount += 1;
-        if (c.isRenewed) renewedCount += 1;
-      }
-
-      return {
-        allCount: all.length,
-        toBeSignCount,
-        signedCount,
-        activeCount,
-        checkingOutCount,
-        settledCount,
-        willExpireCount,
-        expiredCount,
-        renewedCount,
-      };
+      // activeCount 在房东接口表示「合约中」。
+      return summarizeContractStatuses(
+        all.map((c) => ({ ...c, housingDeletedAt: c.housing.deletedAt })),
+        shanghaiContractToday(new Date()),
+      );
     });
   }
 
@@ -809,6 +821,7 @@ export class ContractService {
         tx.contractTreaty.findFirst({
           where: { id: contractId, deletedAt: null },
           include: {
+            housing: { select: { deletedAt: true } },
             store: { select: { storeName: true } },
             salesman: { select: { displayName: true } },
             helper: { select: { displayName: true } },
@@ -1574,20 +1587,9 @@ export class ContractService {
       }
 
       // Inspect AUDIT_GATE rule
-      const gateConfig = await tx.businessRuleConfig.findUnique({
-        where: {
-          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
-            companyId: tenant.companyId,
-            scopeType: 'COMPANY',
-            scopeId: tenant.companyId,
-            ruleDomain: 'AUDIT_GATE',
-            ruleKey: 'contract_gates',
-          },
-        },
-      });
-      const gatePayload = (gateConfig?.rulePayload || {}) as { tenantsBefore?: boolean; housingBefore?: boolean };
-      const requireBeforeAudit =
-        input.rentType === 'TENANT_RECEIVABLE' ? Boolean(gatePayload.tenantsBefore) : Boolean(gatePayload.housingBefore);
+      const gates = await loadContractAuditGates(tx, tenant.companyId);
+      const beforeSign = contractBeforeSigning(input.rentType, gates);
+      const requireBeforeAudit = beforeSign.beforeAuditStatus === 'PENDING';
 
       const legalIdCard =
         input.enterpriseInfo && typeof input.enterpriseInfo.legalPersonIdCard === 'string'
@@ -1602,6 +1604,7 @@ export class ContractService {
       const contractNo = `HT-${input.rentType === 'TENANT_RECEIVABLE' ? 'ZK' : 'FD'}-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`;
       const contract = await tx.contractTreaty.create({
         data: {
+          lifecycleVersion: NEW_CONTRACT_LIFECYCLE_VERSION,
           companyId: tenant.companyId,
           contractNo,
           rentType: input.rentType,
@@ -1613,8 +1616,7 @@ export class ContractService {
           roomId: input.roomId,
           templateId: input.templateId,
           signStatus: 'PENDING_SIGN',
-          contractStatus: requireBeforeAudit ? 'PENDING_BEFORE_AUDIT' : 'TO_BE_SIGNED',
-          beforeAuditStatus: requireBeforeAudit ? 'PENDING' : 'NOT_REQUIRED',
+          ...beforeSign,
           afterAuditStatus: 'NOT_REQUIRED',
           propertyAddressSnapshot: `${housing.community.communityName} ${housing.doorNumber}`,
           houseCodeSnapshot: housing.houseCode,
@@ -1795,28 +1797,7 @@ export class ContractService {
         generateAllStageBills: input.generateAllStageBills,
       });
 
-      if (requireBeforeAudit) {
-        await tx.approvalInstance.create({
-          data: {
-            companyId: tenant.companyId,
-            approvalNo: `SP-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
-            bizScene: input.rentType === 'TENANT_RECEIVABLE' ? 'TENANT_BEFORE_SIGN' : 'LANDLORD_BEFORE_SIGN',
-            bizEntityType: 'ContractTreaty',
-            bizEntityId: contract.id,
-            requiredAuthCode: 'approval:business:decide',
-            storeId: housing.storeId,
-            applicantMemberId: tenant.memberId,
-            auditStatus: 'PENDING',
-            payloadSnapshot: {
-              contractNo,
-              counterpartyName: input.counterpartyName,
-              rentPrice: input.rentPrice,
-              depositMoney: input.depositMoney,
-              earnestDeducted: earnestDeduction,
-            },
-          },
-        });
-      }
+      await enqueueContractSignAudit(tx, tenant, contract, { earnestDeducted: earnestDeduction });
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
@@ -2579,7 +2560,7 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
       }
       await this.assertContractWriteInScope(tx, tenant, c.id);
-      if (c.contractStatus !== 'TO_BE_SIGNED') {
+      if (!contractAllowedActions(c, new Date()).sign) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
@@ -2602,37 +2583,25 @@ export class ContractService {
         }
       }
 
-      const gateConfig = await tx.businessRuleConfig.findUnique({
-        where: {
-          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
-            companyId: tenant.companyId,
-            scopeType: 'COMPANY',
-            scopeId: tenant.companyId,
-            ruleDomain: 'AUDIT_GATE',
-            ruleKey: 'contract_gates',
-          },
-        },
-      });
-      const gatePayload = (gateConfig?.rulePayload || {}) as { tenantsAfter?: boolean; housingAfter?: boolean };
-      const requireAfterAudit =
-        c.rentType === 'TENANT_RECEIVABLE' ? Boolean(gatePayload.tenantsAfter) : Boolean(gatePayload.housingAfter);
+      const gates = await loadContractAuditGates(tx, tenant.companyId);
+      const afterSign = contractAfterSigning(c.rentType, gates);
+      const requireAfterAudit = afterSign.afterAuditStatus === 'PENDING';
 
-      await tx.contractTreaty.update({
-        where: { id: c.id },
+      const signed = await tx.contractTreaty.update({
+        where: { id: c.id, version: c.version },
         data: {
           signStatus: 'SIGNED',
           signedAt: new Date(),
           caChannelId: input.caChannelId ?? c.caChannelId,
           paperFilesJson: input.paperFileUrls,
-          afterAuditStatus: requireAfterAudit ? 'PENDING' : 'NOT_REQUIRED',
-          contractStatus: requireAfterAudit ? 'PENDING_AFTER_AUDIT' : 'ACTIVE',
+          ...afterSign,
           version: { increment: 1 },
         },
       });
 
       if (c.rentType === 'TENANT_RECEIVABLE' && c.roomId) {
         await tx.room.update({
-          where: { id: c.roomId },
+          where: { id: c.roomId, ...(c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION ? { OR: [{ activeContractId: c.id }, { activeContractId: null }] } : {}) },
           data: {
             leaseState: 'LEASED',
             activeContractId: c.id,
@@ -2645,26 +2614,7 @@ export class ContractService {
         await this.autoProvisionRoomIotOnSign(tx, tenant.companyId, c);
       }
 
-      if (requireAfterAudit) {
-        await tx.approvalInstance.create({
-          data: {
-            companyId: tenant.companyId,
-            approvalNo: `SP-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
-            bizScene: c.rentType === 'TENANT_RECEIVABLE' ? 'TENANT_AFTER_SIGN' : 'LANDLORD_AFTER_SIGN',
-            bizEntityType: 'ContractTreaty',
-            bizEntityId: c.id,
-            requiredAuthCode: 'approval:business:decide',
-            storeId: c.storeId,
-            applicantMemberId: tenant.memberId,
-            auditStatus: 'PENDING',
-            payloadSnapshot: {
-              contractNo: c.contractNo,
-              counterpartyName: c.counterpartyNameSnapshot,
-              rentPrice: toMoneyStr(c.rentPrice),
-            },
-          },
-        });
-      }
+      await enqueueContractSignAudit(tx, tenant, signed);
 
       await appendOutboxEvent(tx, tenant.companyId, 'ContractTreaty', c.id, 'contract.signed', {
         signMode: input.signMode,
@@ -2694,11 +2644,11 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Source contract not found');
       }
       await this.assertContractWriteInScope(tx, tenant, parent.id);
-      if (parent.contractStatus !== 'ACTIVE' || parent.isRenewed) {
+      if (!contractAllowedActions(parent, new Date()).renew) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
-          '仅在租中且未续租的合同允许办理续租',
+          '合同当前状态或审核进度不允许办理续租',
         );
       }
       if (parent.version !== input.version) {
@@ -2717,29 +2667,19 @@ export class ContractService {
       const depositDiff = toDecimal(newDeposit).minus(parent.depositMoney);
       const extraDepositToBill = depositDiff.gt(0) ? toMoneyStr(depositDiff) : '0.00';
 
-      const gateConfig = await tx.businessRuleConfig.findUnique({
-        where: {
-          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
-            companyId: tenant.companyId,
-            scopeType: 'COMPANY',
-            scopeId: tenant.companyId,
-            ruleDomain: 'AUDIT_GATE',
-            ruleKey: 'contract_gates',
-          },
-        },
-      });
-      const gatePayload = (gateConfig?.rulePayload || {}) as { tenantsBefore?: boolean; housingBefore?: boolean };
-      const requireBeforeAudit =
-        parent.rentType === 'TENANT_RECEIVABLE' ? Boolean(gatePayload.tenantsBefore) : Boolean(gatePayload.housingBefore);
+      const gates = await loadContractAuditGates(tx, tenant.companyId);
+      const renewalState = automaticallySignedContract(parent.rentType, gates, new Date());
+      const requireBeforeAudit = renewalState.beforeAuditStatus === 'PENDING';
 
       await tx.contractTreaty.update({
-        where: { id: parent.id },
+        where: { id: parent.id, version: parent.version },
         data: { isRenewed: true, contractStatus: 'SETTLED_CLOSED', version: { increment: 1 } },
       });
 
       const renewalNo = `${parent.contractNo}-R${randomUUID().slice(0, 3).toUpperCase()}`;
       const renewed = await tx.contractTreaty.create({
         data: {
+          lifecycleVersion: NEW_CONTRACT_LIFECYCLE_VERSION,
           companyId: tenant.companyId,
           contractNo: renewalNo,
           rentType: parent.rentType,
@@ -2749,11 +2689,7 @@ export class ContractService {
           storeId: parent.storeId,
           housingId: parent.housingId,
           roomId: parent.roomId,
-          signStatus: requireBeforeAudit ? 'PENDING_SIGN' : 'SIGNED',
-          contractStatus: requireBeforeAudit ? 'PENDING_BEFORE_AUDIT' : 'ACTIVE',
-          signedAt: requireBeforeAudit ? null : new Date(),
-          beforeAuditStatus: requireBeforeAudit ? 'PENDING' : 'NOT_REQUIRED',
-          afterAuditStatus: 'NOT_REQUIRED',
+          ...renewalState,
           propertyAddressSnapshot: parent.propertyAddressSnapshot,
           houseCodeSnapshot: parent.houseCodeSnapshot,
           roomNumberSnapshot: parent.roomNumberSnapshot,
@@ -2812,8 +2748,14 @@ export class ContractService {
 
       if (parent.roomId && parent.rentType === 'TENANT_RECEIVABLE') {
         await tx.room.update({
-          where: { id: parent.roomId },
-          data: { activeContractId: renewed.id, leaseState: 'LEASED', treatRenewal: false, version: { increment: 1 } },
+          where: { id: parent.roomId, OR: [{ activeContractId: parent.id }, { activeContractId: null }] },
+          data: {
+            activeContractId: renewed.id,
+            leaseState: !requireBeforeAudit || parent.signStatus === 'SIGNED' ? 'LEASED' : 'RESERVED',
+            treatRenewal: false,
+            ...(parent.contractStatus === 'CHECKING_OUT' ? { treatCheckOut: false } : {}),
+            version: { increment: 1 },
+          },
         });
         // Extend & rebind existing active lock password to renewed contract
         await tx.lockPasswordAuth.updateMany({
@@ -2822,27 +2764,7 @@ export class ContractService {
         });
       }
 
-      if (requireBeforeAudit) {
-        await tx.approvalInstance.create({
-          data: {
-            companyId: tenant.companyId,
-            approvalNo: `SP-XY-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
-            bizScene: parent.rentType === 'TENANT_RECEIVABLE' ? 'TENANT_BEFORE_SIGN' : 'LANDLORD_BEFORE_SIGN',
-            bizEntityType: 'ContractTreaty',
-            bizEntityId: renewed.id,
-            requiredAuthCode: 'approval:business:decide',
-            storeId: parent.storeId,
-            applicantMemberId: tenant.memberId,
-            auditStatus: 'PENDING',
-            payloadSnapshot: {
-              contractNo: renewalNo,
-              counterpartyName: parent.counterpartyNameSnapshot,
-              rentPrice: input.newRentPrice,
-              depositMoney: newDeposit,
-            },
-          },
-        });
-      }
+      await enqueueContractSignAudit(tx, tenant, renewed);
 
       await appendOutboxEvent(tx, tenant.companyId, 'ContractTreaty', renewed.id, 'contract.renewed', {
         parentContractId: parent.id,
@@ -2873,7 +2795,7 @@ export class ContractService {
       if (c.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
       }
-      if (c.contractStatus !== 'ACTIVE' || c.isFrozen) {
+      if (!contractAllowedActions(c, new Date()).extend) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
@@ -2889,7 +2811,7 @@ export class ContractService {
 
       const nextPayCount = (c.rentStages[0]?.payCount ?? 0) + 1;
       await tx.contractTreaty.update({
-        where: { id: c.id },
+        where: { id: c.id, version: c.version },
         data: { contractEnd: nextEnd, version: { increment: 1 } },
       });
       await tx.contractRentStage.create({
@@ -3129,7 +3051,7 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
       }
       await this.assertContractWriteInScope(tx, tenant, c.id);
-      if (c.contractStatus !== 'ACTIVE' && !(c.contractStatus === 'CHECKING_OUT' && input.bypassApprovalGate)) {
+      if (!contractAllowedActions(c, new Date()).checkout && !(c.contractStatus === 'CHECKING_OUT' && input.bypassApprovalGate)) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
@@ -3157,6 +3079,9 @@ export class ContractService {
         !input.bypassApprovalGate;
 
       if (requireCheckoutAudit) {
+        if (c.contractStatus === 'CHECKING_OUT') {
+          throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '该合同已有待处理的退房审批');
+        }
         const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate);
         const debtSum = unpaidBills.reduce(
           (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
@@ -3172,12 +3097,12 @@ export class ContractService {
         });
 
         await tx.contractTreaty.update({
-          where: { id: c.id },
+          where: { id: c.id, version: c.version },
           data: { contractStatus: 'CHECKING_OUT', version: { increment: 1 } },
         });
         if (c.rentType === 'TENANT_RECEIVABLE' && c.roomId) {
-          await tx.room.update({
-            where: { id: c.roomId },
+          await tx.room.updateMany({
+            where: { id: c.roomId, OR: [{ activeContractId: c.id }, { activeContractId: null }] },
             data: { treatCheckOut: true, version: { increment: 1 } },
           });
         }
@@ -3198,6 +3123,7 @@ export class ContractService {
               contractNo: c.contractNo,
               address: `${c.propertyAddressSnapshot}${c.roomNumberSnapshot ? ` ${c.roomNumberSnapshot}` : ''}`,
               counterpartyName: c.counterpartyNameSnapshot,
+              previousContractStatus: c.contractStatus,
               actualCheckoutDate: input.actualCheckoutDate,
               checkoutTypeCode: input.checkoutTypeCode,
               adjustments: input.adjustments || [],
@@ -3363,11 +3289,11 @@ export class ContractService {
       if (oldC.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
       }
-      if (oldC.rentType !== 'TENANT_RECEIVABLE' || oldC.contractStatus !== 'ACTIVE') {
+      if (!contractAllowedActions(oldC, new Date()).exchange) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
-          'Only ACTIVE tenant contract can perform room exchange',
+          '合同当前状态不允许办理换房',
         );
       }
 
@@ -3377,7 +3303,7 @@ export class ContractService {
         where: useScope ? { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: input.targetRoomId }] } : { id: input.targetRoomId, deletedAt: null },
         include: { housing: { include: { community: true } } },
       });
-      if (!targetRoom || targetRoom.leaseState !== 'VACANT' || targetRoom.isFrozen) {
+      if (!targetRoom || targetRoom.id === oldC.roomId || targetRoom.leaseState !== 'VACANT' || targetRoom.isFrozen) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, 'Target room must be VACANT and not frozen');
       }
 
@@ -3388,7 +3314,7 @@ export class ContractService {
       const effMethod = isOriginal ? (oldC.paymentMethodCode || 'monthly') : input.paymentMethodCode;
 
       await tx.contractTreaty.update({
-        where: { id: oldC.id },
+        where: { id: oldC.id, version: oldC.version },
         data: {
           contractStatus: 'SETTLED_CLOSED',
           checkoutAt: exDate,
@@ -3410,12 +3336,13 @@ export class ContractService {
       });
 
       if (oldC.roomId) {
-        await tx.room.update({
-          where: { id: oldC.roomId },
+        await tx.room.updateMany({
+          where: { id: oldC.roomId, OR: [{ activeContractId: oldC.id }, { activeContractId: null }] },
           data: {
             leaseState: 'VACANT',
             activeContractId: null,
             treatBarter: false,
+            ...(oldC.contractStatus === 'CHECKING_OUT' ? { treatCheckOut: false } : {}),
             isDirty: true,
             version: { increment: 1 },
           },
@@ -3426,10 +3353,13 @@ export class ContractService {
         data: { status: 'FROZEN', autoFrozen: true },
       });
 
+      const gates = await loadContractAuditGates(tx, tenant.companyId);
+      const newContractState = automaticallySignedContract('TENANT_RECEIVABLE', gates, new Date());
       const newEnd = oldC.contractEnd > exDate ? oldC.contractEnd : new Date(exDate.getTime() + 180 * 86400000);
       const newNo = `HT-HF-${Date.now().toString().slice(-7)}-${randomUUID().slice(0, 3).toUpperCase()}`;
       const newContract = await tx.contractTreaty.create({
         data: {
+          lifecycleVersion: NEW_CONTRACT_LIFECYCLE_VERSION,
           companyId: tenant.companyId,
           contractNo: newNo,
           rentType: 'TENANT_RECEIVABLE',
@@ -3439,11 +3369,7 @@ export class ContractService {
           storeId: targetRoom.storeId,
           housingId: targetRoom.housingId,
           roomId: targetRoom.id,
-          signStatus: 'SIGNED',
-          signedAt: new Date(),
-          contractStatus: 'ACTIVE',
-          beforeAuditStatus: 'NOT_REQUIRED',
-          afterAuditStatus: 'NOT_REQUIRED',
+          ...newContractState,
           propertyAddressSnapshot: `${targetRoom.housing.community.communityName} ${targetRoom.housing.doorNumber}`,
           houseCodeSnapshot: targetRoom.houseCode,
           roomNumberSnapshot: targetRoom.roomNumber,
@@ -3463,6 +3389,7 @@ export class ContractService {
           housekeeperMemberId: tenant.memberId,
         },
       });
+      await enqueueContractSignAudit(tx, tenant, newContract);
 
       const endStr = newEnd.toISOString().slice(0, 10);
       const stages = generateContractRentStages({
@@ -3515,16 +3442,18 @@ export class ContractService {
       });
 
       await tx.room.update({
-        where: { id: targetRoom.id },
+        where: { id: targetRoom.id, version: targetRoom.version, leaseState: 'VACANT', isFrozen: false },
         data: {
-          leaseState: 'LEASED',
+          leaseState: newContract.signStatus === 'SIGNED' ? 'LEASED' : 'RESERVED',
           activeContractId: newContract.id,
           treatBarter: false,
           vacantDays: 0,
           version: { increment: 1 },
         },
       });
-      await this.autoProvisionRoomIotOnSign(tx, tenant.companyId, newContract);
+      if (newContract.signStatus === 'SIGNED') {
+        await this.autoProvisionRoomIotOnSign(tx, tenant.companyId, newContract);
+      }
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
@@ -3566,11 +3495,11 @@ export class ContractService {
       if (oldC.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
       }
-      if (oldC.rentType !== 'TENANT_RECEIVABLE' || oldC.contractStatus !== 'ACTIVE' || oldC.isFrozen) {
+      if (!contractAllowedActions(oldC, new Date()).sublease) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
-          '仅在租中且未冻结的租客合同支持转租',
+          '合同当前状态或审核进度不允许办理转租',
         );
       }
 
@@ -3599,7 +3528,7 @@ export class ContractService {
 
       const subDate = new Date(`${input.subleaseDate}T00:00:00Z`);
       await tx.contractTreaty.update({
-        where: { id: oldC.id },
+        where: { id: oldC.id, version: oldC.version },
         data: {
           contractStatus: 'SETTLED_CLOSED',
           checkoutAt: subDate,
@@ -3626,8 +3555,11 @@ export class ContractService {
         data: { status: 'FROZEN', autoFrozen: true },
       });
 
+      const gates = await loadContractAuditGates(tx, tenant.companyId);
+      const newContractState = automaticallySignedContract('TENANT_RECEIVABLE', gates, new Date());
       const newC = await tx.contractTreaty.create({
         data: {
+          lifecycleVersion: NEW_CONTRACT_LIFECYCLE_VERSION,
           companyId: tenant.companyId,
           contractNo: `HT-ZZR-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
           rentType: 'TENANT_RECEIVABLE',
@@ -3637,11 +3569,7 @@ export class ContractService {
           storeId: oldC.storeId,
           housingId: oldC.housingId,
           roomId: oldC.roomId,
-          signStatus: 'SIGNED',
-          signedAt: new Date(),
-          contractStatus: 'ACTIVE',
-          beforeAuditStatus: 'NOT_REQUIRED',
-          afterAuditStatus: 'NOT_REQUIRED',
+          ...newContractState,
           propertyAddressSnapshot: oldC.propertyAddressSnapshot,
           houseCodeSnapshot: oldC.houseCodeSnapshot,
           roomNumberSnapshot: oldC.roomNumberSnapshot,
@@ -3661,14 +3589,16 @@ export class ContractService {
           housekeeperMemberId: tenant.memberId,
         },
       });
+      await enqueueContractSignAudit(tx, tenant, newC);
 
       if (oldC.roomId) {
         await tx.room.update({
-          where: { id: oldC.roomId },
+          where: { id: oldC.roomId, OR: [{ activeContractId: oldC.id }, { activeContractId: null }] },
           data: {
-            leaseState: 'LEASED',
+            leaseState: newC.signStatus === 'SIGNED' || oldC.signStatus === 'SIGNED' ? 'LEASED' : 'RESERVED',
             activeContractId: newC.id,
             treatSublease: false,
+            ...(oldC.contractStatus === 'CHECKING_OUT' ? { treatCheckOut: false } : {}),
             version: { increment: 1 },
           },
         });

@@ -591,7 +591,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       signMode: 'ELECTRONIC_CA',
       paperFileUrls: [],
     });
-    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(signed.contractStatus).toBe('ACTIVE');
     expect(active.contractStatus).toBe('ACTIVE');
 
     const renewRes = await client.post<Record<string, any>>(`/api/v1/contracts/${initial.id}/renew`, {
@@ -646,7 +646,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       signMode: 'ELECTRONIC_CA',
       paperFileUrls: [],
     });
-    expect(signed.contractStatus).toBe('PENDING_AFTER_AUDIT');
+    expect(signed.contractStatus).toBe('ACTIVE');
     expect(active.contractStatus).toBe('ACTIVE');
 
     const previewRes = await client.get<Record<string, any>>(`/api/v1/contracts/${contract.id}/checkout-preview`, {
