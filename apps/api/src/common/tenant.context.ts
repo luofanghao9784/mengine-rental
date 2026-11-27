@@ -18,7 +18,6 @@ export interface TenantContext extends MemberScopeContext {
   phoneMasked: string;
   requestId: string;
   workContextOptions?: WorkContextOptionsDto;
-  workPrimaryStoreIds?: string[];
 }
 
 export const CurrentTenant = createParamDecorator((_data: unknown, ctx: ExecutionContext): TenantContext => {

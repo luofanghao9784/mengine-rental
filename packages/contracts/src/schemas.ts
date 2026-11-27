@@ -505,7 +505,7 @@ export const ReverseFlowRequestSchema = z.object({
 export const CreateEntrustPayoutRequestSchema = z.object({
   financeFlowId: uuidSchema,
   walletId: uuidSchema,
-  storeId: uuidSchema,
+  storeId: uuidSchema.optional(),
   publicTag: PayoutPublicTagSchema,
   shouldAmount: decimalMoneySchema,
   platformFee: decimalMoneySchema,

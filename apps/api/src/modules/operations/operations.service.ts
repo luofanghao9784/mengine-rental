@@ -29,7 +29,7 @@ import {
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { forWorkList, workStoreWhere } from '../../common/work-context';
+import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -65,6 +65,10 @@ export class OperationsService {
   constructor(private readonly prisma: TenantPrismaService) {}
 
   private buildWorkOrderScopeWhere(tenant: TenantContext): Prisma.RepairWorkOrderWhereInput {
+    return { AND: [workStoreWhere(tenant), this.buildWorkOrderScopeConditions(tenant)] };
+  }
+
+  private buildWorkOrderScopeConditions(tenant: TenantContext): Prisma.RepairWorkOrderWhereInput {
     if (isUnrestrictedScope(tenant)) return { deletedAt: null };
     const allowedStores = resolveAllowedStoreIds(tenant)!;
     const storeFilter: Prisma.StringFilter<'RepairWorkOrder'> =
@@ -89,7 +93,7 @@ export class OperationsService {
     tenant: TenantContext,
     orderId: string,
   ): Promise<void> {
-    if (isUnrestrictedScope(tenant)) return;
+    if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
     const scopeWhere = this.buildWorkOrderScopeWhere(tenant);
     const found = await tx.repairWorkOrder.findFirst({
       where: { AND: [scopeWhere, { id: orderId }] },
@@ -106,7 +110,7 @@ export class OperationsService {
   async getWorkOrderSummary(tenant: TenantContext) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const orders = await tx.repairWorkOrder.findMany({
-        where: { AND: [workStoreWhere(tenant), this.buildWorkOrderScopeWhere(forWorkList(tenant))] },
+        where: { AND: [workStoreWhere(tenant), this.buildWorkOrderScopeWhere(tenant)] },
         select: {
           source: true,
           kind: true,
@@ -175,7 +179,7 @@ export class OperationsService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildWorkOrderScopeWhere(forWorkList(tenant));
+      const scopeWhere = this.buildWorkOrderScopeWhere(tenant);
       const kw = filters.keyword?.trim();
       const where: Prisma.RepairWorkOrderWhereInput = {
         AND: [

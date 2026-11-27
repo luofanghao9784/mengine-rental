@@ -12,7 +12,7 @@ import {
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { defaultWorkStoreId, forWorkList, workStoreWhere } from '../../common/work-context';
+import { defaultWorkStoreGroupId, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
 @Injectable()
@@ -20,8 +20,12 @@ export class CrmService {
   constructor(private readonly prisma: TenantPrismaService) {}
 
   private buildReserveHousingScopeWhere(tenant: TenantContext): Prisma.ReserveHousingWhereInput {
+    return { AND: [workStoreWhere(tenant), this.buildReserveHousingScopeConditions(tenant)] };
+  }
+
+  private buildReserveHousingScopeConditions(tenant: TenantContext): Prisma.ReserveHousingWhereInput {
     if (isUnrestrictedScope(tenant)) return { deletedAt: null };
-    const allowedStores = resolveAllowedStoreIds(tenant)!;
+    const allowedStores = tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant)!;
     const storeFilter: Prisma.StringFilter<'ReserveHousing'> =
       allowedStores.length === 1 ? { equals: allowedStores[0] } : { in: allowedStores };
     const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
@@ -50,8 +54,12 @@ export class CrmService {
   }
 
   private buildReserveCustomerScopeWhere(tenant: TenantContext): Prisma.ReserveCustomerWhereInput {
+    return { AND: [workStoreWhere(tenant), this.buildReserveCustomerScopeConditions(tenant)] };
+  }
+
+  private buildReserveCustomerScopeConditions(tenant: TenantContext): Prisma.ReserveCustomerWhereInput {
     if (isUnrestrictedScope(tenant)) return { deletedAt: null };
-    const allowedStores = resolveAllowedStoreIds(tenant)!;
+    const allowedStores = tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant)!;
     const storeFilter: Prisma.StringFilter<'ReserveCustomer'> =
       allowedStores.length === 1 ? { equals: allowedStores[0] } : { in: allowedStores };
     const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
@@ -84,7 +92,7 @@ export class CrmService {
     tenant: TenantContext,
     id: string,
   ): Promise<void> {
-    if (isUnrestrictedScope(tenant)) return;
+    if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
     const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
     const found = await tx.reserveHousing.findFirst({
       where: { AND: [scopeWhere, { id }] },
@@ -100,7 +108,7 @@ export class CrmService {
     tenant: TenantContext,
     id: string,
   ): Promise<void> {
-    if (isUnrestrictedScope(tenant)) return;
+    if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
     const scopeWhere = this.buildReserveCustomerScopeWhere(tenant);
     const found = await tx.reserveCustomer.findFirst({
       where: { AND: [scopeWhere, { id }] },
@@ -137,7 +145,7 @@ export class CrmService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveHousingScopeWhere(forWorkList(tenant));
+      const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
       const where: Prisma.ReserveHousingWhereInput = {
         AND: [
           scopeWhere,
@@ -201,8 +209,7 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-      const storeTenant = input.storeId ? tenant : forWorkList(tenant);
-      assertStoreIdInTenantScope(storeTenant, storeId, '所属门店不存在或超出数据权限范围');
+      assertStoreIdInTenantScope(tenant, storeId, '所属门店不存在或超出数据权限范围');
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
       if (!store) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
@@ -216,7 +223,7 @@ export class CrmService {
         data: {
           companyId: tenant.companyId,
           storeId,
-          groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
+          groupId: input.groupId ?? await defaultWorkStoreGroupId(tx, tenant, storeId),
           businessType: input.businessType,
           plateType: input.plateType,
           auditStatus: 'PENDING',
@@ -472,7 +479,7 @@ export class CrmService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveCustomerScopeWhere(forWorkList(tenant));
+      const scopeWhere = this.buildReserveCustomerScopeWhere(tenant);
       const where: Prisma.ReserveCustomerWhereInput = {
         AND: [
           scopeWhere,
@@ -574,8 +581,7 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-      const storeTenant = input.storeId ? tenant : forWorkList(tenant);
-      assertStoreIdInTenantScope(storeTenant, storeId, '所属门店不存在或超出数据权限范围');
+      assertStoreIdInTenantScope(tenant, storeId, '所属门店不存在或超出数据权限范围');
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
       if (!store) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
@@ -624,7 +630,7 @@ export class CrmService {
         data: {
           companyId: tenant.companyId,
           storeId,
-          groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
+          groupId: input.groupId ?? await defaultWorkStoreGroupId(tx, tenant, storeId),
           clientSurname: input.clientSurname,
           salutation: input.salutation ?? null,
           phoneEncrypted: encryptPii(input.phone),

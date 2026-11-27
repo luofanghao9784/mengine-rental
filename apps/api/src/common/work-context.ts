@@ -6,6 +6,7 @@ import {
   type WorkContextOptionsDto,
   type WorkStoreDto,
 } from '@mengine/contracts';
+import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from './http-envelope';
 import type { TenantContext } from './tenant.context';
 
@@ -76,10 +77,6 @@ export function workStoresInContext(options: WorkContextOptionsDto): WorkStoreDt
   }
 }
 
-export function forWorkList(tenant: TenantContext): TenantContext {
-  return { ...tenant, primaryVisibleStoreIds: tenant.workPrimaryStoreIds };
-}
-
 export function workStoreWhere(tenant: TenantContext, storeId?: string): { storeId?: string | { in: string[] } } {
   const options = tenant.workContextOptions;
   if (!options) return storeId ? { storeId } : {};
@@ -104,4 +101,19 @@ export function defaultWorkStoreId(tenant: TenantContext): string {
     throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '当前工作范围没有可用门店');
   }
   return storeId;
+}
+
+export async function defaultWorkStoreGroupId(
+  tx: Pick<Prisma.TransactionClient, 'storeGroup'>,
+  tenant: TenantContext,
+  storeId: string,
+): Promise<string | null> {
+  if (storeId === tenant.storeId) return tenant.groupId;
+  if (!tenant.primaryVisibleStoreIds || tenant.primaryVisibleStoreIds.includes(storeId)) return null;
+  const group = await tx.storeGroup.findFirst({
+    where: { storeId, id: { in: tenant.visibleRangePolicy.canSeeStoreGroupIds }, deletedAt: null },
+    orderBy: { id: 'asc' },
+    select: { id: true },
+  });
+  return group?.id ?? null;
 }

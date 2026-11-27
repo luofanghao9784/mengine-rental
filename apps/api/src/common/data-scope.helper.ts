@@ -2,6 +2,7 @@ import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
 import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from './http-envelope';
+import { workStoresInContext, workStoreWhere } from './work-context';
 import type { TenantContext } from './tenant.context';
 
 export function isUnrestrictedScope(tenant: TenantContext): boolean {
@@ -9,11 +10,14 @@ export function isUnrestrictedScope(tenant: TenantContext): boolean {
 }
 
 /**
- * Returns `null` when the user has company-wide visibility; otherwise returns the allowed primary store IDs.
- * Note: deliberately excludes cross-store read-only房态 flags (`otherStoreNotRented`, etc.) so operational
- * mutations (approvals, smart locks, work orders, CRM) never leak cross-store write/control access.
+ * 返回当前工作范围内有业务权限的门店。全公司范围返回 `null`。
+ * 跨店只读房态配置不授予业务操作权限。
  */
 export function resolveAllowedStoreIds(tenant: TenantContext): string[] | null {
+  const options = tenant.workContextOptions;
+  if (options && options.context.workScopeMode !== 'COMPANY') {
+    return workStoresInContext(options).map((store) => store.id);
+  }
   if (isUnrestrictedScope(tenant)) return null;
   if (tenant.primaryVisibleStoreIds) return tenant.primaryVisibleStoreIds;
   const p = tenant.visibleRangePolicy;
@@ -51,10 +55,16 @@ export function assertStoreIdInTenantScope(
 }
 
 export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Prisma.RoomWhereInput {
+  const store = workStoreWhere(tenant);
+  const scope = buildPrimaryRoomOperationalScopeConditions(tenant);
+  return store.storeId ? { AND: [store, scope] } : scope;
+}
+
+function buildPrimaryRoomOperationalScopeConditions(tenant: TenantContext): Prisma.RoomWhereInput {
   if (isUnrestrictedScope(tenant)) {
     return { deletedAt: null };
   }
-  const allowedStores = resolveAllowedStoreIds(tenant)!;
+  const allowedStores = tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant)!;
   const storeFilter: Prisma.RoomWhereInput =
     allowedStores.length === 1 ? { storeId: allowedStores[0] } : { storeId: { in: allowedStores } };
 
@@ -116,10 +126,16 @@ export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Pr
 }
 
 export function buildPrimaryHousingOperationalScopeWhere(tenant: TenantContext): Prisma.HousingWhereInput {
+  const store = workStoreWhere(tenant);
+  const scope = buildPrimaryHousingOperationalScopeConditions(tenant);
+  return store.storeId ? { AND: [store, scope] } : scope;
+}
+
+function buildPrimaryHousingOperationalScopeConditions(tenant: TenantContext): Prisma.HousingWhereInput {
   if (isUnrestrictedScope(tenant)) {
     return { deletedAt: null };
   }
-  const allowedStores = resolveAllowedStoreIds(tenant)!;
+  const allowedStores = tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant)!;
   const storeFilter: Prisma.HousingWhereInput =
     allowedStores.length === 1 ? { storeId: allowedStores[0] } : { storeId: { in: allowedStores } };
 
@@ -166,7 +182,7 @@ export async function assertRoomOperationalInScope(
   roomId: string,
   notFoundMessage = '房间不存在或超出数据权限范围',
 ): Promise<void> {
-  if (isUnrestrictedScope(tenant)) return;
+  if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
   const scopeWhere = buildPrimaryRoomOperationalScopeWhere(tenant);
   const found = await tx.room.findFirst({
     where: { AND: [scopeWhere, { id: roomId }] },
@@ -183,7 +199,7 @@ export async function assertHousingOperationalInScope(
   housingId: string,
   notFoundMessage = '房源不存在或超出数据权限范围',
 ): Promise<void> {
-  if (isUnrestrictedScope(tenant)) return;
+  if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
   const scopeWhere = buildPrimaryHousingOperationalScopeWhere(tenant);
   const found = await tx.housing.findFirst({
     where: { AND: [scopeWhere, { id: housingId }] },
@@ -195,6 +211,12 @@ export async function assertHousingOperationalInScope(
 }
 
 export function buildFinanceBillScopeWhere(tenant: TenantContext): Prisma.FinanceBillWhereInput {
+  const store = workStoreWhere(tenant);
+  const scope = buildFinanceBillScopeConditions(tenant);
+  return store.storeId ? { AND: [store, scope] } : scope;
+}
+
+function buildFinanceBillScopeConditions(tenant: TenantContext): Prisma.FinanceBillWhereInput {
   if (isUnrestrictedScope(tenant)) {
     return { deletedAt: null };
   }
@@ -253,6 +275,12 @@ export function buildFinanceBillScopeWhere(tenant: TenantContext): Prisma.Financ
 }
 
 export function buildFinanceFlowScopeWhere(tenant: TenantContext): Prisma.FinanceFlowRecordWhereInput {
+  const store = workStoreWhere(tenant);
+  const scope = buildFinanceFlowScopeConditions(tenant);
+  return store.storeId ? { AND: [store, scope] } : scope;
+}
+
+function buildFinanceFlowScopeConditions(tenant: TenantContext): Prisma.FinanceFlowRecordWhereInput {
   if (isUnrestrictedScope(tenant)) {
     return {};
   }
@@ -286,6 +314,12 @@ export function buildFinanceFlowScopeWhere(tenant: TenantContext): Prisma.Financ
 }
 
 export function buildEntrustPayoutScopeWhere(tenant: TenantContext): Prisma.EntrustPayoutOrderWhereInput {
+  const store = workStoreWhere(tenant);
+  const scope = buildEntrustPayoutScopeConditions(tenant);
+  return store.storeId ? { AND: [store, scope] } : scope;
+}
+
+function buildEntrustPayoutScopeConditions(tenant: TenantContext): Prisma.EntrustPayoutOrderWhereInput {
   if (isUnrestrictedScope(tenant)) {
     return {};
   }
@@ -338,6 +372,12 @@ export function buildInvoiceScopeWhere(tenant: TenantContext): Prisma.InvoiceRec
 }
 
 export function buildContractOperationalScopeWhere(tenant: TenantContext): Prisma.ContractTreatyWhereInput {
+  const store = workStoreWhere(tenant);
+  const scope = buildContractOperationalScopeConditions(tenant);
+  return store.storeId ? { AND: [store, scope] } : scope;
+}
+
+function buildContractOperationalScopeConditions(tenant: TenantContext): Prisma.ContractTreatyWhereInput {
   if (isUnrestrictedScope(tenant)) {
     return { deletedAt: null };
   }
@@ -357,7 +397,7 @@ export function buildContractOperationalScopeWhere(tenant: TenantContext): Prism
   if (tenant.dataRange === 'SELF') {
     return {
       deletedAt: null,
-      storeId: tenant.storeId,
+      storeId: storeFilter,
       OR: selfOr,
     };
   }
@@ -367,7 +407,7 @@ export function buildContractOperationalScopeWhere(tenant: TenantContext): Prism
     if (allowedGroups.length > 0) {
       return {
         deletedAt: null,
-        storeId: tenant.storeId,
+        storeId: storeFilter,
         OR: [
           { room: { groupId: { in: allowedGroups }, deletedAt: null } },
           { housing: { groupId: { in: allowedGroups }, deletedAt: null } },
@@ -377,7 +417,7 @@ export function buildContractOperationalScopeWhere(tenant: TenantContext): Prism
     }
     return {
       deletedAt: null,
-      storeId: tenant.storeId,
+      storeId: storeFilter,
       OR: selfOr,
     };
   }
@@ -402,7 +442,7 @@ export async function assertContractOperationalInScope(
   contractId: string,
   notFoundMessage = '合同不存在或超出数据权限范围',
 ): Promise<void> {
-  if (isUnrestrictedScope(tenant)) return;
+  if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
   const scopeWhere = buildContractOperationalScopeWhere(tenant);
   const found = await tx.contractTreaty.findFirst({
     where: { AND: [scopeWhere, { id: contractId }] },

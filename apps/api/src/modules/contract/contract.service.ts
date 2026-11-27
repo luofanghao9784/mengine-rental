@@ -87,6 +87,7 @@ function normalizeCohabitantDate(
 import {
   assertContractOperationalInScope,
   assertHousingOperationalInScope,
+  assertStoreIdInTenantScope,
   buildPrimaryRoomOperationalScopeWhere,
   isUnrestrictedScope,
 } from '../../common/data-scope.helper';
@@ -94,7 +95,7 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { forWorkList, workStoreWhere } from '../../common/work-context';
+import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
@@ -122,13 +123,14 @@ export class ContractService {
   private async assertContractInScope(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    contract: { rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'; roomId?: string | null; housingId: string },
+    contract: { rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'; storeId: string; roomId?: string | null; housingId: string },
   ): Promise<void> {
+    if (tenant.workContextOptions) assertStoreIdInTenantScope(tenant, contract.storeId, '合同不存在或超出数据权限范围');
     if (tenant.isSuperManager || tenant.dataRange === 'COMPANY') return;
     const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
     if (contract.rentType === 'TENANT_RECEIVABLE' && contract.roomId) {
       const inScopeRoom = await tx.room.findFirst({
-        where: { AND: [scopeRoomWhere, { id: contract.roomId }] },
+        where: { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: contract.roomId }] },
         select: { id: true },
       });
       if (!inScopeRoom) {
@@ -436,7 +438,7 @@ export class ContractService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const housingFilter: Prisma.HousingWhereInput = {
         deletedAt: null,
@@ -573,7 +575,7 @@ export class ContractService {
     };
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const housingFilter: Prisma.HousingWhereInput = {
         deletedAt: null,
@@ -749,7 +751,7 @@ export class ContractService {
 
   async getSummaryCounts(tenant: TenantContext, rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE') {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const all = await tx.contractTreaty.findMany({
         where: {
@@ -1134,9 +1136,9 @@ export class ContractService {
       }
       if (roomId) {
         const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
-        const useScope = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
+        const useScope = !isUnrestrictedScope(tenant) || !!workStoreWhere(tenant).storeId;
         const room = await tx.room.findFirst({
-          where: useScope ? { AND: [scopeRoomWhere, { id: roomId }] } : { id: roomId, deletedAt: null },
+          where: useScope ? { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: roomId }] } : { id: roomId, deletedAt: null },
           select: {
             insideAreaSqm: true,
             housing: {
@@ -1518,10 +1520,10 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Housing not found');
       }
       await assertHousingInScope(tx as unknown as Parameters<typeof assertHousingInScope>[0], tenant, housing);
-      if (input.roomId && !tenant.isSuperManager && tenant.dataRange !== 'COMPANY') {
+      if (input.roomId && (!isUnrestrictedScope(tenant) || workStoreWhere(tenant).storeId)) {
         const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
         const inScopeRoom = await tx.room.findFirst({
-          where: { AND: [scopeRoomWhere, { id: input.roomId }] },
+          where: { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: input.roomId }] },
           select: { id: true },
         });
         if (!inScopeRoom) {
@@ -1557,9 +1559,9 @@ export class ContractService {
       let insideAreaSqm: string | null = null;
       if (input.rentType === 'TENANT_RECEIVABLE' && input.roomId) {
         const scopeRoomWhere = buildPrimaryRoomOperationalScopeWhere(tenant);
-        const useScope = !isUnrestrictedScope(tenant);
+        const useScope = !isUnrestrictedScope(tenant) || !!workStoreWhere(tenant).storeId;
         const room = await tx.room.findFirst({
-          where: useScope ? { AND: [scopeRoomWhere, { id: input.roomId }] } : { id: input.roomId, deletedAt: null },
+          where: useScope ? { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: input.roomId }] } : { id: input.roomId, deletedAt: null },
         });
         if (!room) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
@@ -3370,9 +3372,9 @@ export class ContractService {
       }
 
       const scopeRoomWhere = buildPrimaryRoomOperationalScopeWhere(tenant);
-      const useScope = !isUnrestrictedScope(tenant);
+      const useScope = !isUnrestrictedScope(tenant) || !!workStoreWhere(tenant).storeId;
       const targetRoom = await tx.room.findFirst({
-        where: useScope ? { AND: [scopeRoomWhere, { id: input.targetRoomId }] } : { id: input.targetRoomId, deletedAt: null },
+        where: useScope ? { AND: [workStoreWhere(tenant), scopeRoomWhere, { id: input.targetRoomId }] } : { id: input.targetRoomId, deletedAt: null },
         include: { housing: { include: { community: true } } },
       });
       if (!targetRoom || targetRoom.leaseState !== 'VACANT' || targetRoom.isFrozen) {

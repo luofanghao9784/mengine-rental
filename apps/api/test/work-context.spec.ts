@@ -2,6 +2,8 @@ import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import dotenv from 'dotenv';
+import * as XLSX from 'xlsx';
+import { AUTH_CODES } from '@mengine/contracts';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -26,6 +28,9 @@ describe('多门店工作上下文 API', () => {
   let targetCity: string;
   let communityId: string;
   let feeSubjectId: string;
+  let groupB: string;
+  const flowIds = new Map<string, string>();
+  const reserveIds = new Map<string, string>();
   const companyId = DEMO_IDS.companyAlpha;
   const otherCompanyId = DEMO_IDS.companyBeta;
   const tag = `测试-${randomUUID().slice(0, 8)}`;
@@ -46,7 +51,7 @@ describe('多门店工作上下文 API', () => {
   ];
 
   async function request(
-    method: 'GET' | 'POST' | 'PUT',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     route: string,
     payload?: Record<string, unknown>,
     token = adminToken,
@@ -54,10 +59,10 @@ describe('多门店工作上下文 API', () => {
     const response = await app.inject({
       method,
       url: `/api/v1${route}`,
-      headers: token ? { authorization: `Bearer ${token}` } : {},
+      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'idempotency-key': randomUUID() },
       payload,
     });
-    return { status: response.statusCode, body: response.json() };
+    return { status: response.statusCode, body: response.body ? response.json() : undefined };
   }
 
   async function select(selection: SwitchWorkContextRequest) {
@@ -125,6 +130,7 @@ describe('多门店工作上下文 API', () => {
             paymentMethodCode: 'TEST', tradeAmount: '12.34', transactionAt: day,
           },
         });
+        flowIds.set(store.id, flow.id);
         await tx.entrustPayoutOrder.create({
           data: {
             ...storeKey, financeFlowId: flow.id, walletId: DEMO_IDS.walletAlpha, orderNo: code,
@@ -132,9 +138,10 @@ describe('多门店工作上下文 API', () => {
             bankAccountEncrypted: encryptPii('00000000'), bankAccountMasked: '****0000', bankName: '测试银行',
           },
         });
-        await tx.reserveHousing.create({
+        const reserve = await tx.reserveHousing.create({
           data: { ...storeKey, businessType: 'WHOLE', propertyAddress: '演示储备地址' },
         });
+        reserveIds.set(store.id, reserve.id);
         await tx.reserveCustomer.create({ data: { ...storeKey, clientSurname: '测试客源' } });
         await tx.repairWorkOrder.create({
           data: { ...storeKey, roomId: room.id, orderNo: code, description: '测试维修' },
@@ -153,6 +160,9 @@ describe('多门店工作上下文 API', () => {
         });
       }
       [storeA, storeB] = stores;
+      const group = await tx.storeGroup.create({ data: { companyId, storeId: storeB, groupName: '测试白名单分组' } });
+      groupB = group.id;
+      await tx.reserveHousing.update({ where: { id: reserveIds.get(storeB) }, data: { groupId: groupB } });
     });
     await prisma.withTenant(otherCompanyId, async (tx) => {
       const store = await tx.storeFront.create({
@@ -273,7 +283,127 @@ describe('多门店工作上下文 API', () => {
     }
   });
 
-  it('当前门店作为新登记与记账的默认归属，跨公司切换和读写仍被拒绝', async () => {
+  it.each(['城市', '分组'] as const)('%s白名单授权的门店支持列表、默认登记和记录操作', async (kind) => {
+    await prisma.withTenant(companyId, async (tx) => {
+      await tx.positionRole.update({ where: { id: testPositionId }, data: { dataRange: 'STORE' } });
+      const policy = {
+        canSeeCityIds: kind === '城市' ? [targetCity] : [],
+        canSeeStoreGroupIds: kind === '分组' ? [groupB] : [],
+      };
+      await tx.visibleRangePolicy.upsert({
+        where: { positionId: testPositionId },
+        create: { companyId, positionId: testPositionId, ...policy },
+        update: policy,
+      });
+      const codes = [AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.LEASE_HOUSING_WRITE];
+      const permissions = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: codes } } });
+      expect(permissions).toHaveLength(2);
+      await tx.positionPermission.createMany({
+        data: permissions.map(({ id, authCode }) => ({ companyId, positionId: testPositionId, permissionId: id, authCode })),
+        skipDuplicates: true,
+      });
+    });
+
+    const route = '/crm/reserve-housings';
+    const linkedId = reserveIds.get(storeB);
+    const unlisted = await prisma.withTenant(companyId, (tx) => tx.reserveHousing.create({
+      data: {
+        companyId, storeId: storeB, businessType: 'WHOLE', propertyAddress: '测试未分组地址',
+        deletedAt: kind === '城市' ? new Date() : null,
+      },
+    }));
+    expect((await request('PUT', '/auth/work-context', { mode: 'STORE', storeId: storeB }, testToken)).status).toBe(200);
+    const list = await request('GET', route, undefined, testToken);
+    expect(list.status).toBe(200);
+    expect(list.body.data.map((row: { id: string }) => row.id)).toEqual([linkedId]);
+    expect((await request('PATCH', `${route}/${linkedId}`, { propertyAddress: '测试白名单修改地址' }, testToken)).status).toBe(200);
+
+    const created = await request('POST', route, {
+      businessType: 'WHOLE', plateType: 'PRIVATE', propertyAddress: '测试白名单默认登记地址',
+    }, testToken);
+    expect(created.status).toBe(201);
+    expect(created.body.data.storeId).toBe(storeB);
+    const after = await request('GET', route, undefined, testToken);
+    expect(after.body.data.map((row: { id: string }) => row.id)).toContain(created.body.data.id);
+    expect((await request('DELETE', `${route}/${created.body.data.id}`, undefined, testToken)).status).toBe(204);
+
+    expect((await request('DELETE', `${route}/${reserveIds.get(storeA)}`, undefined, testToken)).status).toBe(404);
+    expect((await request('DELETE', `${route}/${unlisted.id}`, undefined, testToken)).status).toBe(404);
+    expect((await request('GET', `${route}?storeId=${storeA}`, undefined, testToken)).status).toBe(403);
+    const mainStore = (await request('GET', '/auth/me')).body.data.storeId;
+    expect((await request('PUT', '/auth/work-context', { mode: 'STORE', storeId: mainStore }, testToken)).status).toBe(403);
+  });
+
+  it('财务和巡房导出按门店筛选，并拒绝工作范围外的门店', async () => {
+    const exports = [
+      '/finance/payouts/export',
+      '/finance/bills/export',
+      '/finance/flows/export',
+      '/patrol/tasks/export',
+    ];
+    await select({ mode: 'CITY', cityId: targetCity });
+    for (const route of exports) {
+      const filtered = await app.inject({
+        method: 'GET', url: `/api/v1${route}?storeId=${storeA}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(filtered.statusCode, route).toBe(200);
+      const workbook = XLSX.read(filtered.rawPayload, { type: 'buffer' });
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1 });
+      expect(rows, route).toHaveLength(2);
+      expect(JSON.stringify(rows), route).toContain(`${tag}-0`);
+      expect(JSON.stringify(rows), route).not.toContain(`${tag}-1`);
+    }
+    await select({ mode: 'STORE', storeId: storeA });
+    for (const route of [
+      ...exports,
+      '/rooms/export',
+      '/contracts/export?rentType=TENANT_RECEIVABLE',
+      '/decorate-reports/export',
+      '/assets/export',
+      '/goods-work-orders/export',
+    ]) {
+      const separator = route.includes('?') ? '&' : '?';
+      expect((await request('GET', `${route}${separator}storeId=${storeB}`)).status, route).toBe(403);
+    }
+  });
+
+  it('代付可省略门店，显式门店受工作范围和流水归属约束', async () => {
+    await select({ mode: 'STORE', storeId: storeB });
+    const input = {
+      financeFlowId: flowIds.get(storeB), walletId: DEMO_IDS.walletAlpha,
+      publicTag: 'PRIVATE_PERSON', shouldAmount: '12.34', platformFee: '0.00', channelFee: '0.00',
+      payeeName: '测试代付收款人', bankAccountNo: '00000000', bankName: '测试银行',
+    };
+    const created = await request('POST', '/finance/payouts', input);
+    expect(created.status).toBe(201);
+    const saved = await prisma.withTenant(companyId, (tx) => tx.entrustPayoutOrder.findUniqueOrThrow({
+      where: { id: created.body.data.id },
+    }));
+    expect(saved.storeId).toBe(storeB);
+    expect((await request('POST', '/finance/payouts', { ...input, storeId: storeA })).status).toBe(403);
+    expect((await request('POST', '/finance/payouts', { ...input, financeFlowId: flowIds.get(storeA) })).status).toBe(403);
+
+    await select({ mode: 'CITY', cityId: targetCity });
+    expect((await request('POST', '/finance/payouts', { ...input, storeId: storeA })).status).toBe(400);
+    expect((await request('POST', '/finance/payouts', { ...input, storeId: storeB })).status).toBe(201);
+
+    const otherStoreBill = await request('POST', '/finance/bills', {
+      storeId: storeA, sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE',
+      counterpartyType: 'TENANT', counterpartyName: '测试流水关联人', tradeDate: '2032-01-01',
+      items: [{ feeSubjectId, itemTradeDate: '2032-01-01', amount: '12.34' }],
+    });
+    expect(otherStoreBill.status).toBe(201);
+    await prisma.withTenant(companyId, async (tx) => {
+      const item = await tx.financeBillItem.findFirstOrThrow({ where: { billId: otherStoreBill.body.data.id } });
+      await tx.financeFlowAllocation.create({
+        data: { companyId, flowId: saved.financeFlowId, billId: item.billId, billItemId: item.id, allocatedAmount: '12.34' },
+      });
+    });
+    expect((await request('POST', '/finance/payouts', { ...input, storeId: storeB })).status).toBe(400);
+  });
+
+  it('新登记和记账归属当前门店，跨公司切换和读写仍被拒绝', async () => {
     const options = await select({ mode: 'STORE', storeId: storeB });
     expect(options.stores.some((store) => store.id === foreignStore)).toBe(false);
     expect((await request('PUT', '/auth/work-context', { mode: 'STORE', storeId: foreignStore })).status).toBe(403);
@@ -296,10 +426,12 @@ describe('多门店工作上下文 API', () => {
       counterpartyName: '测试记账人', tradeDate: '2032-01-01',
       items: [{ feeSubjectId, itemTradeDate: '2032-01-01', amount: '53.21' }],
     };
-    const bill = await request('POST', '/finance/bills', billInput);
+    const bill = await request('POST', '/finance/bills', { ...billInput, storeId: storeB });
+    expect((await request('POST', '/finance/bills', billInput)).body.data.storeId).toBe(storeB);
+    expect((await request('POST', '/finance/bills', { ...billInput, storeId: storeA })).status).toBe(403);
     expect(bill.status).toBe(201);
     expect(bill.body.data.storeId).toBe(storeB);
-    expect((await request('POST', '/finance/bills', { ...billInput, storeId: foreignStore })).status).toBe(404);
+    expect((await request('POST', '/finance/bills', { ...billInput, storeId: foreignStore })).status).toBe(403);
     expect((await request('GET', `/crm/reserve-housings?storeId=${foreignStore}`)).status).toBe(403);
     expect(await prisma.withTenant(companyId, (tx) => tx.reserveHousing.count({ where: { storeId: foreignStore } }))).toBe(0);
     expect(await prisma.withTenant(otherCompanyId, (tx) => tx.reserveHousing.count({ where: { storeId: foreignStore } }))).toBe(1);

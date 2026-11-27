@@ -163,7 +163,7 @@ export class JwtAuthGuard implements CanActivate {
 
       return {
         workContextOptions,
-        workPrimaryStoreIds: primaryVisibleStoreIds,
+        primaryVisibleStoreIds,
         userId: payload.sub,
         memberId: member.id,
         companyId: payload.cid,

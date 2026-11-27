@@ -805,6 +805,7 @@ function FinanceContent() {
       if (tab === 'bills') {
         const qs = new URLSearchParams({ viewMode: billViewMode });
         if (quickFilter) qs.set('quickFilter', quickFilter);
+        if (storeFilter) qs.set('storeId', storeFilter);
         if (keyword.trim()) qs.set('keyword', keyword.trim());
         const fname = await apiDownloadFile(
           `/api/v1/finance/bills/export?${qs.toString()}`,
@@ -816,7 +817,7 @@ function FinanceContent() {
       if (tab === 'flows' || tab === 'reversals') {
         const vm = opts?.flowViewMode || flowViewMode;
         const fname = await apiDownloadFile(
-          `/api/v1/finance/flows/export?viewMode=${vm}`,
+          `/api/v1/finance/flows/export?viewMode=${vm}${storeFilter ? `&storeId=${encodeURIComponent(storeFilter)}` : ''}`,
           `${tab === 'reversals' ? '冲红流水' : '流水账'}${vm === 'items' ? '明细' : '汇总'}列表_${today}.xlsx`,
         );
         setStatusNotice(`已导出实收付流水 Excel：${fname}`);
@@ -835,7 +836,8 @@ function FinanceContent() {
         return;
       }
       if (tab === 'payouts') {
-        const fname = await apiDownloadFile('/api/v1/finance/payouts/export', `代付清分报表_${today}.xlsx`);
+        const qs = payoutStoreFilter ? `?storeId=${encodeURIComponent(payoutStoreFilter)}` : '';
+        const fname = await apiDownloadFile(`/api/v1/finance/payouts/export${qs}`, `代付清分报表_${today}.xlsx`);
         setStatusNotice(`已导出代付报表 Excel：${fname}`);
       }
     } catch (err) {
@@ -917,7 +919,7 @@ function FinanceContent() {
         method: 'POST',
         withIdempotency: true,
         body: {
-          storeId: profile.storeId,
+          storeId: profile.workContext?.currentWorkStoreId ?? undefined,
           tradeDirection: billCreateForm.tradeDirection,
           sourceType: 'MANUAL_ENTRY',
           counterpartyType: billCreateForm.counterpartyType,
@@ -1001,6 +1003,7 @@ function FinanceContent() {
     setModalError(null);
     try {
       const flowId = payoutForm.financeFlowId || flows?.[0]?.id;
+      const flow = flows?.find((item) => item.id === flowId);
       const walletId = payoutForm.walletId || wallets?.[0]?.id;
       await apiRequest('/api/v1/finance/payouts', {
         method: 'POST',
@@ -1011,6 +1014,7 @@ function FinanceContent() {
           platformFee: normalizeMoneyInput(payoutForm.platformFee),
           channelFee: normalizeMoneyInput(payoutForm.channelFee),
           financeFlowId: flowId,
+          storeId: flow?.storeId,
           walletId,
           publicTag: 'PRIVATE_PERSON',
         },

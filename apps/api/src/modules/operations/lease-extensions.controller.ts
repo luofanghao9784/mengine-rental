@@ -14,7 +14,7 @@ import {
 } from '@mengine/contracts';
 import { sendExcelReply } from '../../common/excel.util';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
-import { ZodValidationPipe } from '../../common/zod-validation.pipe';
+import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { QftLeaseExtensionsService } from './qft-lease-extensions.service';
 
 const ChangePatrolUserSchema = z.object({
@@ -59,7 +59,7 @@ export class LeaseExtensionsController {
     @Query('keyword') keyword?: string,
     @Query('ruleMode') ruleMode?: string,
     @Query('butlerMemberId') butlerMemberId?: string,
-    @Query('storeId') storeId?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('triggerMode') triggerMode?: string,
     @Query('resultStatus') resultStatus?: string,
     @Query('startDate') startDate?: string,
@@ -85,8 +85,9 @@ export class LeaseExtensionsController {
     @Res() reply: FastifyReply,
     @Query('status') status?: string,
     @Query('keyword') keyword?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
   ) {
-    const buffer = await this.service.exportPatrolTasksXlsx(tenant, { status, keyword });
+    const buffer = await this.service.exportPatrolTasksXlsx(tenant, { status, keyword, storeId });
     sendExcelReply(reply, `巡房任务台账_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
   }
 

@@ -11,7 +11,7 @@ import { buildQftExcelBuffer, normalizeExcelDateString, parseUploadedExcelRows }
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { forWorkList, workStoreWhere } from '../../common/work-context';
+import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { FinanceService } from './finance.service';
 
@@ -253,7 +253,7 @@ export class FinanceExcelService {
       const kw = (query.keyword || '').trim();
       const where: Prisma.FinanceBillWhereInput = {
         AND: [
-          buildFinanceBillScopeWhere(forWorkList(tenant)),
+          buildFinanceBillScopeWhere(tenant),
           quickWhere,
           workStoreWhere(tenant, query.storeId),
           ...(kw
@@ -428,7 +428,7 @@ export class FinanceExcelService {
       const flows = await tx.financeFlowRecord.findMany({
         where: {
           AND: [
-            buildFinanceFlowScopeWhere(forWorkList(tenant)),
+            buildFinanceFlowScopeWhere(tenant),
             ...(query.finalAuditStatus
               ? [{ finalAuditStatus: query.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
               : []),
@@ -633,8 +633,8 @@ export class FinanceExcelService {
     };
   }
 
-  async exportPayoutsExcel(tenant: TenantContext): Promise<{ filename: string; buffer: Buffer }> {
-    const { items } = await this.financeService.listPayouts(tenant, {}, 1, 3000);
+  async exportPayoutsExcel(tenant: TenantContext, storeId?: string): Promise<{ filename: string; buffer: Buffer }> {
+    const { items } = await this.financeService.listPayouts(tenant, { storeId }, 1, 3000);
     const headers = ['代付单号', '批次号', '收款人', '银行名称', '收款账号', '应代付金额', '平台服务费', '渠道手续费', '最终实付净额', '状态', '通道回执'];
     const rows = items.map((p) => [
       p.orderNo,

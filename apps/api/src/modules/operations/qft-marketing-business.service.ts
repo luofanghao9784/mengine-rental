@@ -14,6 +14,7 @@ import {
 import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
+import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
@@ -352,7 +353,7 @@ export class QftMarketingBusinessService {
   ): Promise<Set<string>> {
     const unique = Array.from(new Set(roomIds.filter((id): id is string => Boolean(id))));
     if (unique.length === 0) return new Set();
-    if (isUnrestrictedScope(tenant)) return new Set(unique);
+    if (isUnrestrictedScope(tenant) && !workStoreWhere(tenant).storeId) return new Set(unique);
     const rows = await tx.room.findMany({
       where: { AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { id: { in: unique } }] },
       select: { id: true },
@@ -367,7 +368,7 @@ export class QftMarketingBusinessService {
   ): Promise<Set<string>> {
     const unique = Array.from(new Set(contractIds.filter((id): id is string => Boolean(id))));
     if (unique.length === 0) return new Set();
-    if (isUnrestrictedScope(tenant)) return new Set(unique);
+    if (isUnrestrictedScope(tenant) && !workStoreWhere(tenant).storeId) return new Set(unique);
     const rows = await tx.contractTreaty.findMany({
       where: { AND: [buildContractOperationalScopeWhere(tenant), { id: { in: unique } }] },
       select: { id: true },
@@ -381,17 +382,20 @@ export class QftMarketingBusinessService {
     accessibleRoomIds: Set<string>,
     accessibleContractIds: Set<string>,
   ): boolean {
-    if (isUnrestrictedScope(tenant)) return true;
+    const hasWorkFilter = !!workStoreWhere(tenant).storeId;
+    if (hasWorkFilter && record.storeId && !isStoreIdInTenantScope(tenant, record.storeId)) return false;
+    if (isUnrestrictedScope(tenant) && !hasWorkFilter) return true;
     if (record.roomId) {
       return accessibleRoomIds.has(record.roomId);
     }
     if (record.contractId) {
       return accessibleContractIds.has(record.contractId);
     }
+    if (isUnrestrictedScope(tenant)) return isStoreIdInTenantScope(tenant, record.storeId);
     if (tenant.dataRange === 'SELF' || tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
       return (
         record.creatorMemberId === tenant.memberId &&
-        (tenant.dataRange !== 'SELF' || !record.storeId || record.storeId === tenant.storeId)
+        (tenant.dataRange !== 'SELF' || !record.storeId || isStoreIdInTenantScope(tenant, record.storeId))
       );
     }
     if (tenant.dataRange === 'GROUP') {
@@ -412,7 +416,9 @@ export class QftMarketingBusinessService {
     record: { storeId?: string | null; creatorMemberId?: string | null; roomId?: string | null; contractId?: string | null },
     notFoundMessage: string,
   ): Promise<void> {
-    if (isUnrestrictedScope(tenant)) return;
+    const hasWorkFilter = !!workStoreWhere(tenant).storeId;
+    if (hasWorkFilter && record.storeId) assertStoreIdInTenantScope(tenant, record.storeId, notFoundMessage);
+    if (isUnrestrictedScope(tenant) && !hasWorkFilter) return;
     if (record.roomId) {
       await assertRoomOperationalInScope(tx, tenant, record.roomId, notFoundMessage);
       return;
@@ -445,7 +451,7 @@ export class QftMarketingBusinessService {
           orderBy: [{ issuedAt: 'desc' }],
         }),
         tx.room.findMany({
-          where: unrestricted ? { deletedAt: null } : roomScopeWhere,
+          where: roomScopeWhere,
           include: { housing: { select: { doorNumber: true, community: { select: { communityName: true } } } } },
           orderBy: [{ houseCode: 'asc' }, { roomNumber: 'asc' }],
           take: 100,
@@ -729,7 +735,7 @@ export class QftMarketingBusinessService {
       if (resolvedStoreId) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '目标门店不存在或超出数据权限范围');
       } else {
-        resolvedStoreId = tenant.storeId ?? null;
+        resolvedStoreId = defaultWorkStoreId(tenant);
       }
 
       const couponCode = `CPN-${new Date().toISOString().slice(2, 7).replace('-', '')}-${Math.floor(1000 + Math.random() * 9000)}-${Date.now().toString().slice(-3)}`;
@@ -892,7 +898,7 @@ export class QftMarketingBusinessService {
         tx.marketingPromotionChannel.findMany({ orderBy: [{ createdAt: 'asc' }] }),
         tx.marketingPromotionListing.findMany({ orderBy: [{ createdAt: 'desc' }] }),
         tx.room.findMany({
-          where: unrestricted ? { deletedAt: null } : roomScopeWhere,
+          where: roomScopeWhere,
           include: { housing: { select: { doorNumber: true, community: { select: { communityName: true } } } } },
           orderBy: [{ houseCode: 'asc' }, { roomNumber: 'asc' }],
           take: 100,
@@ -1119,7 +1125,7 @@ export class QftMarketingBusinessService {
       if (resolvedStoreId) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '目标门店不存在或超出数据权限范围');
       } else {
-        resolvedStoreId = tenant.storeId ?? null;
+        resolvedStoreId = defaultWorkStoreId(tenant);
       }
       const now = new Date();
       const extId = `EXT-${input.channelCode.slice(0, 3)}-${Date.now().toString().slice(-6)}`;
@@ -1228,12 +1234,11 @@ export class QftMarketingBusinessService {
 
   async listTenant58Orders(tenant: TenantContext, query: { orderStatus?: string; keyword?: string }) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const unrestricted = isUnrestrictedScope(tenant);
       const roomScopeWhere = buildPrimaryRoomOperationalScopeWhere(tenant);
       const [allOrdersRaw, rooms] = await Promise.all([
         tx.marketingTenant58Order.findMany({ orderBy: [{ createdAt: 'desc' }] }),
         tx.room.findMany({
-          where: unrestricted ? { deletedAt: null } : roomScopeWhere,
+          where: roomScopeWhere,
           include: { housing: { select: { doorNumber: true, community: { select: { communityName: true } } } } },
           orderBy: [{ houseCode: 'asc' }, { roomNumber: 'asc' }],
           take: 100,
@@ -1326,7 +1331,7 @@ export class QftMarketingBusinessService {
       if (resolvedStoreId) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '目标门店不存在或超出数据权限范围');
       } else {
-        resolvedStoreId = tenant.storeId ?? null;
+        resolvedStoreId = defaultWorkStoreId(tenant);
       }
       const orderNo = `WB58-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${Date.now().toString().slice(-4)}`;
       const created = await tx.marketingTenant58Order.create({
@@ -1535,7 +1540,7 @@ export class QftMarketingBusinessService {
       if (resolvedStoreId) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '目标门店不存在或超出数据权限范围');
       } else {
-        resolvedStoreId = tenant.storeId ?? null;
+        resolvedStoreId = defaultWorkStoreId(tenant);
       }
       const amount = toMoneyStr(input.supervisedAmount);
       const supervisionNo = `ZJJG-${new Date().toISOString().slice(2, 7).replace('-', '')}-${Date.now().toString().slice(-4)}`;

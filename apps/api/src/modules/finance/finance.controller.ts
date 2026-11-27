@@ -287,8 +287,12 @@ export class FinanceController {
 
   @Get('payouts/export')
   @RequirePermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE)
-  async exportPayoutsExcel(@CurrentTenant() tenant: TenantContext, @Res() reply: FastifyReply) {
-    const file = await this.financeExcelService.exportPayoutsExcel(tenant);
+  async exportPayoutsExcel(
+    @CurrentTenant() tenant: TenantContext,
+    @Res() reply: FastifyReply,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    const file = await this.financeExcelService.exportPayoutsExcel(tenant, storeId);
     sendExcelReply(reply, file.filename, file.buffer);
   }
 

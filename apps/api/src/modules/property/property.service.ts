@@ -31,7 +31,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 import { buildQftExcelBuffer, parseUploadedExcelRows } from '../../common/excel.util';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { defaultWorkStoreId, forWorkList, workStoreWhere } from '../../common/work-context';
+import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import {
   assertMembersInCompany,
@@ -60,10 +60,10 @@ export class PropertyService {
   }
 
   private async assertRoomInScope(tx: TenantTxClient, tenant: TenantContext, roomId: string): Promise<void> {
-    if (tenant.isSuperManager || tenant.dataRange === 'COMPANY') return;
+    if ((tenant.isSuperManager || tenant.dataRange === 'COMPANY') && !tenant.workContextOptions) return;
     const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
     const ok = await tx.room.findFirst({
-      where: { AND: [scopeWhere, { id: roomId }] },
+      where: { AND: [workStoreWhere(tenant), scopeWhere, { id: roomId }] },
       select: { id: true },
     });
     if (!ok) {
@@ -349,7 +349,7 @@ export class PropertyService {
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeRoomWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
+      const scopeRoomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const storeWhere = workStoreWhere(tenant, filters.storeId);
       const useVisibleRange = !tenant.isSuperManager && tenant.dataRange !== 'COMPANY';
       const where: Prisma.HousingWhereInput = {
@@ -607,7 +607,7 @@ export class PropertyService {
       decorationState?: string;
     },
   ): Prisma.RoomWhereInput {
-    const scopeWhere = buildRoomDataScopeWhere(forWorkList(tenant)) as Prisma.RoomWhereInput;
+    const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
     const andFilters: Prisma.RoomWhereInput[] = [workStoreWhere(tenant, filters.storeId), scopeWhere];
     if (filters.businessType) {
       andFilters.push({ businessType: filters.businessType as Prisma.EnumBusinessTypeFilter });
@@ -1266,7 +1266,7 @@ export class PropertyService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const room = await tx.room.findFirst({
-        where: { AND: [scopeWhere, { id: roomId }] },
+        where: { AND: [workStoreWhere(tenant), scopeWhere, { id: roomId }] },
         include: {
           housing: {
             include: {
@@ -2903,7 +2903,7 @@ export class PropertyService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const room = await tx.room.findFirst({
-        where: { AND: [scopeWhere, { id: roomId }] },
+        where: { AND: [workStoreWhere(tenant), scopeWhere, { id: roomId }] },
         include: {
           housing: {
             include: {

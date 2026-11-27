@@ -22,6 +22,7 @@ import {
 import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
+import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 
@@ -63,7 +64,8 @@ export class LeasingSubmenusService {
     tenant: TenantContext,
     extraSelfField?: 'creatorMemberId' | 'handlerMemberId',
   ): Promise<Record<string, unknown>> {
-    if (isUnrestrictedScope(tenant)) return {};
+    const store = workStoreWhere(tenant);
+    if (isUnrestrictedScope(tenant)) return store;
     if (tenant.dataRange === 'SELF') {
       const [rooms, housings] = await Promise.all([
         tx.room.findMany({
@@ -80,7 +82,7 @@ export class LeasingSubmenusService {
       if (housings.length > 0) orClauses.push({ housingId: { in: housings.map((h) => h.id) } });
       if (extraSelfField) orClauses.push({ [extraSelfField]: tenant.memberId });
       if (orClauses.length === 0) return { id: { in: [] } };
-      return { OR: orClauses };
+      return { ...store, OR: orClauses };
     }
     const allowedStoreIds = resolveAllowedStoreIds(tenant) ?? [];
     return { storeId: { in: allowedStoreIds } };
@@ -98,6 +100,7 @@ export class LeasingSubmenusService {
     },
     notFoundMessage: string,
   ): Promise<void> {
+    if (workStoreWhere(tenant).storeId) assertStoreIdInTenantScope(tenant, record.storeId, notFoundMessage);
     if (isUnrestrictedScope(tenant)) return;
     if (record.roomId) {
       await assertRoomOperationalInScope(tx, tenant, record.roomId, notFoundMessage);
@@ -219,7 +222,7 @@ export class LeasingSubmenusService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = (await this.buildOperationalEntityScopeWhere(tx, tenant, 'creatorMemberId')) as Prisma.DecorateReportWhereInput;
       const where: Prisma.DecorateReportWhereInput = {
-        AND: [scopeWhere, this.buildDecorateWhere(filters)],
+        AND: [workStoreWhere(tenant, filters.storeId), scopeWhere, this.buildDecorateWhere(filters)],
       };
       const [rows, total] = await Promise.all([
         tx.decorateReport.findMany({
@@ -375,9 +378,9 @@ export class LeasingSubmenusService {
         }
       }
 
-      const allowedStoreIds = resolveAllowedStoreIds(tenant);
-      const resolvedStoreId = input.storeId ?? room?.storeId ?? housing?.storeId ?? (!isUnrestrictedScope(tenant) ? (tenant.storeId ?? allowedStoreIds?.[0] ?? null) : null);
-      if (!isUnrestrictedScope(tenant)) {
+      const needsStore = !isUnrestrictedScope(tenant) || !!workStoreWhere(tenant).storeId;
+      const resolvedStoreId = input.storeId ?? room?.storeId ?? housing?.storeId ?? (needsStore ? defaultWorkStoreId(tenant) : null);
+      if (needsStore) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '关联门店不存在');
       }
       if (resolvedStoreId) {
@@ -1323,7 +1326,7 @@ export class LeasingSubmenusService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = (await this.buildOperationalEntityScopeWhere(tx, tenant)) as Prisma.PropertyAssetWhereInput;
       const where: Prisma.PropertyAssetWhereInput = {
-        AND: [scopeWhere, this.buildAssetWhere(filters)],
+        AND: [workStoreWhere(tenant, filters.storeId), scopeWhere, this.buildAssetWhere(filters)],
       };
       const [rows, total] = await Promise.all([
         tx.propertyAsset.findMany({
@@ -1455,9 +1458,9 @@ export class LeasingSubmenusService {
     }
     const resolvedHousingId = input.housingId ?? room?.housingId ?? null;
 
-    const allowedStoreIds = resolveAllowedStoreIds(tenant);
-    const resolvedStoreId = input.storeId ?? room?.storeId ?? room?.housing?.storeId ?? (!isUnrestrictedScope(tenant) ? (tenant.storeId ?? allowedStoreIds?.[0] ?? null) : null);
-    if (!isUnrestrictedScope(tenant)) {
+    const needsStore = !isUnrestrictedScope(tenant) || !!workStoreWhere(tenant).storeId;
+    const resolvedStoreId = input.storeId ?? room?.storeId ?? room?.housing?.storeId ?? (needsStore ? defaultWorkStoreId(tenant) : null);
+    if (needsStore) {
       assertStoreIdInTenantScope(tenant, resolvedStoreId, '关联门店不存在');
     }
     if (resolvedStoreId) {
@@ -1874,7 +1877,7 @@ export class LeasingSubmenusService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = (await this.buildOperationalEntityScopeWhere(tx, tenant, 'handlerMemberId')) as Prisma.GoodsWorkOrderWhereInput;
       const where: Prisma.GoodsWorkOrderWhereInput = {
-        AND: [scopeWhere, this.buildGoodsWhere(filters)],
+        AND: [workStoreWhere(tenant, filters.storeId), scopeWhere, this.buildGoodsWhere(filters)],
       };
       const [rows, total] = await Promise.all([
         tx.goodsWorkOrder.findMany({
@@ -2080,9 +2083,9 @@ export class LeasingSubmenusService {
         }
       }
 
-      const allowedStoreIds = resolveAllowedStoreIds(tenant);
-      const resolvedStoreId = input.storeId ?? room?.storeId ?? housing?.storeId ?? (!isUnrestrictedScope(tenant) ? (tenant.storeId ?? allowedStoreIds?.[0] ?? null) : null);
-      if (!isUnrestrictedScope(tenant)) {
+      const needsStore = !isUnrestrictedScope(tenant) || !!workStoreWhere(tenant).storeId;
+      const resolvedStoreId = input.storeId ?? room?.storeId ?? housing?.storeId ?? (needsStore ? defaultWorkStoreId(tenant) : null);
+      if (needsStore) {
         assertStoreIdInTenantScope(tenant, resolvedStoreId, '关联门店不存在');
       }
       if (resolvedStoreId) {
