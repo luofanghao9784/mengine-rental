@@ -108,7 +108,7 @@ import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
-import { computeAccruedUnpaidBills, finalizeCheckoutInTx } from './checkout-finalizer';
+import { computeAccruedUnpaidBills, computeCheckoutDeposit, finalizeCheckoutInTx } from './checkout-finalizer';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
 import {
   assertHasAnyContractPermission,
@@ -2975,7 +2975,8 @@ export class ContractService {
       );
 
       const preview = calculateCheckoutPreview({
-        depositMoney: toMoneyStr(c.depositMoney),
+        depositMoney: await computeCheckoutDeposit(tx, c),
+        rentType: c.rentType,
         monthlyRent: toMoneyStr(c.rentPrice),
         contractStart: c.contractStart.toISOString().slice(0, 10),
         actualCheckoutDate,
@@ -3051,6 +3052,9 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
       }
       await this.assertContractWriteInScope(tx, tenant, c.id);
+      if (c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION && c.contractStatus === 'CHECKING_OUT') {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '该合同已有待处理的退房审批');
+      }
       if (!contractAllowedActions(c, new Date()).checkout && !(c.contractStatus === 'CHECKING_OUT' && input.bypassApprovalGate)) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
@@ -3088,7 +3092,8 @@ export class ContractService {
           '0.00',
         );
         const preview = calculateCheckoutPreview({
-          depositMoney: toMoneyStr(c.depositMoney),
+          depositMoney: await computeCheckoutDeposit(tx, c),
+          rentType: c.rentType,
           monthlyRent: toMoneyStr(c.rentPrice),
           contractStart: c.contractStart.toISOString().slice(0, 10),
           actualCheckoutDate: input.actualCheckoutDate,

@@ -83,7 +83,14 @@ describe('合同生命周期', () => {
     const old = { ...contract, lifecycleVersion: 1, contractStatus: 'CHECKING_OUT' };
     expect(deriveContractDisplay({ ...old, contractEnd: new Date('2026-11-28') }, today).displayStatus).toBe('在租中');
     expect(deriveContractDisplay({ ...old, contractEnd: today }, today).displayStatus).toBe('已到期');
-    expect(contractAllowedActions({ ...old, lifecycleVersion: 2 }, now)).toMatchObject(unrestricted);
+  });
+
+  it.each(['TENANT_RECEIVABLE', 'LANDLORD_PAYABLE'] as const)('新合同 %s 在退房审批期间关闭合同操作', (rentType) => {
+    const pending = { ...contract, rentType, contractStatus: 'CHECKING_OUT' };
+    expect(deriveContractDisplay(pending, today).displayBadge).toBe('退房中');
+    expect(contractAllowedActions(pending, now)).toMatchObject({
+      ...restricted, sign: false, sublease: false, extend: false,
+    });
   });
 
   it('续约优先于结清，已结清或已被续约的新版合同关闭操作门', () => {

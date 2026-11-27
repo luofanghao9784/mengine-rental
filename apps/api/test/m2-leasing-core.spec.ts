@@ -4110,6 +4110,12 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     );
     expect(afterSign).toBeTruthy();
     createdApprovalIds.push(afterSign!.id);
+    expect(afterSign).toHaveProperty('payloadSnapshot');
+    expect(afterSign).not.toHaveProperty('payloadSnapshot.depositMoney');
+    const afterSignDetail = await req('GET', `/api/v1/approvals/${afterSign!.id}`, { token: adminToken });
+    expect(afterSignDetail.status).toBe(200);
+    expect(afterSignDetail.json.data).toHaveProperty('payloadSnapshot');
+    expect(afterSignDetail.json.data).not.toHaveProperty('payloadSnapshot.depositMoney');
     const approveAfterSign = await req('POST', `/api/v1/approvals/${afterSign!.id}/decision`, {
       token: adminToken,
       body: { decision: 'APPROVE', comment: '签后复核通过，进入在租中', version: afterSign!.version },

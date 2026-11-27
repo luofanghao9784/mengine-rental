@@ -79,7 +79,9 @@ function isAfterAuditOverdue(c: ContractState, now: Date) {
 export function contractAllowedActions(c: ContractState, now: Date) {
   const tab = contractTabStatus(c);
   const current = c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
-  const inLease = current ? tab === '在租中' || tab === '合约中' : c.contractStatus === 'ACTIVE';
+  const inLease = current
+    ? c.contractStatus !== 'CHECKING_OUT' && (tab === '在租中' || tab === '合约中')
+    : c.contractStatus === 'ACTIVE';
   const canChange = inLease || (current && tab === '待签字');
   const tenant = c.rentType === 'TENANT_RECEIVABLE';
   const overdue = isAfterAuditOverdue(c, now);

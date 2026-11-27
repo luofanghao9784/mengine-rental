@@ -48,7 +48,6 @@ export async function enqueueContractSignAudit(
         contractNo: contract.contractNo,
         counterpartyName: contract.counterpartyNameSnapshot,
         rentPrice: toMoneyStr(contract.rentPrice),
-        depositMoney: toMoneyStr(contract.depositMoney),
         ...extraSnapshot,
       },
     },
