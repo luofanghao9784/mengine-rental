@@ -5319,14 +5319,13 @@ function PropertyContent() {
           frozen={filtersFrozen}
           stores={stores ?? []}
           members={orgMembers ?? []}
-          onApply={(next, frozen) => {
+          onApply={(next, frozen, cleared) => {
+            if (cleared) resetAllFilters();
             setFiltersFrozen(frozen);
             setPage(1);
-            if (next.subState !== opFilter) {
-              setOpFilter(next.subState as typeof opFilter);
-            }
-            if (next.storeId !== storeFilter) setStoreFilter(next.storeId);
-            if (next.keyword !== keyword) setKeyword(next.keyword);
+            setOpFilter(next.subState as typeof opFilter);
+            setStoreFilter(next.storeId);
+            setKeyword(next.keyword);
             setExtFilters(next);
           }}
           onClose={() => setMoreFiltersOpen(false)}

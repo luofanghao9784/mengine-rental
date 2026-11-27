@@ -159,20 +159,14 @@ export function MoreFiltersDrawer({
   stores: RoomFilterStores;
   members: RoomFilterMembers;
   frozen: boolean;
-  onApply: (next: ExtendedRoomFilters, frozen: boolean) => void;
+  onApply: (next: ExtendedRoomFilters, frozen: boolean, cleared: boolean) => void;
   onClose: () => void;
 }) {
   return (
     <QftFilterDrawer
       open={open}
       value={filters}
-      emptyValue={{
-        ...INITIAL_EXTENDED_FILTERS,
-        businessType: filters.businessType,
-        leaseState: filters.leaseState,
-        searchField: filters.searchField,
-        searchValue: filters.searchValue,
-      }}
+      emptyValue={INITIAL_EXTENDED_FILTERS}
       frozen={frozen}
       onApply={onApply}
       onClose={onClose}

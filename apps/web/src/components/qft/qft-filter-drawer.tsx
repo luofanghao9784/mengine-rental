@@ -9,7 +9,7 @@ interface QftFilterDrawerProps<T> {
   value: T;
   emptyValue: T;
   frozen: boolean;
-  onApply: (value: T, frozen: boolean) => void;
+  onApply: (value: T, frozen: boolean, cleared: boolean) => void;
   onClose: () => void;
   children: (value: T, onChange: (value: T) => void) => ReactNode;
 }
@@ -24,6 +24,7 @@ function QftFilterDrawerSession<T>({
 }: QftFilterDrawerProps<T>) {
   const [draft, setDraft] = useState(value);
   const [freezeDraft, setFreezeDraft] = useState(frozen);
+  const [cleared, setCleared] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
@@ -47,7 +48,7 @@ function QftFilterDrawerSession<T>({
         className="flex h-full flex-col"
         onSubmit={(event) => {
           event.preventDefault();
-          onApply(draft, freezeDraft);
+          onApply(draft, freezeDraft, cleared);
           onClose();
         }}
       >
@@ -62,6 +63,7 @@ function QftFilterDrawerSession<T>({
             onClick={() => {
               setDraft(emptyValue);
               setFreezeDraft(false);
+              setCleared(true);
             }}
             className="mw-btn-secondary px-2.5 py-1 text-[12px]"
           >
