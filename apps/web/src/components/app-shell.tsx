@@ -34,7 +34,7 @@ import { useAuth } from './auth-provider';
 import { useWorkspaceTabs } from './workspace-tabs-provider';
 import { MengineLogo } from '@/components/mengine-logo';
 import { MwSelect } from '@/components/mw-select';
-import { WorkspaceCityPreference } from './workspace/workspace-context-switcher-slot';
+import { StoreCitySwitcher } from './store-city-switcher';
 import { WorkspaceFooter } from './workspace/workspace-footer';
 import { WorkspaceNavigation, type WorkspaceModule } from './workspace/workspace-navigation';
 
@@ -799,7 +799,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
-            <WorkspaceCityPreference key={profile.companyId} companyId={profile.companyId} />
+            <StoreCitySwitcher key={profile.companyId} />
 
             {/* Compact Company Switcher */}
             <MwSelect

@@ -2,11 +2,10 @@
 
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { MapPin } from 'lucide-react';
 import type { SwitchWorkContextRequest, WorkContextOptionsDto } from '@mengine/contracts';
 import { apiRequest } from '@/lib/api';
 import { useAuth } from './auth-provider';
-import { MwSelect } from './mw-select';
+import { WorkspaceContextSwitcherSlot } from './workspace/workspace-context-switcher-slot';
 
 export function StoreCitySwitcher() {
   const { profile } = useAuth();
@@ -34,48 +33,22 @@ export function StoreCitySwitcher() {
   if (!data) return null;
 
   const { context, stores, canSelectCity, canSelectCompany } = data;
-  const cities = [...new Map(stores.map((store) => [store.cityId, store.cityName]))];
-  const cityStores = stores.filter((store) => store.cityId === context.currentWorkCityId);
+  const cities = [...new Map(stores.map((store) => [store.cityId, { id: store.cityId, cityName: store.cityName }])).values()];
 
   return (
-    <div className="relative flex shrink-0 items-center gap-1">
-      <MwSelect
-        aria-label="工作城市"
-        size="xs"
-        className="w-[104px]"
-        leadingIcon={<MapPin className="h-3.5 w-3.5 text-mw-cobalt" />}
-        value={context.currentWorkCityId ?? 'COMPANY'}
-        disabled={busy}
-        onChange={({ target: { value } }) => {
-          if (value === 'COMPANY') return void switchTo({ mode: 'COMPANY' });
-          if (value === context.currentWorkCityId) return;
-          if (canSelectCity) return void switchTo({ mode: 'CITY', cityId: value });
-          const first = stores.find((store) => store.cityId === value);
-          if (first) void switchTo({ mode: 'STORE', storeId: first.id });
-        }}
-      >
-        {canSelectCompany && <option value="COMPANY">全公司</option>}
-        {cities.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-      </MwSelect>
-      {context.currentWorkCityId && (
-        <MwSelect
-          aria-label="工作门店"
-          size="xs"
-          className="w-[126px]"
-          value={context.currentWorkStoreId ?? 'CITY'}
-          disabled={busy}
-          onChange={({ target: { value } }) => {
-            if (value === 'CITY' && context.currentWorkCityId) {
-              return void switchTo({ mode: 'CITY', cityId: context.currentWorkCityId });
-            }
-            if (value !== context.currentWorkStoreId) void switchTo({ mode: 'STORE', storeId: value });
-          }}
-        >
-          {canSelectCity && <option value="CITY">该城市全部门店</option>}
-          {cityStores.map((store) => <option key={store.id} value={store.id}>{store.storeName}</option>)}
-        </MwSelect>
-      )}
-      {error && <span role="alert" className="mw-popover absolute right-0 top-full min-w-40 p-2 text-xs text-red-700">{error}</span>}
-    </div>
+    <WorkspaceContextSwitcherSlot
+      current={{ cityId: context.currentWorkCityId, storeId: context.currentWorkStoreId, scopeMode: context.workScopeMode }}
+      cities={cities}
+      stores={stores}
+      canSelectCity={canSelectCity}
+      canSelectCompany={canSelectCompany}
+      disabled={busy}
+      error={error}
+      onSwitch={(next) => {
+        if (next.scopeMode === 'COMPANY') return switchTo({ mode: 'COMPANY' });
+        if (next.scopeMode === 'CITY' && next.cityId) return switchTo({ mode: 'CITY', cityId: next.cityId });
+        if (next.scopeMode === 'STORE' && next.storeId) return switchTo({ mode: 'STORE', storeId: next.storeId });
+      }}
+    />
   );
 }
