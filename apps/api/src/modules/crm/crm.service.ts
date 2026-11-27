@@ -208,7 +208,7 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-      assertWorkStoreWritable(tenant, storeId);
+      assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
       if (!store) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
@@ -580,7 +580,7 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-      assertWorkStoreWritable(tenant, storeId);
+      assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
       const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
       if (!store) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');

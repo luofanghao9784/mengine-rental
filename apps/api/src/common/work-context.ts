@@ -122,9 +122,17 @@ function resolvePrimaryStoreIds(tenant: TenantContext): string[] | null {
   return [tenant.storeId];
 }
 
-export function assertWorkStoreWritable(tenant: TenantContext, storeId: string): void {
+export function assertWorkStoreWritable(
+  tenant: TenantContext,
+  storeId: string,
+  notFoundMessage?: string,
+): void {
   const allowed = resolveAllowedStoreIds(tenant);
   if (allowed !== null && !allowed.includes(storeId)) {
+    const options = tenant.workContextOptions;
+    if (notFoundMessage && (!options || !workStoresInContext(options).some((store) => store.id === storeId))) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, notFoundMessage);
+    }
     throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '当前工作范围无权在此门店新建记录');
   }
 }
