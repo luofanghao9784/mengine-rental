@@ -85,6 +85,10 @@ describe('M3 Leasing Submenus Backend Parity (F10 + F11 + FORCE RLS + RBAC + PII
     });
     expect(loginAlpha.status).toBe(200);
     adminAlphaToken = loginAlpha.json.data.tokens.accessToken;
+    const companyScope = await req('PUT', '/api/v1/auth/work-context', {
+      token: adminAlphaToken, body: { mode: 'COMPANY' },
+    });
+    expect(companyScope.status).toBe(200);
 
     // Separate session for adminBeta so adminAlphaToken stays valid
     const loginBetaInit = await req('POST', '/api/v1/auth/login', {

@@ -766,6 +766,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
 
     it('F8-B3: CENTRALIZED room profile includes 物品增减 & 装修记录 tabs while WHOLE room profile omits them', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
       const focusProfile = assertApiSuccess(
         await adminAlpha.get<Record<string, any>>(`/api/v1/rooms/${DEMO_IDS.roomAlphaFocus1}/profile`),

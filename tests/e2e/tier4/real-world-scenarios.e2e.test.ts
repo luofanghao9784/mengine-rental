@@ -296,6 +296,7 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
 
   it('S2: 集中项目双模式运营闭环: 自持与租赁他人物业3步建档 -> 多间出房签约 -> 批量修改收/出房业务员(type=1 vs type=2隔离) -> 门店合并批量转移与统计验证', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const sourceStore = await createTempStoreAndGroup(client, tracker, 's2-src');
     const targetStore = await createTempStoreAndGroup(client, tracker, 's2-dst');
     await configureStoreHouseCodePrefix(client, tracker, targetStore.storeId, ['CENTRALIZED'], 'S2-');
@@ -447,7 +448,6 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
       [200, 201],
     );
 
-    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const srcStats = assertApiSuccess(
       await client.get<Record<string, any>>('/api/v1/rooms/statistics', {
         query: { storeId: sourceStore.storeId, businessType: 'CENTRALIZED' },
@@ -468,6 +468,7 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
 
   it('S3: 集中资产与运维协同闭环: 集中房间创建 -> 供应商登记 -> 装修报表发起/审核/复核 -> 资产入库与物品增配/置换工单 -> 巡房管家任务转维修工单', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const butler = await createTempStaff(client, tracker, { storeId: DEMO_IDS.storeXuhui, label: 's3bt' });
 
     const created = assertApiSuccess(
@@ -660,6 +661,7 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
 
   it('S4: 门店架构调整与流水隔离: 临时源/目标门店与业务员 -> 整/合租房源与出房账单流水 -> 批量业务员替换 -> 门店转移 -> 验证 houseCode 与历史流水保持原样且房态归属新店', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const sourceStore = await createTempStoreAndGroup(client, tracker, 's4-src');
     const targetStore = await createTempStoreAndGroup(client, tracker, 's4-dst');
     await configureStoreHouseCodePrefix(client, tracker, targetStore.storeId, ['WHOLE', 'JOINT'], 'S4-');
@@ -733,7 +735,6 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
     );
     await approvePendingByEntity(client, contract.id, 'TENANT_AFTER_SIGN');
 
-    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const bills = assertApiSuccess(
       await client.get<Array<Record<string, any>>>('/api/v1/finance/bills', {
         query: { storeId: sourceStore.storeId, pageSize: 50 },

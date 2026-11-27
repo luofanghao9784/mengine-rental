@@ -388,6 +388,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
 
     it('F10-B5: hotel order rejects checkOut <= checkIn and invalid transition (RESERVED -> CHECK_OUT)', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
       const badDatesRes = await adminAlpha.post<Record<string, any>>('/api/v1/hotel-orders', {
         roomId: DEMO_IDS.roomAlphaFocus1,
@@ -430,6 +431,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
   describe('F11: 装修报表 / 供应商 / 资产管理 / 集中物品工单报表 Boundaries', () => {
     it('F11-B1: decorate-report rejects invalid audit state transition (PENDING_SUBMIT skipping to RECHECK/APPROVED)', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
       const createRes = await adminAlpha.post<Record<string, any>>('/api/v1/decorate-reports', {
         storeId: DEMO_IDS.storeXuhui,
@@ -488,6 +490,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
 
     it('F11-B3: assets reject negative quantity/unitPrice (400) and non-existent roomId (400/404)', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
       const negQtyRes = await adminAlpha.post<Record<string, any>>('/api/v1/assets', {
         storeId: DEMO_IDS.storeXuhui,
@@ -514,6 +517,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
 
     it('F11-B4: goods-work-orders reject non-centralized (WHOLE) room and invalid operationType', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
       const wholeRoomRes = await adminAlpha.post<Record<string, any>>('/api/v1/goods-work-orders', {
         storeId: DEMO_IDS.storePudong,
@@ -545,6 +549,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
 
     it('F11-B5: enforces cross-tenant RLS (404) and RBAC 403 across decorate-reports, suppliers, assets, and goods-work-orders', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
       const { client: adminBeta } = await clientFor('adminBeta');
       const { client: agentAlpha } = await clientFor('agentAlpha');
 

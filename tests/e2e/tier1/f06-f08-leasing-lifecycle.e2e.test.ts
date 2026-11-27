@@ -166,6 +166,7 @@ describe('Tier 1 — F6: Landlord & Centralized Project Registration Lifecycle (
 
   it('F6-03: registers CENTRALIZED SELF_OWNED project with 3-step roomTypes & room allocation (no landlord payable contract)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const houseCode = uniqueTag('F6CS');
 
     const res = await client.post<Record<string, any>>('/api/v1/housings', {
@@ -226,6 +227,7 @@ describe('Tier 1 — F6: Landlord & Centralized Project Registration Lifecycle (
 
   it('F6-04: registers CENTRALIZED LEASED_FROM_LANDLORD with rent-free (freeRentType=2), escalation (addType=1), and repair plan (extendType=2)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const houseCode = uniqueTag('F6CL');
 
     const res = await client.post<Record<string, any>>('/api/v1/housings', {
@@ -735,6 +737,7 @@ describe('Tier 1 — F8: Room State Views, Panoramic Profiles & Saved Views (5 t
 
   it('F8-03: reads GET /rooms/:id/profile panoramic tabs incl. centralized goodsWorkOrders & decorateReports', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const profileRes = await client.get<Record<string, any>>(`/api/v1/rooms/${DEMO_IDS.roomAlphaFocus1}/profile`);
     const profile = assertApiSuccess(profileRes, 200);
 
@@ -756,6 +759,7 @@ describe('Tier 1 — F8: Room State Views, Panoramic Profiles & Saved Views (5 t
 
   it('F8-04: reads GET /housings/:id/classic-bundle with landlord/project detail, right-rail butler & split summary', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const bundleRes = await client.get<Record<string, any>>(
       `/api/v1/housings/${DEMO_IDS.housingAlphaFocus}/classic-bundle`,
     );

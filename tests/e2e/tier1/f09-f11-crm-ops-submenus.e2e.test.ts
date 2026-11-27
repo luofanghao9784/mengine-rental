@@ -419,6 +419,7 @@ describe('Tier 1 — F10: Patrol, Work Orders, IoT, Property Verify & Hotel Orde
 
   it('F10-05: creates hotel order with roomTypeName linkage and transitions CHECK_IN -> CHECK_OUT', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
     const order = assertApiSuccess(
       await client.post<Record<string, any>>('/api/v1/hotel-orders', {
@@ -480,6 +481,7 @@ describe('Tier 1 — F11: Leasing Submenus (Decorate Reports, Suppliers, Assets 
 
   it('F11-01: performs decorate-reports CRUD & multi-stage audit transition (SUBMIT -> AUDIT -> RECHECK -> APPROVED)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
     const report = assertApiSuccess(
       await client.post<Record<string, any>>('/api/v1/decorate-reports', {
@@ -587,6 +589,7 @@ describe('Tier 1 — F11: Leasing Submenus (Decorate Reports, Suppliers, Assets 
 
   it('F11-03: performs assets CRUD & room linkage (POST/GET/PATCH/DELETE /assets)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const assetName = `格力变频空调_${uniqueTag('AST')}`;
 
     const asset = assertApiSuccess(
@@ -629,6 +632,7 @@ describe('Tier 1 — F11: Leasing Submenus (Decorate Reports, Suppliers, Assets 
 
   it('F11-04: creates ADD_ITEM/REMOVE_ITEM/REPLACE_ITEM goods work orders & fetches statistics', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
     const ops = [
       { operationType: 'ADD_ITEM', channelSource: '全新购买', itemName: `智能电视_${uniqueTag('G1')}` },
@@ -672,6 +676,7 @@ describe('Tier 1 — F11: Leasing Submenus (Decorate Reports, Suppliers, Assets 
 
   it('F11-05: surfaces linked asset, goods work order & decorate report records on centralized room profile', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
     const asset = assertApiSuccess(
       await client.post<Record<string, any>>('/api/v1/assets', {

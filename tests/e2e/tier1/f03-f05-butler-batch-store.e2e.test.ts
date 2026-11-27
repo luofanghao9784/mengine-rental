@@ -485,6 +485,7 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
 
   it('F5-01: previews store housing transfer counts (POST /housings/transfer-store/preview)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const storeA = await createTempStore(client, tracker, 'PREV-A');
     const storeB = await createTempStore(client, tracker, 'PREV-B');
     await configureStoreHouseCodePrefix(client, tracker, storeB.id, ['WHOLE'], 'PRV-');
@@ -506,6 +507,7 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
 
   it('F5-02: executes store transfer moving temp store housings & rooms to target store (transferType: 1)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const storeA = await createTempStore(client, tracker, 'SRC-ST');
     const storeB = await createTempStore(client, tracker, 'DST-ST');
     await configureStoreHouseCodePrefix(client, tracker, storeB.id, ['WHOLE'], 'DST-');
@@ -532,6 +534,7 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
 
   it('F5-03: executes group transfer moving group housings & rooms to target group (transferType: 2)', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const storeA = await createTempStore(client, tracker, 'GRP-ST');
     await configureStoreHouseCodePrefix(client, tracker, storeA.id, ['WHOLE'], 'GRP-');
     const group1 = await createTempGroup(client, storeA.id, 'G1');
@@ -563,6 +566,7 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
 
   it('F5-04: preserves houseCode verbatim after store transfer', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const storeA = await createTempStore(client, tracker, 'CODE-A');
     const storeB = await createTempStore(client, tracker, 'CODE-B');
     await configureStoreHouseCodePrefix(client, tracker, storeB.id, ['WHOLE'], 'CDB-');
@@ -593,6 +597,7 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
 
   it('F5-05: preserves historical financial flow store attribution while migrating active work orders & housings to new store', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const storeA = await createTempStore(client, tracker, 'HIST-A');
     const storeB = await createTempStore(client, tracker, 'HIST-B');
     await configureStoreHouseCodePrefix(client, tracker, storeB.id, ['WHOLE'], 'HSB-');
@@ -663,7 +668,6 @@ describe('Tier 1 — F5: Store & Group Batch Housing Transfer (5 tests)', () => 
     const hAfter = assertApiSuccess(await client.get<Record<string, any>>(`/api/v1/housings/${housing.id}`), 200);
     expect(hAfter.storeId).toBe(storeB.id);
 
-    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const woList = assertApiSuccess(
       await client.get<Array<Record<string, any>>>('/api/v1/work-orders', {
         query: { storeId: storeB.id, pageSize: 50 },

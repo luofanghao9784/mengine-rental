@@ -125,6 +125,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-01: STORE-scoped user cannot read, mutate, sign, extend, terminate, or batch-transfer cross-store contracts/housings/rooms', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const pudongUser = await createScopedRoleClient(adminClient, tracker, {
       storeId: DEMO_IDS.storePudong,
       dataRange: 'STORE',
@@ -155,7 +156,6 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
     );
     tracker.trackContract(xhContract.id, adminClient);
 
-    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const adminSummary = assertApiSuccess(
       await adminClient.get<Record<string, any>>('/api/v1/contracts/summary-counts', {
         query: { rentType: 'TENANT_RECEIVABLE' },
@@ -459,6 +459,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-05: batchTransferSalesman and transferStore reject empty housingIds: [] and cross-store group assignment in transferType=2', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const salesmanA = await createScopedRoleClient(adminClient, tracker, { storeId: DEMO_IDS.storePudong });
     const { housing: h1 } = await createTempHousingAndRoom(adminClient, tracker, { salesmanMemberId: salesmanA.member.id });
     await createTempHousingAndRoom(adminClient, tracker, { salesmanMemberId: salesmanA.member.id });
@@ -961,6 +962,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-13: STORE-scoped user cannot read or mutate cross-store approvals, IoT locks, work orders, or CRM reserve housings', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const xuhuiStaff = await createScopedRoleClient(adminClient, tracker, {
       storeId: DEMO_IDS.storeXuhui,
       dataRange: 'STORE',
@@ -1061,6 +1063,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-15: STORE-scoped user cannot read, export, create, freeze, settle, remind, or reverse cross-store finance bills/flows/wechat-payments', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const { client: xuhuiMgrClient, session: xuhuiMgrSession } = await clientFor('managerAlpha'); // STORE_MANAGER in storeXuhui
     const xuhuiReverser = await createScopedRoleClient(adminClient, tracker, {
       storeId: DEMO_IDS.storeXuhui,
@@ -1381,6 +1384,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-18: reports/operation-analytics, reports/summary?storeId, and workbench/overview enforce STORE and SELF data scope without cross-store or peer leaks', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const { client: xuhuiMgrClient } = await clientFor('managerAlpha');
 
     const selfUserA = await createScopedRoleClient(adminClient, tracker, {
@@ -1626,6 +1630,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-19: cross-store read-only room viewing flags (otherStoreNotRented / otherStoreOtherTreatSublease) cannot escalate to cross-store room/housing/staff/contract mutations, and store transfer syncs SmartDevice.storeId', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const tag = uniqueTag('t5-gap19');
 
     const { housing: pudongHousing, primaryRoom: pudongRoom } = await createTempHousingAndRoom(
@@ -1707,9 +1712,9 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       },
     });
 
-    // 0. Legitimate cross-store READ-ONLY viewing still works
+    // 房态只读配置不授权查看工作范围外的房间详情。
     const readDetailRes = await xuhuiCrossViewer.client.get(`/api/v1/rooms/${pudongRoom.id}`);
-    expect(readDetailRes.status).toBe(200);
+    expect(readDetailRes.status).toBe(404);
 
     // 1. Cross-store batch pricing, freeze, landlord edit, staff steal, and soft-delete must be rejected
     const priceRes = await xuhuiCrossViewer.client.post('/api/v1/rooms/batch-pricing', {
@@ -1805,7 +1810,6 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
       }),
       [200, 201],
     );
-    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const [xuhuiDevices, pudongDevices] = await Promise.all([
       adminClient
         .get<Array<{ id: string; storeName: string | null }>>(
@@ -2336,6 +2340,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-25: STORE-scoped user cannot issue coupons from another store exclusive coupon campaign', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const { client: xuhuiMgrClient } = await clientFor('managerAlpha');
     const tag = uniqueTag('t5-gap25');
 
@@ -2382,6 +2387,7 @@ describe('Tier 5 — White-Box Adversarial Parity & Security Gates', () => {
 
   it('T5-GAP-26: STORE-scoped manager or SELF user cannot read, forge, update, or delete cross-store or company-wide work-order shift plans', async () => {
     const { client: adminClient } = await clientFor('adminAlpha');
+    assertApiSuccess(await adminClient.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const { client: xuhuiMgrClient } = await clientFor('managerAlpha');
     const tag = uniqueTag('t5-gap26');
 

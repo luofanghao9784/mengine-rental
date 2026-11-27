@@ -453,6 +453,7 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
 
   it('T3-04: 分配房源管家(F3) -> 本店房源批量转移(F5) -> 校验转移后管家归属与新店面房态统计一致', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const sourceStore = await createTempStoreAndGroup(client, tracker, 't304-src');
     const targetStore = await createTempStoreAndGroup(client, tracker, 't304-dst');
     await configureStoreHouseCodePrefix(client, tracker, targetStore.storeId, ['WHOLE'], 'T304-');
@@ -506,7 +507,6 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
     expect(hAfter.storeId).toBe(targetStore.storeId);
     expect(hAfter.butlerMemberId).toBe(butler.id);
 
-    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const srcStats = assertApiSuccess(
       await client.get<Record<string, any>>('/api/v1/rooms/statistics', {
         query: { storeId: sourceStore.storeId, businessType: 'WHOLE' },
@@ -526,6 +526,7 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
 
   it('T3-05: 批量修改出房业务员 type=2 (F4) -> 紧接本店房源转移(F5) -> 校验新业务员与新店面同时生效且 houseCode 保持不变', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const sourceStore = await createTempStoreAndGroup(client, tracker, 't305-src');
     const targetStore = await createTempStoreAndGroup(client, tracker, 't305-dst');
     await configureStoreHouseCodePrefix(client, tracker, targetStore.storeId, ['JOINT'], 'T305-');
@@ -772,6 +773,7 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
 
   it('T3-08: 集中项目(F6) -> 门店转移(F5) -> 关联装修报表(F11) & 集中物品工单报表(F11) & 巡房/维修(F10) 均反映新门店', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
     const sourceStore = await createTempStoreAndGroup(client, tracker, 't308-src');
     const targetStore = await createTempStoreAndGroup(client, tracker, 't308-dst');
     await configureStoreHouseCodePrefix(client, tracker, targetStore.storeId, ['CENTRALIZED'], 'T308-');
@@ -1136,6 +1138,7 @@ describe('Tier 3: Pairwise Cross-Feature Combination E2E Tests (T3-01 .. T3-12)'
 
   it('T3-11: 集中房间(F8) -> 创建装修报表审批(F11) + 物品增减工单(F11) -> 校验房间详情 20 页签中 物品增减 与 装修记录 同步返回', async () => {
     const { client } = await clientFor('adminAlpha');
+    assertApiSuccess(await client.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
 
     const created = assertApiSuccess(
       await client.post<Record<string, any>>('/api/v1/housings', {

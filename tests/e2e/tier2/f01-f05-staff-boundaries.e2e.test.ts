@@ -870,6 +870,7 @@ describe('Tier 2 Boundaries — F1–F5 Staff, Butler, Batch Salesman & Store Tr
 
     it('F5-B3: store transfer (transferType=1) preserves existing houseCode verbatim', async () => {
       const { client: adminAlpha } = await clientFor('adminAlpha');
+      assertApiSuccess(await adminAlpha.put('/api/v1/auth/work-context', { mode: 'COMPANY' }), 200);
       await configureStoreHouseCodePrefix(adminAlpha, tracker, DEMO_IDS.storeXuhui, ['WHOLE'], 'XH-');
       const preservedCode = uniqueTag('KEEP-CODE');
       const { housing } = await createTempHousingAndRoom(adminAlpha, tracker, {
