@@ -127,7 +127,6 @@ export interface CheckoutPreviewResult {
 
 export function calculateCheckoutPreview(input: {
   depositMoney: string;
-  rentType?: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
   monthlyRent: string;
   contractStart: string;
   actualCheckoutDate: string;
@@ -154,9 +153,7 @@ export function calculateCheckoutPreview(input: {
     else extraRefund = extraRefund.plus(val);
   }
 
-  // 正数表示公司应付。房东退回公司已付押金时，公司应收。
-  const depositSettlement = input.rentType === 'LANDLORD_PAYABLE' ? depositHeld.negated() : depositHeld;
-  const netRefundOrCollect = depositSettlement.minus(unpaid).minus(proratedRent).minus(extraDeduct).plus(extraRefund);
+  const netRefundOrCollect = depositHeld.minus(unpaid).minus(proratedRent).minus(extraDeduct).plus(extraRefund);
 
   return {
     depositHeld: toMoneyStr(depositHeld),

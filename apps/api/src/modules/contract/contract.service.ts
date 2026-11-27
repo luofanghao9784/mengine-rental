@@ -2976,7 +2976,6 @@ export class ContractService {
 
       const preview = calculateCheckoutPreview({
         depositMoney: await computeCheckoutDeposit(tx, c),
-        rentType: c.rentType,
         monthlyRent: toMoneyStr(c.rentPrice),
         contractStart: c.contractStart.toISOString().slice(0, 10),
         actualCheckoutDate,
@@ -3093,7 +3092,6 @@ export class ContractService {
         );
         const preview = calculateCheckoutPreview({
           depositMoney: await computeCheckoutDeposit(tx, c),
-          rentType: c.rentType,
           monthlyRent: toMoneyStr(c.rentPrice),
           contractStart: c.contractStart.toISOString().slice(0, 10),
           actualCheckoutDate: input.actualCheckoutDate,

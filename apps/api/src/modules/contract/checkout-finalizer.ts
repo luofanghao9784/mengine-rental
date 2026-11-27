@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
-import { Prisma } from '@mengine/database';
+import { Prisma, type ContractTreaty } from '@mengine/database';
 import {
   addMoney,
   calculateCheckoutPreview,
   encryptPii,
   maskBankAccount,
+  NEW_CONTRACT_LIFECYCLE_VERSION,
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
@@ -61,8 +62,10 @@ export async function computeAccruedUnpaidBills(
 
 export async function computeCheckoutDeposit(
   tx: Prisma.TransactionClient,
-  contract: { id: string; rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE' },
+  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
 ) {
+  if (contract.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION) return toMoneyStr(contract.depositMoney);
+
   // 按明细分摊取实收实付金额，避免把同一张账单的租金计入押金。
   const allocations = await tx.financeFlowAllocation.findMany({
     where: {
@@ -116,7 +119,6 @@ export async function finalizeCheckoutInTx(
 
   const preview = calculateCheckoutPreview({
     depositMoney: await computeCheckoutDeposit(tx, c),
-    rentType: c.rentType,
     monthlyRent: toMoneyStr(c.rentPrice),
     contractStart: c.contractStart.toISOString().slice(0, 10),
     actualCheckoutDate: params.actualCheckoutDate,

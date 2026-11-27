@@ -252,22 +252,6 @@ describe('@mengine/domain-rules', () => {
     expect(s4.finalAuditStatus).toBe('APPROVED');
   });
 
-  it.each([
-    ['TENANT_RECEIVABLE', '0.00', '0.00'],
-    ['LANDLORD_PAYABLE', '0.00', '0.00'],
-    ['TENANT_RECEIVABLE', '125.50', '125.50'],
-    ['LANDLORD_PAYABLE', '125.50', '-125.50'],
-  ] as const)('退房按 %s 的实收实付押金 %s 计算净结算额', (rentType, depositMoney, netRefundOrCollect) => {
-    expect(calculateCheckoutPreview({
-      rentType,
-      depositMoney,
-      monthlyRent: '3000.00',
-      contractStart: '2026-01-01',
-      actualCheckoutDate: '2026-01-01',
-      unpaidBillDebtSum: '0.00',
-    })).toMatchObject({ depositHeld: depositMoney, netRefundOrCollect });
-  });
-
   it('supports checkout extra adjustments, power-off protection windows, and full QFT room action matrices', () => {
     const adjusted = calculateCheckoutPreview({
       depositMoney: '3000.00',
