@@ -649,16 +649,47 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     expect(signed.contractStatus).toBe('ACTIVE');
     expect(active.contractStatus).toBe('ACTIVE');
 
-    const previewRes = await client.get<Record<string, any>>(`/api/v1/contracts/${contract.id}/checkout-preview`, {
-      query: { actualCheckoutDate: '2026-11-20' },
-    });
-    const preview = assertApiSuccess(previewRes, 200);
+    const actualCheckoutDate = '2026-11-20';
+    const previewCheckout = async () => assertApiSuccess(
+      await client.get<Record<string, any>>(`/api/v1/contracts/${contract.id}/checkout-preview`, {
+        query: { actualCheckoutDate },
+      }),
+      200,
+    );
+    expect((await previewCheckout()).depositHeld).toBe('0.00');
+
+    const bills = assertApiSuccess(
+      await client.get<Array<Record<string, any>>>('/api/v1/finance/bills', {
+        query: { keyword: housing.houseCode, tradeDirection: 'RECEIVABLE', pageSize: 50 },
+      }),
+      200,
+    );
+    const firstBill = bills.find((bill) => bill.contractId === contract.id && bill.billTerm?.startsWith('1/'));
+    expect(firstBill).toBeDefined();
+
+    // 首期账单包含租金和押金，全额收款确保押金明细也有实收分摊。
+    assertApiSuccess(
+      await client.post(
+        `/api/v1/finance/bills/${firstBill!.id}/settle`,
+        {
+          paymentMethodCode: 'wechat_pay',
+          tradeAmount: firstBill!.debtAmount,
+          transactionAt: '2026-11-01T12:00:00.000Z',
+          evidencePictureUrls: ['https://example.com/f7-06-test-receipt.png'],
+          version: firstBill!.version,
+        },
+        { headers: { 'Idempotency-Key': uniqueTag('f7-06-settle') } },
+      ),
+      200,
+    );
+
+    const preview = await previewCheckout();
     expect(preview.contractId).toBe(contract.id);
     expect(preview.depositHeld).toBe('2800.00');
     expect(preview.netRefundOrCollect).toBeDefined();
 
     const checkoutRes = await client.post<Record<string, any>>(`/api/v1/contracts/${contract.id}/checkout`, {
-      actualCheckoutDate: '2026-11-20',
+      actualCheckoutDate,
       checkoutTypeCode: 'normal_expire',
       refundAccountName: '退房租客',
       refundBankName: '招商银行',
