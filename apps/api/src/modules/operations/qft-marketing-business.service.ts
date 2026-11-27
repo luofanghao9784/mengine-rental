@@ -892,7 +892,6 @@ export class QftMarketingBusinessService {
     query: { channelCode?: string; publishStatus?: string; keyword?: string },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const unrestricted = isUnrestrictedScope(tenant);
       const roomScopeWhere = buildPrimaryRoomOperationalScopeWhere(tenant);
       const [dbChannels, allListingsRaw, rooms] = await Promise.all([
         tx.marketingPromotionChannel.findMany({ orderBy: [{ createdAt: 'asc' }] }),
