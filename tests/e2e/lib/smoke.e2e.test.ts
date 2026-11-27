@@ -81,9 +81,14 @@ describe('E2E Test Infrastructure Smoke Suite', () => {
 
     try {
       await browser.loginWebUi();
-      await browser.waitForText('租赁');
-      await browser.click('button[aria-label="展开导航菜单"]');
-      await browser.waitForText('租赁管理');
+      await browser.click('button[aria-label="租赁管理"]');
+      await browser.waitForSelector('nav[aria-label="租赁管理"]');
+      const leasingMenuText = await browser.evaluate(() =>
+        document.querySelector<HTMLElement>('nav[aria-label="租赁管理"]')?.innerText ?? '',
+      );
+      for (const label of ['租赁管理', '整租管理', '合租管理', '集中管理']) {
+        expect(leasingMenuText.split('\n')).toContain(label);
+      }
 
       await browser.goto(`${WEB_BASE_URL}/property?mode=JOINT`);
       await browser.waitForSelector('.mw-saas-sheet');

@@ -64,14 +64,17 @@ async function assertMengineVisualStyle(browser: CdpBrowser, contextLabel: strin
   ).toBeLessThanOrEqual(styleAudit.innerWidth + 1);
 }
 
-async function expandSidebarIfCollapsed(browser: CdpBrowser): Promise<void> {
-  const expandBtnExists = await browser.evaluate(() =>
-    Boolean(document.querySelector('button[aria-label="展开导航菜单"]')),
-  );
-  if (expandBtnExists) {
-    await browser.click('button[aria-label="展开导航菜单"]');
-    await browser.waitForText('租赁管理', 5000);
-  }
+async function openLeasingMenu(browser: CdpBrowser) {
+  const selector = 'nav[aria-label="租赁管理"]';
+  await browser.click('button[aria-label="租赁管理"]');
+  await browser.waitForSelector(selector);
+  return browser.evaluate((menuSelector: string) => {
+    const menu = document.querySelector<HTMLElement>(menuSelector);
+    return {
+      text: menu?.innerText ?? '',
+      labels: Array.from(menu?.querySelectorAll('a') ?? [], (link) => link.innerText.trim()),
+    };
+  }, selector);
 }
 
 describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 .. S8)', () => {
@@ -92,13 +95,10 @@ describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 
       expect(loginState.accessToken).toBeTruthy();
       expect(loginState.refreshToken).toBeTruthy();
 
-      // 2. Expand sidebar and verify 租赁管理 + 3 property mode sub-items
-      await expandSidebarIfCollapsed(browser);
-      const sidebarText = await browser.evaluate(() => document.body.innerText);
-      expect(sidebarText).toContain('租赁管理');
-      expect(sidebarText).toContain('整租管理');
-      expect(sidebarText).toContain('合租管理');
-      expect(sidebarText).toContain('集中管理');
+      // 2. 打开租赁管理二级菜单，检查标题和三种房源管理入口
+      const leasingMenu = await openLeasingMenu(browser);
+      expect(leasingMenu.text.split('\n')).toContain('租赁管理');
+      expect(leasingMenu.labels).toEqual(expect.arrayContaining(['整租管理', '合租管理', '集中管理']));
 
       // 3. Visit /property?mode=WHOLE and /property?mode=JOINT
       await browser.goto(`${WEB_BASE_URL}/property?mode=WHOLE`);
@@ -206,10 +206,7 @@ describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 
 
     try {
       await browser.loginWebUi('admin@demo.local', 'DemoPass123!');
-      await expandSidebarIfCollapsed(browser);
-
-      // Verify live QFT 8 visible sidebar submenu items under 租赁管理 (and hidden add-on routes are not shown in sidebar)
-      const sidebarLabels = await browser.evaluate(() => document.querySelector('aside')?.innerText ?? '');
+      const { labels } = await openLeasingMenu(browser);
       const requiredMenus = [
         '整租管理',
         '合租管理',
@@ -220,13 +217,8 @@ describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 
         '维修保洁',
         '智能硬件',
       ];
-      for (const label of requiredMenus) {
-        expect(sidebarLabels, `侧边栏「租赁管理」缺少子菜单: ${label}`).toContain(label);
-      }
-      const hiddenAddonMenus = ['批量核验', '酒店订单', '装修报表', '供应商', '资产管理'];
-      for (const label of hiddenAddonMenus) {
-        expect(sidebarLabels, `侧边栏「租赁管理」不应展示现网未开通扩展菜单: ${label}`).not.toContain(label);
-      }
+      expect(labels, '租赁管理二级菜单应仅包含八个入口').toEqual(expect.arrayContaining(requiredMenus));
+      expect(labels).toHaveLength(requiredMenus.length);
 
       const routes = [
         '/crm?tab=housings',

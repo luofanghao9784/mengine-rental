@@ -101,6 +101,7 @@ export function WorkspaceNavigation({ modules, pathname, searchParams }: {
                   key={module.key}
                   type="button"
                   title={module.label}
+                  aria-label={module.label}
                   className={className}
                   aria-expanded={isOpen}
                   aria-controls={isOpen ? menuId : undefined}
@@ -126,6 +127,7 @@ export function WorkspaceNavigation({ modules, pathname, searchParams }: {
                 key={module.key}
                 href={module.defaultHref}
                 title={module.label}
+                aria-label={module.label}
                 aria-current={activeKey === module.key ? 'page' : undefined}
                 className={className}
                 onMouseEnter={() => setFlyout(null)}
@@ -133,7 +135,7 @@ export function WorkspaceNavigation({ modules, pathname, searchParams }: {
                 {content}
               </Link>
             ) : (
-              <button key={module.key} type="button" disabled title={module.label} className={`${className} opacity-50`}>
+              <button key={module.key} type="button" disabled title={module.label} aria-label={module.label} className={`${className} opacity-50`}>
                 {content}
               </button>
             );
