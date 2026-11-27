@@ -10,24 +10,21 @@ import {
   Building2,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   ClipboardCheck,
   FileText,
   Headphones,
   HelpCircle,
   Home,
   LogOut,
-  MapPin,
   Megaphone,
   MessageSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pin,
   QrCode,
   Settings,
   Store,
   Users,
   Wallet,
+  Workflow,
   X,
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
@@ -37,6 +34,9 @@ import { useAuth } from './auth-provider';
 import { useWorkspaceTabs } from './workspace-tabs-provider';
 import { MengineLogo } from '@/components/mengine-logo';
 import { MwSelect } from '@/components/mw-select';
+import { WorkspaceCityPreference } from './workspace/workspace-context-switcher-slot';
+import { WorkspaceFooter } from './workspace/workspace-footer';
+import { WorkspaceNavigation, type WorkspaceModule } from './workspace/workspace-navigation';
 
 interface AuditAlertItem {
   id: string;
@@ -50,41 +50,11 @@ interface AuditAlertItem {
   createdAt: string;
 }
 
-interface SubMenuItem {
-  label: string;
-  href: string;
-  match: (pathname: string, search: URLSearchParams) => boolean;
-}
-
-interface PrimaryModule {
-  key:
-    | 'dashboard'
-    | 'lease'
-    | 'finance'
-    | 'approval'
-    | 'contract'
-    | 'hr'
-    | 'wechat'
-    | 'marketing'
-    | 'business'
-    | 'reports'
-    | 'settings';
-  label: string;
-  shortLabel: string;
-  icon: React.ComponentType<{ className?: string }>;
-  defaultHref: string;
-  show: boolean;
-  matchPath: (pathname: string) => boolean;
-  subItems: SubMenuItem[];
-}
-
 function AppShellInner({ children }: { children: React.ReactNode }) {
   const { profile, loading, switchCompany, logout, hasPermission } = useAuth();
   const {
     tabs,
     activeKey,
-    sidebarCollapsed,
-    toggleSidebar,
     closeTab,
     togglePinTab,
     closeOtherTabs,
@@ -99,13 +69,9 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
   const [alertDrawerOpen, setAlertDrawerOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
-  const [selectedCityId, setSelectedCityId] = useState<string>('');
   const [tabActionsOpen, setTabActionsOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ key: string; x: number; y: number } | null>(null);
-  const [openModuleKeys, setOpenModuleKeys] = useState<string[]>(['lease']);
-  const [flyout, setFlyout] = useState<{ key: string; top: number } | null>(null);
-  const flyoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tabStripRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -145,22 +111,17 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
     queryFn: async () => (await apiRequest<AuditAlertItem[]>('/api/v1/audit-alerts?isAcknowledged=false')).data,
   });
 
-  const { data: citiesList } = useQuery({
-    queryKey: ['org-cities-shell', profile?.companyId],
-    enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<Array<{ id: string; cityCode: string; cityName: string }>>('/api/v1/org/cities')).data,
-  });
-
-  useEffect(() => {
-    try {
-      const savedCity = window.localStorage.getItem(`mw_city_${profile?.companyId || ''}`);
-      if (savedCity !== null) setSelectedCityId(savedCity);
-    } catch {
-      // ignore storage read error
-    }
-  }, [profile?.companyId]);
-
-  const rawModules: PrimaryModule[] = [
+  const rawModules: WorkspaceModule[] = [
+    {
+      key: 'dashboard',
+      label: '工作台',
+      shortLabel: '工作台',
+      icon: Home,
+      defaultHref: '/dashboard',
+      show: true,
+      matchPath: (p) => p.startsWith('/dashboard'),
+      subItems: [],
+    },
     {
       key: 'lease',
       label: '租赁管理',
@@ -255,6 +216,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
         },
         {
           label: '开票管理',
+          separated: true,
           href: '/finance?tab=wallets',
           match: (p, sp) => p.startsWith('/finance') && sp.get('tab') === 'wallets',
         },
@@ -415,6 +377,15 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
       ],
     },
     {
+      key: 'bpm',
+      label: 'BPM · 敬请期待',
+      shortLabel: 'BPM',
+      icon: Workflow,
+      show: true,
+      matchPath: () => false,
+      subItems: [],
+    },
+    {
       key: 'marketing',
       label: '营销推广',
       shortLabel: '推广',
@@ -565,14 +536,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
   ];
 
   const modules = rawModules.filter((m) => m.show);
-  const activeModule = modules.find((m) => m.matchPath(pathname));
-
-  useEffect(() => {
-    if (activeModule?.key) {
-      setOpenModuleKeys((prev) => (prev.includes(activeModule.key) ? prev : [...prev, activeModule.key]));
-    }
-  }, [activeModule?.key]);
-
   if (loading || !profile) {
     return (
       <div className="mw-workspace-bg flex min-h-screen flex-col items-center justify-center gap-3 text-sm text-[#4f5368]">
@@ -587,159 +550,13 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
     await queryClient.invalidateQueries({ queryKey: ['audit-alerts'] });
   };
 
-  const toggleModuleOpen = (mod: PrimaryModule) => {
-    if (mod.subItems.length <= 1) {
-      router.push(mod.defaultHref);
-      return;
-    }
-    setOpenModuleKeys((prev) =>
-      prev.includes(mod.key) ? prev.filter((k) => k !== mod.key) : [...prev, mod.key],
-    );
-  };
-
-  const showFlyout = (key: string, el: HTMLElement) => {
-    if (!sidebarCollapsed) return;
-    if (flyoutTimerRef.current) clearTimeout(flyoutTimerRef.current);
-    const rect = el.getBoundingClientRect();
-    setFlyout({ key, top: Math.min(Math.max(58, rect.top - 4), window.innerHeight - 280) });
-  };
-
-  const scheduleHideFlyout = () => {
-    if (flyoutTimerRef.current) clearTimeout(flyoutTimerRef.current);
-    flyoutTimerRef.current = setTimeout(() => setFlyout(null), 160);
-  };
-
-  const cancelHideFlyout = () => {
-    if (flyoutTimerRef.current) clearTimeout(flyoutTimerRef.current);
-  };
-
   const unackedCount = alerts?.length ?? 0;
   const activeCompany = profile.availableCompanies.find((c) => c.companyId === profile.companyId);
   const contextTab = contextMenu ? tabs.find((t) => t.key === contextMenu.key) : null;
-  const flyoutModule = flyout ? modules.find((m) => m.key === flyout.key) : null;
 
   return (
-    <div className="mw-workspace-bg flex min-h-screen text-[#191b2e]">
-      {/* Left Full-Height QFT Navigation Rail (Mengine Light Glass Style) */}
-      <aside
-        className={`sticky top-0 z-40 flex h-screen shrink-0 flex-col justify-between border-r border-[#dce4ec]/85 bg-white/90 backdrop-blur-xl transition-[width] duration-200 ${
-          sidebarCollapsed ? 'w-[60px]' : 'w-[188px]'
-        }`}
-      >
-        {/* Top Brand Logo Slot inside Full-Height Rail */}
-        <Link
-          href="/dashboard"
-          title="Mengine 租住 · 回到首页"
-          className={`flex h-[46px] shrink-0 items-center border-b border-[#edf1f7] transition hover:bg-[#f4f7fc] ${
-            sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-3.5'
-          }`}
-        >
-          <MengineLogo className="h-[28px] w-[28px] shrink-0" />
-          {!sidebarCollapsed && (
-            <div className="min-w-0 leading-tight">
-              <div className="truncate text-[13.5px] font-semibold tracking-tight text-[#191b2e]">Mengine 租住</div>
-              <div className="truncate text-[10px] text-[#8b8fa3]">智慧公寓工作台</div>
-            </div>
-          )}
-        </Link>
-
-        {/* Primary Module Rail */}
-        <nav className="mw-no-scrollbar flex-1 space-y-0.5 overflow-y-auto px-1.5 py-2">
-          {modules.map((mod) => {
-            const Icon = mod.icon;
-            const isModuleActive = mod.key === activeModule?.key;
-            const isOpen = openModuleKeys.includes(mod.key);
-
-            if (sidebarCollapsed) {
-              return (
-                <div
-                  key={mod.key}
-                  onMouseEnter={(e) => showFlyout(mod.key, e.currentTarget)}
-                  onMouseLeave={scheduleHideFlyout}
-                  className="flex justify-center"
-                >
-                  <Link
-                    href={mod.defaultHref}
-                    title={mod.label}
-                    className={`group flex h-[46px] w-[46px] flex-col items-center justify-center gap-0.5 rounded-[10px] text-[10.5px] font-medium transition ${
-                      isModuleActive
-                        ? 'bg-[#e4eeff] font-semibold text-[#185bb1] shadow-[0_2px_8px_rgba(36,92,229,0.14)] ring-1 ring-[#245ce5]/15'
-                        : 'text-[#4f5368] hover:bg-[#f2f5fb] hover:text-[#191b2e]'
-                    }`}
-                  >
-                    <Icon className="h-[16px] w-[16px] transition-transform duration-150 group-hover:scale-110" />
-                    <span className="leading-none">{mod.shortLabel}</span>
-                  </Link>
-                </div>
-              );
-            }
-
-            return (
-              <div key={mod.key} className="space-y-0.5">
-                <button
-                  type="button"
-                  onClick={() => toggleModuleOpen(mod)}
-                  className={`flex w-full items-center justify-between rounded-[9px] px-2.5 py-1.5 text-left text-[12.5px] transition ${
-                    isModuleActive
-                      ? 'bg-[#eef4ff] font-semibold text-[#185bb1]'
-                      : 'font-medium text-[#3b4459] hover:bg-[#f4f7fc] hover:text-[#191b2e]'
-                  }`}
-                >
-                  <span className="flex items-center gap-2">
-                    <Icon className={`h-4 w-4 shrink-0 ${isModuleActive ? 'text-[#245ce5]' : 'text-[#647189]'}`} />
-                    <span className="truncate">{mod.label}</span>
-                  </span>
-                  {mod.subItems.length > 1 && (
-                    <ChevronRight
-                      className={`h-3.5 w-3.5 shrink-0 text-[#8b8fa3] transition-transform duration-150 ${
-                        isOpen ? 'rotate-90 text-[#245ce5]' : ''
-                      }`}
-                    />
-                  )}
-                </button>
-
-                {isOpen && mod.subItems.length > 1 && (
-                  <div className="ml-3 space-y-0.5 border-l border-[#dce4ec]/80 py-0.5 pl-2">
-                    {mod.subItems.map((sub) => {
-                      const subActive = sub.match(pathname, searchParams);
-                      return (
-                        <Link
-                          key={sub.href}
-                          href={sub.href}
-                          className={`flex items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] transition ${
-                            subActive
-                              ? 'bg-white font-semibold text-[#185bb1] shadow-[0_2px_8px_rgba(36,92,229,0.1)] ring-1 ring-[#245ce5]/10'
-                              : 'text-[#526077] hover:bg-white/75 hover:text-[#191b2e]'
-                          }`}
-                        >
-                          <span className="truncate">{sub.label}</span>
-                          {subActive && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#245ce5]" />}
-                        </Link>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </nav>
-
-        {/* Bottom SidebarToggle Bar */}
-        <div className="border-t border-[#edf1f7] p-1.5">
-          <button
-            type="button"
-            onClick={toggleSidebar}
-            aria-label={sidebarCollapsed ? '展开导航菜单' : '收起导航菜单'}
-            title={sidebarCollapsed ? '展开导航菜单' : '收起导航菜单'}
-            className={`flex items-center rounded-[8px] text-[12px] font-medium text-[#526077] transition hover:bg-[#f2f5fb] hover:text-[#191b2e] ${
-              sidebarCollapsed ? 'mx-auto h-8 w-8 justify-center' : 'w-full justify-between px-2.5 py-1.5'
-            }`}
-          >
-            {!sidebarCollapsed && <span>收起导航</span>}
-            {sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
-          </button>
-        </div>
-      </aside>
+    <div className="mw-workspace-bg flex min-h-screen text-[#191b2e] [--mw-workspace-footer-height:32px]">
+      <WorkspaceNavigation modules={modules} pathname={pathname} searchParams={searchParams} />
 
       {/* Right Column: Top QFT Header Strip + Full-Viewport Workspace Canvas */}
       <div className="flex min-w-0 flex-1 flex-col">
@@ -897,10 +714,12 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setHelpModalOpen(true)}
-              className="hidden h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5] xl:inline-flex"
+              aria-label="帮助中心"
+              title="帮助中心"
+              className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
             >
               <HelpCircle className="h-3.5 w-3.5 text-[#245ce5]" />
-              <span>帮助中心</span>
+              <span className="hidden xl:inline">帮助中心</span>
             </button>
 
             {canAckAlerts && (
@@ -922,10 +741,12 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setHelpModalOpen(true)}
-              className="hidden h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5] xl:inline-flex"
+              aria-label="客服"
+              title="客服"
+              className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
             >
               <Headphones className="h-3.5 w-3.5 text-[#245ce5]" />
-              <span>客服</span>
+              <span className="hidden xl:inline">客服</span>
             </button>
 
             <div className="mx-0.5 hidden h-4 w-px bg-[#dce4ec] lg:block" />
@@ -934,6 +755,8 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             <div className="relative">
               <button
                 type="button"
+                aria-label={profile.displayName}
+                aria-expanded={userMenuOpen}
                 onClick={(e) => {
                   e.stopPropagation();
                   setUserMenuOpen((v) => !v);
@@ -976,30 +799,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
-            {/* City Switcher */}
-            <MwSelect
-              aria-label="城市切换"
-              size="xs"
-              leadingIcon={<MapPin className="h-3.5 w-3.5 text-[#245ce5]" />}
-              value={selectedCityId}
-              onChange={(e) => {
-                const val = e.target.value;
-                setSelectedCityId(val);
-                try {
-                  window.localStorage.setItem(`mw_city_${profile.companyId}`, val);
-                } catch {
-                  // ignore storage write failure
-                }
-              }}
-              className="hidden w-[104px] xl:block"
-            >
-              <option value="">全部城市</option>
-              {(citiesList || []).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.cityName}
-                </option>
-              ))}
-            </MwSelect>
+            <WorkspaceCityPreference key={profile.companyId} companyId={profile.companyId} />
 
             {/* Compact Company Switcher */}
             <MwSelect
@@ -1023,43 +823,8 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
         <main key={pathname} className="mw-page-enter flex min-w-0 flex-1 flex-col p-2">
           <div className="flex min-h-0 flex-1 flex-col">{children}</div>
         </main>
+        <WorkspaceFooter />
       </div>
-
-      {/* Collapsed Sidebar Hover Flyout Submenu (Auto 2-column for 8+ items like 租赁管理) */}
-      {sidebarCollapsed && flyoutModule && flyout && (
-        <div
-          onMouseEnter={cancelHideFlyout}
-          onMouseLeave={scheduleHideFlyout}
-          style={{ left: 60, top: Math.min(flyout.top, window.innerHeight - (flyoutModule.subItems.length > 7 ? 310 : 260)) }}
-          className="fixed z-50 pl-1.5"
-        >
-          <div className={`mw-popover p-2 text-[12px] ${flyoutModule.subItems.length > 7 ? 'w-[272px]' : 'w-44'}`}>
-            <div className="mb-1.5 flex items-center justify-between border-b border-[#edf1f7] px-2 pb-1.5 text-[11.5px] font-semibold text-[#191b2e]">
-              <span>{flyoutModule.label}</span>
-              <span className="text-[10.5px] font-normal text-[#8b8fa3]">{flyoutModule.subItems.length} 项</span>
-            </div>
-            <div className={flyoutModule.subItems.length > 7 ? 'grid grid-cols-2 gap-1' : 'space-y-0.5'}>
-              {flyoutModule.subItems.map((sub) => {
-                const subActive = sub.match(pathname, searchParams);
-                return (
-                  <Link
-                    key={sub.href}
-                    href={sub.href}
-                    onClick={() => setFlyout(null)}
-                    className={`flex items-center justify-between rounded-[7px] px-2.5 py-1.5 transition ${
-                      subActive
-                        ? 'bg-[#e4eeff] font-semibold text-[#185bb1]'
-                        : 'text-[#4f5368] hover:bg-[#f3f6fa] hover:text-[#191b2e]'
-                    }`}
-                  >
-                    <span className="truncate">{sub.label}</span>
-                  </Link>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Tab Context Menu */}
       {contextMenu && contextTab && (
@@ -1261,7 +1026,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               </div>
               <div className="rounded-[10px] bg-[#f8fbff] p-3">
                 <div className="font-semibold text-[#191b2e]">3. 多页签工作区快捷操作</div>
-                <p className="mt-1">右键点击顶部任意页签可固定、关闭当前、关闭其他或关闭右侧页签；点击左下角「收起导航」切换窄边栏模式。</p>
+                <p className="mt-1">右键点击顶部任意页签可固定、关闭当前、关闭其他或关闭右侧页签。悬停左侧一级入口可查看二级菜单。</p>
               </div>
             </div>
             <div className="mt-5 flex justify-end">

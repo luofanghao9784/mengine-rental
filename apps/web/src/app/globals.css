@@ -63,7 +63,7 @@ body {
 .mw-saas-sheet {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 62px);
+  height: calc(100dvh - 62px - var(--mw-workspace-footer-height, 0px));
   min-height: 520px;
   background: #ffffff;
   border: 1px solid #e2e8f0;

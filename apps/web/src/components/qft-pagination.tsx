@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 
 export function QftPagination({
@@ -78,6 +78,16 @@ export function QftPagination({
           <button
             type="button"
             disabled={safePage <= 1}
+            onClick={() => onPageChange(1)}
+            aria-label="首页"
+            title="首页"
+            className="flex h-7 w-7 items-center justify-center rounded-[6px] border border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb] disabled:opacity-40"
+          >
+            <ChevronsLeft className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={safePage <= 1}
             onClick={() => onPageChange(safePage - 1)}
             aria-label="上一页"
             className="flex h-7 w-7 items-center justify-center rounded-[6px] border border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb] disabled:opacity-40"
@@ -94,6 +104,7 @@ export function QftPagination({
                 key={item}
                 type="button"
                 onClick={() => onPageChange(item)}
+                aria-current={item === safePage ? 'page' : undefined}
                 className={`h-7 min-w-[28px] rounded-[6px] border px-1.5 text-[12px] font-medium transition ${
                   item === safePage
                     ? 'border-[#245ce5] bg-[#245ce5] text-white'
@@ -112,6 +123,16 @@ export function QftPagination({
             className="flex h-7 w-7 items-center justify-center rounded-[6px] border border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb] disabled:opacity-40"
           >
             <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => onPageChange(totalPages)}
+            aria-label="末页"
+            title="末页"
+            className="flex h-7 w-7 items-center justify-center rounded-[6px] border border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb] disabled:opacity-40"
+          >
+            <ChevronsRight className="h-3.5 w-3.5" />
           </button>
         </div>
 

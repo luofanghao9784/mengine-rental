@@ -150,6 +150,7 @@ export function MwSelect({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (triggerRef.current?.closest('dialog')) e.preventDefault();
         e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
@@ -293,7 +294,7 @@ export function MwSelect({
               )}
             </div>
           </div>,
-          document.body,
+          triggerRef.current?.closest('dialog') ?? document.body,
         )}
     </div>
   );

@@ -1,7 +1,8 @@
 'use client';
 
 import React from 'react';
-import { RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { QftFilterDrawer } from '@/components/qft/qft-filter-drawer';
+import { getFrozenConditions } from '@/components/qft/qft-list-interactions';
 import { MwSelect } from '@/components/mw-select';
 import { STAFF_ROLE_FILTER_LABELS } from '@/components/property/property-labels';
 import { SearchableMemberSelect } from '@/components/property/searchable-member-select';
@@ -82,64 +83,112 @@ export const INITIAL_EXTENDED_FILTERS: ExtendedRoomFilters = {
   onlyWegArrears: false,
 };
 
+const operationOptions: Record<string, string> = {
+  FROZEN: '冻结房间',
+  DIRTY: '脏房',
+  CONFIGURING: '配置中',
+  TREAT_CHECKOUT: '待退房',
+  TREAT_BARTER: '待换房',
+  TREAT_SUBLEASE: '待转租',
+};
+
+const decorationOptions: Record<string, string> = { FINE: '精装', SIMPLE: '简装', ROUGH: '毛坯', NEW: '新装待配置' };
+
+const flagFields = {
+  hasPrivateBath: '独卫',
+  hasBalcony: '阳台',
+  hasAirConditioner: '空调',
+  hasSmartLock: '智能门锁',
+  hasSmartMeter: '智能水电表',
+  onlyDirty: '仅脏房',
+  onlyFrozen: '仅冻结',
+  onlyConfiguring: '仅配置中',
+  onlyExpired: '仅已到期',
+  burnHouseOnly: '烧房预警',
+  onlyWegArrears: '水电欠费',
+};
+
+const textFields = {
+  keyword: '物业地址 / 关键词',
+  roomTypeName: '房型',
+  houseTag: '特色标签',
+  minPrice: '最低定价',
+  maxPrice: '最高定价',
+  minFloorPrice: '最低收房底价',
+  maxFloorPrice: '最高收房底价',
+  minArea: '最小套内面积',
+  maxArea: '最大套内面积',
+  minFloor: '最低楼层',
+  maxFloor: '最高楼层',
+  orientation: '朝向',
+  minVacantDays: '最少空置天数',
+};
+
+type RoomFilterStores = ReadonlyArray<{ id: string; storeName: string }>;
+type RoomFilterMembers = ReadonlyArray<{ id: string; displayName: string }>;
+
+export function getFrozenRoomConditions(
+  filters: ExtendedRoomFilters, frozen: boolean, stores: RoomFilterStores, members: RoomFilterMembers,
+) {
+  const memberName = (id: string) => members.find((member) => member.id === id)?.displayName ?? '';
+  return getFrozenConditions(filters, frozen, [
+    { key: 'storeId', label: '店面', display: (value) => stores.find((store) => store.id === value.storeId)?.storeName ?? '' },
+    { key: 'subState', label: '运营状态', display: (value) => operationOptions[value.subState] ?? '' },
+    { key: 'decorationState', label: '装修状态', display: (value) => decorationOptions[value.decorationState] ?? '' },
+    { key: 'staffMemberId', label: '归属人', display: (value) => memberName(value.staffMemberId) },
+    { key: 'salesmanMemberId', label: '出房业务员', display: (value) => memberName(value.salesmanMemberId) },
+    { key: 'butlerMemberId', label: '房源管家', display: (value) => memberName(value.butlerMemberId) },
+    ...(Object.keys(textFields) as Array<keyof typeof textFields>).map((key) => ({
+      key,
+      label: textFields[key],
+      display: (value: ExtendedRoomFilters) => value[key],
+    })),
+    ...(Object.keys(flagFields) as Array<keyof typeof flagFields>).map((key) => ({
+      key,
+      label: flagFields[key],
+      display: (value: ExtendedRoomFilters) => value[key] ? '是' : '',
+    })),
+  ]);
+}
+
 export function MoreFiltersDrawer({
-  open,
-  filters,
-  stores,
-  members,
-  onChange,
-  onReset,
-  onClose,
+  open, filters, stores, members, frozen, onApply, onClose,
 }: {
   open: boolean;
   filters: ExtendedRoomFilters;
-  stores: Array<{ id: string; storeName: string }>;
-  members: Array<{ id: string; displayName: string }>;
-  onChange: (next: ExtendedRoomFilters) => void;
-  onReset: () => void;
+  stores: RoomFilterStores;
+  members: RoomFilterMembers;
+  frozen: boolean;
+  onApply: (next: ExtendedRoomFilters, frozen: boolean) => void;
   onClose: () => void;
 }) {
-  if (!open) return null;
-
-  const setField = <K extends keyof ExtendedRoomFilters>(key: K, value: ExtendedRoomFilters[K]) => {
-    onChange({ ...filters, [key]: value });
-  };
-
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-[#191b2e]/30">
-      <div className="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[#e2e8f0] px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <SlidersHorizontal className="h-4 w-4 text-[#245ce5]" />
-            <h3 className="text-[15px] font-semibold text-[#191b2e]">筛选</h3>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onReset}
-              className="mw-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[12px]"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              清空
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg p-1 text-[#647189] hover:bg-[#f2f5fb]"
-              aria-label="关闭筛选抽屉"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
+    <QftFilterDrawer
+      open={open}
+      value={filters}
+      emptyValue={{
+        ...INITIAL_EXTENDED_FILTERS,
+        businessType: filters.businessType,
+        leaseState: filters.leaseState,
+        searchField: filters.searchField,
+        searchValue: filters.searchValue,
+      }}
+      frozen={frozen}
+      onApply={onApply}
+      onClose={onClose}
+    >
+      {(draft, onChange) => {
+        const setField = <K extends keyof ExtendedRoomFilters>(key: K, value: ExtendedRoomFilters[K]) => {
+          onChange({ ...draft, [key]: value });
+        };
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[12px]">
+        return <>
           <div className="grid grid-cols-2 gap-3">
             <label className="space-y-1">
               <span className="text-[#526077]">店面</span>
               <MwSelect
                 size="sm"
-                value={filters.storeId}
+                value={draft.storeId}
                 onChange={(e) => setField('storeId', e.target.value)}
                 className="w-full"
               >
@@ -155,17 +204,14 @@ export function MoreFiltersDrawer({
               <span className="text-[#526077]">运营状态</span>
               <MwSelect
                 size="sm"
-                value={filters.subState}
+                value={draft.subState}
                 onChange={(e) => setField('subState', e.target.value)}
                 className="w-full"
               >
                 <option value="ALL">全部</option>
-                <option value="FROZEN">冻结房间</option>
-                <option value="DIRTY">脏房</option>
-                <option value="CONFIGURING">配置中</option>
-                <option value="TREAT_CHECKOUT">待退房</option>
-                <option value="TREAT_BARTER">待换房</option>
-                <option value="TREAT_SUBLEASE">待转租</option>
+                {Object.entries(operationOptions).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
               </MwSelect>
             </label>
             <label className="space-y-1">
@@ -173,7 +219,7 @@ export function MoreFiltersDrawer({
               <input
                 type="text"
                 placeholder="输入小区/楼盘/门牌号"
-                value={filters.keyword}
+                value={draft.keyword}
                 onChange={(e) => setField('keyword', e.target.value)}
                 className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
               />
@@ -182,15 +228,14 @@ export function MoreFiltersDrawer({
               <span className="text-[#526077]">装修状态</span>
               <MwSelect
                 size="sm"
-                value={filters.decorationState}
+                value={draft.decorationState}
                 onChange={(e) => setField('decorationState', e.target.value)}
                 className="w-full"
               >
                 <option value="">不限装修</option>
-                <option value="FINE">精装</option>
-                <option value="SIMPLE">简装</option>
-                <option value="ROUGH">毛坯</option>
-                <option value="NEW">新装待配置</option>
+                {Object.entries(decorationOptions).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
               </MwSelect>
             </label>
             <label className="space-y-1">
@@ -198,7 +243,7 @@ export function MoreFiltersDrawer({
               <input
                 type="text"
                 placeholder="如 主卧 / 一室一厅"
-                value={filters.roomTypeName}
+                value={draft.roomTypeName}
                 onChange={(e) => setField('roomTypeName', e.target.value)}
                 className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
               />
@@ -208,7 +253,7 @@ export function MoreFiltersDrawer({
               <input
                 type="text"
                 placeholder="如 近地铁 / 独卫"
-                value={filters.houseTag}
+                value={draft.houseTag}
                 onChange={(e) => setField('houseTag', e.target.value)}
                 className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
               />
@@ -222,7 +267,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最低"
-                  value={filters.minPrice}
+                  value={draft.minPrice}
                   onChange={(e) => setField('minPrice', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -230,7 +275,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最高"
-                  value={filters.maxPrice}
+                  value={draft.maxPrice}
                   onChange={(e) => setField('maxPrice', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -242,7 +287,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最低"
-                  value={filters.minFloorPrice}
+                  value={draft.minFloorPrice}
                   onChange={(e) => setField('minFloorPrice', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -250,7 +295,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最高"
-                  value={filters.maxFloorPrice}
+                  value={draft.maxFloorPrice}
                   onChange={(e) => setField('maxFloorPrice', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -262,7 +307,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最小"
-                  value={filters.minArea}
+                  value={draft.minArea}
                   onChange={(e) => setField('minArea', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -270,7 +315,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最大"
-                  value={filters.maxArea}
+                  value={draft.maxArea}
                   onChange={(e) => setField('maxArea', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -282,7 +327,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最低层"
-                  value={filters.minFloor}
+                  value={draft.minFloor}
                   onChange={(e) => setField('minFloor', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -290,7 +335,7 @@ export function MoreFiltersDrawer({
                 <input
                   type="number"
                   placeholder="最高层"
-                  value={filters.maxFloor}
+                  value={draft.maxFloor}
                   onChange={(e) => setField('maxFloor', e.target.value)}
                   className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
                 />
@@ -303,7 +348,7 @@ export function MoreFiltersDrawer({
               <span className="text-[#526077]">朝向</span>
               <MwSelect
                 size="sm"
-                value={filters.orientation}
+                value={draft.orientation}
                 onChange={(e) => setField('orientation', e.target.value)}
                 className="w-full"
               >
@@ -321,7 +366,7 @@ export function MoreFiltersDrawer({
                 type="number"
                 min={0}
                 placeholder="如 15"
-                value={filters.minVacantDays}
+                value={draft.minVacantDays}
                 onChange={(e) => setField('minVacantDays', e.target.value)}
                 className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
               />
@@ -332,7 +377,7 @@ export function MoreFiltersDrawer({
                 <MwSelect
                   size="sm"
                   aria-label="筛选归属角色"
-                  value={filters.staffRole}
+                  value={draft.staffRole}
                   onChange={(e) => setField('staffRole', e.target.value)}
                   className="w-32 shrink-0"
                 >
@@ -345,7 +390,7 @@ export function MoreFiltersDrawer({
                 <SearchableMemberSelect
                   aria-label="选择归属人"
                   size="sm"
-                  value={filters.staffMemberId}
+                  value={draft.staffMemberId}
                   onChange={(val) => setField('staffMemberId', val)}
                   options={members.map((m) => ({ value: m.id, label: m.displayName }))}
                   placeholder="全部人员"
@@ -357,7 +402,7 @@ export function MoreFiltersDrawer({
               <SearchableMemberSelect
                 aria-label="出房业务员"
                 size="sm"
-                value={filters.salesmanMemberId}
+                value={draft.salesmanMemberId}
                 onChange={(val) => setField('salesmanMemberId', val)}
                 options={members.map((m) => ({ value: m.id, label: m.displayName }))}
                 placeholder="请选择员工"
@@ -368,7 +413,7 @@ export function MoreFiltersDrawer({
               <SearchableMemberSelect
                 aria-label="房源管家"
                 size="sm"
-                value={filters.butlerMemberId}
+                value={draft.butlerMemberId}
                 onChange={(val) => setField('butlerMemberId', val)}
                 options={members.map((m) => ({ value: m.id, label: m.displayName }))}
                 placeholder="请选择管家"
@@ -379,51 +424,25 @@ export function MoreFiltersDrawer({
           <div className="space-y-2 border-t border-[#edf1f7] pt-3">
             <div className="text-[#526077]">配套设施与风控标记</div>
             <div className="grid grid-cols-3 gap-2">
-              {[
-                { key: 'hasPrivateBath' as const, label: '独卫' },
-                { key: 'hasBalcony' as const, label: '阳台' },
-                { key: 'hasAirConditioner' as const, label: '空调' },
-                { key: 'hasSmartLock' as const, label: '智能门锁' },
-                { key: 'hasSmartMeter' as const, label: '智能水电表' },
-                { key: 'onlyDirty' as const, label: '仅脏房' },
-                { key: 'onlyFrozen' as const, label: '仅冻结' },
-                { key: 'onlyConfiguring' as const, label: '仅配置中' },
-                { key: 'onlyExpired' as const, label: '仅已到期' },
-                { key: 'burnHouseOnly' as const, label: '烧房预警' },
-                { key: 'onlyWegArrears' as const, label: '水电欠费' },
-              ].map((item) => (
+              {(Object.keys(flagFields) as Array<keyof typeof flagFields>).map((key) => (
                 <label
-                  key={item.key}
+                  key={key}
                   className={`flex cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 py-1.5 ${
-                    filters[item.key] ? 'border-[#245ce5] bg-[#eef4ff] text-[#185bb1]' : 'border-[#dce4ec] text-[#4f5368]'
+                    draft[key] ? 'border-[#245ce5] bg-[#eef4ff] text-[#185bb1]' : 'border-[#dce4ec] text-[#4f5368]'
                   }`}
                 >
                   <input
                     type="checkbox"
-                    checked={filters[item.key]}
-                    onChange={(e) => setField(item.key, e.target.checked)}
+                    checked={draft[key]}
+                    onChange={(e) => setField(key, e.target.checked)}
                   />
-                  <span>{item.label}</span>
+                  <span>{flagFields[key]}</span>
                 </label>
               ))}
             </div>
           </div>
-        </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3">
-          <button type="button" onClick={onClose} className="mw-btn-secondary px-4 py-1.5 text-[12px]">
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="mw-btn-primary inline-flex items-center gap-1 px-4 py-1.5 text-[12px] font-medium"
-          >
-            <Search className="h-3.5 w-3.5" />
-            搜索
-          </button>
-        </div>
-      </div>
-    </div>
+        </>;
+      }}
+    </QftFilterDrawer>
   );
 }

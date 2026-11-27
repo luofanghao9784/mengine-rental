@@ -111,6 +111,7 @@ export function SearchableMemberSelect({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
       }
@@ -252,7 +253,7 @@ export function SearchableMemberSelect({
               )}
             </div>
           </div>,
-          document.body,
+          triggerRef.current?.closest('dialog') ?? document.body,
         )}
     </>
   );

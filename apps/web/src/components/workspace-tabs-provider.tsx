@@ -20,8 +20,6 @@ const HOME_TAB: WorkspaceTab = {
   pinned: true,
 };
 
-const SIDEBAR_STORAGE_KEY = 'mw_qft_sidebar_collapsed';
-
 export function resolveTabForRoute(pathname: string, sp: URLSearchParams): WorkspaceTab | null {
   if (!pathname || pathname === '/' || pathname.startsWith('/login')) {
     return null;
@@ -241,9 +239,6 @@ function normalizeTabOrder(list: WorkspaceTab[]): WorkspaceTab[] {
 interface WorkspaceTabsContextValue {
   tabs: WorkspaceTab[];
   activeKey: string;
-  sidebarCollapsed: boolean;
-  toggleSidebar: () => void;
-  setSidebarCollapsed: (collapsed: boolean) => void;
   openTab: (href: string, title?: string) => void;
   closeTab: (key: string) => void;
   togglePinTab: (key: string) => void;
@@ -273,22 +268,8 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
   const router = useRouter();
   const [tabs, setTabs] = useState<WorkspaceTab[]>([HOME_TAB]);
   const [activeKey, setActiveKey] = useState<string>(HOME_TAB.key);
-  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(true);
 
   const storageKey = `mw_qft_tabs_${profile?.companyId || 'default'}`;
-
-  useEffect(() => {
-    try {
-      const savedCollapsed = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
-      if (savedCollapsed === '0') {
-        setSidebarCollapsedState(false);
-      } else {
-        setSidebarCollapsedState(true);
-      }
-    } catch {
-      // ignore storage failure
-    }
-  }, []);
 
   useEffect(() => {
     try {
@@ -339,27 +320,6 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
     },
     [persistTabs],
   );
-
-  const setSidebarCollapsed = useCallback((collapsed: boolean) => {
-    setSidebarCollapsedState(collapsed);
-    try {
-      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
-
-  const toggleSidebar = useCallback(() => {
-    setSidebarCollapsedState((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, next ? '1' : '0');
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
 
   const openTab = useCallback(
     (href: string, title?: string) => {
@@ -456,9 +416,6 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
     () => ({
       tabs,
       activeKey,
-      sidebarCollapsed,
-      toggleSidebar,
-      setSidebarCollapsed,
       openTab,
       closeTab,
       togglePinTab,
@@ -469,9 +426,6 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
     [
       tabs,
       activeKey,
-      sidebarCollapsed,
-      toggleSidebar,
-      setSidebarCollapsed,
       openTab,
       closeTab,
       togglePinTab,
