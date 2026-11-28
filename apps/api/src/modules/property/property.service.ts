@@ -65,7 +65,6 @@ import {
 import { isFirstHostingPayableCycleBill } from './hosting-bill-term';
 import {
   QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
-  QFT_ROOM_LIST_TENANT_SEARCH_CANDIDATE_LIMIT,
   QFT_ROOM_STATS_FOLLOW_FILTERS,
   roomPillStatsFilters,
   roomStatsScopeOnlyFilters,
@@ -183,38 +182,6 @@ function newRoomStatsTally() {
     },
   };
   return tally;
-}
-
-/** 去掉数据范围、只保留工作门店与筛选的租户视图（用于「范围内全部行」的金额口径）。 */
-function stripDataScope(tenant: TenantContext): TenantContext {
-  return {
-    ...tenant,
-    isSuperManager: false,
-    dataRange: 'COMPANY',
-    visibleRangePolicy: {
-      ...tenant.visibleRangePolicy,
-      primaryScopeMode: 'ALL',
-      canSeeStoreIds: [],
-      canSeeStoreGroupIds: [],
-      canSeeCityIds: [],
-      canSeeOtherDepositStatus: true,
-      canSeeOtherTreatCheckOut: true,
-      canSeeOtherTreatBarter: true,
-      canSeeOtherTreatSublease: true,
-      canSeeRoomIsFreeze: true,
-      otherStoreCityIds: [],
-      otherStoreIds: [],
-      otherStoreGroupIds: [],
-      otherStoreNotRented: false,
-      otherStoreOneselfDepositStatus: false,
-      otherStoreOneselfAlreadyRented: false,
-      otherStoreOneselfAlreadyRecv: false,
-      otherStoreOtherTreatCheckOut: false,
-      otherStoreOtherTreatBarter: false,
-      otherStoreOtherTreatSublease: false,
-      otherStoreRoomIsFreeze: false,
-    },
-  };
 }
 
 @Injectable()
@@ -793,6 +760,7 @@ export class PropertyService {
   private async buildRoomQueryWhere(
     tenant: TenantContext,
     filters: RoomListFilters,
+    tx?: TenantTxClient,
   ): Promise<Prisma.RoomWhereInput> {
     const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
     const andFilters: Prisma.RoomWhereInput[] = [workStoreWhere(tenant, filters.storeId), scopeWhere];
@@ -941,7 +909,7 @@ export class PropertyService {
     if (filters.roomTypeName?.trim()) {
       andFilters.push({ roomTypeName: { contains: filters.roomTypeName.trim(), mode: 'insensitive' } });
     }
-    const tenantSearchWhere = await this.buildTenantSnapshotSearchWhere(tenant, filters);
+    const tenantSearchWhere = await this.buildTenantSnapshotSearchWhere(tenant, filters, tx);
     if (tenantSearchWhere) andFilters.push(tenantSearchWhere);
     if (filters.onlyDirty === 'true') andFilters.push({ isDirty: true });
     if (filters.onlyFrozen === 'true') andFilters.push({ isFrozen: true });
@@ -981,6 +949,7 @@ export class PropertyService {
   private async buildTenantSnapshotSearchWhere(
     tenant: TenantContext,
     filters: RoomListFilters,
+    tx?: TenantTxClient,
   ): Promise<Prisma.RoomWhereInput | null> {
     const field = filters.searchField;
     if (field !== 'tenantName' && field !== 'tenantPhone') return null;
@@ -1000,8 +969,8 @@ export class PropertyService {
     // 非超管：先按搜索条件 + 数据范围找出候选房间，再逐行判断字段可见性。
     // 只取 id / 三列本人归属，不用把整行读出来。
     const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
-    const candidates = await this.prisma.withTenant(tenant.companyId, (tx) =>
-      tx.room.findMany({
+    const candidateQuery = async (client: TenantTxClient) =>
+      client.room.findMany({
         where: { AND: [workStoreWhere(tenant, filters.storeId), scopeWhere, { contractTreaties: { some: contractWhere } }] },
         select: {
           id: true,
@@ -1010,14 +979,15 @@ export class PropertyService {
           salesmanMemberId: true,
           butlerMemberId: true,
         },
-        take: QFT_ROOM_LIST_TENANT_SEARCH_CANDIDATE_LIMIT,
-      }),
-    );
+      });
+    const candidates = tx ? await candidateQuery(tx) : await this.prisma.withTenant(tenant.companyId, candidateQuery);
     if (candidates.length === 0) return { id: { in: [] } };
 
-    const coreCtx = await this.prisma.withTenant(tenant.companyId, (tx) =>
-      loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId),
-    );
+    const coreCtx = tx
+      ? await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId)
+      : await this.prisma.withTenant(tenant.companyId, (inner) =>
+          loadCoreFieldAccessContext(inner, tenant.companyId, tenant.positionId),
+        );
     const actor = {
       isSuperManager: false,
       fieldFlags: evaluateFieldPermissions(tenant),
@@ -1049,7 +1019,7 @@ export class PropertyService {
     pageSize = QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where = await this.buildRoomQueryWhere(tenant, filters);
+      const where = await this.buildRoomQueryWhere(tenant, filters, tx);
       const [rooms, total, coreCtx] = await Promise.all([
         tx.room.findMany({
           where,
@@ -1362,8 +1332,8 @@ export class PropertyService {
   async getRoomStatistics(tenant: TenantContext, filters: RoomListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const statsFilters = QFT_ROOM_STATS_FOLLOW_FILTERS ? filters : roomStatsScopeOnlyFilters(filters);
-      const where = await this.buildRoomQueryWhere(tenant, statsFilters);
-      const pillWhere = await this.buildRoomQueryWhere(tenant, roomPillStatsFilters(filters));
+      const where = await this.buildRoomQueryWhere(tenant, statsFilters, tx);
+      const pillWhere = await this.buildRoomQueryWhere(tenant, roomPillStatsFilters(filters), tx);
 
       // 底栏与药丸都按同一组维度分组：业态 + 房态 + 冻结/脏房/配置/待退待转待租。
       // 一次 groupBy 拿到全部计数，避免 7 个 count 查询。
@@ -1399,38 +1369,22 @@ export class PropertyService {
       const pricingSum = await tx.room.aggregate({ where, _sum: { pricingAmount: true } });
 
       /**
-       * 金额：口径是「当前筛选范围内的全部在租房间」，而不是「当前角色能看到的那部分」。
-       *
-       * 这是审核 B5 的要点：如果一个角色只看到范围内的一部分行，对这部分求和会得到一个
-       * 可以反推明细的部分和（例如 3 间 × 1500 = 4500.00）。所以这里分两步：
-       * 1. `amountFilterWhere` 只保留工作门店 + 筛选条件（不含数据范围），拿到范围内全部在租行；
-       * 2. 与 `where`（含数据范围）取差集，差集里的行对该角色不可见。
-       * 全部可见 → 真实合计；任一行不可见 → `redactAggregate` 整笔 `'***'`。
-       * 列表仍只返回可见行，所以不会因为合计口径泄露范围外房间的数量。
+       * 金额：与 `totalRooms` 共用同一个 `where`（工作门店 + 数据范围 + 筛选），
+       * 只对落在范围内的在租行逐行判字段可见性后交给 `redactAggregate`。
+       * 范围内任一行金额不可见 → 整笔遮蔽；范围外的行不进 where，合计与「查不到」同为 `0.00`，
+       * 不能用 `'***'` 与 `0.00` 的差别探测范围外是否存在在租房（B6）。
        */
-      const amountFilterWhere = await this.buildRoomQueryWhere(
-        stripDataScope(tenant),
-        statsFilters,
-      );
-      const [amountRowsRaw, visibleRows] = await Promise.all([
-        tx.room.findMany({
-          where: { AND: [amountFilterWhere, { activeContractId: { not: null } }] },
-          select: {
-            id: true,
-            businessType: true,
-            activeContractId: true,
-            creatorMemberId: true,
-            salesmanMemberId: true,
-            butlerMemberId: true,
-          },
-        }),
-        tx.room.findMany({
-          where: { AND: [where, { activeContractId: { not: null } }] },
-          select: { id: true },
-        }),
-      ]);
-      const visibleIdSet = new Set(visibleRows.map((r) => r.id));
-      const amountRows = amountRowsRaw.map((r) => ({ ...r, rowInDataScope: visibleIdSet.has(r.id) }));
+      const amountRows = await tx.room.findMany({
+        where: { AND: [where, { activeContractId: { not: null } }] },
+        select: {
+          id: true,
+          businessType: true,
+          activeContractId: true,
+          creatorMemberId: true,
+          salesmanMemberId: true,
+          butlerMemberId: true,
+        },
+      });
       const tenantRentTotals = await this.sumInLeaseTenantRentAndDeposit(tx, tenant, amountRows);
 
       return {
@@ -1493,8 +1447,6 @@ export class PropertyService {
       creatorMemberId: string | null;
       salesmanMemberId: string | null;
       butlerMemberId: string | null;
-      /** 这一行是否落在该角色的数据范围内。为 false 时整笔汇总必须遮蔽。 */
-      rowInDataScope?: boolean;
     }>,
   ): Promise<{ rent: string; deposit: string }> {
     const contractIds = rooms
@@ -1532,13 +1484,9 @@ export class PropertyService {
         isSalesman: r.salesmanMemberId === tenant.memberId,
         isButler: r.butlerMemberId === tenant.memberId,
       };
-      // 数据范围外的行一律算不可见：合计覆盖整个筛选范围，任一不可见就整笔遮蔽，
-      // 不能只对「可见的那部分」求和（否则能反推出被遮蔽行的金额）。
-      const inScope = r.rowInDataScope !== false;
       rentItems.push({
         amount: toMoneyStr(contract.rentPrice),
         visible:
-          inScope &&
           resolveFieldVisible(actor, {
             party: 'TENANT',
             businessType: r.businessType,
@@ -1549,7 +1497,6 @@ export class PropertyService {
       depositItems.push({
         amount: toMoneyStr(contract.depositMoney),
         visible:
-          inScope &&
           resolveFieldVisible(actor, {
             party: 'TENANT',
             businessType: r.businessType,

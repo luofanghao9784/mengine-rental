@@ -40,16 +40,6 @@ export function roomStatsScopeOnlyFilters<
   return { businessType: filters.businessType, storeId: filters.storeId };
 }
 
-/**
- * 租客姓名 / 电话搜索对非超管角色的候选房间上限。
- *
- * 非超管必须逐行判断「这个房间的租客字段对他可见吗」，所以要先把候选房间读出来。
- * 上限是为了避免一个极宽的搜索（例如姓名里的单个字）把整库房间读进内存。
- * 命中超过上限时只检查前 N 条——这类模糊姓名搜索本来就只用于找人，
- * 1000 条已远大于一页 30 条的可翻页范围。
- */
-export const QFT_ROOM_LIST_TENANT_SEARCH_CANDIDATE_LIMIT = 1000;
-
 /** 列表 page 参数：非法、小数、负数一律落到第 1 页。 */
 export function normalizeRoomListPage(raw: string | undefined): number {
   const parsed = Number(raw ?? 1);

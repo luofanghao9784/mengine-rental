@@ -640,7 +640,17 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
       const base = buildDefaultCompanyCoreFieldConfig();
       const withBypass = {
         ...base,
-        CENTRALIZED: { ...base.CENTRALIZED, salesmanSelfBypass: true, creatorSelfBypass: true },
+        CENTRALIZED: {
+          ...base.CENTRALIZED,
+          salesmanSelfBypass: true,
+          creatorSelfBypass: true,
+          tenantFields: {
+            ...base.CENTRALIZED.tenantFields,
+            // 公司侧标为受保护，职位侧不授予 → 只有本人绕过能看自己的行
+            leasePrice: true,
+            tenantDeposit: true,
+          },
+        },
       };
       await tx.businessRuleConfig.upsert({
         where: {
@@ -666,13 +676,16 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
 
     const selfAmountSlice = {
       ...visibleAmountCoreFields,
-      // 职位侧也要打开绕过，且金额核心字段授予
+      tenantFields: {
+        ...visibleAmountCoreFields.tenantFields,
+        // 职位侧金额核心字段关（公司规则标为受保护），靠本人绕过只看自己名下的行
+        leasePrice: false,
+        tenantDeposit: false,
+      },
       salesmanSelfBypass: true,
       creatorSelfBypass: true,
     };
-    // R4b 用两个独立项目：A（3 间，归本人）与 B（3 间，归他人）。
-    // SELF 范围按 housing 级匹配，同一个 housing 内无法构造「部分可见」，
-    // 所以用「同小区 + 同业态 + 同店」的筛选把两个项目圈进同一范围。
+    // B5：STORE 范围内两个项目——A（3 间挂本人）与 B（3 间归他人），列表 6 行、金额混合可见。
     const mkSelfAmountHousing = async (suffix: string) => {
       const res = await req('POST', '/api/v1/housings', {
         token: adminToken,
@@ -742,13 +755,12 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     salesmanSelfAmountToken = (
       await mintPositionToken({
         roleSuffix: 'SELFAMOUNT',
-        dataRange: 'SELF',
+        dataRange: 'STORE',
         authCodes: ['lease:housing:view'],
         fieldMaskingConfig: { viewLeasePrice: true, viewTenantsDepositMoney: true },
         corePermissions: selfAmountSlice,
         storeId: DEMO_IDS.storePudong,
         canSeeStoreIds: [DEMO_IDS.storePudong],
-        visiblePolicyOverride: { primaryScopeMode: 'SELF_RELATED' },
         assignRoomIds: selfAmountA.roomIds,
         assignRole: 'salesman',
       })
@@ -1096,9 +1108,10 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     const adminRows = parseXlsxRows(adminExport.body as Buffer);
     expect(adminRows.length).toBeGreaterThan(0);
     // 超管：出房价格列必须是真实在租月租 1500.00，押金列同为 1500.00
-    const adminRow = adminRows[0];
-    expect(String(adminRow['出房价格(元)'] ?? '')).toContain(String(RENT_PER_LEASED_ROOM));
-    expect(String(adminRow['押金(元)'] ?? '')).toContain(String(DEPOSIT_PER_LEASED_ROOM));
+    for (const row of adminRows) {
+      expect(String(row['出房价格(元)'] ?? '')).toBe(RENT_PER_LEASED_ROOM.toFixed(2));
+      expect(String(row['押金(元)'] ?? '')).toBe(DEPOSIT_PER_LEASED_ROOM.toFixed(2));
+    }
 
     const restricted = await req(
       'GET',
@@ -1110,12 +1123,8 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     expect(restrictedRows.length).toBeGreaterThan(0);
     // R6：金额列不能是真实数字，只能是脱敏占位
     for (const row of restrictedRows) {
-      const rentCell = String(row['出房价格(元)'] ?? '');
-      const depositCell = String(row['押金(元)'] ?? '');
-      expect(rentCell).not.toContain(String(RENT_PER_LEASED_ROOM));
-      expect(depositCell).not.toContain(String(DEPOSIT_PER_LEASED_ROOM));
-      expect([REDACTED_MONEY, '']).toContain(rentCell);
-      expect([REDACTED_MONEY, '']).toContain(depositCell);
+      expect(String(row['出房价格(元)'] ?? '')).toBe(REDACTED_MONEY);
+      expect(String(row['押金(元)'] ?? '')).toBe(REDACTED_MONEY);
     }
   });
 
@@ -1497,7 +1506,7 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     expect((frozen.json.data.pillCounts as Record<string, number>).totalRooms).toBe(SEEDED_TOTAL_ROOMS);
   });
 
-  it('B5 部分可见 → 合计整笔遮蔽；全部可见 → 真实合计', async () => {
+  it('B5 数据范围内混合可见 → 合计整笔遮蔽；仅查可见子集 → 真实合计', async () => {
     // 全部可见：R3 店长对本店 150 间每行都能看到金额 → 真实合计
     const allVisible = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, {
       token: storeManagerToken,
@@ -1506,32 +1515,80 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     expect(allVisible.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);
     expect(allVisible.json.data.totalTenantDeposit).toBe(EXPECTED_TOTAL_TENANT_DEPOSIT);
 
-    // 部分可见：R4b 在「同小区 + 同业态 + 同店」的范围内只看到自己的 3 间，
-    // 另一个 3 间项目（B 项目）对他来说不可见。
-    // 必须确认「3 间确实可见」，否则「遮蔽」可能只是因为他一间都看不到。
-    const scopeQuery = `businessType=CENTRALIZED&searchField=houseCode&searchValue=QFT27SELFAMT-&pageSize=100`;
-    const selfList = await req('GET', `/api/v1/rooms?${scopeQuery}&pageSize=100`, {
-      token: salesmanSelfAmountToken,
-    });
-    expect(selfList.status).toBe(200);
-    const visibleIds = (selfList.json.data as Array<{ id: string }>).map((r) => r.id);
-    expect(visibleIds.sort()).toEqual([...selfAmountVisibleRoomIds].sort());
-
-    // 名下 3 间：公司 + 职位两侧 salesmanSelfBypass 都开 → 单价与押金都能看到真实值
-    for (const row of selfList.json.data as Array<Record<string, unknown>>) {
+  const scopeQuery = `businessType=CENTRALIZED&searchField=houseCode&searchValue=QFT27SELFAMT-&pageSize=100`;
+  const scopeQueryA = `businessType=CENTRALIZED&searchField=houseCode&searchValue=QFT27SELFAMT-A-${stamp}`;
+  const selfList = await req('GET', `/api/v1/rooms?${scopeQuery}&pageSize=100`, {
+    token: salesmanSelfAmountToken,
+  });
+  expect(selfList.status).toBe(200);
+  expect(selfList.json.meta.pagination.total).toBe(6);
+  const ownIdSet = new Set(selfAmountVisibleRoomIds);
+  for (const row of selfList.json.data as Array<Record<string, unknown>>) {
+    const id = String(row.id);
+    if (ownIdSet.has(id)) {
       expect(row.activeLeasePrice).toBe(RENT_PER_LEASED_ROOM.toFixed(2));
       expect(row.activeContractDeposit).toBe(DEPOSIT_PER_LEASED_ROOM.toFixed(2));
+    } else {
+      // 列表行金额不可见时为 null（与 R6）；导出同口径写 REDACTED_MONEY
+      expect(row.activeLeasePrice).toBeNull();
+      expect(row.activeContractDeposit).toBeNull();
     }
+  }
 
-    const partial = await req('GET', `/api/v1/rooms/statistics?${scopeQuery}`, {
-      token: salesmanSelfAmountToken,
-    });
-    expect(partial.status).toBe(200);
-    expect(partial.json.data.totalRooms).toBe(selfAmountVisibleRoomIds.length);
-    // 只对这 3 间求和是 3×1500=4500.00，但另外 3 间在范围内对该角色不可见 → 必须整笔遮蔽
-    expect(partial.json.data.totalTenantRent).toBe(REDACTED_MONEY);
-    expect(partial.json.data.totalTenantRent).not.toBe('4500.00');
-    expect(partial.json.data.totalTenantDeposit).toBe(REDACTED_MONEY);
+  const mixedStats = await req('GET', `/api/v1/rooms/statistics?${scopeQuery}`, {
+    token: salesmanSelfAmountToken,
+  });
+  expect(mixedStats.status).toBe(200);
+  expect(mixedStats.json.data.totalRooms).toBe(6);
+  expect(mixedStats.json.data.totalTenantRent).toBe(REDACTED_MONEY);
+  expect(mixedStats.json.data.totalTenantRent).not.toBe('4500.00');
+  expect(mixedStats.json.data.totalTenantDeposit).toBe(REDACTED_MONEY);
+
+  const onlyA = await req('GET', `/api/v1/rooms/statistics?${scopeQueryA}`, {
+    token: salesmanSelfAmountToken,
+  });
+  expect(onlyA.status).toBe(200);
+  expect(onlyA.json.data.totalRooms).toBe(3);
+  expect(onlyA.json.data.totalTenantRent).toBe('4500.00');
+  expect(onlyA.json.data.totalTenantDeposit).toBe('4500.00');
+  });
+
+  it('B6 范围外筛选不能探测聚合金额（与不存在数据同口径）', async () => {
+    const baseline = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&searchField=houseCode&searchValue=NOPE-${stamp}`,
+      { token: salesmanSelfToken },
+    );
+    expect(baseline.status).toBe(200);
+    expect(baseline.json.data.totalRooms).toBe(0);
+    expect(baseline.json.data.totalTenantRent).toBe('0.00');
+    expect(baseline.json.data.totalTenantDeposit).toBe('0.00');
+
+    const outScopeProject = await req(
+      'GET',
+      `/api/v1/rooms/statistics?businessType=CENTRALIZED&searchField=houseCode&searchValue=QFT27SELFAMT-B-${stamp}`,
+      { token: salesmanSelfToken },
+    );
+    expect(outScopeProject.status).toBe(200);
+    expect(outScopeProject.json.data.totalRooms).toBe(0);
+    expect(outScopeProject.json.data.totalTenantRent).toBe('0.00');
+    expect(outScopeProject.json.data.totalTenantDeposit).toBe('0.00');
+
+    const outScopeTenant = await req(
+      'GET',
+      `/api/v1/rooms/statistics?businessType=CENTRALIZED&searchField=tenantName&searchValue=${encodeURIComponent('测试-勿用 本人金额租客B1')}`,
+      { token: salesmanSelfToken },
+    );
+    expect(outScopeTenant.status).toBe(200);
+    expect(outScopeTenant.json.data.totalRooms).toBe(0);
+    expect(outScopeTenant.json.data.totalTenantRent).toBe('0.00');
+    expect(outScopeTenant.json.data.totalTenantDeposit).toBe('0.00');
+
+    const outScope150 = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, { token: salesmanSelfToken });
+    expect(outScope150.status).toBe(200);
+    expect(outScope150.json.data.totalRooms).toBe(0);
+    expect(outScope150.json.data.totalTenantRent).toBe('0.00');
+    expect(outScope150.json.data.totalTenantDeposit).toBe('0.00');
   });
 
   it('金额核对3b 关键词筛选下的金额聚合（brief 的口径）', async () => {
