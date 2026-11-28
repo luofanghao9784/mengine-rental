@@ -26,9 +26,11 @@ function requireE2ESeedPassword(): string {
 const SEED_PASSWORD = requireE2ESeedPassword();
 const LANDLORD_SEED_DEPOSIT = '5200.00';
 const PERIOD1_NET_WITHOUT_FEE = '11500.00';
+const PERIOD1_NET_WITH_FEE = '11300.00';
 const GROSS_STAGE = '9000.00';
 const PERIOD_DEPOSIT = '3000.00';
 const REPAIR = '500.00';
+const WITHDRAW_FEE_ROW = { costName: '测试-勿用 扣除', costMoney: '200.00' } as const;
 
 type ApiResult = {
   status: number;
@@ -41,6 +43,7 @@ type ApiResult = {
         bills?: Array<{ billTerm: string; receivableAmount: string }>;
         rentStages?: Array<{ payCount: number; stageAmount: string }>;
       };
+      rentStages?: Array<{ payCount: number; stageAmount: string }>;
     };
     error?: { message?: string; code?: string };
   };
@@ -52,6 +55,7 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
   let adminToken = '';
   let betaAdminToken = '';
   let storeManagerToken = '';
+  let butlerToken = '';
   let salesmanToken = '';
   let salesmanMemberId = '';
   const selfTenantContractId = DEMO_IDS.contractAlphaTenant1;
@@ -88,7 +92,9 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     return `1380000${String(seq).padStart(4, '0')}`;
   }
 
-  function coreSlice(moneyVisible: boolean, salesmanSelfBypass = false) {
+  function coreSlice(moneyVisible: boolean, opts?: { salesmanSelfBypass?: boolean; butlerSelfBypass?: boolean }) {
+    const salesmanSelfBypass = opts?.salesmanSelfBypass ?? false;
+    const butlerSelfBypass = opts?.butlerSelfBypass ?? false;
     return {
       landlordFields: {
         landlordName: true,
@@ -105,7 +111,7 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       },
       creatorSelfBypass: false,
       salesmanSelfBypass,
-      butlerSelfBypass: false,
+      butlerSelfBypass,
     };
   }
 
@@ -145,6 +151,7 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     departmentId: string;
     displayName: string;
     salesmanSelfBypass?: boolean;
+    butlerSelfBypass?: boolean;
   }): Promise<{ token: string; memberId: string }> {
     const pos = await req('POST', '/api/v1/rbac/positions', {
       token: adminToken,
@@ -161,9 +168,18 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
           viewTenantsDepositMoney: input.moneyVisible,
         },
         corePermissions: {
-          WHOLE: coreSlice(input.moneyVisible, input.salesmanSelfBypass),
-          JOINT: coreSlice(input.moneyVisible, input.salesmanSelfBypass),
-          CENTRALIZED: coreSlice(input.moneyVisible, input.salesmanSelfBypass),
+          WHOLE: coreSlice(input.moneyVisible, {
+            salesmanSelfBypass: input.salesmanSelfBypass,
+            butlerSelfBypass: input.butlerSelfBypass,
+          }),
+          JOINT: coreSlice(input.moneyVisible, {
+            salesmanSelfBypass: input.salesmanSelfBypass,
+            butlerSelfBypass: input.butlerSelfBypass,
+          }),
+          CENTRALIZED: coreSlice(input.moneyVisible, {
+            salesmanSelfBypass: input.salesmanSelfBypass,
+            butlerSelfBypass: input.butlerSelfBypass,
+          }),
         },
         visibleRangePolicy: visibleRange([input.storeId]),
       },
@@ -226,7 +242,9 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     expect(text.includes(LANDLORD_SEED_DEPOSIT)).toEqual(false);
   }
 
-  async function seedLegacyLandlordNetOnly(): Promise<string> {
+  async function seedLegacyLandlordNetOnly(
+    period1Net = PERIOD1_NET_WITHOUT_FEE,
+  ): Promise<{ housingId: string; contractId: string }> {
     const stamp = Date.now().toString().slice(-6);
     const reg = await req('POST', '/api/v1/housings/register', {
       token: adminToken,
@@ -271,6 +289,7 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     const housingId = reg.json.data?.id as string;
     createdHousingIds.push(housingId);
 
+    let contractId = '';
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const lc = await tx.contractTreaty.findFirst({
         where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
@@ -279,8 +298,9 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       if (!lc) {
         throw new Error('登记后未找到房东合同');
       }
+      contractId = lc.id;
       await tx.contractTreaty.update({
-        where: { id: lc!.id },
+        where: { id: lc.id },
         data: {
           irregularPayConfig: [
             {
@@ -288,7 +308,7 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
               startDate: '2027-01-01',
               endDate: '2027-06-30',
               dueDate: '2027-01-01',
-              netPayableOrReceivable: PERIOD1_NET_WITHOUT_FEE,
+              netPayableOrReceivable: period1Net,
             },
             {
               payCount: 2,
@@ -301,9 +321,50 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
         },
       });
       await tx.financeBill.deleteMany({ where: { housingId, tradeDirection: 'PAYABLE' } });
-      await tx.contractRentStage.deleteMany({ where: { contractId: lc!.id } });
+      await tx.contractRentStage.deleteMany({ where: { contractId: lc.id } });
     });
-    return housingId;
+    return { housingId, contractId };
+  }
+
+  async function seedLegacyLandlordWithWithdrawSnapshot(
+    withdrawCostMethod: number | string,
+    period1Net: string,
+  ): Promise<{ housingId: string; contractId: string }> {
+    const seeded = await seedLegacyLandlordNetOnly(period1Net);
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.contractTreaty.update({
+        where: { id: seeded.contractId },
+        data: {
+          withdrawTermsSnapshot: [
+            { ...WITHDRAW_FEE_ROW, costMethod: withdrawCostMethod },
+          ] as Prisma.InputJsonValue,
+          repairPlanType: 3,
+          repairPlanAmount: new Prisma.Decimal(REPAIR),
+        },
+      });
+    });
+    return seeded;
+  }
+
+  async function redoLandlordBills(
+    housingId: string,
+    opts?: { withdraw?: Array<{ costName: string; costMethod: number; costMoney: string }> },
+  ) {
+    const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    expect(detail.status).toBe(200);
+    const remake = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: {
+        version: detail.json.data?.version,
+        needRemakeBill: true,
+        paymentMethod: -1,
+        depositMoney: PERIOD_DEPOSIT,
+        extendType: 3,
+        extendRepairAmount: REPAIR,
+        ...(opts?.withdraw ? { withdraw: opts.withdraw } : {}),
+      },
+    });
+    expect(remake.status).toBe(200);
   }
 
   beforeAll(async () => {
@@ -347,6 +408,25 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       displayName: '测试-勿用 店长',
     });
     storeManagerToken = manager.token;
+
+    const butler = await createStaff({
+      roleCode: `QFT-LCG-BUTLER-${stamp}`,
+      roleName: `测试-勿用 管家${stamp}`,
+      dataRange: 'STORE',
+      authCodes: [
+        'contract:treaty:create',
+        'contract:treaty:view',
+        'lease:housing:view',
+        'lease:housing:write',
+        'joint_tenant_update',
+        'joint_housing_tenant_update',
+      ],
+      moneyVisible: true,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      displayName: '测试-勿用 管家',
+    });
+    butlerToken = butler.token;
 
     const salesman = await createStaff({
       roleCode: `QFT-LCG-SALES-${stamp}`,
@@ -430,6 +510,9 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
   });
 
   it('清单1/2：R1 与 R3 可改本店租客合同，PATCH/PUT 均不能改房东合同', async () => {
+    const original = await req('GET', `/api/v1/contracts/${DEMO_IDS.contractAlphaTenant1}`, { token: adminToken });
+    const originalRemark = original.json.data?.internalRemark as string | null | undefined;
+
     const detail = await req('GET', `/api/v1/contracts/${DEMO_IDS.contractAlphaTenant1}`, { token: adminToken });
     const version = detail.json.data?.version as number;
     const patchOk = await req('PATCH', `/api/v1/contracts/${DEMO_IDS.contractAlphaTenant1}`, {
@@ -451,8 +534,23 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     await rejectLandlordUpdate(adminToken, DEMO_IDS.contractAlphaLandlord1, 'PUT');
     await rejectLandlordUpdate(storeManagerToken, DEMO_IDS.contractAlphaLandlord1, 'PUT');
 
-    const after = await req('GET', `/api/v1/contracts/${DEMO_IDS.contractAlphaLandlord1}`, { token: adminToken });
-    expect(after.json.data?.depositMoney).toBe(LANDLORD_SEED_DEPOSIT);
+    const afterDeposit = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const row = await tx.contractTreaty.findUnique({
+        where: { id: DEMO_IDS.contractAlphaLandlord1 },
+        select: { depositMoney: true },
+      });
+      return toMoneyStr(row!.depositMoney);
+    });
+    expect(afterDeposit).toBe(LANDLORD_SEED_DEPOSIT);
+
+    const rollbackDetail = await req('GET', `/api/v1/contracts/${DEMO_IDS.contractAlphaTenant1}`, {
+      token: adminToken,
+    });
+    const rollback = await req('PATCH', `/api/v1/contracts/${DEMO_IDS.contractAlphaTenant1}`, {
+      token: adminToken,
+      body: { version: rollbackDetail.json.data?.version, internalRemark: originalRemark ?? null },
+    });
+    expect(rollback.status).toBe(200);
   });
 
   it('清单3：R4 可改自己名下租客合同，不能改他人或房东合同', async () => {
@@ -523,6 +621,11 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     expect(patch.status).toBe(403);
   });
 
+  it('R5 管家：不能经租客合同接口改房东合同', async () => {
+    await rejectLandlordUpdate(butlerToken, DEMO_IDS.contractAlphaLandlord1, 'PATCH');
+    await rejectLandlordUpdate(butlerToken, DEMO_IDS.contractAlphaLandlord1, 'PUT');
+  });
+
   it('清单6/7：R8 他店与 R9 他公司均为 404', async () => {
     const r8 = await req('PUT', `/api/v1/contracts/${DEMO_IDS.contractAlphaLandlord1}/tenant`, {
       token: otherStoreToken,
@@ -536,29 +639,60 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     expect(r9.status).toBe(404);
   });
 
-  it('金额：不规则旧净额重算期1应付为 11500（手算）', async () => {
-    const housingId = await seedLegacyLandlordNetOnly();
-    const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
-    expect(detail.status).toBe(200);
-    const remake = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
-      token: adminToken,
-      body: {
-        version: detail.json.data?.version,
-        needRemakeBill: true,
-        paymentMethod: -1,
-        depositMoney: PERIOD_DEPOSIT,
-        extendType: 3,
-        extendRepairAmount: REPAIR,
-      },
-    });
-    expect(remake.status).toBe(200);
+  it('金额：不规则旧净额无 withdraw 重算期1应付为 11500（手算）', async () => {
+    const { housingId } = await seedLegacyLandlordNetOnly();
+    await redoLandlordBills(housingId);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
     expect(bill1?.receivableAmount).toBe(PERIOD1_NET_WITHOUT_FEE);
   });
 
+  it.each([
+  {
+    label: '整数 costMethod 1',
+    costMethod: 1,
+    period1Net: PERIOD1_NET_WITH_FEE,
+    period1Bill: PERIOD1_NET_WITH_FEE,
+    apiWithdraw: [{ ...WITHDRAW_FEE_ROW, costMethod: 1 }],
+  },
+  {
+    label: '库内字符串 "1"',
+    costMethod: '1',
+    period1Net: PERIOD1_NET_WITH_FEE,
+    period1Bill: PERIOD1_NET_WITH_FEE,
+    apiWithdraw: undefined,
+  },
+] as const)(
+  '金额：withdraw $label 重算期1账单 $period1Bill 且合同毛租分期 9000',
+  async ({ costMethod, period1Net, period1Bill, apiWithdraw }) => {
+    const { housingId, contractId } = await seedLegacyLandlordWithWithdrawSnapshot(costMethod, period1Net);
+    await redoLandlordBills(housingId, apiWithdraw ? { withdraw: [...apiWithdraw] } : undefined);
+    const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
+    expect(bill1?.receivableAmount).toBe(period1Bill);
+    const stage1 = after.json.data?.landlordContract?.rentStages?.find((s) => s.payCount === 1);
+    expect(stage1?.stageAmount).toBe(GROSS_STAGE);
+    const contract = await req('GET', `/api/v1/contracts/${contractId}`, { token: adminToken });
+    expect(contract.status).toBe(200);
+    const contractStage = contract.json.data?.rentStages?.find((s) => s.payCount === 1);
+    expect(contractStage?.stageAmount).toBe(GROSS_STAGE);
+  },
+);
+
+  it('金额：库内 costMethod "1.0" 重算期1为 11500 且 GET 合同毛租 9000', async () => {
+    const { housingId, contractId } = await seedLegacyLandlordWithWithdrawSnapshot('1.0', PERIOD1_NET_WITHOUT_FEE);
+    await redoLandlordBills(housingId);
+    const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
+    expect(bill1?.receivableAmount).toBe(PERIOD1_NET_WITHOUT_FEE);
+    const contract = await req('GET', `/api/v1/contracts/${contractId}`, { token: adminToken });
+    expect(contract.status).toBe(200);
+    const contractStage = contract.json.data?.rentStages?.find((s) => s.payCount === 1);
+    expect(contractStage?.stageAmount).toBe(GROSS_STAGE);
+  });
+
   it('写入拒绝：房东更新 withdraw costMethod 为 1.0 时返回 400', async () => {
-    const housingId = await seedLegacyLandlordNetOnly();
+    const { housingId } = await seedLegacyLandlordNetOnly();
     const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const bad = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
       token: adminToken,

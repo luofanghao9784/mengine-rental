@@ -1859,21 +1859,11 @@ export const EscalationTypeInputSchema = z.union([
 ]);
 export const PriceUnitSchema = z.enum(['PER_MONTH', 'PER_SQM_MONTH', 'PER_HALF_MONTH', 'PER_DAY']);
 
-/** 房东 / 租客其他费计费方式：仅接受整数；拒绝 "1.0" 等非整数字符串与小数。 */
-export const FeeCostMethodSchema = z.union([
-  z.number().int(),
-  z
-    .string()
-    .trim()
-    .regex(/^-?\d+$/, 'costMethod 须为整数')
-    .transform((value) => Number(value)),
-]);
-
 export const PayOtherFeeRowSchema = z.object({
   dicId: z.string().max(64).nullable().optional(),
   feeSubjectId: uuidSchema.nullable().optional(),
   costName: z.string().min(1).max(120),
-  costMethod: FeeCostMethodSchema,
+  costMethod: z.number().int(),
   costMoney: nonNegativeMoneySchema,
   remark: z.string().max(255).nullable().optional(),
 });

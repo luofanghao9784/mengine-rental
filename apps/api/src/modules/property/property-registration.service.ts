@@ -28,7 +28,7 @@ import {
   displayLandlordRentStageAmounts,
   grossRentFromLegacyNetPayable,
   LANDLORD_RENT_STAGE_AMOUNT_KIND_GROSS,
-  readFeeCostMethod,
+  coerceStoredOtherFeeRows,
   landlordPayableStageAdjustments,
   toDecimal,
   type LandlordPayableAdjustmentTerms,
@@ -83,20 +83,7 @@ function requireStoredPayCount(row: Record<string, unknown>, index: number): num
 }
 
 function coerceLandlordOtherFees(raw: unknown): LandlordPayableAdjustmentTerms['coverWithdraw'] {
-  if (!Array.isArray(raw)) return undefined;
-  const fees: NonNullable<LandlordPayableAdjustmentTerms['coverWithdraw']> = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const row = item as Record<string, unknown>;
-    const costMethod = readFeeCostMethod(row.costMethod);
-    if (costMethod === null) continue;
-    fees.push({
-      costName: typeof row.costName === 'string' ? row.costName : '',
-      costMethod,
-      costMoney: row.costMoney == null ? '0' : String(row.costMoney),
-    });
-  }
-  return fees;
+  return coerceStoredOtherFeeRows(raw);
 }
 
 function readRentStageAmountKind(extras: unknown): string | null {

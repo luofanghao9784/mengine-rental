@@ -1,30 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  coerceStoredOtherFeeRows,
   grossRentFromLegacyNetPayable,
   landlordPayableStageAdjustments,
   netPayableFromGrossRent,
   readFeeCostMethod,
 } from '../src/leasing-rules';
-
-/**
- * 须与 apps/api property-registration.service.ts coerceLandlordOtherFees 保持同一口径。
- */
-function coerceLandlordOtherFeesLikeApi(raw: unknown): Array<{ costName: string; costMethod: number; costMoney: string }> {
-  if (!Array.isArray(raw)) return [];
-  const fees: Array<{ costName: string; costMethod: number; costMoney: string }> = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const row = item as Record<string, unknown>;
-    const costMethod = readFeeCostMethod(row.costMethod);
-    if (costMethod === null) continue;
-    fees.push({
-      costName: typeof row.costName === 'string' ? row.costName : '',
-      costMethod,
-      costMoney: row.costMoney == null ? '0' : String(row.costMoney),
-    });
-  }
-  return fees;
-}
 
 describe('readFeeCostMethod', () => {
   it.each([
@@ -36,13 +17,16 @@ describe('readFeeCostMethod', () => {
     ['abc', null],
     [null, null],
     [undefined, null],
-    [9007199254740992, 9007199254740992],
+    [9007199254740991, 9007199254740991],
+    ['9007199254740991', 9007199254740991],
+    [9007199254740992, null],
+    ['9007199254740992', null],
   ] as const)('解析 %j → %j', (input, expected) => {
     expect(readFeeCostMethod(input)).toBe(expected);
   });
 });
 
-describe('coerceLandlordOtherFees 与 readFeeCostMethod 一致性', () => {
+describe('coerceStoredOtherFeeRows', () => {
   const table: Array<{ label: string; raw: unknown; expectedMethods: number[] }> = [
     {
       label: '整数与整数字符串均保留',
@@ -64,7 +48,7 @@ describe('coerceLandlordOtherFees 与 readFeeCostMethod 一致性', () => {
   ];
 
   it.each(table)('$label', ({ raw, expectedMethods }) => {
-    const coerced = coerceLandlordOtherFeesLikeApi(raw);
+    const coerced = coerceStoredOtherFeeRows(raw) ?? [];
     expect(coerced.map((row) => row.costMethod)).toEqual(expectedMethods);
     for (const row of coerced) {
       expect(readFeeCostMethod(row.costMethod)).toBe(row.costMethod);
@@ -86,7 +70,7 @@ describe('costMethod 解析与期 1 手算净额一致', () => {
     { costMethod: '1', period1Net: '11300.00' },
     { costMethod: '1.0', period1Net: '11500.00' },
   ])('withdraw costMethod=$costMethod → 期1净额 $period1Net', ({ costMethod, period1Net }) => {
-    const withdraw = coerceLandlordOtherFeesLikeApi([
+    const withdraw = coerceStoredOtherFeeRows([
       { costName: '测试-勿用 扣除', costMethod, costMoney: '200.00' },
     ]);
     const adjustments = landlordPayableStageAdjustments(stages, {
