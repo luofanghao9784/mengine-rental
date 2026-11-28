@@ -2,8 +2,10 @@
 
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AUTH_CODES } from '@mengine/contracts';
+import { QftPagination } from '@/components/qft-pagination';
 import { MwSelect, type MwSelectOption } from '@/components/mw-select';
-import { useAuth } from '@/components/auth-provider';
+import { useAuth, type SessionProfile } from '@/components/auth-provider';
 import { apiRequest } from '@/lib/api';
 import { BUSINESS_TYPE_LABELS, IOT_PAY_MODEL_LABELS } from '@/lib/labels';
 
@@ -17,17 +19,16 @@ export const HARDWARE_TABS = [
 
 export type HardwareTabCode = (typeof HARDWARE_TABS)[number]['code'];
 
-/** 门锁电量预警百分比。待与全房通核对。筛选沿用 lowBatteryFlag，这里保持空。 */
-export const LOCK_LOW_BATTERY_THRESHOLD_PENDING: null = null;
+export type MeterKind = Extract<HardwareTabCode, `${string}_METER`>;
+
+export function isMeterKind(value: string | null): value is MeterKind {
+  return value === 'ELECTRICITY_METER' || value === 'COLD_WATER_METER' || value === 'HOT_WATER_METER';
+}
 
 /** 电表「单表配置」选项。待与全房通核对，先不猜下拉项。 */
 export const METER_SINGLE_TABLE_CONFIG_OPTIONS: readonly string[] = [];
 
-/**
- * 低电量 / 低水量沿用改前汇总：预付费且剩余量不超过 20。
- * 待与全房通核对，页面只展示接口算好的药丸计数。
- */
-export const LOW_SURPLUS_QUANTITY_MAX_PENDING_REVIEW = 20;
+export type NotifyRole = 'BUTLER' | 'IN_SALESMAN' | 'OUT_SALESMAN';
 
 export interface IotDeviceRow {
   id: string;
@@ -38,6 +39,9 @@ export interface IotDeviceRow {
   deviceName: string | null;
   storeName: string | null;
   roomLabel: string;
+  roomId: string | null;
+  autoAuthorizeFlag: boolean;
+  abnormalNotifyRoles: NotifyRole[];
   businessType: string | null;
   onlineState: number;
   relayState: number | null;
@@ -81,7 +85,7 @@ interface VendorOption {
   accountAlias: string;
 }
 
-interface RoomOption {
+export interface RoomOption {
   id: string;
   housingId: string;
   storeId: string;
@@ -115,7 +119,51 @@ export function rateText(value: string | null): string {
 }
 
 export function lowSurplusHint(): string {
-  return `低电量与低水量沿用预付费剩余量不超过 ${LOW_SURPLUS_QUANTITY_MAX_PENDING_REVIEW}，待与全房通核对`;
+  return '预付费剩余量预警阈值待与全房通核对';
+}
+
+function canViewHousing(profile: SessionProfile | null): boolean {
+  return Boolean(profile?.isSuperManager || profile?.authCodes?.includes(AUTH_CODES.LEASE_HOUSING_VIEW));
+}
+
+export function useIotPermissions() {
+  const { profile } = useAuth();
+  return {
+    canManage: Boolean(profile?.isSuperManager || profile?.authCodes?.includes(AUTH_CODES.IOT_DEVICE_MANAGE)),
+    canSeeHousing: canViewHousing(profile),
+    housingPermissionKnown: Boolean(profile?.authCodes),
+  };
+}
+
+export function useIotPagination() {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  return { page, pageSize, setPage, setPageSize };
+}
+
+export function IotPagination({
+  pagination, summary, total,
+}: {
+  pagination: ReturnType<typeof useIotPagination>;
+  summary?: IotSummary;
+  total: number;
+}) {
+  return (
+    <QftPagination
+      page={pagination.page}
+      pageSize={pagination.pageSize}
+      total={total}
+      onPageChange={pagination.setPage}
+      onPageSizeChange={pagination.setPageSize}
+      leftSummary={
+        <div className="flex items-center gap-4">
+          <span>共 {total} 台设备</span>
+          <span>在线 {summary?.onlineTotal ?? 0}</span>
+          <span>离线 {summary?.offlineTotal ?? 0}</span>
+        </div>
+      }
+    />
+  );
 }
 
 export function useIotBrands() {
@@ -137,7 +185,7 @@ export function useIotUnified(deviceType: string, params: Record<string, string 
   for (const [key, value] of entries) search.set(key, value);
   const qs = search.toString();
   return useQuery({
-    queryKey: ['iot-unified', profile?.companyId, deviceType, qs],
+    queryKey: ['iot-unified', profile?.companyId, profile?.memberId, canViewHousing(profile), deviceType, qs],
     enabled: Boolean(profile) && enabled,
     retry: false,
     refetchOnWindowFocus: false,
@@ -170,9 +218,15 @@ export async function downloadIotCsv(filename: string, header: string[], rows: s
   URL.revokeObjectURL(url);
 }
 
-function csvCell(value: string): string {
-  if (/[",\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
-  return value;
+export function csvCell(value: string): string {
+  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+export function iotExportNotice(payload: IotUnifiedPayload): string {
+  return payload.pagination.total > payload.items.length
+    ? `仅导出前 ${payload.items.length} 条，共 ${payload.pagination.total} 条。请缩小筛选范围后导出其余设备。`
+    : '';
 }
 
 export function FilterField({
@@ -194,11 +248,13 @@ export function TextFilter({
   label,
   value,
   placeholder,
+  disabled,
   onChange,
 }: {
   label: string;
   value: string;
   placeholder: string;
+  disabled?: boolean;
   onChange: (value: string) => void;
 }) {
   return (
@@ -207,6 +263,7 @@ export function TextFilter({
         aria-label={label}
         value={value}
         placeholder={placeholder}
+        disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
         className="mw-input w-36"
       />
@@ -349,31 +406,21 @@ export function IotDataTable({
   );
 }
 
-export function IotDetailDialog({
-  row,
-  passwordNote,
-  onClose,
-}: {
-  row: IotDeviceRow | null;
-  passwordNote: boolean;
-  onClose: () => void;
-}) {
-  if (!row) return null;
-  return (
-    <div role="dialog" aria-label="设备详情" className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 p-4">
-      <div className="w-full max-w-md rounded-[12px] bg-white p-5 shadow-xl">
-        <h2 className="text-[16px] font-semibold text-[#191b2e]">设备详情</h2>
-        <dl className="mt-3 space-y-2 text-[13px] text-[#3b4459]">
-          <div>设备编号：{row.deviceSerialNo}</div>
-          <div>绑定房源：{row.roomLabel || '—'}</div>
-          <div>设备品牌：{row.brandName}</div>
-          <div>管家：{row.butlerName || '—'}</div>
-        </dl>
-        {passwordNote ? <p className="mt-3 text-[12px] text-[#8b8fa3]">不展示门锁密码</p> : null}
-        <button type="button" className="mw-btn mw-btn-outline mt-4" onClick={onClose}>关闭</button>
-      </div>
-    </div>
-  );
+export function useIotRooms(enabled: boolean) {
+  const { profile } = useAuth();
+  return useQuery({
+    queryKey: ['iot-bind-rooms', profile?.companyId],
+    enabled: enabled && Boolean(profile),
+    retry: false,
+    queryFn: async () => {
+      const payload = (await apiRequest<RoomOption[] | { items: RoomOption[] }>('/api/v1/rooms?pageSize=100')).data;
+      return Array.isArray(payload) ? payload : payload.items;
+    },
+  });
+}
+
+export function iotRoomLabel(room: RoomOption): string {
+  return `${room.communityName ?? ''} ${room.doorNumber ?? room.id} · ${room.roomNumber ?? ''}`.trim();
 }
 
 export function IotBindDialog({
@@ -403,15 +450,7 @@ export function IotBindDialog({
     retry: false,
     queryFn: async () => (await apiRequest<VendorOption[]>('/api/v1/iot/vendor-accounts')).data,
   });
-  const rooms = useQuery({
-    queryKey: ['iot-bind-rooms', profile?.companyId],
-    enabled: open && Boolean(profile),
-    retry: false,
-    queryFn: async () => {
-      const payload = (await apiRequest<RoomOption[] | { items: RoomOption[] }>('/api/v1/rooms?pageSize=100')).data;
-      return Array.isArray(payload) ? payload : payload.items;
-    },
-  });
+  const rooms = useIotRooms(open);
 
   if (!open) return null;
   const room = (rooms.data ?? []).find((item) => item.id === roomId);
@@ -433,7 +472,7 @@ export function IotBindDialog({
           roomId: room.id,
           deviceType,
           deviceSerialNo: serial.trim(),
-          deviceName: name.trim() || `测试-勿用 ${title}`,
+          ...(name.trim() ? { deviceName: name.trim() } : {}),
           autoAuthorizeFlag: true,
         },
       });
@@ -476,11 +515,11 @@ export function IotBindDialog({
             placeholder="请选择房间"
             options={(rooms.data ?? []).map((item) => ({
               value: item.id,
-              label: `${item.communityName ?? ''} ${item.doorNumber ?? item.id} · ${item.roomNumber ?? ''}`.trim(),
+              label: iotRoomLabel(item),
             }))}
           />
           <TextFilter label="设备编号" value={serial} placeholder="设备编号" onChange={setSerial} />
-          <TextFilter label="设备名称" value={name} placeholder="测试-勿用 设备名称" onChange={setName} />
+          <TextFilter label="设备名称" value={name} placeholder="设备名称" onChange={setName} />
         </div>
         {error ? <p role="alert" className="mt-3 text-[12px] text-[#a43e42]">{error}</p> : null}
         <div className="mt-4 flex justify-end gap-2">

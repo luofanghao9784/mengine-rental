@@ -675,6 +675,93 @@ describe('第3批智能硬件统一列表', () => {
     expect(itemsOf(adminList).map((item) => item.id).sort()).toEqual([ownId, otherId].sort());
   });
 
+  it('B1 本地绑定后可解绑，房间筛选列表随之移除设备', async () => {
+    await useCompanyScope();
+    const stamp = randomUUID().slice(0, 8);
+    const place = await createPlace({ doorNumber: `测试-勿用-解绑门牌-${stamp}` });
+    const serial = `测试-勿用-解绑-${stamp}`;
+    const id = await createDevice({
+      deviceType: 'ELECTRICITY_METER',
+      deviceSerialNo: serial,
+      deviceName: '测试-勿用 待解绑电表',
+      ...place,
+    });
+    await createDevice({
+      deviceType: 'ELECTRICITY_METER',
+      deviceSerialNo: `测试-勿用-解绑对照-${stamp}`,
+      deviceName: '测试-勿用 其他房间对照电表',
+    });
+    const url = unifiedPath('ELECTRICITY_METER', { roomId: place.roomId });
+    const before = await req('GET', url, { token: adminToken });
+    expect(before.status).toBe(200);
+    expect(itemsOf(before).map((item) => item.id)).toEqual([id]);
+    expect(before.json.data?.pagination?.total).toBe(1);
+
+    const removed = await req('DELETE', `/api/v1/iot/devices/${id}`, { token: adminToken });
+    expect(removed.status).toBe(200);
+    expect(removed.json.data).toEqual({ id, deviceSerialNo: serial, unbound: true });
+
+    const after = await req('GET', url, { token: adminToken });
+    expect(after.status).toBe(200);
+    expect(itemsOf(after)).toEqual([]);
+    expect(after.json.data?.pagination?.total).toBe(0);
+  });
+
+  it('B3 无房源权限时，地址正确或差一个字都无法定位设备', async () => {
+    await useCompanyScope();
+    const stamp = randomUUID().slice(0, 8);
+    const door = `测试-勿用-门牌-${stamp}甲`;
+    const building = `测试-勿用-座栋-${stamp}`;
+    const unitName = `测试-勿用-单元-${stamp}`;
+    const place = await createPlace({ doorNumber: door, building, unitName });
+    const serial = `测试-勿用-序列-${stamp}`;
+    const name = `测试-勿用-名称-${stamp}`;
+    const id = await createDevice({
+      deviceType: 'SMART_LOCK',
+      deviceSerialNo: serial,
+      deviceName: name,
+      ...place,
+    });
+    const baseline = await req('GET', unifiedPath('LOCK', { keyword: serial }), { token: noHousingToken });
+    expect(baseline.status).toBe(200);
+    expect(itemsOf(baseline).map((item) => item.id)).toEqual([id]);
+    expect(summaryOf(baseline).total).toBe(1);
+    const byName = await req('GET', unifiedPath('LOCK', { keyword: name }), { token: noHousingToken });
+    expect(byName.status).toBe(200);
+    expect(itemsOf(byName).map((item) => item.id)).toEqual([id]);
+    const authorized = await req('GET', unifiedPath('LOCK', { keyword: door }), { token: adminToken });
+    expect(authorized.status).toBe(200);
+    expect(itemsOf(authorized).map((item) => item.id)).toEqual([id]);
+
+    for (const keyword of [door, door.slice(0, -1), door.replace(/甲$/, '乙'), '示例未来公寓']) {
+      const hidden = await req('GET', unifiedPath('LOCK', { keyword }), { token: noHousingToken });
+      expect(hidden.status).toBe(200);
+      expect(itemsOf(hidden)).toEqual([]);
+      expect(hidden.json.data?.pagination?.total).toBe(0);
+      expect(summaryOf(hidden).total).toBe(0);
+    }
+    for (const filters of [
+      { propertyKeyword: '示例未来公寓' }, { propertyKeyword: '示例未来公寓乙' },
+      { building }, { building: `${building}乙` },
+      { unitName }, { unitName: `${unitName}乙` },
+      { roomId: place.roomId }, { roomId: randomUUID() },
+    ]) {
+      const result = await req('GET', unifiedPath('LOCK', { keyword: serial, ...filters }), { token: noHousingToken });
+      expect(result.status).toBe(200);
+      expect(itemsOf(result)).toEqual(itemsOf(baseline));
+      expect(result.json.data?.pagination).toEqual(baseline.json.data?.pagination);
+      expect(summaryOf(result)).toEqual(summaryOf(baseline));
+    }
+    const hiddenExport = await req('GET', unifiedPath('LOCK', { keyword: door, export: 1 }), { token: noHousingToken });
+    expect(hiddenExport.status).toBe(200);
+    expect(itemsOf(hiddenExport)).toEqual([]);
+  });
+
+  it('N5 关联状态筛选用于非采集器时返回 400', async () => {
+    const result = await req('GET', unifiedPath('LOCK', { linkState: 'LINKED' }), { token: adminToken });
+    expect(result.status).toBe(400);
+  });
+
   it('清单4 无房源查看权限时绑定房源地址为空且列表不含他店房间', async () => {
     await useCompanyScope();
     const key = `AD${randomUUID().slice(0, 8)}`;

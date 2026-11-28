@@ -2,14 +2,16 @@
 
 import React, { useState } from 'react';
 import { useWorkStores } from '@/lib/work-stores';
+import { IotDetailDialog, IotUnbindDialog } from './iot-device-details';
 import { DeviceStatusPills } from './device-status-pills';
+import { IotUtilityRules } from './iot-utility-rules';
 import { IotToolbar, type IotToolItem } from './iot-toolbar';
 import {
   BUSINESS_OPTIONS,
   IotBindDialog,
   IotDataTable,
-  IotDetailDialog,
   IotNotice,
+  IotPagination,
   METER_SINGLE_TABLE_CONFIG_OPTIONS,
   SelectFilter,
   TextFilter,
@@ -21,14 +23,16 @@ import {
   onlineLabel,
   payModelLabel,
   rateText,
+  iotExportNotice,
   useIotBrands,
+  useIotPagination,
+  useIotPermissions,
   useIotUnified,
   useRefreshIotList,
   type IotColumn,
   type IotDeviceRow,
+  type MeterKind,
 } from './iot-shared';
-
-type MeterKind = 'ELECTRICITY_METER' | 'COLD_WATER_METER' | 'HOT_WATER_METER';
 
 const COPY: Record<MeterKind, {
   bind: string;
@@ -112,16 +116,21 @@ const EMPTY_FILTERS: MeterFilters = {
   relayState: '',
 };
 
-export function MeterTab({ kind }: { kind: MeterKind }) {
+export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomId?: string; onClearRoom?: () => void }) {
   const copy = COPY[kind];
   const brands = useIotBrands();
+  const { canManage, canSeeHousing } = useIotPermissions();
   const stores = useWorkStores();
   const refresh = useRefreshIotList();
+  const pagination = useIotPagination();
+  const { setPage } = pagination;
   const [filters, setFilters] = useState<MeterFilters>(EMPTY_FILTERS);
   const [pill, setPill] = useState('');
   const [notice, setNotice] = useState('');
   const [bindOpen, setBindOpen] = useState(false);
-  const [detail, setDetail] = useState<IotDeviceRow | null>(null);
+  const [detail, setDetail] = useState<{ row: IotDeviceRow; tab?: 'recharge' | 'records' } | null>(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [unbindTarget, setUnbindTarget] = useState<IotDeviceRow | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   const columns: IotColumn[] = [
@@ -140,17 +149,19 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
     { key: 'actions', label: '操作' },
   ];
 
-  const query = useIotUnified(kind, {
-    page: '1',
-    pageSize: '30',
+  const params = {
     onlineState: filters.onlineState || undefined,
     storeId: filters.storeId || undefined,
     businessType: filters.businessType || undefined,
-    propertyKeyword: filters.propertyKeyword || undefined,
+    propertyKeyword: canSeeHousing ? filters.propertyKeyword || undefined : undefined,
+    roomId: canSeeHousing ? roomId : undefined,
     brandNo: filters.brandNo || undefined,
     butlerKeyword: filters.butlerKeyword || undefined,
     relayState: pill === 'on' ? '1' : pill === 'off' ? '0' : filters.relayState || undefined,
     lowSurplus: pill === 'low' ? 'true' : undefined,
+  };
+  const query = useIotUnified(kind, {
+    ...params, page: String(pagination.page), pageSize: String(pagination.pageSize),
   });
   const summary = query.data?.summary;
   const rows = query.data?.items ?? [];
@@ -161,28 +172,19 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
   ];
 
   function patch(partial: Partial<MeterFilters>) {
+    setPage(1);
     setFilters((prev) => ({ ...prev, ...partial }));
     setPill('');
   }
 
   const tools: IotToolItem[] = [
     { label: copy.bind, onClick: () => setBindOpen(true) },
-    { label: '导出', onClick: () => { void exportMeter(); } },
+    { label: '导出', onClick: () => { void exportMeter().catch((error: Error) => setNotice(error.message)); } },
   ];
 
   async function exportMeter() {
-    const payload = await fetchIotExport(kind, {
-      page: '1',
-      pageSize: '30',
-      onlineState: filters.onlineState || undefined,
-      storeId: filters.storeId || undefined,
-      businessType: filters.businessType || undefined,
-      propertyKeyword: filters.propertyKeyword || undefined,
-      brandNo: filters.brandNo || undefined,
-      butlerKeyword: filters.butlerKeyword || undefined,
-      relayState: pill === 'on' ? '1' : pill === 'off' ? '0' : filters.relayState || undefined,
-      lowSurplus: pill === 'low' ? 'true' : undefined,
-    });
+    const payload = await fetchIotExport(kind, params);
+    setNotice(iotExportNotice(payload));
     await downloadIotCsv(
       `智能硬件-${copy.bind}.csv`,
       columns.filter((column) => column.key !== 'actions').map((column) => column.label),
@@ -207,7 +209,14 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
     <section aria-label={kind === 'ELECTRICITY_METER' ? '电表' : kind === 'COLD_WATER_METER' ? '冷水表' : '热水表'}>
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3">
         <IotToolbar tools={tools} />
+        {canManage && <button type="button" className="mw-btn mw-btn-outline" onClick={() => setRulesOpen(true)}>水电规则</button>}
       </div>
+      {roomId && canSeeHousing && (
+        <div className="flex items-center gap-2 px-4 pt-2 text-[13px]">
+          <span>当前房间的水电表</span>
+          <button type="button" className="text-[#245ce5]" onClick={onClearRoom}>查看全部房间</button>
+        </div>
+      )}
       <div className="mw-saas-sheet-filters flex flex-wrap items-center gap-3">
         <SelectFilter
           label="联网状态"
@@ -217,7 +226,7 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
         />
         <SelectFilter label="店面" value={filters.storeId} options={storeOptions} onChange={(value) => patch({ storeId: value })} />
         <SelectFilter label="业务类型" value={filters.businessType} options={BUSINESS_OPTIONS} onChange={(value) => patch({ businessType: value })} />
-        <TextFilter label="物业地址" value={filters.propertyKeyword} placeholder="物业地址" onChange={(value) => patch({ propertyKeyword: value })} />
+        <TextFilter label="物业地址" disabled={!canSeeHousing} value={filters.propertyKeyword} placeholder="物业地址" onChange={(value) => patch({ propertyKeyword: value })} />
         <SelectFilter label="设备品牌" value={filters.brandNo} options={brandOptions(brands.data, true)} onChange={(value) => patch({ brandNo: value })} />
         <TextFilter label="管家" value={filters.butlerKeyword} placeholder="管家姓名" onChange={(value) => patch({ butlerKeyword: value })} />
         <SelectFilter
@@ -236,7 +245,7 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
       </div>
       <DeviceStatusPills
         active={pill}
-        onChange={(key) => setPill((prev) => (prev === key ? '' : key))}
+        onChange={(key) => { setPage(1); setPill((prev) => (prev === key ? '' : key)); }}
         pills={[
           { key: 'on', label: copy.relayOn, count: summary?.onTotal ?? 0 },
           { key: 'off', label: copy.relayOff, count: summary?.offTotal ?? 0 },
@@ -253,8 +262,13 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
         sortOrder=""
         onToggle={(id, checked) => setSelectedIds((prev) => (checked ? [...prev, id] : prev.filter((item) => item !== id)))}
         onToggleAll={(checked) => setSelectedIds(checked ? rows.map((row) => row.id) : [])}
-        renderCell={(row, key) => renderMeterCell(row, key, copy, () => setDetail(row), () => setNotice('未接入'))}
+        renderCell={(row, key) => renderMeterCell(
+          row, key, copy, () => setDetail({ row }), () => setNotice('未接入'),
+          canManage ? () => setUnbindTarget(row) : undefined,
+          canManage ? (tab) => setDetail({ row, tab }) : undefined,
+        )}
       />
+      <IotPagination pagination={pagination} summary={summary} total={query.data?.pagination?.total ?? 0} />
       {copy.bottom ? (
         <div className="flex flex-wrap gap-2 border-t border-[#e6eaf2] px-4 py-3">
           <IotToolbar
@@ -267,7 +281,19 @@ export function MeterTab({ kind }: { kind: MeterKind }) {
           />
         </div>
       ) : null}
-      <IotDetailDialog row={detail} passwordNote={false} onClose={() => setDetail(null)} />
+      {detail && <IotDetailDialog row={detail.row} initialTab={detail.tab} onClose={() => setDetail(null)} />}
+      {rulesOpen && <IotUtilityRules onClose={() => setRulesOpen(false)} />}
+      {unbindTarget && (
+        <IotUnbindDialog
+          row={unbindTarget}
+          onClose={() => setUnbindTarget(null)}
+          onUnbound={() => {
+            setUnbindTarget(null);
+            setPage(1);
+            setNotice(`已解绑设备 ${unbindTarget.deviceSerialNo}`);
+          }}
+        />
+      )}
       <IotBindDialog
         open={bindOpen}
         title={copy.bind}
@@ -295,6 +321,8 @@ function renderMeterCell(
   copy: (typeof COPY)[MeterKind],
   onDetail: () => void,
   onUnconnected: () => void,
+  onUnbind?: () => void,
+  onMeterAction?: (tab: 'recharge' | 'records') => void,
 ) {
   if (key === 'relay') return relayLabel(row.relayState, copy.relayOn, copy.relayOff);
   if (key === 'online') return onlineLabel(row.onlineState);
@@ -310,8 +338,15 @@ function renderMeterCell(
   if (key === 'butler') return row.butlerName || '—';
   if (key === 'actions') {
     return (
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <button type="button" className="text-[12px] text-[#245ce5]" onClick={onDetail}>详情</button>
+        {onUnbind && <button type="button" className="text-[12px] text-[#a43e42]" onClick={onUnbind}>解绑</button>}
+        {onMeterAction && (
+          <>
+            <button type="button" className="text-[12px] text-[#245ce5]" onClick={() => onMeterAction('recharge')}>充值</button>
+            <button type="button" className="text-[12px] text-[#245ce5]" onClick={() => onMeterAction('records')}>充值与抄表记录</button>
+          </>
+        )}
         {copy.setting ? (
           <button type="button" className="text-[12px] text-[#a43e42]" onClick={onUnconnected}>
             {copy.setting}<span className="ml-1">未接入</span>

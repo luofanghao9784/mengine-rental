@@ -76,6 +76,7 @@ export interface QftDeviceListFilters {
   building?: string;
   unitName?: string;
   propertyKeyword?: string;
+  roomId?: string;
   lowBattery?: boolean;
   lowSurplus?: boolean;
   linkState?: 'LINKED' | 'UNLINKED';
@@ -95,7 +96,7 @@ export function legacyDeviceListClauses(filters: {
   brandNo?: string;
   relayState?: number;
   keyword?: string;
-}): Prisma.SmartDeviceWhereInput[] {
+}, showHousing = true): Prisma.SmartDeviceWhereInput[] {
   const clauses: Prisma.SmartDeviceWhereInput[] = [];
   if (filters.deviceType) clauses.push({ deviceType: filters.deviceType as Prisma.EnumIotDeviceTypeFilter });
   if (filters.brandNo) clauses.push({ brandNo: filters.brandNo });
@@ -109,10 +110,12 @@ export function legacyDeviceListClauses(filters: {
       OR: [
         { deviceSerialNo: { contains: trimmedKw, mode: 'insensitive' } },
         { deviceName: { contains: trimmedKw, mode: 'insensitive' } },
-        { room: { houseCode: { contains: trimmedKw, mode: 'insensitive' } } },
-        { room: { roomNumber: { contains: trimmedKw, mode: 'insensitive' } } },
-        { housing: { doorNumber: { contains: trimmedKw, mode: 'insensitive' } } },
-        { housing: { community: { communityName: { contains: trimmedKw, mode: 'insensitive' } } } },
+        ...(showHousing ? [
+          { room: { houseCode: { contains: trimmedKw, mode: 'insensitive' as const } } },
+          { room: { roomNumber: { contains: trimmedKw, mode: 'insensitive' as const } } },
+          { housing: { doorNumber: { contains: trimmedKw, mode: 'insensitive' as const } } },
+          { housing: { community: { communityName: { contains: trimmedKw, mode: 'insensitive' as const } } } },
+        ] : []),
       ],
     });
   }
@@ -120,8 +123,8 @@ export function legacyDeviceListClauses(filters: {
 }
 
 /** 在改前条件之后追加全房通筛选。新参数为空时不增加任何条件。关联状态不在这里，避免误伤门锁查询。 */
-export function qftDeviceListClauses(filters: QftDeviceListFilters): Prisma.SmartDeviceWhereInput[] {
-  const clauses = legacyDeviceListClauses(filters);
+export function qftDeviceListClauses(filters: QftDeviceListFilters, showHousing = true): Prisma.SmartDeviceWhereInput[] {
+  const clauses = legacyDeviceListClauses(filters, showHousing);
   if (filters.onlineState === 0 || filters.onlineState === 1) clauses.push({ onlineState: filters.onlineState });
   if (filters.butlerMemberId) clauses.push({ butlerMemberId: filters.butlerMemberId });
   const butlerKeyword = filters.butlerKeyword?.trim();
@@ -132,15 +135,18 @@ export function qftDeviceListClauses(filters: QftDeviceListFilters): Prisma.Smar
     const businessType = filters.businessType as Prisma.EnumBusinessTypeFilter;
     clauses.push({ OR: [{ room: { businessType } }, { housing: { businessType } }] });
   }
-  const building = filters.building?.trim();
-  if (building) clauses.push({ housing: { building } });
-  const unitName = filters.unitName?.trim();
-  if (unitName) clauses.push({ housing: { unitName } });
-  const propertyKeyword = filters.propertyKeyword?.trim();
-  if (propertyKeyword) {
-    clauses.push({
-      housing: { community: { communityName: { contains: propertyKeyword, mode: 'insensitive' } } },
-    });
+  if (showHousing) {
+    const building = filters.building?.trim();
+    if (building) clauses.push({ housing: { building } });
+    const unitName = filters.unitName?.trim();
+    if (unitName) clauses.push({ housing: { unitName } });
+    const propertyKeyword = filters.propertyKeyword?.trim();
+    if (propertyKeyword) {
+      clauses.push({
+        housing: { community: { communityName: { contains: propertyKeyword, mode: 'insensitive' } } },
+      });
+    }
+    if (filters.roomId) clauses.push({ roomId: filters.roomId });
   }
   if (filters.lowBattery === true) clauses.push({ lowBatteryFlag: true });
   if (filters.lowSurplus === true) {
@@ -325,7 +331,7 @@ export class IotService {
         ...(deviceType ? [{ deviceType: deviceType as Prisma.EnumIotDeviceTypeFilter }] : []),
       ];
       if (listFilters) {
-        andFilters.push(...qftDeviceListClauses(stripStatusPillFilters(listFilters)));
+        andFilters.push(...qftDeviceListClauses(stripStatusPillFilters(listFilters), canSeeBoundHousing(tenant)));
         if (listFilters.restrictSelfToDeviceButler && tenant.dataRange === 'SELF') {
           andFilters.push({ butlerMemberId: tenant.memberId });
         }
@@ -433,10 +439,11 @@ export class IotService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildSmartDeviceScopeWhere(tenant);
       const visibilityWhere = this.deviceVisibilityWhere(scopeWhere, tenant, filters.restrictSelfToDeviceButler);
+      const showHousing = canSeeBoundHousing(tenant);
       const andFilters: Prisma.SmartDeviceWhereInput[] = [
         workStoreWhere(tenant, filters.storeId),
         scopeWhere,
-        ...qftDeviceListClauses(filters),
+        ...qftDeviceListClauses(filters, showHousing),
       ];
       if (filters.restrictSelfToDeviceButler && tenant.dataRange === 'SELF') {
         andFilters.push({ butlerMemberId: tenant.memberId });
@@ -480,7 +487,6 @@ export class IotService {
         tx.smartDevice.count({ where }),
       ]);
 
-      const showHousing = canSeeBoundHousing(tenant);
       const collectorRoomIds = items.flatMap((d) =>
         d.deviceType === 'GATEWAY_COLLECTOR' && d.roomId ? [d.roomId] : [],
       );
@@ -645,14 +651,21 @@ export class IotService {
       );
     }
 
+    if (filters.linkState && canonicalDeviceType !== 'GATEWAY_COLLECTOR') {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '关联状态仅支持采集器',
+      );
+    }
+
     const unifiedFilters: QftDeviceListFilters = {
       ...filters,
       deviceType: canonicalDeviceType,
       restrictSelfToDeviceButler: true,
     };
-    const summaryFilters = stripStatusPillFilters(unifiedFilters);
     const [summary, abnormalStats, list] = await Promise.all([
-      this.getDeviceSummary(tenant, canonicalDeviceType, filters.storeId, summaryFilters),
+      this.getDeviceSummary(tenant, canonicalDeviceType, filters.storeId, unifiedFilters),
       this.getAbnormalStats(tenant, canonicalDeviceType, filters.storeId),
       this.listDevices(tenant, unifiedFilters, page, pageSize),
     ]);
