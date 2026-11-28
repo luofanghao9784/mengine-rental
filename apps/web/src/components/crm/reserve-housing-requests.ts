@@ -5,6 +5,9 @@ export interface ReserveHousingListQueryInput {
   storeId: string;
   businessType: string;
   auditStatus: string;
+  groupId?: string;
+  doorNumber?: string;
+  onlyMine?: boolean;
 }
 
 /**
@@ -17,6 +20,9 @@ export function buildReserveHousingListQuery(input: ReserveHousingListQueryInput
   if (input.storeId) p.set('storeId', input.storeId);
   if (input.businessType) p.set('businessType', input.businessType);
   if (input.auditStatus) p.set('auditStatus', input.auditStatus);
+  if (input.groupId) p.set('groupId', input.groupId);
+  if (input.doorNumber) p.set('doorNumber', input.doorNumber);
+  if (input.onlyMine) p.set('onlyMine', 'true');
   return p.toString();
 }
 

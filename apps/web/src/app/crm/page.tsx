@@ -194,14 +194,19 @@ function CrmContent() {
             publicCustomers: number;
             signedCustomers: number;
           };
+          reserveHousingMonthly: Array<{ month: string; count: number }>;
+          reserveHousingForCurrentMember: { memberId: string; thisMonthCount: number; totalCount: number };
           rankings: Array<{
             memberId: string;
             displayName: string;
             storeName: string;
             reserveHousingCount: number;
+            reserveHousingThisMonthCount: number;
             convertedHousingCount: number;
             reserveCustomerCount: number;
             signedCustomerCount: number;
+            formalHousingCount: number;
+            leasedRoomCount: number;
             score: number;
           }>;
         }>('/api/v1/crm/rankings')
@@ -601,8 +606,11 @@ function CrmContent() {
             errorMessage={errorMsg}
             statusNotice={statusNotice}
             memberMap={memberMap}
+            members={members ?? []}
             profileCompanyId={profile?.companyId}
             profileDisplayName={profile?.displayName}
+            profileMemberId={profile?.memberId}
+            rankings={rankingsData}
           />
         ) : (
           <>

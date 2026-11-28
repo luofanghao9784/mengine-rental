@@ -8,13 +8,18 @@ import {
   CalendarClock,
   CheckCircle2,
   ChevronDown,
+  Download,
   Edit3,
+  FileClock,
+  HelpCircle,
+  ListChecks,
   MessageSquarePlus,
   Plus,
   RotateCcw,
   Search,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Trophy,
   UserCheck,
@@ -23,8 +28,8 @@ import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
+import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { useWorkStores } from '@/lib/work-stores';
-import { apiRequest } from '@/lib/api';
 import {
   AUDIT_GATE_LABELS,
   BUSINESS_TYPE_LABELS,
@@ -33,16 +38,63 @@ import {
 } from '@/lib/labels';
 import type { FollowUpLogEntry, ReserveHousingRow } from './crm-types';
 import {
-  buildReserveHousingConvertBody,
-  buildReserveHousingCreateBody,
-  buildReserveHousingListQuery,
-  buildReserveHousingUpdateBody,
-} from './reserve-housing-requests';
+  RESERVE_HOUSING_CHART_FORM_PENDING,
+  RESERVE_HOUSING_COLUMN_LABELS,
+  RESERVE_HOUSING_EMPTY_TEXT,
+  RESERVE_HOUSING_KEY_MEANING_PENDING,
+  RESERVE_HOUSING_LIST_CUSTOMIZE_PENDING,
+  RESERVE_HOUSING_MORE_FILTERS_PENDING,
+  RESERVE_HOUSING_PRICE_COLUMN_LABEL_PENDING,
+  RESERVE_HOUSING_STATUS_OPTIONS_PENDING,
+  RESERVE_HOUSING_USER_GUIDE_PENDING,
+  formatReserveHousingLayout,
+  formatReserveHousingSuitableTypes,
+} from './reserve-housing-columns';
+import {
+  ReserveHousingFormModal,
+  buildReserveHousingFormBody,
+  createEmptyReserveHousingForm,
+  type ReserveHousingFormState,
+} from './reserve-housing-form-modal';
+import { buildReserveHousingConvertBody, buildReserveHousingListQuery } from './reserve-housing-requests';
+
+export interface CrmRankingsData {
+  summary: {
+    totalReserveHousings: number;
+    totalReserveCustomers: number;
+    privateCustomers: number;
+    publicCustomers: number;
+    signedCustomers: number;
+  };
+  reserveHousingMonthly: Array<{ month: string; count: number }>;
+  reserveHousingForCurrentMember: { memberId: string; thisMonthCount: number; totalCount: number };
+  rankings: Array<{
+    memberId: string;
+    displayName: string;
+    storeName: string;
+    reserveHousingCount: number;
+    reserveHousingThisMonthCount: number;
+    convertedHousingCount: number;
+    reserveCustomerCount: number;
+    signedCustomerCount: number;
+    formalHousingCount: number;
+    leasedRoomCount: number;
+    score: number;
+  }>;
+}
+
+export interface ReserveHousingOperationLogRow {
+  id: string;
+  actionCode: string;
+  entityType: string;
+  entityId: string;
+  operatorName: string;
+  operatedAt: string;
+  summary: string | null;
+}
 
 export interface ReserveHousingTabProps {
-  /** 顶部页签按钮由 page.tsx 传入，保证两个视图共用同一段切换按钮。 */
   tabButtons: React.ReactNode;
-  /** 当前用户是否可展示批量修改业务员入口。 */
   canBatchSalesman: boolean;
   selectedIds: string[];
   onSelectedIdsChange: (ids: string[]) => void;
@@ -52,13 +104,35 @@ export interface ReserveHousingTabProps {
   onRefresh: () => Promise<void>;
   onNotice: (message: string) => void;
   onError: (message: string) => void;
-  /** 列表请求失败时由 page.tsx 统一提示。 */
   errorMessage?: string | null;
   statusNotice?: string | null;
   memberMap: Map<string, string>;
+  members: Array<{ id: string; displayName: string }>;
   profileCompanyId: string | undefined;
   profileDisplayName: string | undefined;
+  profileMemberId: string | undefined;
+  rankings: CrmRankingsData | undefined;
 }
+
+export interface ReserveHousingListFilters {
+  plateType: string;
+  storeId: string;
+  businessType: string;
+  auditStatus: string;
+  groupId: string;
+  doorNumber: string;
+  onlyMine: boolean;
+}
+
+const EMPTY_FILTERS: ReserveHousingListFilters = {
+  plateType: '',
+  storeId: '',
+  businessType: '',
+  auditStatus: '',
+  groupId: '',
+  doorNumber: '',
+  onlyMine: false,
+};
 
 export function ReserveHousingTab({
   tabButtons,
@@ -74,50 +148,36 @@ export function ReserveHousingTab({
   errorMessage,
   statusNotice,
   memberMap,
+  members,
   profileCompanyId,
   profileDisplayName,
+  profileMemberId,
+  rankings,
 }: ReserveHousingTabProps) {
-  void profileCompanyId;
-  const [plateFilter, setPlateFilter] = useState<string>('');
-  const [storeFilter, setStoreFilter] = useState<string>('');
-  const [businessTypeFilter, setBusinessTypeFilter] = useState<string>('');
-  const [auditStatusFilter, setAuditStatusFilter] = useState<string>('');
+  const [filters, setFilters] = useState<ReserveHousingListFilters>(EMPTY_FILTERS);
   const [keyword, setKeyword] = useState<string>('');
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
+  const [expandedFiltersOpen, setExpandedFiltersOpen] = useState(false);
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
 
   const [openRowMenu, setOpenRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  const [newHousingOpen, setNewHousingOpen] = useState(false);
-  const [rhForm, setRhForm] = useState({
-    storeId: '',
-    businessType: 'JOINT' as 'CENTRALIZED' | 'WHOLE' | 'JOINT',
-    plateType: 'PRIVATE' as 'PRIVATE' | 'PUBLIC',
-    propertyAddress: '',
-    ownerSurname: '',
-    ownerPhone: '',
-    sourceChannelCode: 'walk_in',
-    renovationState: '',
-    expectedPrice: '',
-  });
+  const [formOpen, setFormOpen] = useState(false);
+  const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
+  const [formState, setFormState] = useState<ReserveHousingFormState>(() => createEmptyReserveHousingForm());
+  const [formBusinessType, setFormBusinessType] = useState<'CENTRALIZED' | 'WHOLE' | 'JOINT'>('JOINT');
+  const [formPlateType, setFormPlateType] = useState<'PRIVATE' | 'PUBLIC'>('PRIVATE');
+  const [editingId, setEditingId] = useState<string | null>(null);
 
-  const [editHousingTarget, setEditHousingTarget] = useState<ReserveHousingRow | null>(null);
-  const [editRhForm, setEditRhForm] = useState({
-    businessType: 'JOINT' as 'CENTRALIZED' | 'WHOLE' | 'JOINT',
-    plateType: 'PRIVATE' as 'PRIVATE' | 'PUBLIC',
-    propertyAddress: '',
-    ownerSurname: '',
-    ownerPhone: '',
-    sourceChannelCode: 'walk_in',
-    renovationState: '',
-    expectedPrice: '',
-  });
-
-  const [followHousingTarget, setFollowHousingTarget] = useState<ReserveHousingRow | null>(null);
+  const [followTarget, setFollowTarget] = useState<ReserveHousingRow | null>(null);
   const [followNote, setFollowNote] = useState('');
-  const [deleteHousingTarget, setDeleteHousingTarget] = useState<ReserveHousingRow | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ReserveHousingRow | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [operationLogsOpen, setOperationLogsOpen] = useState(false);
+  const [operationLogs, setOperationLogs] = useState<ReserveHousingOperationLogRow[]>([]);
 
   const [convertTarget, setConvertTarget] = useState<ReserveHousingRow | null>(null);
   const [convertForm, setConvertForm] = useState({
@@ -147,21 +207,18 @@ export function ReserveHousingTab({
     };
   }, [openRowMenu]);
 
-  const { data: housings } = useQuery({
-    queryKey: ['reserve-housings', profileCompanyId, plateFilter, storeFilter, businessTypeFilter, auditStatusFilter],
+  const { data: stores } = useWorkStores();
+
+  const { data: groups } = useQuery({
+    queryKey: ['crm-store-groups', profileCompanyId, filters.storeId],
     enabled: Boolean(profileCompanyId),
     queryFn: async () => {
-      const query = buildReserveHousingListQuery({
-        plateType: plateFilter,
-        storeId: storeFilter,
-        businessType: businessTypeFilter,
-        auditStatus: auditStatusFilter,
-      });
-      return (await apiRequest<ReserveHousingRow[]>(`/api/v1/crm/reserve-housings?${query}`)).data;
+      const p = new URLSearchParams();
+      if (filters.storeId) p.set('storeId', filters.storeId);
+      const qs = p.toString();
+      return (await apiRequest<Array<{ id: string; groupName: string }>>(`/api/v1/org/groups${qs ? `?${qs}` : ''}`)).data;
     },
   });
-
-  const { data: stores } = useWorkStores();
 
   const { data: communities } = useQuery({
     queryKey: ['crm-communities', profileCompanyId],
@@ -169,12 +226,30 @@ export function ReserveHousingTab({
     queryFn: async () => (await apiRequest<{ id: string; communityName: string }[]>('/api/v1/properties/communities')).data,
   });
 
+  const query = buildReserveHousingListQuery(filters);
+
+  const { data: housings } = useQuery({
+    queryKey: ['reserve-housings', profileCompanyId, query],
+    enabled: Boolean(profileCompanyId),
+    queryFn: async () => (await apiRequest<ReserveHousingRow[]>(`/api/v1/crm/reserve-housings?${query}`)).data,
+  });
+
   const filteredHousings = useMemo(() => {
     const list = housings || [];
     const q = keyword.trim().toLowerCase();
     if (!q) return list;
     return list.filter((rh) =>
-      [rh.propertyAddress, rh.ownerSurname, rh.ownerPhoneMasked, rh.storeName, rh.renovationState]
+      [
+        rh.propertyAddress,
+        rh.ownerSurname,
+        rh.ownerPhoneMasked,
+        rh.storeName,
+        rh.renovationState,
+        rh.doorNumber,
+        rh.areaName,
+        rh.businessAreaName,
+        rh.keyNote,
+      ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q)),
     );
@@ -185,60 +260,121 @@ export function ReserveHousingTab({
     return filteredHousings.slice(start, start + pageSize);
   }, [filteredHousings, page, pageSize]);
 
+  const recentFollowUps = useMemo(() => {
+    const logs: Array<{ id: string; actorName: string; content: string; createdAt: string }> = [];
+    for (const rh of filteredHousings) {
+      for (const log of rh.followUpLogs ?? []) {
+        logs.push({ id: log.id, actorName: log.actorName, content: log.content, createdAt: log.createdAt });
+      }
+    }
+    return logs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+  }, [filteredHousings]);
+
   const resetFilters = () => {
-    setPlateFilter('');
-    setStoreFilter('');
-    setBusinessTypeFilter('');
-    setAuditStatusFilter('');
+    setFilters(EMPTY_FILTERS);
     setKeyword('');
     setPage(1);
   };
 
-  const handleCreateReserveHousing = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const openCreateForm = () => {
+    setModalError(null);
+    setEditingId(null);
+    setFormMode('create');
+    setFormState(createEmptyReserveHousingForm(filters.storeId || stores?.[0]?.id || '', profileMemberId || ''));
+    setFormBusinessType('JOINT');
+    setFormPlateType('PRIVATE');
+    setFormOpen(true);
+  };
+
+  const openEditForm = (row: ReserveHousingRow) => {
+    setModalError(null);
+    setEditingId(row.id);
+    setFormMode('edit');
+    setFormBusinessType(row.businessType);
+    setFormPlateType(row.plateType);
+    setFormState({
+      storeId: row.storeId,
+      sourceChannelCode: row.sourceChannelCode || 'walk_in',
+      ownerSurname: row.ownerSurname || '',
+      propertyAddress: row.propertyAddress,
+      buildingNo: row.buildingNo || '',
+      floorNo: row.floorNo || '',
+      unitNo: row.unitNo || '',
+      layoutRooms: row.layoutRooms != null ? String(row.layoutRooms) : '',
+      layoutHalls: row.layoutHalls != null ? String(row.layoutHalls) : '',
+      layoutBaths: row.layoutBaths != null ? String(row.layoutBaths) : '',
+      layoutKitchens: row.layoutKitchens != null ? String(row.layoutKitchens) : '',
+      doorNumber: row.doorNumber || '',
+      renovationState: row.renovationState || '',
+      // R6 这类角色拿到的是占位符，回显时不要把它变成可提交的值。
+      expectedPrice: row.expectedPrice && row.expectedPrice !== '***' ? row.expectedPrice : '',
+      salesmanMemberId: row.salesmanMemberId || profileMemberId || '',
+      suitableTypes: (row.suitableTypes ?? []) as ReserveHousingFormState['suitableTypes'],
+      ownerPhone: '',
+      buildingArea: row.buildingArea || '',
+      innerArea: row.innerArea || '',
+      expectedPayment: row.expectedPayment || '',
+      entrustType: row.entrustType || 'NON_EXCLUSIVE',
+      keyNote: row.keyNote || '',
+      detailInfo: {
+        layoutComment: row.detailInfo?.layoutComment ?? '',
+        squareness: row.detailInfo?.squareness ?? '',
+        lighting: row.detailInfo?.lighting ?? '',
+        ventilation: row.detailInfo?.ventilation ?? '',
+        noise: row.detailInfo?.noise ?? '',
+        communityFacilities: row.detailInfo?.communityFacilities ?? '',
+        busStation: row.detailInfo?.busStation ?? '',
+        subwayStation: row.detailInfo?.subwayStation ?? '',
+      },
+    });
+    setFormOpen(true);
+  };
+
+  const submitForm = async (mode: 'finish' | 'next') => {
+    if (saving) return;
+    setSaving(true);
     setModalError(null);
     onError('');
     try {
-      await apiRequest('/api/v1/crm/reserve-housings', {
-        method: 'POST',
-        body: buildReserveHousingCreateBody(rhForm),
+      const body = buildReserveHousingFormBody({
+        form: formState,
+        businessType: formBusinessType,
+        plateType: formPlateType,
+        mode: formMode,
       });
-      setNewHousingOpen(false);
-      setRhForm({ ...rhForm, propertyAddress: '', ownerSurname: '', ownerPhone: '', renovationState: '', expectedPrice: '' });
-      onNotice('已录入储备收房线索，默认置于私盘保护期');
+      if (formMode === 'edit' && editingId) {
+        await apiRequest(`/api/v1/crm/reserve-housings/${editingId}`, { method: 'PATCH', body });
+        setFormOpen(false);
+        onNotice('已保存储备房源修改');
+      } else {
+        await apiRequest('/api/v1/crm/reserve-housings', { method: 'POST', body });
+        if (mode === 'next') {
+          setFormState(createEmptyReserveHousingForm(formState.storeId, formState.salesmanMemberId));
+          onNotice('已保存，已清空表单，请继续录入下一套');
+        } else {
+          setFormOpen(false);
+          setFormState(createEmptyReserveHousingForm());
+          onNotice('已录入储备房源，默认置于私盘保护期');
+        }
+      }
       await onRefresh();
     } catch (err) {
       setModalError((err as Error).message);
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleEditReserveHousing = async (e: React.FormEvent) => {
+  const handleFollowSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editHousingTarget) return;
+    if (!followTarget || !followNote.trim()) return;
     setModalError(null);
     try {
-      await apiRequest(`/api/v1/crm/reserve-housings/${editHousingTarget.id}`, {
-        method: 'PATCH',
-        body: buildReserveHousingUpdateBody(editRhForm),
-      });
-      setEditHousingTarget(null);
-      onNotice('已保存储备房源修改');
-      await onRefresh();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
-  const handleSaveHousingFollowUp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!followHousingTarget || !followNote.trim()) return;
-    setModalError(null);
-    try {
-      await apiRequest(`/api/v1/crm/reserve-housings/${followHousingTarget.id}`, {
+      await apiRequest(`/api/v1/crm/reserve-housings/${followTarget.id}`, {
         method: 'PATCH',
         body: { followUpNow: true, followUpNote: followNote.trim() },
       });
-      setFollowHousingTarget(null);
+      setFollowTarget(null);
       setFollowNote('');
       onNotice('已记录储备房源跟进流水');
       await onRefresh();
@@ -247,13 +383,13 @@ export function ReserveHousingTab({
     }
   };
 
-  const handleDeleteReserveHousing = async () => {
-    if (!deleteHousingTarget) return;
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
     setDeleting(true);
     setModalError(null);
     try {
-      await apiRequest(`/api/v1/crm/reserve-housings/${deleteHousingTarget.id}`, { method: 'DELETE' });
-      setDeleteHousingTarget(null);
+      await apiRequest(`/api/v1/crm/reserve-housings/${deleteTarget.id}`, { method: 'DELETE' });
+      setDeleteTarget(null);
       onNotice('已删除储备房源线索并撤回待审批单');
       await onRefresh();
     } catch (err) {
@@ -294,12 +430,11 @@ export function ReserveHousingTab({
     e.preventDefault();
     if (!convertTarget) return;
     setModalError(null);
-    onError('');
     try {
-      const commId = convertForm.communityId || communities?.[0]?.id;
+      const body = buildReserveHousingConvertBody(convertForm, communities?.[0]?.id);
       const res = await apiRequest<{ houseCode: string }>(`/api/v1/crm/reserve-housings/${convertTarget.id}/convert`, {
         method: 'POST',
-        body: buildReserveHousingConvertBody(convertForm, commId),
+        body,
       });
       setConvertTarget(null);
       onNotice(`储备房源已成功转为正式房源 (${res.data.houseCode})，已同步扣减配额并上架房态图`);
@@ -309,7 +444,30 @@ export function ReserveHousingTab({
     }
   };
 
-  const activeHousingForMenu = openRowMenu ? filteredHousings.find((r) => r.id === openRowMenu.id) || null : null;
+  const handleExport = async () => {
+    setToolNotice(null);
+    try {
+      await apiDownloadFile(`/api/v1/crm/reserve-housings/export?${query}`, '储备房源.xlsx');
+      onNotice('已导出房源，金额与列表同口径遮蔽');
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  };
+
+  const openOperationLogs = async () => {
+    setModalError(null);
+    try {
+      const res = await apiRequest<ReserveHousingOperationLogRow[]>(
+        '/api/v1/crm/reserve-housings/operation-logs?pageSize=50',
+      );
+      setOperationLogs(res.data);
+      setOperationLogsOpen(true);
+    } catch (err) {
+      onError((err as Error).message);
+    }
+  };
+
+  const activeRowForMenu = openRowMenu ? filteredHousings.find((r) => r.id === openRowMenu.id) || null : null;
 
   return (
     <>
@@ -340,7 +498,10 @@ export function ReserveHousingTab({
           </button>
           <button
             type="button"
-            onClick={onOpenRankings}
+            onClick={() => {
+              setModalError(null);
+              onOpenRankings();
+            }}
             className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
           >
             <Trophy className="h-3.5 w-3.5 text-[#eb9b12]" />
@@ -348,10 +509,41 @@ export function ReserveHousingTab({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setModalError(null);
-              setNewHousingOpen(true);
-            }}
+            onClick={() => setToolNotice(RESERVE_HOUSING_LIST_CUSTOMIZE_PENDING)}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 text-[#245ce5]" />
+            列表自定义
+            <span className="rounded bg-[#eef4ff] px-1 text-[10px] text-[#185bb1]">待采集</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void openOperationLogs()}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <FileClock className="h-3.5 w-3.5 text-[#245ce5]" />
+            操作日志
+          </button>
+          <button
+            type="button"
+            onClick={() => setToolNotice(RESERVE_HOUSING_USER_GUIDE_PENDING)}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-[#245ce5]" />
+            使用说明
+            <span className="rounded bg-[#eef4ff] px-1 text-[10px] text-[#185bb1]">待采集</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExport()}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <Download className="h-3.5 w-3.5 text-[#216c54]" />
+            导出房源
+          </button>
+          <button
+            type="button"
+            onClick={openCreateForm}
             className="mw-btn-primary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -367,9 +559,9 @@ export function ReserveHousingTab({
             <MwSelect
               aria-label="储备房源店面"
               size="xs"
-              value={storeFilter}
+              value={filters.storeId}
               onChange={(e) => {
-                setStoreFilter(e.target.value);
+                setFilters({ ...filters, storeId: e.target.value, groupId: '' });
                 setPage(1);
               }}
               className="min-w-[116px]"
@@ -383,31 +575,65 @@ export function ReserveHousingTab({
             </MwSelect>
           </div>
           <div className="flex items-center gap-1">
-            <span className="text-[#647189]">业务类型：</span>
+            <span className="text-[#647189]">分组：</span>
             <MwSelect
-              aria-label="储备房源业务类型"
+              aria-label="储备房源分组"
               size="xs"
-              value={businessTypeFilter}
+              value={filters.groupId}
               onChange={(e) => {
-                setBusinessTypeFilter(e.target.value);
+                setFilters({ ...filters, groupId: e.target.value });
                 setPage(1);
               }}
-              className="min-w-[96px]"
+              className="min-w-[104px]"
+            >
+              <option value="">全部分组</option>
+              {(groups || []).map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.groupName}
+                </option>
+              ))}
+            </MwSelect>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">房源状态：</span>
+            <MwSelect
+              aria-label="储备房源状态"
+              size="xs"
+              value={filters.auditStatus}
+              onChange={(e) => {
+                setFilters({ ...filters, auditStatus: e.target.value });
+                setPage(1);
+              }}
+              className="min-w-[100px]"
             >
               <option value="">全部</option>
-              <option value="JOINT">合租</option>
-              <option value="WHOLE">整租</option>
-              <option value="CENTRALIZED">集中</option>
+              {RESERVE_HOUSING_STATUS_OPTIONS_PENDING.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
             </MwSelect>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">门牌号：</span>
+            <input
+              aria-label="储备房源门牌号"
+              value={filters.doorNumber}
+              onChange={(e) => {
+                setFilters({ ...filters, doorNumber: e.target.value });
+                setPage(1);
+              }}
+              className="h-[28px] w-28 rounded-[6px] border border-[#dce4ec] bg-white px-2 text-[12px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none"
+            />
           </div>
           <div className="flex items-center gap-1">
             <span className="text-[#647189]">盘源：</span>
             <MwSelect
               aria-label="盘源筛选"
               size="xs"
-              value={plateFilter}
+              value={filters.plateType}
               onChange={(e) => {
-                setPlateFilter(e.target.value);
+                setFilters({ ...filters, plateType: e.target.value });
                 setPage(1);
               }}
               className="min-w-[96px]"
@@ -417,28 +643,23 @@ export function ReserveHousingTab({
               <option value="PUBLIC">公盘</option>
             </MwSelect>
           </div>
-          <div className="flex items-center gap-1">
-            <span className="text-[#647189]">拿房审核：</span>
-            <MwSelect
-              aria-label="拿房审核状态"
-              size="xs"
-              value={auditStatusFilter}
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#dce4ec] bg-white px-2.5 py-0.5 text-[11.5px] text-[#4f5368]">
+            <input
+              type="checkbox"
+              aria-label="只看我的房源"
+              checked={filters.onlyMine}
               onChange={(e) => {
-                setAuditStatusFilter(e.target.value);
+                setFilters({ ...filters, onlyMine: e.target.checked });
                 setPage(1);
               }}
-              className="min-w-[104px]"
-            >
-              <option value="">全部</option>
-              <option value="PENDING">审核中</option>
-              <option value="APPROVED">审核通过</option>
-              <option value="REJECTED">审核驳回</option>
-            </MwSelect>
-          </div>
+            />
+            我的房源
+          </label>
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
             <input
               type="text"
+              aria-label="搜索储备房源"
               value={keyword}
               onChange={(e) => {
                 setKeyword(e.target.value);
@@ -456,213 +677,318 @@ export function ReserveHousingTab({
             <RotateCcw className="h-3 w-3" />
             重置
           </button>
+          <button
+            type="button"
+            aria-expanded={expandedFiltersOpen}
+            onClick={() => setExpandedFiltersOpen((v) => !v)}
+            className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <ListChecks className="h-3 w-3" />
+            展开
+          </button>
         </div>
+        {expandedFiltersOpen && (
+          <div className="rounded-[8px] border border-dashed border-[#dce4ec] bg-white px-3 py-2 text-[11.5px] text-[#8b8fa3]">
+            {RESERVE_HOUSING_MORE_FILTERS_PENDING}
+          </div>
+        )}
+        {toolNotice && (
+          <div className="rounded-[8px] border border-[#f3d9a8] bg-[#fef7ec] px-3 py-2 text-[11.5px] text-[#9a5b10]">{toolNotice}</div>
+        )}
       </div>
 
       {errorMessage && (
-        <div className="mx-4 mt-2.5 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-4 py-2 text-[12px] text-[#a43e42]">
-          {errorMessage}
-        </div>
+        <div className="mx-4 mt-2.5 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-4 py-2 text-[12px] text-[#a43e42]">{errorMessage}</div>
       )}
       {statusNotice && (
-        <div className="mx-4 mt-2.5 rounded-[10px] border border-[#bfe5d2] bg-[#edf8f2] px-4 py-2 text-[12px] text-[#216c54]">
-          {statusNotice}
-        </div>
+        <div className="mx-4 mt-2.5 rounded-[10px] border border-[#bfe5d2] bg-[#edf8f2] px-4 py-2 text-[12px] text-[#216c54]">{statusNotice}</div>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="mw-saas-sheet-body">
-          <table className="mw-qft-table">
-            <thead>
-              <tr>
-                <th className="w-9 px-3">
-                  <input
-                    type="checkbox"
-                    aria-label="全选当前页储备房源"
-                    checked={pagedHousings.length > 0 && pagedHousings.every((rh) => selectedIds.includes(rh.id))}
-                    onChange={(e) => onSelectedIdsChange(e.target.checked ? pagedHousings.map((rh) => rh.id) : [])}
-                  />
-                </th>
-                <th>店面</th>
-                <th>业务类型</th>
-                <th>物业地址</th>
-                <th>业主姓氏</th>
-                <th>联系电话</th>
-                <th>来源渠道</th>
-                <th>业务员</th>
-                <th>装修情况</th>
-                <th>业主报价（元）</th>
-                <th>盘源</th>
-                <th>拿房审核</th>
-                <th>最新跟进</th>
-                <th className="mw-qft-sticky-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {pagedHousings.length === 0 ? (
+      <div className="flex min-h-0 flex-1 flex-col gap-3 lg:flex-row">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="mw-saas-sheet-body overflow-x-auto">
+            <table className="mw-qft-table">
+              <thead>
                 <tr>
-                  <td colSpan={14} className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]">
-                    暂无符合条件的储备房源线索
-                  </td>
+                  <th className="w-9 px-3">
+                    <input
+                      type="checkbox"
+                      aria-label="全选当前页储备房源"
+                      checked={pagedHousings.length > 0 && pagedHousings.every((rh) => selectedIds.includes(rh.id))}
+                      onChange={(e) => onSelectedIdsChange(e.target.checked ? pagedHousings.map((rh) => rh.id) : [])}
+                    />
+                  </th>
+                  {RESERVE_HOUSING_COLUMN_LABELS.map((label) => (
+                    <th key={label} className={label === '其他操作' ? 'mw-qft-sticky-right' : undefined}>
+                      {label}
+                    </th>
+                  ))}
                 </tr>
-              ) : (
-                pagedHousings.map((rh) => {
-                  const plate = RESERVE_PLATE_BADGES[rh.plateType] || RESERVE_PLATE_BADGES.PRIVATE;
-                  const salesmanName = rh.salesmanMemberId ? memberMap.get(rh.salesmanMemberId) : null;
-                  return (
-                    <tr key={rh.id}>
-                      <td className="px-3">
-                        <input
-                          type="checkbox"
-                          aria-label={`选择储备房源 ${rh.propertyAddress}`}
-                          checked={selectedIds.includes(rh.id)}
-                          onChange={(e) =>
-                            onSelectedIdsChange(
-                              e.target.checked ? [...selectedIds, rh.id] : selectedIds.filter((id) => id !== rh.id),
-                            )
-                          }
-                        />
-                      </td>
-                      <td className="font-medium text-[#191b2e]">{rh.storeName}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                        {BUSINESS_TYPE_LABELS[rh.businessType] || rh.businessType}
-                      </td>
-                      <td className="max-w-[220px] truncate px-3 py-2 font-medium text-[#191b2e]" title={rh.propertyAddress}>
-                        {rh.propertyAddress}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.ownerSurname || '—'}</td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189]">{rh.ownerPhoneMasked || '—'}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                        {rh.sourceChannelCode
-                          ? CRM_SOURCE_CHANNEL_LABELS[rh.sourceChannelCode] || rh.sourceChannelCode
-                          : '线下开发'}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">{salesmanName || '未分配'}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.renovationState || '未填'}</td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums">
-                        {rh.expectedPrice ? `¥${rh.expectedPrice}` : '—'}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2">
-                        <span className={plate.className}>{plate.label}</span>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2">
-                        <span className="rounded-full border border-[#dce4ec] bg-[#f8fbff] px-2 py-0.5 text-[11px] text-[#526077]">
-                          {AUDIT_GATE_LABELS[rh.auditStatus] || rh.auditStatus}
-                        </span>
-                      </td>
-                      <td className="max-w-[200px] truncate px-3 py-2 text-[#647189]" title={rh.followUpLogs?.[0]?.content || ''}>
-                        {rh.followUpLogs?.[0]?.content || '—'}
-                      </td>
-                      <td className="mw-qft-sticky-right">
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDetailTab('info');
-                              setInlineFollowText('');
-                              setDetailHousing(rh);
-                            }}
-                            className="mw-qft-btn-view"
-                          >
-                            查看
-                          </button>
-                          {rh.auditStatus === 'PENDING' && (
+              </thead>
+              <tbody>
+                {pagedHousings.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={RESERVE_HOUSING_COLUMN_LABELS.length + 1}
+                      className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]"
+                    >
+                      {RESERVE_HOUSING_EMPTY_TEXT}
+                    </td>
+                  </tr>
+                ) : (
+                  pagedHousings.map((rh) => {
+                    const plate = RESERVE_PLATE_BADGES[rh.plateType] || RESERVE_PLATE_BADGES.PRIVATE;
+                    const layout = formatReserveHousingLayout(rh);
+                    return (
+                      <tr key={rh.id}>
+                        <td className="px-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`选择储备房源 ${rh.propertyAddress}`}
+                            checked={selectedIds.includes(rh.id)}
+                            onChange={(e) =>
+                              onSelectedIdsChange(
+                                e.target.checked ? [...selectedIds, rh.id] : selectedIds.filter((id) => id !== rh.id),
+                              )
+                            }
+                          />
+                        </td>
+                        <td className="font-medium text-[#191b2e]">{rh.storeName}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.areaName || '—'}</td>
+                        <td className="max-w-[220px] truncate px-3 py-2 font-medium text-[#191b2e]" title={rh.propertyAddress}>
+                          {rh.propertyAddress}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.businessAreaName || '—'}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.doorNumber || '—'}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{layout || '—'}</td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{rh.buildingArea || '—'}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.renovationState || '—'}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.ownerSurname || '—'}</td>
+                        <td
+                          className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums"
+                          aria-label={`${RESERVE_HOUSING_PRICE_COLUMN_LABEL_PENDING} ${rh.expectedPrice ?? '—'}`}
+                        >
+                          {rh.expectedPrice ? `¥${rh.expectedPrice}` : '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                          {rh.sourceChannelCode
+                            ? CRM_SOURCE_CHANNEL_LABELS[rh.sourceChannelCode] || rh.sourceChannelCode
+                            : '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">
+                          {rh.salesmanMemberId ? memberMap.get(rh.salesmanMemberId) || '已指派' : '未分配'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189]">
+                          {rh.createdAt ? rh.createdAt.slice(0, 10) : '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                          {rh.creatorMemberId ? memberMap.get(rh.creatorMemberId) || '—' : '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]" title={RESERVE_HOUSING_KEY_MEANING_PENDING}>
+                          {rh.keyNote || '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                          {rh.followerMemberId ? memberMap.get(rh.followerMemberId) || '已指派' : '—'}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="rounded-full border border-[#dce4ec] bg-[#f8fbff] px-2 py-0.5 text-[11px] text-[#526077]">
+                              {AUDIT_GATE_LABELS[rh.auditStatus] || rh.auditStatus}
+                            </span>
+                            <span className={plate.className}>{plate.label}</span>
+                          </span>
+                        </td>
+                        <td className="mw-qft-sticky-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => void handleSubmitApproval(rh)}
-                              className="mw-qft-btn-view inline-flex items-center gap-1"
+                              onClick={() => {
+                                setDetailTab('info');
+                                setInlineFollowText('');
+                                setDetailHousing(rh);
+                              }}
+                              className="mw-qft-btn-view"
                             >
-                              <Send className="h-3 w-3" />
-                              审批
+                              查看
                             </button>
-                          )}
-                          {rh.auditStatus === 'APPROVED' && (
+                            {rh.auditStatus === 'PENDING' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSubmitApproval(rh)}
+                                className="mw-qft-btn-view inline-flex items-center gap-1"
+                              >
+                                <Send className="h-3 w-3" />
+                                审批
+                              </button>
+                            )}
+                            {rh.auditStatus === 'APPROVED' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setModalError(null);
+                                  setConvertForm({
+                                    communityId: '',
+                                    doorNumber: rh.doorNumber || '608室',
+                                    roomNumber: rh.businessType === 'JOINT' ? 'A卧' : '整套',
+                                    pricingAmount:
+                                      rh.expectedPrice && rh.expectedPrice !== '***' ? rh.expectedPrice : '5000.00',
+                                    ownerFloorPrice:
+                                      rh.expectedPrice && rh.expectedPrice !== '***' ? rh.expectedPrice : '4000.00',
+                                  });
+                                  setConvertTarget(rh);
+                                }}
+                                className="mw-qft-btn-view inline-flex items-center gap-1"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                转正式
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
                                 setModalError(null);
-                                setConvertForm({
-                                  communityId: '',
-                                  doorNumber: '608室',
-                                  roomNumber: rh.businessType === 'JOINT' ? 'A卧' : '整套',
-                                  pricingAmount: rh.expectedPrice || '5000.00',
-                                  ownerFloorPrice: rh.expectedPrice || '4000.00',
-                                });
-                                setConvertTarget(rh);
+                                setFollowNote('');
+                                setFollowTarget(rh);
                               }}
                               className="mw-qft-btn-view inline-flex items-center gap-1"
                             >
-                              <CheckCircle2 className="h-3 w-3" />
-                              转正式
+                              <MessageSquarePlus className="h-3 w-3" />
+                              跟进
+                              {(rh.followUpLogs?.length ?? 0) > 0 && (
+                                <span className="rounded-full bg-[#e4eeff] px-1 text-[10px] font-semibold text-[#185bb1]">
+                                  {rh.followUpLogs?.length}
+                                </span>
+                              )}
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModalError(null);
-                              setFollowNote('');
-                              setFollowHousingTarget(rh);
-                            }}
-                            className="mw-qft-btn-view inline-flex items-center gap-1"
-                          >
-                            <MessageSquarePlus className="h-3 w-3" />
-                            跟进
-                            {(rh.followUpLogs?.length ?? 0) > 0 && (
-                              <span className="rounded-full bg-[#e4eeff] px-1 text-[10px] font-semibold text-[#185bb1]">
-                                {rh.followUpLogs?.length}
-                              </span>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              setOpenRowMenu({
-                                id: rh.id,
-                                x: Math.min(rect.right - 148, window.innerWidth - 160),
-                                y: Math.min(rect.bottom + 6, window.innerHeight - 170),
-                              });
-                            }}
-                            className="mw-qft-btn-more"
-                          >
-                            更多
-                            <ChevronDown className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setOpenRowMenu({
+                                  id: rh.id,
+                                  x: Math.min(rect.right - 148, window.innerWidth - 160),
+                                  y: Math.min(rect.bottom + 6, window.innerHeight - 200),
+                                });
+                              }}
+                              className="mw-qft-btn-more"
+                            >
+                              更多
+                              <ChevronDown className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <QftPagination
+            page={page}
+            pageSize={pageSize}
+            total={filteredHousings.length}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              setPageSize(n);
+              setPage(1);
+            }}
+            leftSummary={
+              <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#526077] tabular-nums">
+                <span>
+                  共 <strong className="text-[#191b2e]">{filteredHousings.length}</strong> 套储备房
+                </span>
+                <span>私盘 {filteredHousings.filter((r) => r.plateType === 'PRIVATE').length}</span>
+                <span>公盘 {filteredHousings.filter((r) => r.plateType === 'PUBLIC').length}</span>
+                <span className="text-[#9a5b10]">
+                  待审批 {filteredHousings.filter((r) => r.auditStatus === 'PENDING').length}
+                </span>
+                <span className="text-[#216c54]">
+                  已过审 {filteredHousings.filter((r) => r.auditStatus === 'APPROVED').length}
+                </span>
+              </div>
+            }
+          />
         </div>
 
-        <QftPagination
-          page={page}
-          pageSize={pageSize}
-          total={filteredHousings.length}
-          onPageChange={setPage}
-          onPageSizeChange={(n) => {
-            setPageSize(n);
-            setPage(1);
-          }}
-          leftSummary={
-            <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#526077] tabular-nums">
-              <span>
-                共 <strong className="text-[#191b2e]">{filteredHousings.length}</strong> 套储备房
-              </span>
-              <span>私盘 {filteredHousings.filter((r) => r.plateType === 'PRIVATE').length}</span>
-              <span>公盘 {filteredHousings.filter((r) => r.plateType === 'PUBLIC').length}</span>
-              <span className="text-[#9a5b10]">待审批 {filteredHousings.filter((r) => r.auditStatus === 'PENDING').length}</span>
-              <span className="text-[#216c54]">已过审 {filteredHousings.filter((r) => r.auditStatus === 'APPROVED').length}</span>
+        <aside
+          aria-label="储备房源右侧分析栏"
+          className="w-full shrink-0 space-y-2 border-t border-[#e5eaf2] px-4 py-3 text-[12px] lg:w-[300px] lg:border-l lg:border-t-0"
+        >
+          <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
+            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">房源增量分析（全部房源）</h4>
+            <p className="mt-0.5 text-[10.5px] text-[#8b8fa3]">{RESERVE_HOUSING_CHART_FORM_PENDING}</p>
+            <table className="mt-1.5 w-full text-[11.5px] tabular-nums">
+              <tbody>
+                {(rankings?.reserveHousingMonthly ?? []).map((m) => (
+                  <tr key={m.month}>
+                    <td className="py-0.5 text-[#647189]">{m.month}</td>
+                    <td className="py-0.5 text-right font-mono text-[#191b2e]">{m.count}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+
+          <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
+            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">当前员工录入分析</h4>
+            <div className="mt-1 flex justify-between text-[11.5px] text-[#647189]">
+              <span>本月录入</span>
+              <span className="font-mono text-[#191b2e]">{rankings?.reserveHousingForCurrentMember.thisMonthCount ?? 0}</span>
             </div>
-          }
-        />
+            <div className="flex justify-between text-[11.5px] text-[#647189]">
+              <span>累计录入</span>
+              <span className="font-mono text-[#191b2e]">{rankings?.reserveHousingForCurrentMember.totalCount ?? 0}</span>
+            </div>
+          </section>
+
+          <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
+            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">本月录入房源排名分析</h4>
+            <table className="mt-1.5 w-full text-[11.5px] tabular-nums">
+              <thead>
+                <tr className="text-[10.5px] text-[#8b8fa3]">
+                  <th className="text-left font-normal">员工</th>
+                  <th className="text-right font-normal">本月</th>
+                  <th className="text-right font-normal">在池</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(rankings?.rankings ?? []).slice(0, 5).map((r) => (
+                  <tr key={r.memberId}>
+                    <td className="max-w-[140px] truncate py-0.5 text-[#4f5368]">{r.displayName}</td>
+                    <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingThisMonthCount}</td>
+                    <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingCount}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+
+          <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
+            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">跟进信息</h4>
+            {recentFollowUps.length === 0 ? (
+              <p className="mt-1 text-[11.5px] text-[#8b8fa3]">暂无跟进记录</p>
+            ) : (
+              <ul className="mt-1 space-y-1">
+                {recentFollowUps.map((log) => (
+                  <li key={log.id} className="rounded bg-[#f8fbff] px-2 py-1">
+                    <div className="truncate text-[11.5px] text-[#191b2e]" title={log.content}>
+                      {log.content}
+                    </div>
+                    <div className="text-[10px] text-[#8b8fa3]">
+                      {log.actorName} · {log.createdAt.slice(0, 16).replace('T', ' ')}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </aside>
       </div>
 
-      {activeHousingForMenu && openRowMenu && (
+      {activeRowForMenu && openRowMenu && (
         <div
           onClick={(e) => e.stopPropagation()}
           style={{ left: openRowMenu.x, top: openRowMenu.y }}
@@ -672,18 +998,7 @@ export function ReserveHousingTab({
             type="button"
             onClick={() => {
               setOpenRowMenu(null);
-              setModalError(null);
-              setEditRhForm({
-                businessType: activeHousingForMenu.businessType,
-                plateType: activeHousingForMenu.plateType,
-                propertyAddress: activeHousingForMenu.propertyAddress,
-                ownerSurname: activeHousingForMenu.ownerSurname || '',
-                ownerPhone: '',
-                sourceChannelCode: activeHousingForMenu.sourceChannelCode || 'walk_in',
-                renovationState: activeHousingForMenu.renovationState || '',
-                expectedPrice: activeHousingForMenu.expectedPrice || '',
-              });
-              setEditHousingTarget(activeHousingForMenu);
+              openEditForm(activeRowForMenu);
             }}
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
           >
@@ -694,12 +1009,12 @@ export function ReserveHousingTab({
             type="button"
             onClick={() => {
               setOpenRowMenu(null);
-              void handleTogglePlate(activeHousingForMenu);
+              void handleTogglePlate(activeRowForMenu);
             }}
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
           >
             <ArrowRightLeft className="h-3.5 w-3.5 text-[#526077]" />
-            转{activeHousingForMenu.plateType === 'PRIVATE' ? '公盘' : '私盘'}
+            转{activeRowForMenu.plateType === 'PRIVATE' ? '公盘' : '私盘'}
           </button>
           <Link
             href="/wechat?tab=viewing"
@@ -715,7 +1030,7 @@ export function ReserveHousingTab({
             onClick={() => {
               setOpenRowMenu(null);
               setModalError(null);
-              setDeleteHousingTarget(activeHousingForMenu);
+              setDeleteTarget(activeRowForMenu);
             }}
             className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]"
           >
@@ -725,184 +1040,31 @@ export function ReserveHousingTab({
         </div>
       )}
 
-      {newHousingOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <form onSubmit={(e) => void handleCreateReserveHousing(e)} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
-            <h3 className="text-[16px] font-semibold text-[#191b2e]">录入收房储备线索</h3>
-            {modalError && (
-              <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
-            )}
-            <div className="grid grid-cols-2 gap-3">
-              <MwSelect
-                size="md"
-                value={rhForm.businessType}
-                onChange={(e) => setRhForm({ ...rhForm, businessType: e.target.value as typeof rhForm.businessType })}
-                className="w-full"
-              >
-                <option value="JOINT">合租</option>
-                <option value="WHOLE">整租</option>
-                <option value="CENTRALIZED">集中式</option>
-              </MwSelect>
-              <MwSelect
-                size="md"
-                value={rhForm.plateType}
-                onChange={(e) => setRhForm({ ...rhForm, plateType: e.target.value as typeof rhForm.plateType })}
-                className="w-full"
-              >
-                <option value="PRIVATE">私盘保护</option>
-                <option value="PUBLIC">公盘共享</option>
-              </MwSelect>
-            </div>
-            <input
-              required
-              placeholder="物业地址（门牌可脱敏）"
-              value={rhForm.propertyAddress}
-              onChange={(e) => setRhForm({ ...rhForm, propertyAddress: e.target.value })}
-              className="h-[36px] w-full rounded border border-[#dce4ec] px-2.5 text-[13px]"
-            />
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                placeholder="业主姓氏"
-                value={rhForm.ownerSurname}
-                onChange={(e) => setRhForm({ ...rhForm, ownerSurname: e.target.value })}
-                className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-              />
-              <input
-                placeholder="业主手机"
-                value={rhForm.ownerPhone}
-                onChange={(e) => setRhForm({ ...rhForm, ownerPhone: e.target.value })}
-                className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-              />
-              <input
-                placeholder="预期底价 (元)"
-                value={rhForm.expectedPrice}
-                onChange={(e) => setRhForm({ ...rhForm, expectedPrice: e.target.value })}
-                className="h-[36px] rounded border border-[#dce4ec] px-2 font-mono text-[12px]"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <MwSelect
-                size="md"
-                value={rhForm.sourceChannelCode}
-                onChange={(e) => setRhForm({ ...rhForm, sourceChannelCode: e.target.value })}
-                className="w-full"
-              >
-                {Object.entries(CRM_SOURCE_CHANNEL_LABELS).map(([k, l]) => (
-                  <option key={k} value={k}>
-                    来源：{l}
-                  </option>
-                ))}
-              </MwSelect>
-              <input
-                placeholder="装修状况（选填，如精装修拎包）"
-                value={rhForm.renovationState}
-                onChange={(e) => setRhForm({ ...rhForm, renovationState: e.target.value })}
-                className="h-[36px] w-full rounded border border-[#dce4ec] px-2.5 text-[12px]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setNewHousingOpen(false)} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
-                取消
-              </button>
-              <button type="submit" className="mw-btn-primary px-4 py-2 text-[12px]">
-                保存线索
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <ReserveHousingFormModal
+        open={formOpen}
+        mode={formMode}
+        form={formState}
+        onFormChange={setFormState}
+        businessType={formBusinessType}
+        onBusinessTypeChange={setFormBusinessType}
+        plateType={formPlateType}
+        onPlateTypeChange={setFormPlateType}
+        stores={stores || []}
+        members={members}
+        saving={saving}
+        error={modalError}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitForm('finish');
+        }}
+        onSubmitAndNext={() => void submitForm('next')}
+        onClose={() => setFormOpen(false)}
+      />
 
-      {editHousingTarget && (
+      {followTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <form onSubmit={(e) => void handleEditReserveHousing(e)} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
-            <h3 className="text-[16px] font-semibold text-[#191b2e]">编辑储备房源</h3>
-            {modalError && (
-              <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
-            )}
-            <div className="grid grid-cols-2 gap-3">
-              <MwSelect
-                size="md"
-                value={editRhForm.businessType}
-                onChange={(e) => setEditRhForm({ ...editRhForm, businessType: e.target.value as typeof editRhForm.businessType })}
-                className="w-full"
-              >
-                <option value="JOINT">合租</option>
-                <option value="WHOLE">整租</option>
-                <option value="CENTRALIZED">集中式</option>
-              </MwSelect>
-              <MwSelect
-                size="md"
-                value={editRhForm.plateType}
-                onChange={(e) => setEditRhForm({ ...editRhForm, plateType: e.target.value as typeof editRhForm.plateType })}
-                className="w-full"
-              >
-                <option value="PRIVATE">私盘保护</option>
-                <option value="PUBLIC">公盘共享</option>
-              </MwSelect>
-            </div>
-            <input
-              required
-              placeholder="物业地址"
-              value={editRhForm.propertyAddress}
-              onChange={(e) => setEditRhForm({ ...editRhForm, propertyAddress: e.target.value })}
-              className="h-[36px] w-full rounded border border-[#dce4ec] px-2.5 text-[13px]"
-            />
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                placeholder="业主姓氏"
-                value={editRhForm.ownerSurname}
-                onChange={(e) => setEditRhForm({ ...editRhForm, ownerSurname: e.target.value })}
-                className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-              />
-              <input
-                placeholder="新手机号(留空不变)"
-                value={editRhForm.ownerPhone}
-                onChange={(e) => setEditRhForm({ ...editRhForm, ownerPhone: e.target.value })}
-                className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-              />
-              <input
-                placeholder="预期底价"
-                value={editRhForm.expectedPrice}
-                onChange={(e) => setEditRhForm({ ...editRhForm, expectedPrice: e.target.value })}
-                className="h-[36px] rounded border border-[#dce4ec] px-2 font-mono text-[12px]"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <MwSelect
-                size="md"
-                value={editRhForm.sourceChannelCode}
-                onChange={(e) => setEditRhForm({ ...editRhForm, sourceChannelCode: e.target.value })}
-                className="w-full"
-              >
-                {Object.entries(CRM_SOURCE_CHANNEL_LABELS).map(([k, l]) => (
-                  <option key={k} value={k}>
-                    来源：{l}
-                  </option>
-                ))}
-              </MwSelect>
-              <input
-                placeholder="装修状况"
-                value={editRhForm.renovationState}
-                onChange={(e) => setEditRhForm({ ...editRhForm, renovationState: e.target.value })}
-                className="h-[36px] w-full rounded border border-[#dce4ec] px-2.5 text-[12px]"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setEditHousingTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
-                取消
-              </button>
-              <button type="submit" className="mw-btn-primary px-4 py-2 text-[12px]">
-                保存修改
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {followHousingTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <form onSubmit={(e) => void handleSaveHousingFollowUp(e)} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
-            <h3 className="text-[16px] font-semibold text-[#191b2e]">储备房源跟进 — {followHousingTarget.propertyAddress}</h3>
+          <form onSubmit={(e) => void handleFollowSave(e)} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
+            <h3 className="text-[16px] font-semibold text-[#191b2e]">储备房源跟进 — {followTarget.propertyAddress}</h3>
             {modalError && (
               <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
             )}
@@ -914,22 +1076,8 @@ export function ReserveHousingTab({
               onChange={(e) => setFollowNote(e.target.value)}
               className="w-full rounded border border-[#dce4ec] p-2.5 text-[12.5px]"
             />
-            <div className="max-h-40 space-y-1.5 overflow-y-auto rounded-[10px] border border-[#dce4ec] bg-[#f8fbff] p-2.5 text-[11.5px]">
-              <div className="font-semibold text-[#526077]">历史跟进记录 ({followHousingTarget.followUpLogs?.length ?? 0})</div>
-              {(!followHousingTarget.followUpLogs || followHousingTarget.followUpLogs.length === 0) && (
-                <div className="text-[#8b8fa3]">暂无跟进备注</div>
-              )}
-              {followHousingTarget.followUpLogs?.map((log) => (
-                <div key={log.id} className="rounded border border-[#dce4ec]/70 bg-white px-2.5 py-1.5">
-                  <div className="text-[#191b2e]">{log.content}</div>
-                  <div className="mt-0.5 text-[10px] text-[#8b8fa3]">
-                    {log.actorName} · {new Date(log.createdAt).toLocaleString('zh-CN')}
-                  </div>
-                </div>
-              ))}
-            </div>
             <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setFollowHousingTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
+              <button type="button" onClick={() => setFollowTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
                 取消
               </button>
               <button type="submit" className="mw-btn-primary px-4 py-2 text-[12px]">
@@ -962,6 +1110,7 @@ export function ReserveHousingTab({
             <div className="grid grid-cols-2 gap-3">
               <input
                 required
+                aria-label="转正门牌号"
                 placeholder="门牌号"
                 value={convertForm.doorNumber}
                 onChange={(e) => setConvertForm({ ...convertForm, doorNumber: e.target.value })}
@@ -969,6 +1118,7 @@ export function ReserveHousingTab({
               />
               <input
                 required
+                aria-label="转正房间号"
                 placeholder="房间号"
                 value={convertForm.roomNumber}
                 onChange={(e) => setConvertForm({ ...convertForm, roomNumber: e.target.value })}
@@ -978,6 +1128,7 @@ export function ReserveHousingTab({
             <div className="grid grid-cols-2 gap-3">
               <input
                 required
+                aria-label="转正挂牌月租"
                 placeholder="挂牌月租"
                 value={convertForm.pricingAmount}
                 onChange={(e) => setConvertForm({ ...convertForm, pricingAmount: e.target.value })}
@@ -985,6 +1136,7 @@ export function ReserveHousingTab({
               />
               <input
                 required
+                aria-label="转正收房底价"
                 placeholder="收房底价"
                 value={convertForm.ownerFloorPrice}
                 onChange={(e) => setConvertForm({ ...convertForm, ownerFloorPrice: e.target.value })}
@@ -1003,15 +1155,59 @@ export function ReserveHousingTab({
         </div>
       )}
 
+      {operationLogsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
+          <div className="w-full max-w-2xl space-y-3 rounded-[16px] bg-white p-5 text-[12px] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2">
+              <h3 className="text-[15px] font-semibold text-[#191b2e]">操作日志</h3>
+              <button
+                type="button"
+                aria-label="关闭操作日志"
+                onClick={() => setOperationLogsOpen(false)}
+                className="rounded p-1 text-[#8b8fa3]"
+              >
+                ×
+              </button>
+            </div>
+            {operationLogs.length === 0 ? (
+              <p className="py-6 text-center text-[12px] text-[#8b8fa3]">暂无操作日志</p>
+            ) : (
+              <table className="w-full text-[11.5px]">
+                <thead>
+                  <tr className="text-[#8b8fa3]">
+                    <th className="text-left font-normal">时间</th>
+                    <th className="text-left font-normal">操作人</th>
+                    <th className="text-left font-normal">动作</th>
+                    <th className="text-left font-normal">摘要</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {operationLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="py-1 font-mono text-[#647189]">{log.operatedAt.slice(0, 16).replace('T', ' ')}</td>
+                      <td className="py-1 text-[#191b2e]">{log.operatorName}</td>
+                      <td className="py-1 text-[#4f5368]">{log.actionCode}</td>
+                      <td className="max-w-[240px] truncate py-1 text-[#4f5368]" title={log.summary ?? ''}>
+                        {log.summary || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
       <MwConfirmDialog
-        open={Boolean(deleteHousingTarget)}
+        open={Boolean(deleteTarget)}
         title="删除储备房源确认"
-        description={`确认删除储备房源「${deleteHousingTarget?.propertyAddress || ''}」吗？若有未完结储备审批单将同步撤回。`}
+        description={`确认删除储备房源「${deleteTarget?.propertyAddress || ''}」吗？若有未完结储备审批单将同步撤回。`}
         confirmText="确认删除"
         loading={deleting}
         error={modalError}
-        onConfirm={handleDeleteReserveHousing}
-        onCancel={() => setDeleteHousingTarget(null)}
+        onConfirm={handleDelete}
+        onCancel={() => setDeleteTarget(null)}
       />
 
       <QftDetailModal
@@ -1054,8 +1250,10 @@ export function ReserveHousingTab({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>装修状况</span>
-                  <span className="text-[#191b2e]">{detailHousing.renovationState || '未填'}</span>
+                  <span>适合业态</span>
+                  <span className="text-[#191b2e]">
+                    {formatReserveHousingSuitableTypes(detailHousing.suitableTypes).join(' / ') || '—'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -1074,6 +1272,20 @@ export function ReserveHousingTab({
               <strong className="text-[#191b2e]">{detailHousing.propertyAddress}</strong>
             </div>
             <div>
+              <span className="text-[#647189]">区域 / 商圈：</span>
+              <span className="text-[#191b2e]">
+                {[detailHousing.areaName, detailHousing.businessAreaName].filter(Boolean).join(' / ') || '—'}
+              </span>
+            </div>
+            <div>
+              <span className="text-[#647189]">门牌号：</span>
+              <span className="text-[#191b2e]">{detailHousing.doorNumber || '—'}</span>
+            </div>
+            <div>
+              <span className="text-[#647189]">户型：</span>
+              <span className="text-[#191b2e]">{formatReserveHousingLayout(detailHousing) || '—'}</span>
+            </div>
+            <div>
               <span className="text-[#647189]">业主姓氏：</span>
               <span className="text-[#191b2e]">{detailHousing.ownerSurname || '—'}</span>
             </div>
@@ -1086,7 +1298,7 @@ export function ReserveHousingTab({
               <span className="text-[#191b2e]">
                 {detailHousing.sourceChannelCode
                   ? CRM_SOURCE_CHANNEL_LABELS[detailHousing.sourceChannelCode] || detailHousing.sourceChannelCode
-                  : '线下开发'}
+                  : '—'}
               </span>
             </div>
             <div>
