@@ -262,7 +262,7 @@ function FinanceContent() {
   }, []);
 
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  const [pageSize, setPageSize] = useState(30);
 
   const [selectedBillIds, setSelectedBillIds] = useState<string[]>([]);
   const [batchSettleOpen, setBatchSettleOpen] = useState(false);
@@ -372,45 +372,37 @@ function FinanceContent() {
     queryFn: async () => (await apiRequest<{ id: string; displayName: string }[]>('/api/v1/org/members?pageSize=100')).data,
   });
 
-  const billQueryString = useMemo(() => {
-    const qs = new URLSearchParams({ pageSize: '100' });
+  const billFilterQueryString = useMemo(() => {
+    const qs = new URLSearchParams();
     if (storeFilter) qs.set('storeId', storeFilter);
     if (businessTypeFilter) qs.set('businessType', businessTypeFilter);
     if (sourceTypeFilter) qs.set('sourceType', sourceTypeFilter);
     if (salesmanFilter) qs.set('salesmanMemberId', salesmanFilter);
     if (startDate) qs.set('startDate', startDate);
     if (endDate) qs.set('endDate', endDate);
+    if (keyword.trim()) qs.set('keyword', keyword.trim());
+    if (quickFilter === 'RECEIVABLE') qs.set('tradeDirection', 'RECEIVABLE');
+    else if (quickFilter === 'PAYABLE') qs.set('tradeDirection', 'PAYABLE');
+    else if (quickFilter === 'AMORTIZE') qs.set('billStatus', 'PARTIAL');
+    else if (quickFilter !== 'ALL') qs.set('quickFilter', quickFilter);
     return qs.toString();
-  }, [storeFilter, businessTypeFilter, sourceTypeFilter, salesmanFilter, startDate, endDate]);
+  }, [storeFilter, businessTypeFilter, sourceTypeFilter, salesmanFilter, startDate, endDate, keyword, quickFilter]);
 
-  const { data: billsRaw } = useQuery({
-    queryKey: ['finance-bills', profile?.companyId, billQueryString],
+  const billListQueryString = useMemo(() => {
+    const qs = new URLSearchParams(billFilterQueryString);
+    qs.set('page', String(page));
+    qs.set('pageSize', String(pageSize));
+    return qs.toString();
+  }, [billFilterQueryString, page, pageSize]);
+
+  const { data: billsRes } = useQuery({
+    queryKey: ['finance-bills', profile?.companyId, billListQueryString],
     enabled: Boolean(profile && tab === 'bills'),
-    queryFn: async () => (await apiRequest<BillRow[]>(`/api/v1/finance/bills?${billQueryString}`)).data,
+    queryFn: async () => apiRequest<BillRow[]>(`/api/v1/finance/bills?${billListQueryString}`),
   });
 
-  const bills = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    const base = (billsRaw || []).filter((b) => {
-      if (!kw) return true;
-      return (
-        b.billCode.toLowerCase().includes(kw) ||
-        b.counterpartyName.toLowerCase().includes(kw) ||
-        (b.houseCode || '').toLowerCase().includes(kw) ||
-        (b.propertyAddressSnapshot || '').toLowerCase().includes(kw)
-      );
-    });
-    if (quickFilter === 'RECEIVABLE') return base.filter((b) => b.tradeDirection === 'RECEIVABLE');
-    if (quickFilter === 'PAYABLE') return base.filter((b) => b.tradeDirection === 'PAYABLE');
-    if (quickFilter === 'PENDING_RECV') return base.filter((b) => b.tradeDirection === 'RECEIVABLE' && Number(b.debtAmount) > 0);
-    if (quickFilter === 'PENDING_PAY') return base.filter((b) => b.tradeDirection === 'PAYABLE' && Number(b.debtAmount) > 0);
-    if (quickFilter === 'AMORTIZE') return base.filter((b) => b.billStatus === 'PARTIAL');
-    if (quickFilter === 'OVERDUE') return base.filter((b) => b.billStatus === 'OVERDUE' || b.isOverdue);
-    if (quickFilter === 'PAID_RECV') return base.filter((b) => b.tradeDirection === 'RECEIVABLE' && b.billStatus === 'SETTLED');
-    if (quickFilter === 'PAID_PAY') return base.filter((b) => b.tradeDirection === 'PAYABLE' && b.billStatus === 'SETTLED');
-    if (quickFilter === 'UNSETTLED') return base.filter((b) => Number(b.debtAmount) > 0 && b.billStatus !== 'CANCELLED');
-    return base;
-  }, [billsRaw, quickFilter, keyword]);
+  const bills = billsRes?.data ?? [];
+  const billsTotal = billsRes?.meta?.pagination?.total ?? bills.length;
 
   const { data: billDetail } = useQuery({
     queryKey: ['finance-bill-detail', billDetailId],
@@ -425,8 +417,8 @@ function FinanceContent() {
       (await apiRequest<{ id: string; groupCode: string; subjectCode: string; subjectName: string }[]>('/api/v1/finance/fee-subjects')).data,
   });
 
-  const flowQueryString = useMemo(() => {
-    const qs = new URLSearchParams({ pageSize: '100' });
+  const flowFilterQueryString = useMemo(() => {
+    const qs = new URLSearchParams();
     if (tab === 'reversals') qs.set('natureCode', 'REVERSAL');
     if (tab === 'unposted') {
       qs.set('ledgerStatus', 'UNPOSTED');
@@ -442,15 +434,25 @@ function FinanceContent() {
     return qs.toString();
   }, [tab, storeFilter, flowDirectionFilter, flowMethodFilter, flowAuditFilter, keyword, startDate, endDate]);
 
-  const { data: flows } = useQuery({
-    queryKey: ['finance-flows', profile?.companyId, flowQueryString],
+  const flowListQueryString = useMemo(() => {
+    const qs = new URLSearchParams(flowFilterQueryString);
+    qs.set('page', String(page));
+    qs.set('pageSize', String(pageSize));
+    return qs.toString();
+  }, [flowFilterQueryString, page, pageSize]);
+
+  const { data: flowsRes } = useQuery({
+    queryKey: ['finance-flows', profile?.companyId, flowListQueryString],
     enabled: Boolean(
       profile &&
         (tab === 'flows' || tab === 'unposted' || tab === 'reversals' || payoutOpen) &&
         hasPermission(AUTH_CODES.FINANCE_FLOW_VIEW),
     ),
-    queryFn: async () => (await apiRequest<FlowRow[]>(`/api/v1/finance/flows?${flowQueryString}`)).data,
+    queryFn: async () => apiRequest<FlowRow[]>(`/api/v1/finance/flows?${flowListQueryString}`),
   });
+
+  const flows = flowsRes?.data;
+  const flowsTotal = flowsRes?.meta?.pagination?.total ?? (flows?.length ?? 0);
 
   const { data: wallets } = useQuery({
     queryKey: ['finance-wallets', profile?.companyId],
@@ -485,14 +487,25 @@ function FinanceContent() {
   });
 
   const { data: billBalanceSummary } = useQuery({
-    queryKey: ['finance-bill-balance-summary', profile?.companyId, billQueryString],
+    queryKey: ['finance-bill-balance-summary', profile?.companyId, billFilterQueryString],
     enabled: Boolean(profile && (tab === 'bills' || tab === 'flows' || tab === 'unposted') && summaryExpanded),
     queryFn: async () =>
       (
         await apiRequest<{
           income: { pendingRecv: string; receivable: string; offset: string; serviceFee: string; received: string };
           expense: { pendingPay: string; payable: string; offset: string; serviceFee: string; paid: string };
-        }>(`/api/v1/finance/bills/balance-summary?${billQueryString}`)
+        }>(`/api/v1/finance/bills/balance-summary?${billFilterQueryString}`)
+      ).data,
+  });
+
+  const { data: flowListSummary } = useQuery({
+    queryKey: ['finance-flow-summary', profile?.companyId, flowFilterQueryString],
+    enabled: Boolean(profile && (tab === 'flows' || tab === 'unposted' || tab === 'reversals') && summaryExpanded),
+    queryFn: async () =>
+      (
+        await apiRequest<{ incomeTotal: string; expenseTotal: string; balance: string; totalCount: number }>(
+          `/api/v1/finance/flows/summary?${flowFilterQueryString}`,
+        )
       ).data,
   });
 
@@ -530,6 +543,8 @@ function FinanceContent() {
     await queryClient.invalidateQueries({ queryKey: ['finance-plan'] });
     await queryClient.invalidateQueries({ queryKey: ['finance-bill-detail'] });
     await queryClient.invalidateQueries({ queryKey: ['finance-flows'] });
+    await queryClient.invalidateQueries({ queryKey: ['finance-flow-summary'] });
+    await queryClient.invalidateQueries({ queryKey: ['finance-bill-balance-summary'] });
     await queryClient.invalidateQueries({ queryKey: ['finance-payouts'] });
     await queryClient.invalidateQueries({ queryKey: ['finance-payout-summary'] });
     await queryClient.invalidateQueries({ queryKey: ['finance-invoices'] });
@@ -999,10 +1014,7 @@ function FinanceContent() {
     () => bills.filter((b) => Number(b.debtAmount) > 0 && b.billStatus !== 'CANCELLED'),
     [bills],
   );
-  const pagedBills = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return bills.slice(start, start + pageSize);
-  }, [bills, page, pageSize]);
+  const pagedBills = bills;
   const pagedBillItems = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     const list = (billItemsData || []).filter((it) => {
@@ -1030,10 +1042,7 @@ function FinanceContent() {
   }, [bills]);
 
   const flowList = useMemo(() => flows ?? [], [flows]);
-  const pagedFlows = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return flowList.slice(start, start + pageSize);
-  }, [flowList, page, pageSize]);
+  const pagedFlows = flowList;
 
   const flattenedFlowItems = useMemo(() => {
     const rows: Array<{
@@ -1955,7 +1964,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
-                total={bills.length}
+                total={billsTotal}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
                   setPageSize(n);
@@ -2250,12 +2259,35 @@ function FinanceContent() {
                 </button>
                 {summaryExpanded && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-5 font-mono text-[12px] tabular-nums">
-                    <span className="text-[#216c54]">收入流水合计：<strong>¥{flowTotals.income.toFixed(2)}</strong></span>
-                    <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowTotals.expense.toFixed(2)}</strong></span>
-                    <span className={flowTotals.net >= 0 ? 'text-[#245ce5]' : 'text-[#a43e42]'}>
-                      净流入额：<strong>¥{flowTotals.net.toFixed(2)}</strong>
-                    </span>
-                    <span>总笔数：<strong>{flowList.length}</strong> 笔</span>
+                    {flowListSummary ? (
+                      <>
+                        <span className="text-[#216c54]">收入流水合计：<strong>¥{flowListSummary.incomeTotal}</strong></span>
+                        <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowListSummary.expenseTotal}</strong></span>
+                        <span
+                          className={
+                            flowListSummary.balance === '***' || Number(flowListSummary.balance) >= 0
+                              ? 'text-[#245ce5]'
+                              : 'text-[#a43e42]'
+                          }
+                        >
+                          净流入额：<strong>¥{flowListSummary.balance}</strong>
+                        </span>
+                        <span>
+                          总笔数：<strong>{flowListSummary.totalCount}</strong> 笔
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[#216c54]">收入流水合计：<strong>¥{flowTotals.income.toFixed(2)}</strong></span>
+                        <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowTotals.expense.toFixed(2)}</strong></span>
+                        <span className={flowTotals.net >= 0 ? 'text-[#245ce5]' : 'text-[#a43e42]'}>
+                          净流入额：<strong>¥{flowTotals.net.toFixed(2)}</strong>
+                        </span>
+                        <span>
+                          总笔数：<strong>{flowsTotal}</strong> 笔
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -2263,7 +2295,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
-                total={flowList.length}
+                total={flowsTotal}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
                   setPageSize(n);
