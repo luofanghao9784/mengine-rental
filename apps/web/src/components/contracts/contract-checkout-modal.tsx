@@ -1,11 +1,12 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Check } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
+import { useDebouncedValue } from '@/lib/use-debounced-value';
 import {
   SettlementLinesEditor,
   formatSettlementTotalLabel,
@@ -14,11 +15,18 @@ import {
 
 const SPLIT_NOTICE_KEY = 'qft-tenant-checkout-split-notice-dismissed';
 
+/** 结算输入防抖窗口：连续按键只发最后一次试算请求。 */
+const SETTLEMENT_INPUT_DEBOUNCE_MS = 400;
+
 export interface ContractCheckoutTarget {
   id: string;
   contractNo: string;
   counterpartyNameSnapshot: string;
   version: number;
+  /** 合同列表/详情接口自带；有值时直接固定退房弹窗形态，避免试算期间在 v2 与旧版之间闪动。 */
+  lifecycleVersion?: number;
+  /** 退房弹窗也用于房东合同；房东合同同样有 lifecycleVersion，但只有租客合同才走 v2 向导。缺省按租客合同处理。 */
+  rentType?: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
 }
 
 type CheckoutTab = 'checkout' | 'tenant' | 'photos' | 'econtract';
@@ -92,6 +100,16 @@ export function ContractCheckoutModal({
   const [showSplitNotice, setShowSplitNotice] = useState(true);
   const [modalError, setModalError] = useState<string | null>(null);
   const wasOpen = useRef(false);
+  // 用户手工改过 / 删除 / 新增的结算行 key。服务端回写只更新这里没有的行，保留用户输入。
+  const userEditedLineKeysRef = useRef<Set<string>>(new Set());
+  // 上一次回写的 settlement 序列化值：只有服务端结果真正变化时才回写，避免无谓覆盖。
+  const lastAppliedSettlementRef = useRef<string | null>(null);
+  // 生命周期版本锁存：同一合同内首次确定后不再随试算请求变化，避免 v2 / 旧版向导来回闪。
+  const [latchedLifecycleVersion, setLatchedLifecycleVersion] = useState<{
+    contractId: string;
+    version: number;
+  } | null>(null);
+  const activeContractIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setShowSplitNotice(typeof window !== 'undefined' && localStorage.getItem(SPLIT_NOTICE_KEY) !== '1');
@@ -110,36 +128,89 @@ export function ContractCheckoutModal({
     wasOpen.current = open;
   }, [contract]);
 
-  const { data: preview } = useQuery({
-    queryKey: ['checkout-preview', contract?.id, checkoutDate],
-    enabled: Boolean(contract),
+  // 合同 id 变化（含关闭再打开）时重置版本锁存、结算行和「用户已编辑」标记，重新以服务端为准。
+  useEffect(() => {
+    const id = contract?.id ?? null;
+    if (activeContractIdRef.current === id) return;
+    activeContractIdRef.current = id;
+    setLatchedLifecycleVersion(null);
+    userEditedLineKeysRef.current = new Set();
+    lastAppliedSettlementRef.current = null;
+    setRefundLines([]);
+    setDeductLines([]);
+  }, [contract?.id]);
+
+  // 输入框绑定即时 state（用户立即看到自己输入的值），只有请求参数用防抖后的值。
+  const debouncedCheckoutDate = useDebouncedValue(checkoutDate, SETTLEMENT_INPUT_DEBOUNCE_MS);
+  const debouncedPenaltyAmount = useDebouncedValue(penaltyAmount, SETTLEMENT_INPUT_DEBOUNCE_MS);
+  const debouncedPrepaidQty = useDebouncedValue(prepaidQty, SETTLEMENT_INPUT_DEBOUNCE_MS);
+  const debouncedPrepaidUnitPrice = useDebouncedValue(prepaidUnitPrice, SETTLEMENT_INPUT_DEBOUNCE_MS);
+
+  const contractLifecycleVersion =
+    contract?.rentType === 'LANDLORD_PAYABLE' ? undefined : contract?.lifecycleVersion;
+  const latchedVersion =
+    latchedLifecycleVersion && latchedLifecycleVersion.contractId === contract?.id
+      ? latchedLifecycleVersion.version
+      : undefined;
+  // 已确定的版本：合同自带优先，其次用首次试算锁存下来的值。
+  const knownLifecycleVersion = contractLifecycleVersion ?? latchedVersion;
+
+  const previewQuery = useQuery({
+    queryKey: ['checkout-preview', contract?.id, debouncedCheckoutDate],
+    // 已知是 v2 时不再额外发「只带日期」的试探请求，直接等 v2 完整参数的那次试算。
+    enabled: Boolean(contract) && knownLifecycleVersion !== 2,
+    placeholderData: keepPreviousData,
     queryFn: async () =>
       (
         await apiRequest<CheckoutPreview>(
-          `/api/v1/contracts/${contract!.id}/checkout-preview?actualCheckoutDate=${checkoutDate}`,
+          `/api/v1/contracts/${contract!.id}/checkout-preview?actualCheckoutDate=${debouncedCheckoutDate}`,
         )
       ).data,
   });
 
-  const isV2Tenant = preview?.lifecycleVersion === 2;
+  // 占位数据可能来自另一份合同（keepPreviousData 跨 id 保留），这里按 contractId 过滤。
+  const preview = previewQuery.data?.contractId === contract?.id ? previewQuery.data : undefined;
+  const previewSettled = !previewQuery.isPending;
+  const effectiveLifecycleVersion =
+    knownLifecycleVersion ?? (previewSettled ? preview?.lifecycleVersion : undefined);
+  const isV2Tenant = effectiveLifecycleVersion === 2;
+  // 版本未知：首次试算还没回来且合同本身没带版本。此时显示加载态，不先渲染旧版向导。
+  const lifecycleVersionUnknown = knownLifecycleVersion == null && !previewSettled;
 
-  const { data: v2Preview } = useQuery({
+  // 首次拿到 preview.lifecycleVersion 后锁存；同一合同内不再变化。
+  useEffect(() => {
+    if (!contract || contract.rentType === 'LANDLORD_PAYABLE' || contract.lifecycleVersion != null) return;
+    const version = preview?.lifecycleVersion;
+    if (version == null) return;
+    setLatchedLifecycleVersion((prev) =>
+      prev && prev.contractId === contract.id ? prev : { contractId: contract.id, version },
+    );
+  }, [contract, preview?.lifecycleVersion]);
+
+  const { data: v2PreviewData, isFetching: v2PreviewFetching } = useQuery({
     queryKey: [
       'checkout-preview-v2',
       contract?.id,
-      checkoutDate,
+      debouncedCheckoutDate,
       checkoutNature,
-      penaltyAmount,
-      prepaidQty,
-      prepaidUnitPrice,
+      debouncedPenaltyAmount,
+      debouncedPrepaidQty,
+      debouncedPrepaidUnitPrice,
     ],
     enabled: Boolean(contract) && isV2Tenant,
+    placeholderData: keepPreviousData,
     queryFn: async () => {
-      const params = new URLSearchParams({ actualCheckoutDate: checkoutDate, checkoutNature });
-      if (penaltyAmount) params.set('penaltyAmount', normalizeMoneyInput(penaltyAmount));
-      if (prepaidQty) {
-        params.set('prepaidElectricityQuantity', normalizeMoneyInput(prepaidQty));
-        params.set('prepaidElectricityUnitPrice', normalizeMoneyInput(prepaidUnitPrice || '0.60'));
+      const params = new URLSearchParams({
+        actualCheckoutDate: debouncedCheckoutDate,
+        checkoutNature,
+      });
+      if (debouncedPenaltyAmount) params.set('penaltyAmount', normalizeMoneyInput(debouncedPenaltyAmount));
+      if (debouncedPrepaidQty) {
+        params.set('prepaidElectricityQuantity', normalizeMoneyInput(debouncedPrepaidQty));
+        params.set(
+          'prepaidElectricityUnitPrice',
+          normalizeMoneyInput(debouncedPrepaidUnitPrice || '0.60'),
+        );
       }
       return (
         await apiRequest<CheckoutPreview>(
@@ -148,14 +219,20 @@ export function ContractCheckoutModal({
       ).data;
     },
   });
+  const v2Preview = v2PreviewData?.contractId === contract?.id ? v2PreviewData : undefined;
 
   const activePreview = isV2Tenant ? v2Preview ?? preview : preview;
 
   useEffect(() => {
-    if (activePreview?.settlement) {
-      setRefundLines(activePreview.settlement.refundLines);
-      setDeductLines(activePreview.settlement.deductLines);
-    }
+    const settlement = activePreview?.settlement;
+    if (!settlement) return;
+    // 只有服务端 settlement 真正变化时才回写，避免每次渲染反复覆盖结算行。
+    const signature = JSON.stringify(settlement);
+    if (lastAppliedSettlementRef.current === signature) return;
+    lastAppliedSettlementRef.current = signature;
+    const editedKeys = userEditedLineKeysRef.current;
+    setRefundLines((rows) => mergeSettlementLines(rows, settlement.refundLines, editedKeys));
+    setDeductLines((rows) => mergeSettlementLines(rows, settlement.deductLines, editedKeys));
   }, [activePreview?.settlement]);
 
   const moneyVisible = activePreview?.settlement?.moneyVisible !== false;
@@ -307,7 +384,15 @@ export function ContractCheckoutModal({
   );
 
   function motionButtons() {
-    const disabled = isV2Tenant && activePreview?.canConfirmCheckout === false;
+    // 试算还没跟上用户最后一次输入时禁用「确定」，避免按旧试算结果提交；
+    // 提交请求体仍使用即时 state，保证提交的是用户最后输入的值。
+    const settlementInputsPending =
+      debouncedCheckoutDate !== checkoutDate ||
+      debouncedPenaltyAmount !== penaltyAmount ||
+      debouncedPrepaidQty !== prepaidQty ||
+      debouncedPrepaidUnitPrice !== prepaidUnitPrice ||
+      v2PreviewFetching;
+    const disabled = isV2Tenant && (activePreview?.canConfirmCheckout === false || settlementInputsPending);
     return (
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onClose} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
@@ -449,14 +534,22 @@ export function ContractCheckoutModal({
             moneyVisible={moneyVisible}
             collapsed={refundCollapsed}
             onToggleCollapsed={() => setRefundCollapsed((v) => !v)}
-            onChangeLine={(key, patch) => setRefundLines((rows) => rows.map((r) => (r.key === key ? { ...r, ...patch } : r)))}
-            onRemoveLine={(key) => setRefundLines((rows) => rows.filter((r) => r.key !== key))}
-            onAddLine={() =>
+            onChangeLine={(key, patch) => {
+              userEditedLineKeysRef.current.add(key);
+              setRefundLines((rows) => rows.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+            }}
+            onRemoveLine={(key) => {
+              userEditedLineKeysRef.current.add(key);
+              setRefundLines((rows) => rows.filter((r) => r.key !== key));
+            }}
+            onAddLine={() => {
+              const key = `custom-refund-${Date.now()}`;
+              userEditedLineKeysRef.current.add(key);
               setRefundLines((rows) => [
                 ...rows,
-                { key: `custom-refund-${Date.now()}`, feeName: '其他退还', side: 'REFUND', amount: '0.00', periodLabel: null, comment: '' },
-              ])
-            }
+                { key, feeName: '其他退还', side: 'REFUND', amount: '0.00', periodLabel: null, comment: '' },
+              ]);
+            }}
           />
           <SettlementLinesEditor
             side="DEDUCT"
@@ -466,14 +559,22 @@ export function ContractCheckoutModal({
             moneyVisible={moneyVisible}
             collapsed={deductCollapsed}
             onToggleCollapsed={() => setDeductCollapsed((v) => !v)}
-            onChangeLine={(key, patch) => setDeductLines((rows) => rows.map((r) => (r.key === key ? { ...r, ...patch } : r)))}
-            onRemoveLine={(key) => setDeductLines((rows) => rows.filter((r) => r.key !== key))}
-            onAddLine={() =>
+            onChangeLine={(key, patch) => {
+              userEditedLineKeysRef.current.add(key);
+              setDeductLines((rows) => rows.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+            }}
+            onRemoveLine={(key) => {
+              userEditedLineKeysRef.current.add(key);
+              setDeductLines((rows) => rows.filter((r) => r.key !== key));
+            }}
+            onAddLine={() => {
+              const key = `custom-deduct-${Date.now()}`;
+              userEditedLineKeysRef.current.add(key);
               setDeductLines((rows) => [
                 ...rows,
-                { key: `custom-deduct-${Date.now()}`, feeName: '其他扣款', side: 'DEDUCT', amount: '0.00', periodLabel: null, comment: '' },
-              ])
-            }
+                { key, feeName: '其他扣款', side: 'DEDUCT', amount: '0.00', periodLabel: null, comment: '' },
+              ]);
+            }}
           />
           <div className="rounded-[8px] border border-dashed border-[#dce4ec] p-3 text-[11px] text-[#647189]">
             应扣能源费 / 交割信息 / 退房原因与评价：表单已展示；持久化列待接入，提交时不写入。
@@ -493,12 +594,20 @@ export function ContractCheckoutModal({
         <h3 className="text-[16px] font-semibold text-[#191b2e]">
           {isV2Tenant
             ? `租客退房 — ${contract.contractNo}`
-            : `步骤 ${checkoutStep}/2：${checkoutStep === 1 ? '退房清算试算' : '核对退款银行账户'} — ${contract.contractNo}`}
+            : lifecycleVersionUnknown
+              ? `退房清算试算 — ${contract.contractNo}`
+              : `步骤 ${checkoutStep}/2：${checkoutStep === 1 ? '退房清算试算' : '核对退款银行账户'} — ${contract.contractNo}`}
         </h3>
         {modalError && (
           <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
         )}
-        {isV2Tenant ? renderV2() : renderLegacy()}
+        {isV2Tenant ? (
+          renderV2()
+        ) : lifecycleVersionUnknown ? (
+          <p className="text-[13px] text-[#647189]">正在加载退房试算…</p>
+        ) : (
+          renderLegacy()
+        )}
       </div>
     </div>
   );
@@ -544,4 +653,28 @@ function motionlessRow({ label, value }: { label: string; value: string }) {
 
 function motionlessP(text: string) {
   return <p className="text-[13px] text-[#647189]">{text}</p>;
+}
+
+/**
+ * 服务端结算回写时保留用户输入（Issue #49）：
+ * - 用户没改过的行直接用服务端最新值；
+ * - 用户改过的行保留当前值；用户删掉的行不再被回填；
+ * - 用户新增、服务端没有的行继续保留。
+ */
+function mergeSettlementLines(
+  current: SettlementLineRow[],
+  serverLines: SettlementLineRow[],
+  userEditedKeys: Set<string>,
+): SettlementLineRow[] {
+  const currentByKey = new Map(current.map((line) => [line.key, line]));
+  const serverKeys = new Set(serverLines.map((line) => line.key));
+  const merged = serverLines.flatMap((line) => {
+    if (!userEditedKeys.has(line.key)) return [line];
+    const edited = currentByKey.get(line.key);
+    return edited ? [edited] : [];
+  });
+  for (const line of current) {
+    if (!serverKeys.has(line.key) && userEditedKeys.has(line.key)) merged.push(line);
+  }
+  return merged;
 }

@@ -379,6 +379,10 @@ describe('合同弹窗搬家后的请求等价', () => {
     });
     await settle();
     await setInputValue(inputByLabel(host, '实际退房日'), '2026-11-27');
+    // Issue #49：日期进入试算请求前有 400ms 防抖，这里多等一个防抖窗口再断言请求。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
     await settle();
     expect(
       recordedCalls().some(
@@ -622,6 +626,10 @@ describe('合同弹窗搬家后的请求等价', () => {
     await settle();
     const penaltyInput = inputByLabel(host, '违约盈利（元）');
     await setInputValue(penaltyInput, '600');
+    // Issue #49：违约金进入试算请求前有 400ms 防抖，这里多等一个防抖窗口再断言请求。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
     await settle();
     expect(host.textContent).toContain('-1689.96');
     const foldButtonsAfterPenalty = Array.from(host.querySelectorAll('button')).filter(

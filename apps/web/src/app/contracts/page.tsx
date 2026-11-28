@@ -67,6 +67,7 @@ interface ContractRow {
   createdAt?: string | null;
   isFrozen?: boolean;
   isRenewed?: boolean;
+  lifecycleVersion?: number;
   version: number;
 }
 
