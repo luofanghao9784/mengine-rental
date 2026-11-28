@@ -832,6 +832,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
           companyId: DEMO_IDS.companyAlpha,
           storeId: DEMO_IDS.storePudong,
           clientSurname: `测试-勿用 旧行${tag}`,
+          demandTypeCode: 'join_demand',
           publicOrPrivate: 2,
         },
       });
@@ -848,6 +849,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(row.createdByMemberId).toBeNull();
     expect(row.createdByName).toBeNull();
     expect(row.followUpCount).toBe(0);
+    expect(row.layoutRooms).toBeNull();
 
     const lines = await exportSurnames(adminToken, `clientSurname=${encodeURIComponent(`旧行${tag}`)}`);
     expect(lines).toEqual([`测试-勿用 旧行${tag}`]);

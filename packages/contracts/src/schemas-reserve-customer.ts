@@ -51,6 +51,11 @@ export const RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS = [
   '7室以上',
 ] as const;
 
+/** 旧数据的 demand_type_code 存的是 join_demand 之类旧口径，只有命中户型档位才当作「需求户型」展示。 */
+export function asReserveCustomerLayoutRooms(value: string | null | undefined): string | null {
+  return value && (RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS as readonly string[]).includes(value) ? value : null;
+}
+
 /** 租赁用途（raw2:37） */
 export const RESERVE_CUSTOMER_PURPOSE_OPTIONS = [
   '自住',
