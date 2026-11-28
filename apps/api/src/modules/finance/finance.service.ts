@@ -11,6 +11,7 @@ import {
   evaluateFieldPermissions,
   evaluateFlowAuditTransition,
   maskBankAccount,
+  REDACTED_MONEY,
   redactAggregate,
   redactMoney,
   resolveBillAmountVisible,
@@ -1173,7 +1174,7 @@ export class FinanceService {
       const incomeTotal = redactAggregate(incomeItems);
       const expenseTotal = redactAggregate(expenseItems);
       const balance =
-        incomeTotal === '***' || expenseTotal === '***'
+        incomeTotal === REDACTED_MONEY || expenseTotal === REDACTED_MONEY
           ? redactAggregate([{ amount: '0', visible: false }])
           : toMoneyStr(toDecimal(incomeTotal).minus(toDecimal(expenseTotal)));
       return { incomeTotal, expenseTotal, balance, totalCount: flows.length };

@@ -276,7 +276,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
 
     const page4 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=4&pageSize=30`, { token: adminToken });
     expect(page4.status).toBe(200);
-    expect(page4.json.data.length).toBeGreaterThan(0);
+    expect(page4.json.data).toHaveLength(30);
 
     const page6 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=6&pageSize=30`, { token: adminToken });
     expect(page6.status).toBe(200);
@@ -422,7 +422,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(summary.json.data.income.pendingRecv).toBe('1200.00');
 
     const flows = await req('GET', `/api/v1/finance/flows?keyword=${keyword}`, { token: adminToken });
-    expect(flows.json.meta.pagination.total).toBeGreaterThanOrEqual(1);
+    expect(flows.json.meta.pagination.total).toBe(1);
     expect(flows.json.data[0]?.tradeAmount).toBe('800.00');
 
     await req('DELETE', `/api/v1/finance/bills/${billId}`, {
