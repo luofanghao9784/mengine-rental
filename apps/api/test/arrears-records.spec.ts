@@ -45,6 +45,48 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     return flags;
   };
 
+  const r6CoreSlice = {
+    landlordFields: { purchasePrice: false, houseDeposit: false, landlordName: false, landlordPhone: false },
+    tenantFields: { leasePrice: false, tenantDeposit: false, tenantName: false, tenantPhone: false },
+    creatorSelfBypass: false,
+    salesmanSelfBypass: false,
+    butlerSelfBypass: false,
+  };
+
+  const r7CoreSlice = {
+    landlordFields: { bankCardNo: false, landlordPhone: false, landlordName: false },
+    tenantFields: { tenantPhone: false, tenantName: false, idNumber: false },
+    creatorSelfBypass: false,
+    salesmanSelfBypass: false,
+    butlerSelfBypass: false,
+  };
+
+  function visibleRangePolicy(storeIds: string[]) {
+    return {
+      viewRefineDataMode: 1,
+      primaryScopeMode: 'ALL' as const,
+      canSeeCityIds: [] as string[],
+      canSeeStoreIds: storeIds,
+      canSeeStoreGroupIds: [] as string[],
+      canSeeOtherDepositStatus: true,
+      canSeeOtherTreatCheckOut: true,
+      canSeeOtherTreatBarter: true,
+      canSeeOtherTreatSublease: true,
+      canSeeRoomIsFreeze: true,
+      otherStoreCityIds: [] as string[],
+      otherStoreIds: [] as string[],
+      otherStoreGroupIds: [] as string[],
+      otherStoreNotRented: true,
+      otherStoreOneselfDepositStatus: true,
+      otherStoreOneselfAlreadyRented: true,
+      otherStoreOneselfAlreadyRecv: true,
+      otherStoreOtherTreatCheckOut: true,
+      otherStoreOtherTreatBarter: true,
+      otherStoreOtherTreatSublease: true,
+      otherStoreRoomIsFreeze: true,
+    };
+  }
+
   async function req(
     method: 'GET' | 'POST' | 'PATCH',
     url: string,
@@ -97,14 +139,11 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
         authCodes: [AUTH_CODES.FINANCE_BILL_VIEW],
         fieldMaskingConfig: viewFlags([]),
         corePermissions: {
-          WHOLE: {
-            landlordFields: { purchasePrice: false, houseDeposit: false, landlordName: false, landlordPhone: false },
-            tenantFields: { leasePrice: false, tenantDeposit: false, tenantName: false, tenantPhone: false },
-            creatorSelfBypass: false,
-            salesmanSelfBypass: false,
-            butlerSelfBypass: false,
-          },
+          WHOLE: r6CoreSlice,
+          JOINT: r6CoreSlice,
+          CENTRALIZED: r6CoreSlice,
         },
+        visibleRangePolicy: visibleRangePolicy([storeId]),
       },
     });
     expect(createPos.status).toBe(201);
@@ -304,10 +343,16 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
         dataRange: 'COMPANY',
         viewHousingDataMode: 1,
         authCodes: [],
-        fieldMaskingConfig: {},
-        corePermissions: { WHOLE: { landlordFields: {}, tenantFields: {}, creatorSelfBypass: false, salesmanSelfBypass: false, butlerSelfBypass: false } },
+        fieldMaskingConfig: viewFlags([]),
+        corePermissions: {
+          WHOLE: r7CoreSlice,
+          JOINT: r7CoreSlice,
+          CENTRALIZED: r7CoreSlice,
+        },
+        visibleRangePolicy: visibleRangePolicy([storeId]),
       },
     });
+    expect(pos.status).toBe(201);
     positionIds.push(pos.json.data.id);
     const r7UserId = randomUUID();
     const r7MemberId = randomUUID();
