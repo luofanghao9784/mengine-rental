@@ -139,6 +139,7 @@ describe('合同设置：租客租前审核开关', () => {
         }
       } catch (err) {
         restoreProblem = err instanceof Error ? err.message : '审批开关恢复失败';
+        expect(restoreProblem).toBe('');
       }
       await tracker.cleanupAll();
     }

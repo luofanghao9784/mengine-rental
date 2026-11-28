@@ -986,12 +986,28 @@ describe('合同设置与审批开关', () => {
         orderBy: { id: 'asc' },
       });
     });
-    expect(beforeBills.length).toBeGreaterThan(0);
     const beforeSnap = beforeBills.map((bill) => ({
       id: bill.id,
-      receivableAmount: bill.receivableAmount.toString(),
+      receivableAmount: bill.receivableAmount.toFixed(2),
       billStatus: bill.billStatus,
     }));
+    expect(beforeSnap).toHaveLength(6);
+    expect(beforeSnap.map((bill) => bill.billStatus)).toEqual([
+      'PENDING',
+      'PENDING',
+      'PENDING',
+      'PENDING',
+      'PENDING',
+      'PENDING',
+    ]);
+    expect([...beforeSnap.map((bill) => bill.receivableAmount)].sort()).toEqual([
+      '3000.00',
+      '3000.00',
+      '3000.00',
+      '3000.00',
+      '3000.00',
+      '6000.00',
+    ]);
     const saved = await req('PATCH', '/api/v1/contract-gates', {
       token: adminToken,
       body: { housingBefore: true },
@@ -1009,7 +1025,7 @@ describe('合同设置与审批开关', () => {
     });
     expect(afterBills.map((bill) => ({
       id: bill.id,
-      receivableAmount: bill.receivableAmount.toString(),
+      receivableAmount: bill.receivableAmount.toFixed(2),
       billStatus: bill.billStatus,
     }))).toEqual(beforeSnap);
   });
