@@ -352,14 +352,20 @@ describe('集中式租赁项目继续登记', () => {
       await browser.waitForSelector(ACTIVE_FORM_DIALOG, 8000);
       await browser.waitForText('第 2 步：集中式项目房型配置', 15000);
 
-      const roomNumsSel = await browser.evaluate(() => {
-        const dlg = document.querySelector('dialog[open]');
-        const input = dlg?.querySelector('input[placeholder*="201"]') as HTMLInputElement | null;
-        if (!input) return null;
-        input.setAttribute('data-e2e-room-nums', '1');
-        return 'dialog[open] input[data-e2e-room-nums]';
-      });
-      expect(roomNumsSel).toBeTruthy();
+      let roomNumsSel: string | null = null;
+      const roomNumsDeadline = Date.now() + 30_000;
+      while (Date.now() < roomNumsDeadline) {
+        roomNumsSel = await browser.evaluate(() => {
+          const dlg = document.querySelector('dialog[open]');
+          const input = dlg?.querySelector('input[placeholder*="201"]') as HTMLInputElement | null;
+          if (!input) return null;
+          input.setAttribute('data-e2e-room-nums', '1');
+          return 'dialog[open] input[data-e2e-room-nums]';
+        });
+        if (roomNumsSel) break;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      expect(roomNumsSel, '房型配置步应出现房间号输入').toBeTruthy();
       await browser.fill(roomNumsSel!, roomNo);
 
       await clickDialogButtonByText(browser, '下一步：分配房间');
