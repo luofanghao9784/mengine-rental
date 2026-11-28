@@ -75,15 +75,15 @@ vi.mock('@/components/auth-provider', () => ({
 }));
 
 const ARREARS_SUMMARY = {
-  totalCount: 35,
-  arrearageMoney: '350.00',
+  totalCount: 21,
+  arrearageMoney: '210.00',
   realPayMoney: '0.00',
-  restTotalMoney: '350.00',
-  overdueBuckets: { d1_3: 35, d4_7: 0, d8_15: 0, d15plus: 0 },
+  restTotalMoney: '210.00',
+  overdueBuckets: { d1_3: 21, d4_7: 0, d8_15: 0, d15plus: 0 },
 };
 
 function arrearsItems() {
-  return Array.from({ length: 35 }, (_, index) => {
+  return Array.from({ length: 21 }, (_, index) => {
     const code = `AR-${String(index + 1).padStart(2, '0')}`;
     return {
       id: code,
@@ -104,6 +104,28 @@ function arrearsItems() {
       billStatus: 'PENDING',
       billTerm: '1/1',
       lateFeeAmount: '0.00',
+      syncStatus: 'SYNCED',
+      version: 1,
+    };
+  });
+}
+
+function flowItems() {
+  return Array.from({ length: 40 }, (_, index) => {
+    const code = `FLOW-${String(index + 1).padStart(2, '0')}`;
+    return {
+      id: code,
+      serialNumber: `测试-勿用 ${code}`,
+      storeName: '测试-勿用 门店A',
+      tradeDirection: 'RECEIVABLE' as const,
+      paymentMethodCode: 'cash',
+      tradeAmount: '10.00',
+      transactionAt: '2026-11-01T10:00:00.000Z',
+      auditStatus: 'APPROVED',
+      reviewStatus: 'APPROVED',
+      cashierStatus: 'APPROVED',
+      finalAuditStatus: 'SKIPPED',
+      ledgerStatus: 'NONE',
       syncStatus: 'SYNCED',
       version: 1,
     };
@@ -225,9 +247,39 @@ describe('财务页拆标签后的共享状态', () => {
         const u = new URL(url, 'http://localhost');
         const page = Number(u.searchParams.get('page') || 1);
         const pageSize = Number(u.searchParams.get('pageSize') || 30);
+        const all = flowItems();
+        const start = (page - 1) * pageSize;
         return {
-          data: [],
-          meta: { requestId: 'test', timestamp: '', pagination: { page, pageSize, total: 0 } },
+          data: all.slice(start, start + pageSize),
+          meta: { requestId: 'test', timestamp: '', pagination: { page, pageSize, total: all.length } },
+        };
+      }
+      if (url.startsWith('/api/v1/finance/flows/summary?')) {
+        const redacted = url.includes('redacted=1');
+        return {
+          data: redacted
+            ? { incomeTotal: '***', expenseTotal: '***', balance: '***', totalCount: 40 }
+            : { incomeTotal: '400.00', expenseTotal: '0.00', balance: '400.00', totalCount: 40 },
+        };
+      }
+      if (url.startsWith('/api/v1/finance/bills/balance-summary?')) {
+        return {
+          data: {
+            income: {
+              pendingRecv: '0.00',
+              receivable: '350.00',
+              offset: '0.00',
+              serviceFee: '0.00',
+              received: '0.00',
+            },
+            expense: {
+              pendingPay: '0.00',
+              payable: '0.00',
+              offset: '0.00',
+              serviceFee: '0.00',
+              paid: '0.00',
+            },
+          },
         };
       }
       if (url.startsWith('/api/v1/finance/payouts/summary')) {
@@ -277,22 +329,28 @@ describe('财务页拆标签后的共享状态', () => {
 
   it('账单和流水仍共用分页：切标签回到第 1 页，页大小和关键字保持，空态文案不变', async () => {
     await mount();
-    expect(host.textContent?.includes('共 35 笔未结')).toBe(true);
-    expect(host.textContent?.includes('¥350.00')).toBe(true);
-    expect(host.textContent?.includes('1-3天: 35')).toBe(true);
-    expect(host.textContent?.includes('AR-01')).toBe(true);
-    expect(host.textContent?.includes('AR-31')).toBe(false);
+    expect(host.textContent).toContain('共 21 笔未结');
+    expect(host.textContent).toContain('¥210.00');
+    expect(host.textContent).toContain('1-3天: 21');
+    expect(host.textContent).toContain('AR-01');
+    expect(host.textContent).not.toContain('AR-22');
     expect(host.textContent?.includes('测试-勿用 他公司')).toBe(false);
     expect([...new Set(paths().filter((path) => path.startsWith('/api/v1/finance/arrears')))]).toEqual([
       '/api/v1/finance/arrears',
     ]);
 
+    await clickText(host, '30条/页');
+    await clickText(document.body, '10条/页');
+    await settle();
     await clickLabel(host, '下一页');
-    expect(host.textContent?.includes('第 2 页/共 35 条')).toBe(true);
-    expect(host.textContent?.includes('AR-31')).toBe(true);
-    expect(host.textContent?.includes('AR-01')).toBe(false);
+    expect(host.textContent).toContain('第 2 页/共 21 条');
+    expect(host.textContent).toContain('AR-11');
+    expect(host.textContent).not.toContain('AR-01');
 
     await goto('bills');
+    await clickText(host, '10条/页');
+    await clickText(document.body, '30条/页');
+    await settle();
     expect(host.textContent?.includes('第 1 页/共 35 条')).toBe(true);
     expect(host.textContent?.includes('H-01')).toBe(true);
     expect(host.textContent?.includes('H-31')).toBe(false);
@@ -305,11 +363,15 @@ describe('财务页拆标签后的共享状态', () => {
     expect(host.textContent?.includes('H-01')).toBe(false);
     expect(paths().some((path) => path === '/api/v1/finance/bills?page=2&pageSize=30')).toBe(true);
 
-    await clickText(host, '流水账');
+    await goto('flows');
     await settle();
-    expect(host.textContent?.includes('第 1 页/共 0 条')).toBe(true);
-    expect(host.textContent?.includes('暂无匹配的实收付流水记录')).toBe(true);
-    expect(host.textContent?.includes('H-21')).toBe(false);
+    expect(host.textContent).toContain('第 1 页/共 40 条');
+    expect(
+      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]'),
+    ).toBeTruthy();
+    expect(
+      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]'),
+    ).toBeNull();
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=30')).toBe(true);
 
     await clickText(host, '账单');
@@ -340,11 +402,76 @@ describe('财务页拆标签后的共享状态', () => {
     expect(host.textContent?.includes('H-35')).toBe(true);
     expect(paths().some((path) => path === '/api/v1/finance/bills?page=1&pageSize=50')).toBe(true);
 
-    await clickText(host, '流水账');
+    await goto('flows');
     await settle();
     expect(buttonByText(host, '50条/页')).toBeInstanceOf(HTMLButtonElement);
-    expect(host.textContent?.includes('第 1 页/共 0 条')).toBe(true);
+    expect(host.textContent).toContain('第 1 页/共 40 条');
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=50')).toBe(true);
+  });
+
+  it('流水翻页取服务端 total，展开汇总时请求 flows/summary 并展示合计', async () => {
+    await mount();
+    await goto('flows');
+    await settle();
+    expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=30')).toBe(true);
+    expect(host.textContent).toContain('第 1 页/共 40 条');
+    await clickLabel(host, '下一页');
+    await settle();
+    expect(paths().some((path) => path === '/api/v1/finance/flows?page=2&pageSize=30')).toBe(true);
+    expect(
+      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]'),
+    ).toBeTruthy();
+    expect(
+      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]'),
+    ).toBeNull();
+    await clickText(host, '展开收支余额统计');
+    await settle();
+    expect(paths().some((path) => path.startsWith('/api/v1/finance/flows/summary?'))).toBe(true);
+    expect(host.textContent).toContain('收入流水合计：¥400.00');
+    expect(host.textContent).toContain('净流入额：¥400.00');
+    expect(host.textContent).toContain('总笔数：40');
+  });
+
+  it('流水合计遮蔽时不出现 NaN', async () => {
+    apiRequest.mockImplementation(async (path: string) => {
+      const url = String(path);
+      if (url.startsWith('/api/v1/finance/flows?')) {
+        const u = new URL(url, 'http://localhost');
+        return {
+          data: flowItems().slice(0, Number(u.searchParams.get('pageSize') || 30)),
+          meta: {
+            requestId: 'test',
+            timestamp: '',
+            pagination: { page: 1, pageSize: 30, total: 40 },
+          },
+        };
+      }
+      if (url.startsWith('/api/v1/finance/flows/summary?')) {
+        return { data: { incomeTotal: '***', expenseTotal: '***', balance: '***', totalCount: 40 } };
+      }
+      if (url.startsWith('/api/v1/finance/arrears')) {
+        return { data: { summary: ARREARS_SUMMARY, items: arrearsItems() } };
+      }
+      if (url.startsWith('/api/v1/finance/bills?')) {
+        return {
+          data: [],
+          meta: { requestId: 'test', timestamp: '', pagination: { page: 1, pageSize: 30, total: 0 } },
+        };
+      }
+      if (url.startsWith('/api/v1/auth/work-context/stores')) {
+        return {
+          data: [{ id: 'store-a', storeName: '测试-勿用 门店A', cityId: 'city-a', cityName: '测试-勿用 城市A' }],
+        };
+      }
+      return { data: [] };
+    });
+    await mount();
+    await goto('flows');
+    await settle();
+    await clickText(host, '展开收支余额统计');
+    await settle();
+    expect(host.textContent).toContain('净流入额：¥***');
+    expect(host.textContent).not.toContain('NaN');
   });
 
   it('欠款、计划和代付的子筛选在切走后保留，页面重置仍清掉代付筛选', async () => {
