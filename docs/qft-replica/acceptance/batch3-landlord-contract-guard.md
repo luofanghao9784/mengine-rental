@@ -48,6 +48,7 @@
 ### 3.3 守卫
 
 - **越权改押金**：对房东合同 `PUT /contracts/:id/tenant` 提交 `depositMoney: "99999.00"` → 被拒；库内押金仍为种子原值 `5200.00`。
+- **写入 `"1.0"`（回归）**：房东登记 PUT `withdraw.costMethod: "1.0"` → 400；main 旧 schema 亦满足，本 PR 不以此证明 schema 变更。
 
 ## 4. 待采集
 
