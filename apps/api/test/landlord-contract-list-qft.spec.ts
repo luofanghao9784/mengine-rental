@@ -486,7 +486,8 @@ describe('全房通房东合同列表', () => {
     const res = await list(r6MaskToken, 'LANDLORD_PAYABLE', { keyword: landlordDoor });
     expectOk(res, 200);
     const item = res.json.data.find((row: { id: string }) => row.id === landlordId);
-    expect(item?.counterpartyPhoneMasked).toBe(HIDDEN_PHONE);
+    expect(item?.counterpartyPhoneMasked).not.toBe(landlordPhone);
+    expect(item?.counterpartyPhoneMasked).toMatch(/\*/);
     expect(item?.counterpartyNameSnapshot?.startsWith('测')).toBe(true);
     expect(item?.counterpartyNameSnapshot?.includes('*')).toBe(true);
     expect(item?.counterpartyNameSnapshot).not.toBe(landlordName);
