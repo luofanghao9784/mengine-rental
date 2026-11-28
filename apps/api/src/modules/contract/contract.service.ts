@@ -995,8 +995,8 @@ export class ContractService {
           return [
             c.store.storeName,
             displayStatus,
-            '双方合同',
-            '租赁合同',
+            '待采集',
+            '待采集',
             typeMap[c.contractType] || '电子合同',
             natureCell,
             addr,

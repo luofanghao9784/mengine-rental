@@ -150,6 +150,40 @@ describe('租客合同行操作门', () => {
     expect(overdue.renew).toBe(false);
   });
 
+  it('旧数据每个状态都按原操作门，只有在租中可退换续', () => {
+    const expected: Record<string, { sign: boolean; view: boolean; checkout: boolean; exchange: boolean; renew: boolean }> = {
+      DRAFT: { sign: false, view: true, checkout: false, exchange: false, renew: false },
+      PENDING_BEFORE_AUDIT: { sign: false, view: true, checkout: false, exchange: false, renew: false },
+      TO_BE_SIGNED: { sign: true, view: true, checkout: false, exchange: false, renew: false },
+      ACTIVE: { sign: false, view: true, checkout: true, exchange: true, renew: true },
+      PENDING_AFTER_AUDIT: { sign: false, view: true, checkout: true, exchange: false, renew: false },
+      CHECKING_OUT: { sign: false, view: true, checkout: false, exchange: false, renew: false },
+      RECTIFYING: { sign: false, view: true, checkout: false, exchange: false, renew: false },
+      SETTLED_CLOSED: { sign: false, view: true, checkout: false, exchange: false, renew: false },
+      TERMINATED: { sign: false, view: true, checkout: false, exchange: false, renew: false },
+    };
+    for (const [contractStatus, want] of Object.entries(expected)) {
+      for (const rentType of [tenant, landlord]) {
+        const row = resolveContractRowActions({
+          lifecycleVersion: 1,
+          rentType,
+          contractStatus,
+          displayStatus: '在租中',
+          signStatus: contractStatus === 'TO_BE_SIGNED' ? 'PENDING_SIGN' : 'SIGNED',
+        });
+        const label = `${contractStatus}/${rentType}`;
+        expect(row.sign, label).toBe(want.sign);
+        expect(row.view, label).toBe(want.view);
+        expect(row.checkout, label).toBe(want.checkout);
+        expect(row.exchange, label).toBe(want.exchange && rentType === tenant);
+        expect(row.renew, label).toBe(want.renew);
+        expect(row.upload, label).toBe(false);
+        expect(row.remove, label).toBe(false);
+        expect(row.pendingCollection, label).toBe(false);
+      }
+    }
+  });
+
   it('新数据的退换续与接口操作门一致', () => {
     const now = new Date('2026-11-28T04:00:00Z');
     const today = shanghaiContractToday(now);

@@ -66,6 +66,7 @@ describe('全房通租客合同列表', () => {
     mode: 'STORE',
     storeId: DEMO_IDS.storePudong,
   };
+  let originalCorePayload: unknown = null;
 
   const createdPositionIds: string[] = [];
   const createdUserIds: string[] = [];
@@ -343,6 +344,18 @@ describe('全房通租客合同列表', () => {
     else originalWork = { mode: 'STORE', storeId: ctx.currentWorkStoreId ?? DEMO_IDS.storePudong };
     await switchWork(adminToken, { mode: 'COMPANY' });
 
+    const coreRule = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.businessRuleConfig.findFirst({
+        where: {
+          companyId: DEMO_IDS.companyAlpha,
+          ruleDomain: 'CRM_PROTECT',
+          ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+        },
+        select: { rulePayload: true },
+      }),
+    );
+    originalCorePayload = coreRule?.rulePayload ?? null;
+
     const stamp = Date.now().toString().slice(-8);
     const storeARes = await req('POST', '/api/v1/org/stores', {
       token: adminToken,
@@ -506,6 +519,20 @@ describe('全房通租客合同列表', () => {
     }
     if (tenantPrisma) {
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        if (originalCorePayload) {
+          await tx.businessRuleConfig.update({
+            where: {
+              companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+                companyId: DEMO_IDS.companyAlpha,
+                scopeType: 'COMPANY',
+                scopeId: DEMO_IDS.companyAlpha,
+                ruleDomain: 'CRM_PROTECT',
+                ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+              },
+            },
+            data: { rulePayload: originalCorePayload as never },
+          });
+        }
         if (createdContractIds.length > 0) {
           await tx.financeBill.updateMany({
             where: { contractId: { in: createdContractIds } },
@@ -564,6 +591,9 @@ describe('全房通租客合同列表', () => {
     expect(exported.rows).toHaveLength(2);
     expect(cell(exported.rows, '租金')).toBe(MONEY);
     expect(cell(exported.rows, '押金')).toBe(MONEY);
+    expect(cell(exported.rows, '合同类别')).toBe('待采集');
+    expect(cell(exported.rows, '合同种类')).toBe('待采集');
+    expect(cell(exported.rows, '合同类型')).toBe('电子合同');
 
     const counts = await req('GET', '/api/v1/contracts/summary-counts?rentType=TENANT_RECEIVABLE', { token: adminToken });
     expectOk(counts, 200);
@@ -916,6 +946,114 @@ describe('全房通租客合同列表', () => {
       expect(masked.json.data[0].counterpartyNameSnapshot).not.toBe(moneyName);
       expect(masked.json.data[0].contractStart).toBe('***');
       expect(masked.json.data[0].contractEnd).toBe('***');
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.businessRuleConfig.update({ where: coreWhere, data: { rulePayload: previous as never } });
+      });
+    }
+  });
+
+  it('全局查看全开、核心字段全关的角色，姓名电话业务员和合同开始全部不命中', async () => {
+    await switchWork(adminToken, { mode: 'COMPANY' });
+    const strict = await mint({
+      suffix: 'STRICT',
+      dataRange: 'STORE',
+      storeId: storeA,
+      authCodes: ['contract:treaty:view'],
+      flags: {
+        viewTenantsName: true,
+        viewTenantsPhone: true,
+        viewLeasePrice: true,
+        viewTenantsDepositMoney: true,
+        viewLeaseStarttime: true,
+        viewLeaseEndtime: true,
+        viewTenantsSalesmanName: true,
+        viewTenantsContractNature: true,
+      },
+      core: {
+        ...CORE_VISIBLE,
+        tenantFields: {
+          ...CORE_VISIBLE.tenantFields,
+          tenantName: false,
+          tenantPhone: false,
+          salesmanName: false,
+          startDate: false,
+          endDate: false,
+        },
+        creatorSelfBypass: false,
+        salesmanSelfBypass: false,
+        butlerSelfBypass: false,
+      },
+      displayName: '测试-勿用 全关',
+    });
+    const tag = Date.now().toString().slice(-6);
+    const housing = await createHousing(storeA, `SC${tag}`);
+    const ownName = `测试-勿用 全关租客${tag}`;
+    const ownPhone = '13800006741';
+    const ownId = await registerTenant({
+      roomId: housing.roomId,
+      housingId: housing.housingId,
+      name: ownName,
+      phone: ownPhone,
+      start: '2026-11-27',
+      end: '2027-11-26',
+      salesmanMemberId: strict.memberId,
+    });
+
+    const coreWhere = {
+      companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+        companyId: DEMO_IDS.companyAlpha,
+        scopeType: 'COMPANY' as const,
+        scopeId: DEMO_IDS.companyAlpha,
+        ruleDomain: 'CRM_PROTECT' as const,
+        ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+      },
+    };
+    const existing = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.businessRuleConfig.findUnique({ where: coreWhere, select: { rulePayload: true } }),
+    );
+    const previous = existing?.rulePayload;
+    const payload = JSON.parse(JSON.stringify(previous)) as Record<string, { tenantFields?: Record<string, boolean>; salesmanSelfBypass?: boolean }>;
+    for (const biz of ['WHOLE', 'JOINT', 'CENTRALIZED']) {
+      payload[biz] = payload[biz] ?? { tenantFields: {} };
+      payload[biz].tenantFields = {
+        ...(payload[biz].tenantFields ?? {}),
+        tenantName: true,
+        tenantPhone: true,
+        salesmanName: true,
+        startDate: true,
+        endDate: true,
+      };
+      payload[biz].salesmanSelfBypass = false;
+    }
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.businessRuleConfig.update({ where: coreWhere, data: { rulePayload: payload as never } });
+    });
+    try {
+      await switchWork(strict.token, { mode: 'STORE', storeId: storeA });
+      const visible = await list(strict.token, { keyword: housing.houseCode });
+      expect(idsOf(visible)).toEqual([ownId]);
+      expect(visible.json.data[0].counterpartyNameSnapshot).not.toBe(ownName);
+      expect(visible.json.data[0].contractStart).toBe('***');
+
+      const byName = await list(strict.token, { keyword: ownName });
+      expect(idsOf(byName)).toEqual([]);
+      const byPhone = await list(strict.token, { keyword: ownPhone });
+      expect(idsOf(byPhone)).toEqual([]);
+      const bySalesman = await list(strict.token, { keyword: '测试-勿用 全关' });
+      expect(idsOf(bySalesman)).toEqual([]);
+      const byDate = await list(strict.token, { startDate: '2026-11-27', endDate: '2026-11-27' });
+      expect(idsOf(byDate)).toEqual([]);
+
+      const plain = await list(strict.token, {});
+      const asc = await list(strict.token, { expireSort: 'asc' });
+      const desc = await list(strict.token, { expireSort: 'desc' });
+      expect(idsOf(asc)).toEqual(idsOf(plain));
+      expect(idsOf(desc)).toEqual(idsOf(plain));
+
+      const adminAsc = await list(adminToken, { storeId: storeA, expireSort: 'asc' });
+      expect(idsOf(adminAsc)[0]).toBe(paperId);
+      expect(idsOf(plain)[0]).not.toBe(paperId);
     } finally {
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
         await tx.businessRuleConfig.update({ where: coreWhere, data: { rulePayload: previous as never } });

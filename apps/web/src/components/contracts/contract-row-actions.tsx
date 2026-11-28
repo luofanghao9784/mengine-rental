@@ -53,12 +53,12 @@ export function ContractRowActions({
   if (decision.checkout && canCheckout) more.push({ label: '退房', onClick: onCheckout });
   if (decision.exchange && canCheckout) more.push({ label: '换房', onClick: onExchange });
   if (decision.renew && canRenew) more.push({ label: '续约', onClick: onRenew });
-  if (decision.remove && canEdit) more.push({ label: '删除（未接入）', onClick: onRemove });
+  if (decision.remove && canEdit) more.push({ label: '删除（待接入）', onClick: onRemove });
 
   const primary = decision.sign && canSign
     ? { label: '签字', onClick: onSign }
       : decision.upload && canSign
-      ? { label: '上传（未接入）', onClick: onUpload }
+      ? { label: '上传（待接入）', onClick: onUpload }
       : decision.view
         ? { label: '查看', onClick: onView }
         : null;

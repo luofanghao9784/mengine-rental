@@ -235,7 +235,7 @@ describe('租客合同列表对齐', () => {
     const search = host.querySelector('input[aria-label="综合查询"]');
     expect(search).toBeInstanceOf(HTMLInputElement);
     expect((search as HTMLInputElement).placeholder).toBe('姓名/电话/物业地址/业务员/门牌号/房间号');
-    expect(host.querySelector('a[href="/contracts?tab=templates"]')?.textContent).toBe('合同设置');
+    expect(host.querySelector('a[href="/settings/contract"]')?.textContent).toBe('合同设置');
     const cells = Array.from(host.querySelectorAll('tbody tr')).map((tr) =>
       Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim()),
     );
@@ -294,23 +294,23 @@ describe('租客合同列表对齐', () => {
     const active = tr('在租中');
     expect(buttons(active)).toEqual(['查看', '更多']);
     const settled = tr('已退房');
-    expect(buttons(settled)).toEqual(['上传（未接入）', '更多']);
+    expect(buttons(settled)).toEqual(['上传（待接入）', '更多']);
     await act(async () => {
-      buttonByText(settled, '上传（未接入）').click();
+      buttonByText(settled, '上传（待接入）').click();
     });
-    expect(notices).toEqual(['上传未接入']);
+    expect(notices).toEqual(['上传接口未接入']);
     await act(async () => {
       buttonByText(settled, '更多').click();
     });
-    expect(buttons(settled)).toEqual(['上传（未接入）', '更多']);
-    expect(menuLabels()).toEqual(['删除（未接入）']);
+    expect(buttons(settled)).toEqual(['上传（待接入）', '更多']);
+    expect(menuLabels()).toEqual(['删除（待接入）']);
     await act(async () => {
-      buttonByText(document, '删除（未接入）').click();
+      buttonByText(document, '删除（待接入）').click();
     });
     await act(async () => {
       buttonByText(host, '确认删除').click();
     });
-    expect(notices).toEqual(['上传未接入', '删除未接入']);
+    expect(notices).toEqual(['上传接口未接入', '删除接口未接入']);
     expect(calls.every((path) => !path.toLowerCase().includes('delete'))).toBe(true);
     expect(cells(settled)[8]).toBe('***');
     expect(cells(settled)[9]).toBe('***');

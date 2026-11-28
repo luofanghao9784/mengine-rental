@@ -222,7 +222,7 @@ export function TenantContractList({
         <button type="button" onClick={() => setHelpOpen(true)} className="mw-btn-secondary h-[32px] px-2.5 text-[12px]">
           状态说明
         </button>
-        <a href="/contracts?tab=templates" className="mw-btn-secondary inline-flex h-[32px] items-center px-2.5 text-[12px]">
+        <a href="/settings/contract" className="mw-btn-secondary inline-flex h-[32px] items-center px-2.5 text-[12px]">
           合同设置
         </a>
         {canCreate && (
@@ -358,7 +358,7 @@ export function TenantContractList({
                       canEdit={canEdit}
                       onSign={() => onSign(row)}
                       onView={() => setPreviewRow(row)}
-                      onUpload={() => onNotice('上传未接入')}
+                      onUpload={() => onNotice('上传接口未接入')}
                       onCheckout={() => onCheckout(row)}
                       onExchange={() => onExchange(row)}
                       onRenew={() => onRenew(row)}
@@ -413,7 +413,7 @@ export function TenantContractList({
         tone="danger"
         onConfirm={() => {
           setRemoveRow(null);
-          onNotice('删除未接入');
+          onNotice('删除接口未接入');
           void queryClient.invalidateQueries({ queryKey: ['contracts'] });
         }}
         onCancel={() => setRemoveRow(null)}
