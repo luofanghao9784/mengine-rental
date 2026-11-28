@@ -128,7 +128,7 @@ interface OperationAnalyticsPayload {
       vacantRooms: number;
       reservedRooms: number;
       vacancyRate: number;
-      avgVacantDays: number;
+      avgVacantDays: number | null;
       totalVacantMonthlyLoss: string;
       totalVacantEstimatedLoss: string;
     };
@@ -139,7 +139,7 @@ interface OperationAnalyticsPayload {
       totalRooms: number;
       vacantRooms: number;
       vacancyRate: number;
-      avgVacantDays: number;
+      avgVacantDays: number | null;
       monthlyRentLoss: string;
     }>;
     topVacantRooms: Array<{
@@ -149,7 +149,7 @@ interface OperationAnalyticsPayload {
       communityName: string;
       storeName: string;
       businessType: string;
-      vacantDays: number;
+      vacantDays: number | null;
       cumulativeVacantDays: number;
       pricingAmount: string;
       estimatedLoss: string;
@@ -336,7 +336,7 @@ function ReportsContent() {
           r.communityName,
           r.storeName,
           BUSINESS_TYPE_LABELS[r.businessType] || r.businessType,
-          r.vacantDays,
+          r.vacantDays ?? '-',
           r.cumulativeVacantDays,
           r.pricingAmount,
           r.estimatedLoss,
@@ -677,7 +677,7 @@ function ReportsContent() {
                   </div>
                   <div className="mw-card p-3.5">
                     <div className="text-[11px] text-[#8b8fa3]">平均空置天数</div>
-                    <div className="mt-1 font-mono text-[18px] font-bold text-[#9a5b10]">{analytics.vacancy.summary.avgVacantDays} 天</div>
+                    <div className="mt-1 font-mono text-[18px] font-bold text-[#9a5b10]">{analytics.vacancy.summary.avgVacantDays == null ? '-' : `${analytics.vacancy.summary.avgVacantDays} 天`}</div>
                   </div>
                   <div className="mw-card p-3.5">
                     <div className="text-[11px] text-[#8b8fa3]">空置房间月租盘口</div>
@@ -722,7 +722,7 @@ function ReportsContent() {
                           <td className="px-3 py-2.5 text-[#4f5368]">
                             {r.storeName} · {BUSINESS_TYPE_LABELS[r.businessType] || r.businessType}
                           </td>
-                          <td className="px-3 py-2.5 font-mono font-semibold text-[#a43e42]">{r.vacantDays} 天</td>
+                          <td className="px-3 py-2.5 font-mono font-semibold text-[#a43e42]">{r.vacantDays == null ? '-' : `${r.vacantDays} 天`}</td>
                           <td className="px-3 py-2.5 font-mono text-[#647189]">{r.cumulativeVacantDays} 天</td>
                           <td className="px-3 py-2.5 font-mono">¥{r.pricingAmount}</td>
                           <td className="px-3 py-2.5 font-mono text-[#9a5b10]">¥{r.estimatedLoss}</td>

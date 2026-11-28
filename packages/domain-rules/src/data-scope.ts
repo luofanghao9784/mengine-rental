@@ -290,7 +290,7 @@ export interface RawRoomProjectionInput {
   pricingAmount: { toString(): string };
   lowPriceAmount: { toString(): string } | null;
   ownerFloorPrice: { toString(): string } | null;
-  vacantDays: number;
+  vacantDays: number | null;
   version: number;
   salesmanMemberId?: string | null;
   helperMemberId?: string | null;

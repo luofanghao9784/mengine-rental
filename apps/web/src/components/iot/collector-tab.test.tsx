@@ -1,0 +1,104 @@
+// @vitest-environment jsdom
+
+import React, { useState } from 'react';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CollectorTab } from './collector-tab';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const apiRequest = vi.hoisted(() => vi.fn());
+
+vi.mock('@/lib/api', () => ({ apiRequest }));
+vi.mock('@/components/auth-provider', () => ({
+  useAuth: () => ({
+    profile: { companyId: 'company-a', memberId: 'm1', displayName: '测试-勿用 张三' },
+  }),
+}));
+
+const emptySummary = {
+  total: 0,
+  onlineTotal: 0,
+  offlineTotal: 0,
+  onTotal: 0,
+  offTotal: 0,
+  lowBatteryTotal: 0,
+  lowSurplusTotal: 0,
+  linkedTotal: 0,
+  unlinkedTotal: 0,
+};
+
+async function settle() {
+  for (let i = 0; i < 8; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+function attrs(name: string): string[] {
+  return Array.from(document.querySelectorAll(`[${name}]`)).map((el) => el.getAttribute(name) ?? '');
+}
+
+function headers(): string[] {
+  return Array.from(document.querySelectorAll('thead th')).map((th) => (th.textContent ?? '').replace(/\s+/g, ''));
+}
+
+function Harness() {
+  const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+  return (
+    <QueryClientProvider client={client}>
+      <CollectorTab />
+    </QueryClientProvider>
+  );
+}
+
+describe('采集器标签', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    apiRequest.mockReset();
+    apiRequest.mockImplementation(async (path: string) => {
+      if (String(path).startsWith('/api/v1/iot/brands')) {
+        return {
+          data: [
+            { brandNo: 'B-1', brandName: '示例品牌甲' },
+            { brandNo: 'B-2', brandName: '示例品牌乙' },
+          ],
+        };
+      }
+      return { data: { items: [], summary: emptySummary, pagination: { page: 1, pageSize: 30, total: 0 } } };
+    });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it('药丸、筛选、列头和新增按钮按原文排列，品牌默认取列表第一项', async () => {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    await settle();
+    expect(attrs('data-qft-pill')).toEqual(['全部', '在线', '离线', '未关联', '已关联']);
+    expect(attrs('data-qft-filter')).toEqual(['采集器', '联网状态', '设备品牌', '关联状态']);
+    expect(attrs('data-qft-tool')).toEqual(['新增采集器', '默认视图', '导出']);
+    expect(headers()).toEqual(['联网状态', '设备品牌', '采集器名称', '采集器编号', '关联设备数', '最近上报', '操作']);
+    expect(document.querySelector('input')?.getAttribute('placeholder')).toBe('采集器编号/名称');
+    expect(document.body.textContent).toContain('暂无数据');
+    expect(document.body.textContent).not.toContain('智房PRO');
+    const unified = apiRequest.mock.calls
+      .map((call) => String(call[0]))
+      .filter((path) => path.includes('/iot/unified/GATEWAY_COLLECTOR'));
+    expect(unified).toHaveLength(1);
+    expect(decodeURIComponent(unified[0] ?? '')).toContain('brandNo=B-1');
+    expect(unified[0]).not.toContain('智房');
+  });
+});

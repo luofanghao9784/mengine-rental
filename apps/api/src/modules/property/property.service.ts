@@ -69,6 +69,12 @@ import {
   roomPillStatsFilters,
   roomStatsScopeOnlyFilters,
 } from './room-list-pagination';
+import {
+  buildVacantDaysPrismaWhere,
+  countVacancyBucketsInSql,
+  deriveRoomVacantDays,
+  loadRoomVacantSinceMap,
+} from './vacant-days.helper';
 
 /**
  * 整租 / 合租 / 集中列表与底栏聚合共用的筛选入参。
@@ -87,6 +93,8 @@ export interface RoomListFilters {
   minPrice?: string;
   maxPrice?: string;
   minVacantDays?: string;
+  maxVacantDays?: string;
+  vacantDaysRange?: string;
   onlyDirty?: string;
   onlyFrozen?: string;
   onlyWegArrears?: string;
@@ -675,6 +683,8 @@ export class PropertyService {
         perms.viewTenantsSalesmanName &&
         canAccessCoreField(tenant, coreCtx, h.businessType, 'TENANT', 'salesmanName', selfMatch);
       const lc = h.contractTreaties[0] ?? null;
+      const now = new Date();
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, h.rooms);
 
       return {
         id: h.id,
@@ -713,7 +723,10 @@ export class PropertyService {
         landlordPhoneMasked: canSeeLandlordPhone ? h.landlordPhoneMasked : null,
         ownerFloorPrice: canSeeFloor && h.ownerFloorPrice ? toMoneyStr(h.ownerFloorPrice) : null,
         rooms: h.rooms.map((r) => {
-          const roomProj = projectRoomWithFieldMasking(r, tenant);
+          const roomProj = projectRoomWithFieldMasking(
+            { ...r, vacantDays: deriveRoomVacantDays(r, vacantSinceMap, now) },
+            tenant,
+          );
           const roomSelf = {
             isCreator: r.creatorMemberId === tenant.memberId,
             isSalesman: r.salesmanMemberId === tenant.memberId,
@@ -828,9 +841,13 @@ export class PropertyService {
         },
       });
     }
-    const minVacantNum = filters.minVacantDays?.trim() ? Number(filters.minVacantDays.trim()) : NaN;
-    if (Number.isFinite(minVacantNum) && minVacantNum > 0) {
-      andFilters.push({ vacantDays: { gte: Math.floor(minVacantNum) } });
+    const vacantWhere = buildVacantDaysPrismaWhere({
+      vacantDaysRange: filters.vacantDaysRange,
+      minVacantDays: filters.minVacantDays,
+      maxVacantDays: filters.maxVacantDays,
+    });
+    if (vacantWhere) {
+      andFilters.push(vacantWhere);
     }
     if (filters.orientation?.trim()) andFilters.push({ orientation: filters.orientation.trim() });
     if (filters.hasPrivateBath === 'true') andFilters.push({ hasPrivateBath: true });
@@ -1062,7 +1079,7 @@ export class PropertyService {
       const housingIds = Array.from(new Set(rooms.map((r) => r.housingId)));
       const roomIds = rooms.map((r) => r.id);
 
-      const [contracts, landlordContracts, depositBills, verifyRecords] = await Promise.all([
+      const [contracts, landlordContracts, depositBills, verifyRecords, vacantSinceMap] = await Promise.all([
         activeContractIds.length > 0
           ? tx.contractTreaty.findMany({
               where: { id: { in: activeContractIds } },
@@ -1117,7 +1134,9 @@ export class PropertyService {
               orderBy: [{ createdAt: 'desc' }],
             })
           : Promise.resolve([]),
+        loadRoomVacantSinceMap(tx, rooms),
       ]);
+      const vacantNow = new Date();
 
       const contractMap = new Map(contracts.map((c) => [c.id, c]));
       const landlordMap = new Map<string, (typeof landlordContracts)[number]>();
@@ -1140,6 +1159,7 @@ export class PropertyService {
           const proj = projectRoomWithFieldMasking(
             {
               ...r,
+              vacantDays: deriveRoomVacantDays(r, vacantSinceMap, vacantNow),
               activeTenantName: ac?.counterpartyNameSnapshot ?? null,
               activeTenantPhoneMasked: ac?.counterpartyPhoneMasked ?? null,
               activeSalesmanName: ac?.salesman?.displayName ?? r.salesman?.displayName ?? null,
@@ -1353,17 +1373,8 @@ export class PropertyService {
       const pillTally = newRoomStatsTally();
       for (const row of pillGrouped) pillTally.add(row, row._count._all);
 
-      // 空置天数分桶需要按 vacantDays 区间统计，单独取一次最小列。
-      const vacantRows = await tx.room.findMany({
-        where: { AND: [where, { leaseState: 'VACANT' }] },
-        select: { vacantDays: true },
-      });
-      for (const r of vacantRows) {
-        if (r.vacantDays <= 7) tally.vacancyBuckets.d0_7 += 1;
-        else if (r.vacantDays <= 15) tally.vacancyBuckets.d8_15 += 1;
-        else if (r.vacantDays <= 30) tally.vacancyBuckets.d16_30 += 1;
-        else tally.vacancyBuckets.d30plus += 1;
-      }
+      // 空置天数分桶改为数据库层按实时推导口径统计，不拉全部房间进内存。
+      tally.vacancyBuckets = await countVacancyBucketsInSql(tx, where);
 
       // 挂牌定价合计（旧字段，保留给其它调用方，底栏不再使用）。
       const pricingSum = await tx.room.aggregate({ where, _sum: { pricingAmount: true } });
@@ -1585,7 +1596,10 @@ export class PropertyService {
         });
       }
 
-      return projectRoomWithFieldMasking(room, tenant);
+      return projectRoomWithFieldMasking(
+        { ...room, vacantDays: deriveRoomVacantDays(room, new Map()) },
+        tenant,
+      );
     });
   }
 
@@ -1614,7 +1628,7 @@ export class PropertyService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found or outside data scope');
       }
 
-      const [devices, earnestBills, meterRecords, auditLogs, activeContract, coreCtx] = await Promise.all([
+      const [devices, earnestBills, meterRecords, auditLogs, activeContract, coreCtx, vacantSinceMap] = await Promise.all([
         tx.smartDevice.findMany({
           where: { roomId: room.id },
           include: { brand: { select: { brandName: true } } },
@@ -1656,6 +1670,7 @@ export class PropertyService {
             })
           : Promise.resolve(null),
         loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId),
+        loadRoomVacantSinceMap(tx, [room]),
       ]);
 
       let earnestTotal = '0.00';
@@ -1669,6 +1684,7 @@ export class PropertyService {
       const proj = projectRoomWithFieldMasking(
         {
           ...room,
+          vacantDays: deriveRoomVacantDays(room, vacantSinceMap),
           activeTenantName: activeContract?.counterpartyNameSnapshot ?? null,
           activeTenantPhoneMasked: activeContract?.counterpartyPhoneMasked ?? null,
           activeSalesmanName: activeContract?.salesman?.displayName ?? room.salesman?.displayName ?? null,
@@ -2008,7 +2024,11 @@ export class PropertyService {
         },
         deltaAmount: prev && input.pricingAmount !== undefined ? subMoney(updated.pricingAmount, prev.pricingAmount) : undefined,
       });
-      return projectRoomWithFieldMasking(updated, tenant);
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, [updated]);
+      return projectRoomWithFieldMasking(
+        { ...updated, vacantDays: deriveRoomVacantDays(updated, vacantSinceMap) },
+        tenant,
+      );
     });
   }
 
@@ -2057,7 +2077,11 @@ export class PropertyService {
           isFrozen: updated.isFrozen,
         },
       });
-      return projectRoomWithFieldMasking(updated, tenant);
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, [updated]);
+      return projectRoomWithFieldMasking(
+        { ...updated, vacantDays: deriveRoomVacantDays(updated, vacantSinceMap) },
+        tenant,
+      );
     });
   }
 
@@ -2488,8 +2512,12 @@ export class PropertyService {
         helperMemberId: input.helperMemberId ?? null,
       });
 
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, [updatedRoom]);
       return {
-        room: projectRoomWithFieldMasking(updatedRoom, tenant),
+        room: projectRoomWithFieldMasking(
+          { ...updatedRoom, vacantDays: deriveRoomVacantDays(updatedRoom, vacantSinceMap) },
+          tenant,
+        ),
         billId: createdBillId,
         billCode,
         approvalId,
@@ -3470,9 +3498,11 @@ export class PropertyService {
       const activeTenantContract = tenantContractsAll.find((c) => c.contractStatus === 'ACTIVE') ?? tenantContractsAll[0] ?? null;
       const rawActiveHelperName = activeTenantContract?.helper?.displayName ?? room.helper?.displayName ?? null;
 
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, [room]);
       const projectedRoom = projectRoomWithFieldMasking(
         {
           ...room,
+          vacantDays: deriveRoomVacantDays(room, vacantSinceMap),
           activeTenantName: activeTenantContract?.counterpartyNameSnapshot ?? null,
           activeTenantPhoneMasked: activeTenantContract?.counterpartyPhoneMasked ?? null,
           activeSalesmanName: activeTenantContract?.salesman?.displayName ?? room.salesman?.displayName ?? null,
@@ -4822,6 +4852,9 @@ export class PropertyService {
           : maskPersonName(housing.helper.displayName)
         : null;
 
+      const bundleVacantNow = new Date();
+      const bundleVacantSinceMap = await loadRoomVacantSinceMap(tx, housing.rooms);
+
       return {
         housing: {
           id: housing.id,
@@ -4882,7 +4915,10 @@ export class PropertyService {
           },
         },
         rooms: housing.rooms.map((r) => {
-          const proj = projectRoomWithFieldMasking(r, tenant);
+          const proj = projectRoomWithFieldMasking(
+            { ...r, vacantDays: deriveRoomVacantDays(r, bundleVacantSinceMap, bundleVacantNow) },
+            tenant,
+          );
           const roomSelf = {
             isCreator: r.creatorMemberId === tenant.memberId,
             isSalesman: r.salesmanMemberId === tenant.memberId,
@@ -5252,7 +5288,7 @@ export class PropertyService {
       // 与列表单元格同一个判定：无 `viewLeasePrice` / 核心字段时投影已是 null。
       r.activeLeasePrice ?? (r.activeContractId ? REDACTED_MONEY : ''),
       r.activeContractDeposit ?? (r.activeContractId ? REDACTED_MONEY : ''),
-      r.vacantDays,
+      r.vacantDays ?? '-',
       r.wegArrearsDays ?? 0,
     ]);
     return buildQftExcelBuffer(headers, rows, '房源房间明细表');

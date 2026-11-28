@@ -11,8 +11,10 @@ import { CrmService } from './modules/crm/crm.service';
 import { ArrearsController } from './modules/finance/arrears.controller';
 import { ArrearsService } from './modules/finance/arrears.service';
 import { FinanceController } from './modules/finance/finance.controller';
+import { IncomePlanController } from './modules/finance/income-plan.controller';
 import { FinanceExcelService } from './modules/finance/finance-excel.service';
 import { FinanceService } from './modules/finance/finance.service';
+import { IncomePlanService } from './modules/finance/income-plan.service';
 import { GovernanceController } from './modules/governance/governance.controller';
 import { GovernanceService } from './modules/governance/governance.service';
 import { IamController } from './modules/iam/iam.controller';
@@ -41,6 +43,7 @@ import { RoomMediaService } from './modules/property/room-media.service';
     PropertyController,
     ContractController,
     FinanceController,
+    IncomePlanController,
     GovernanceController,
     CrmController,
     IotController,
@@ -59,6 +62,7 @@ import { RoomMediaService } from './modules/property/room-media.service';
     ContractService,
     FinanceService,
     FinanceExcelService,
+    IncomePlanService,
     GovernanceService,
     CrmService,
     IotService,

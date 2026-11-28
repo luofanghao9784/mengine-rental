@@ -79,6 +79,8 @@ export interface RoomListFilterInput {
   roomTypeName: string;
   houseTag: string;
   minVacantDays: string;
+  maxVacantDays?: string;
+  vacantDaysRange?: string;
   salesmanMemberId: string;
   butlerMemberId: string;
   hasPrivateBath: boolean;
@@ -131,11 +133,19 @@ export function buildRoomListFilterParams(input: RoomListFilterInput): URLSearch
     ['maxArea', 'maxArea'],
     ['roomTypeName', 'roomTypeName'],
     ['houseTag', 'houseTag'],
-    ['minVacantDays', 'minVacantDays'],
   ];
   for (const [field, param] of textPairs) {
     const value = String(input[field] ?? '').trim();
     if (value) params.set(param, value);
+  }
+  const vacantRange = String(input.vacantDaysRange ?? '').trim();
+  if (vacantRange && vacantRange !== 'custom') {
+    params.set('vacantDaysRange', vacantRange);
+  } else {
+    const minVacant = String(input.minVacantDays ?? '').trim();
+    const maxVacant = String(input.maxVacantDays ?? '').trim();
+    if (minVacant) params.set('minVacantDays', minVacant);
+    if (maxVacant) params.set('maxVacantDays', maxVacant);
   }
   if (input.salesmanMemberId) params.set('salesmanMemberId', input.salesmanMemberId);
   if (input.butlerMemberId) params.set('butlerMemberId', input.butlerMemberId);

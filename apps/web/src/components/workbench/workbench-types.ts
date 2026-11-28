@@ -104,7 +104,7 @@ export interface WorkbenchOverviewData {
   };
   occupancy: {
     occupancyRate: number;
-    monthlyVacancyRate: number;
+    monthlyVacancyRate: number | null;
     byBiz: {
       WHOLE: { total: number; leased: number; rate: number };
       JOINT: { total: number; leased: number; rate: number };
@@ -182,7 +182,7 @@ export interface WorkbenchOverviewData {
       address: string;
       businessType: string;
       pricingAmount: string;
-      vacantDays: number;
+      vacantDays: number | null;
       butlerName: string;
       leaseState: string;
     }>;

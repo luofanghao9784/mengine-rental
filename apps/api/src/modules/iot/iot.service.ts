@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { encryptPii, isInPowerProtectionWindow, toDecimal, toMoneyStr, toRateStr } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
@@ -40,6 +40,139 @@ const UNIFIED_DEVICE_TYPE_MAP: Record<string, CanonicalIotType> = {
   GATEWAY_COLLECTOR: 'GATEWAY_COLLECTOR',
   GAS_METER: 'GAS_METER',
 };
+
+/**
+ * 电表低电量 / 水表低水量沿用改前汇总：预付费且剩余量不超过 20。
+ * 全房通阈值待与全房通核对，不要在这里另猜一个数。
+ */
+export const LOW_SURPLUS_QUANTITY_MAX_PENDING_REVIEW = 20;
+
+/**
+ * 门锁电量预警百分比。待与全房通核对。
+ * 列表筛选沿用设备上的 lowBatteryFlag，本常量保持空，不猜百分比。
+ */
+export const LOCK_LOW_BATTERY_THRESHOLD_PENDING: null = null;
+
+/** 房态图和工作台只把这个枚举当门锁。采集器 GATEWAY_COLLECTOR 不是门锁。 */
+export const ROOM_MAP_LOCK_DEVICE_TYPE = 'SMART_LOCK' as const;
+
+export function countsAsRoomMapLock(deviceType: string): boolean {
+  return deviceType === ROOM_MAP_LOCK_DEVICE_TYPE;
+}
+
+const QFT_BUSINESS_TYPES = new Set(['WHOLE', 'JOINT', 'CENTRALIZED']);
+
+export interface QftDeviceListFilters {
+  deviceType?: string;
+  abnormalOnly?: boolean;
+  brandNo?: string;
+  storeId?: string;
+  keyword?: string;
+  relayState?: number;
+  onlineState?: number;
+  butlerMemberId?: string;
+  butlerKeyword?: string;
+  businessType?: string;
+  building?: string;
+  unitName?: string;
+  propertyKeyword?: string;
+  roomId?: string;
+  lowBattery?: boolean;
+  lowSurplus?: boolean;
+  linkState?: 'LINKED' | 'UNLINKED';
+  sort?: 'battery';
+  sortOrder?: 'asc' | 'desc';
+  /**
+   * 只由统一列表传入。缺省时数据范围与改前 listDevices 相同。
+   * SELF 业务员在统一列表里只看自己担任管家的设备。
+   */
+  restrictSelfToDeviceButler?: boolean;
+}
+
+/** 改前统一列表已有的筛选。新增参数缺省时，条件必须与这里一致。 */
+export function legacyDeviceListClauses(filters: {
+  deviceType?: string;
+  abnormalOnly?: boolean;
+  brandNo?: string;
+  relayState?: number;
+  keyword?: string;
+}, showHousing = true): Prisma.SmartDeviceWhereInput[] {
+  const clauses: Prisma.SmartDeviceWhereInput[] = [];
+  if (filters.deviceType) clauses.push({ deviceType: filters.deviceType as Prisma.EnumIotDeviceTypeFilter });
+  if (filters.brandNo) clauses.push({ brandNo: filters.brandNo });
+  if (filters.relayState === 0 || filters.relayState === 1) clauses.push({ relayState: filters.relayState });
+  if (filters.abnormalOnly) {
+    clauses.push({ OR: [{ abnormalCode: { not: null } }, { onlineState: 0 }, { lowBatteryFlag: true }] });
+  }
+  const trimmedKw = filters.keyword?.trim();
+  if (trimmedKw) {
+    clauses.push({
+      OR: [
+        { deviceSerialNo: { contains: trimmedKw, mode: 'insensitive' } },
+        { deviceName: { contains: trimmedKw, mode: 'insensitive' } },
+        ...(showHousing ? [
+          { room: { houseCode: { contains: trimmedKw, mode: 'insensitive' as const } } },
+          { room: { roomNumber: { contains: trimmedKw, mode: 'insensitive' as const } } },
+          { housing: { doorNumber: { contains: trimmedKw, mode: 'insensitive' as const } } },
+          { housing: { community: { communityName: { contains: trimmedKw, mode: 'insensitive' as const } } } },
+        ] : []),
+      ],
+    });
+  }
+  return clauses;
+}
+
+/** 在改前条件之后追加全房通筛选。新参数为空时不增加任何条件。关联状态不在这里，避免误伤门锁查询。 */
+export function qftDeviceListClauses(filters: QftDeviceListFilters, showHousing = true): Prisma.SmartDeviceWhereInput[] {
+  const clauses = legacyDeviceListClauses(filters, showHousing);
+  if (filters.onlineState === 0 || filters.onlineState === 1) clauses.push({ onlineState: filters.onlineState });
+  if (filters.butlerMemberId) clauses.push({ butlerMemberId: filters.butlerMemberId });
+  const butlerKeyword = filters.butlerKeyword?.trim();
+  if (butlerKeyword) {
+    clauses.push({ butler: { displayName: { contains: butlerKeyword, mode: 'insensitive' } } });
+  }
+  if (filters.businessType && QFT_BUSINESS_TYPES.has(filters.businessType)) {
+    const businessType = filters.businessType as Prisma.EnumBusinessTypeFilter;
+    clauses.push({ OR: [{ room: { businessType } }, { housing: { businessType } }] });
+  }
+  if (showHousing) {
+    const building = filters.building?.trim();
+    if (building) clauses.push({ housing: { building } });
+    const unitName = filters.unitName?.trim();
+    if (unitName) clauses.push({ housing: { unitName } });
+    const propertyKeyword = filters.propertyKeyword?.trim();
+    if (propertyKeyword) {
+      clauses.push({
+        housing: { community: { communityName: { contains: propertyKeyword, mode: 'insensitive' } } },
+      });
+    }
+    if (filters.roomId) clauses.push({ roomId: filters.roomId });
+  }
+  if (filters.lowBattery === true) clauses.push({ lowBatteryFlag: true });
+  if (filters.lowSurplus === true) {
+    clauses.push({
+      payModel: 'PREPAID',
+      surplusQuantity: { lte: LOW_SURPLUS_QUANTITY_MAX_PENDING_REVIEW },
+    });
+  }
+  return clauses;
+}
+
+/** 药丸计数要保留各状态的人数，所以汇总去掉状态药丸本身，其它筛选仍生效。 */
+export function stripStatusPillFilters(filters: QftDeviceListFilters): QftDeviceListFilters {
+  return {
+    ...filters,
+    onlineState: undefined,
+    relayState: undefined,
+    lowBattery: undefined,
+    lowSurplus: undefined,
+    linkState: undefined,
+  };
+}
+
+function canSeeBoundHousing(tenant: TenantContext): boolean {
+  return tenant.isSuperManager || tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_VIEW);
+}
 
 function normalizeNotifyRoles(raw: unknown): NotifyRole[] {
   if (!Array.isArray(raw)) return ['BUTLER'];
@@ -189,19 +322,25 @@ export class IotService {
     });
   }
 
-  async getDeviceSummary(tenant: TenantContext, deviceType?: string, storeId?: string) {
+  async getDeviceSummary(tenant: TenantContext, deviceType?: string, storeId?: string, listFilters?: QftDeviceListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildSmartDeviceScopeWhere(tenant);
+      const andFilters: Prisma.SmartDeviceWhereInput[] = [
+        workStoreWhere(tenant, storeId),
+        scopeWhere,
+        ...(deviceType ? [{ deviceType: deviceType as Prisma.EnumIotDeviceTypeFilter }] : []),
+      ];
+      if (listFilters) {
+        andFilters.push(...qftDeviceListClauses(stripStatusPillFilters(listFilters), canSeeBoundHousing(tenant)));
+        if (listFilters.restrictSelfToDeviceButler && tenant.dataRange === 'SELF') {
+          andFilters.push({ butlerMemberId: tenant.memberId });
+        }
+      }
       const devices = await tx.smartDevice.findMany({
-        where: {
-          AND: [
-            workStoreWhere(tenant, storeId),
-            scopeWhere,
-            ...(deviceType ? [{ deviceType: deviceType as Prisma.EnumIotDeviceTypeFilter }] : []),
-          ],
-        },
+        where: { AND: andFilters },
         select: {
           deviceType: true,
+          roomId: true,
           onlineState: true,
           relayState: true,
           lowBatteryFlag: true,
@@ -220,9 +359,26 @@ export class IotService {
       const abnormalByType = { lock: 0, electricity: 0, water: 0 };
       for (const d of allDevices) {
         if (!d.abnormalCode && !d.lowBatteryFlag) continue;
-        if (d.deviceType === 'SMART_LOCK') abnormalByType.lock += 1;
+        if (countsAsRoomMapLock(d.deviceType)) abnormalByType.lock += 1;
         else if (d.deviceType === 'ELECTRICITY_METER') abnormalByType.electricity += 1;
         else if (d.deviceType === 'COLD_WATER_METER' || d.deviceType === 'HOT_WATER_METER') abnormalByType.water += 1;
+      }
+
+      const collectors = devices.filter((d) => d.deviceType === 'GATEWAY_COLLECTOR');
+      let linkedTotal = 0;
+      let unlinkedTotal = 0;
+      if (collectors.length > 0) {
+        const visibilityWhere = this.deviceVisibilityWhere(scopeWhere, tenant, listFilters?.restrictSelfToDeviceButler);
+        const counts = await this.siblingCountsByRoom(
+          tx,
+          visibilityWhere,
+          collectors.flatMap((d) => (d.roomId ? [d.roomId] : [])),
+        );
+        for (const collector of collectors) {
+          const linked = collector.roomId ? (counts.get(collector.roomId) ?? 0) > 0 : false;
+          if (linked) linkedTotal += 1;
+          else unlinkedTotal += 1;
+        }
       }
 
       return {
@@ -234,42 +390,77 @@ export class IotService {
         lowBatteryTotal: devices.filter((d) => d.lowBatteryFlag).length,
         prepaidTotal: devices.filter((d) => d.payModel === 'PREPAID').length,
         lowSurplusTotal: devices.filter(
-          (d) => d.payModel === 'PREPAID' && d.surplusQuantity !== null && Number(d.surplusQuantity.toString()) <= 20,
+          (d) =>
+            d.payModel === 'PREPAID' &&
+            d.surplusQuantity !== null &&
+            Number(d.surplusQuantity.toString()) <= LOW_SURPLUS_QUANTITY_MAX_PENDING_REVIEW,
         ).length,
+        linkedTotal,
+        unlinkedTotal,
         abnormalByType,
       };
     });
   }
 
-  async listDevices(
+  /** SELF 统一列表再收紧到设备管家本人。缺省时不加这层，和改前范围一致。 */
+  private deviceVisibilityWhere(
+    scopeWhere: Prisma.SmartDeviceWhereInput,
     tenant: TenantContext,
-    filters: { deviceType?: string; abnormalOnly?: boolean; brandNo?: string; storeId?: string; keyword?: string; relayState?: number },
-    page = 1,
-    pageSize = 30,
-  ) {
+    restrictSelfToDeviceButler?: boolean,
+  ): Prisma.SmartDeviceWhereInput {
+    if (restrictSelfToDeviceButler && tenant.dataRange === 'SELF') {
+      return { AND: [scopeWhere, { butlerMemberId: tenant.memberId }] };
+    }
+    return scopeWhere;
+  }
+
+  /** 同一房间里、当前范围内的非采集器设备台数。采集器自己不算。 */
+  private async siblingCountsByRoom(
+    tx: Prisma.TransactionClient,
+    scopeWhere: Prisma.SmartDeviceWhereInput,
+    roomIds: string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (roomIds.length === 0) return counts;
+    const rows = await tx.smartDevice.findMany({
+      where: {
+        AND: [scopeWhere, { deviceType: { not: 'GATEWAY_COLLECTOR' } }, { roomId: { in: roomIds } }],
+      },
+      select: { roomId: true },
+    });
+    for (const row of rows) {
+      if (!row.roomId) continue;
+      counts.set(row.roomId, (counts.get(row.roomId) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  async listDevices(tenant: TenantContext, filters: QftDeviceListFilters, page = 1, pageSize = 30) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildSmartDeviceScopeWhere(tenant);
-      const trimmedKw = filters.keyword?.trim();
-      const andFilters: Prisma.SmartDeviceWhereInput[] = [workStoreWhere(tenant, filters.storeId), scopeWhere];
-      if (filters.deviceType) andFilters.push({ deviceType: filters.deviceType as Prisma.EnumIotDeviceTypeFilter });
-      if (filters.brandNo) andFilters.push({ brandNo: filters.brandNo });
-      if (filters.relayState === 0 || filters.relayState === 1) andFilters.push({ relayState: filters.relayState });
-      if (filters.abnormalOnly) {
-        andFilters.push({ OR: [{ abnormalCode: { not: null } }, { onlineState: 0 }, { lowBatteryFlag: true }] });
+      const visibilityWhere = this.deviceVisibilityWhere(scopeWhere, tenant, filters.restrictSelfToDeviceButler);
+      const showHousing = canSeeBoundHousing(tenant);
+      const andFilters: Prisma.SmartDeviceWhereInput[] = [
+        workStoreWhere(tenant, filters.storeId),
+        scopeWhere,
+        ...qftDeviceListClauses(filters, showHousing),
+      ];
+      if (filters.restrictSelfToDeviceButler && tenant.dataRange === 'SELF') {
+        andFilters.push({ butlerMemberId: tenant.memberId });
       }
-      if (trimmedKw) {
-        andFilters.push({
-          OR: [
-            { deviceSerialNo: { contains: trimmedKw, mode: 'insensitive' } },
-            { deviceName: { contains: trimmedKw, mode: 'insensitive' } },
-            { room: { houseCode: { contains: trimmedKw, mode: 'insensitive' } } },
-            { room: { roomNumber: { contains: trimmedKw, mode: 'insensitive' } } },
-            { housing: { doorNumber: { contains: trimmedKw, mode: 'insensitive' } } },
-            { housing: { community: { communityName: { contains: trimmedKw, mode: 'insensitive' } } } },
-          ],
-        });
+      if (filters.linkState && filters.deviceType === 'GATEWAY_COLLECTOR') {
+        const linkedRoomIds = await this.linkedCollectorRoomIds(tx, visibilityWhere);
+        if (filters.linkState === 'LINKED') {
+          andFilters.push(linkedRoomIds.length > 0 ? { roomId: { in: linkedRoomIds } } : { id: { in: [] as string[] } });
+        } else if (linkedRoomIds.length > 0) {
+          andFilters.push({ OR: [{ roomId: null }, { roomId: { notIn: linkedRoomIds } }] });
+        }
       }
       const where: Prisma.SmartDeviceWhereInput = { AND: andFilters };
+      const orderBy: Prisma.SmartDeviceOrderByWithRelationInput[] =
+        filters.sort === 'battery'
+          ? [{ batteryPct: { sort: filters.sortOrder === 'asc' ? 'asc' : 'desc', nulls: 'last' } }, { createdAt: 'desc' }]
+          : [{ createdAt: 'desc' }];
 
       const [items, total] = await Promise.all([
         tx.smartDevice.findMany({
@@ -277,51 +468,98 @@ export class IotService {
           include: {
             brand: { select: { brandName: true, adapterKey: true } },
             store: { select: { storeName: true } },
-            housing: { select: { doorNumber: true, community: { select: { communityName: true } } } },
-            room: { select: { roomNumber: true, houseCode: true } },
+            housing: {
+              select: {
+                doorNumber: true,
+                businessType: true,
+                building: true,
+                unitName: true,
+                community: { select: { communityName: true } },
+              },
+            },
+            room: { select: { roomNumber: true, houseCode: true, businessType: true } },
             butler: { select: { displayName: true } },
           },
-          orderBy: [{ createdAt: 'desc' }],
+          orderBy,
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),
         tx.smartDevice.count({ where }),
       ]);
 
+      const collectorRoomIds = items.flatMap((d) =>
+        d.deviceType === 'GATEWAY_COLLECTOR' && d.roomId ? [d.roomId] : [],
+      );
+      const siblingCounts = await this.siblingCountsByRoom(tx, visibilityWhere, collectorRoomIds);
+
       return {
-        items: items.map((d) => ({
-          id: d.id,
-          deviceType: d.deviceType,
-          brandNo: d.brandNo,
-          brandName: d.brand.brandName,
-          gatewayMode: this.gatewayRegistry.resolveAdapter(d.brand.adapterKey).resolveMode(),
-          deviceSerialNo: d.deviceSerialNo,
-          deviceName: d.deviceName,
-          storeName: d.store?.storeName ?? null,
-          roomLabel: d.housing
-            ? `${d.housing.community.communityName} ${d.housing.doorNumber}${d.room ? ` · ${d.room.roomNumber}` : ''}`
-            : d.publicAreaCode || '未绑定房间',
-          housingId: d.housingId,
-          roomId: d.roomId,
-          onlineState: d.onlineState,
-          relayState: d.relayState,
-          batteryPct: d.batteryPct,
-          lowBatteryFlag: d.lowBatteryFlag,
-          payModel: d.payModel,
-          unitPrice: d.unitPrice ? toRateStr(d.unitPrice) : null,
-          surplusQuantity: d.surplusQuantity ? toRateStr(d.surplusQuantity) : null,
-          unpaidQuantity: d.unpaidQuantity ? toRateStr(d.unpaidQuantity) : null,
-          autoAuthorizeFlag: d.autoAuthorizeFlag,
-          abnormalCode: d.abnormalCode,
-          abnormalMessage: d.abnormalMessage,
-          abnormalNotifyRoles: normalizeNotifyRoles(d.abnormalNotifyRoles),
-          butlerMemberId: d.butlerMemberId,
-          butlerName: d.butler?.displayName ?? null,
-          lastSyncedAt: d.lastSyncedAt?.toISOString() ?? null,
-        })),
+        items: items.map((d) => {
+          const businessType = d.room?.businessType ?? d.housing?.businessType ?? null;
+          const linkedDeviceCount =
+            d.deviceType === 'GATEWAY_COLLECTOR' ? (d.roomId ? siblingCounts.get(d.roomId) ?? 0 : 0) : null;
+          const address = showHousing
+            ? {
+                roomLabel: d.housing
+                  ? `${d.housing.community.communityName} ${d.housing.doorNumber}${d.room ? ` · ${d.room.roomNumber}` : ''}`
+                  : d.publicAreaCode || '未绑定房间',
+                communityName: d.housing?.community.communityName ?? null,
+                building: d.housing?.building ?? null,
+                unitName: d.housing?.unitName ?? null,
+                doorNumber: d.housing?.doorNumber ?? null,
+                roomNumber: d.room?.roomNumber ?? null,
+              }
+            : {
+                roomLabel: '',
+                communityName: null,
+                building: null,
+                unitName: null,
+                doorNumber: null,
+                roomNumber: null,
+              };
+          return {
+            id: d.id,
+            deviceType: d.deviceType,
+            brandNo: d.brandNo,
+            brandName: d.brand.brandName,
+            gatewayMode: this.gatewayRegistry.resolveAdapter(d.brand.adapterKey).resolveMode(),
+            deviceSerialNo: d.deviceSerialNo,
+            deviceName: d.deviceName,
+            storeName: d.store?.storeName ?? null,
+            businessType,
+            ...address,
+            housingId: d.housingId,
+            roomId: d.roomId,
+            onlineState: d.onlineState,
+            relayState: d.relayState,
+            batteryPct: d.batteryPct,
+            lowBatteryFlag: d.lowBatteryFlag,
+            payModel: d.payModel,
+            unitPrice: d.unitPrice ? toRateStr(d.unitPrice) : null,
+            surplusQuantity: d.surplusQuantity ? toRateStr(d.surplusQuantity) : null,
+            unpaidQuantity: d.unpaidQuantity ? toRateStr(d.unpaidQuantity) : null,
+            linkedDeviceCount,
+            autoAuthorizeFlag: d.autoAuthorizeFlag,
+            abnormalCode: d.abnormalCode,
+            abnormalMessage: d.abnormalMessage,
+            abnormalNotifyRoles: normalizeNotifyRoles(d.abnormalNotifyRoles),
+            butlerMemberId: d.butlerMemberId,
+            butlerName: d.butler?.displayName ?? null,
+            lastSyncedAt: d.lastSyncedAt?.toISOString() ?? null,
+          };
+        }),
         total,
       };
     });
+  }
+
+  private async linkedCollectorRoomIds(tx: Prisma.TransactionClient, scopeWhere: Prisma.SmartDeviceWhereInput): Promise<string[]> {
+    const collectors = await tx.smartDevice.findMany({
+      where: { AND: [scopeWhere, { deviceType: 'GATEWAY_COLLECTOR' }, { roomId: { not: null } }] },
+      select: { roomId: true },
+    });
+    const roomIds = Array.from(new Set(collectors.flatMap((row) => (row.roomId ? [row.roomId] : []))));
+    const counts = await this.siblingCountsByRoom(tx, scopeWhere, roomIds);
+    return roomIds.filter((roomId) => (counts.get(roomId) ?? 0) > 0);
   }
 
   async getAbnormalStats(tenant: TenantContext, deviceType?: CanonicalIotType, storeId?: string) {
@@ -399,7 +637,7 @@ export class IotService {
   async listUnifiedDevices(
     tenant: TenantContext,
     rawDeviceType: string,
-    filters: { abnormalOnly?: boolean; brandNo?: string; storeId?: string; keyword?: string; relayState?: number },
+    filters: QftDeviceListFilters,
     page = 1,
     pageSize = 30,
   ) {
@@ -413,10 +651,23 @@ export class IotService {
       );
     }
 
+    if (filters.linkState && canonicalDeviceType !== 'GATEWAY_COLLECTOR') {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '关联状态仅支持采集器',
+      );
+    }
+
+    const unifiedFilters: QftDeviceListFilters = {
+      ...filters,
+      deviceType: canonicalDeviceType,
+      restrictSelfToDeviceButler: true,
+    };
     const [summary, abnormalStats, list] = await Promise.all([
-      this.getDeviceSummary(tenant, canonicalDeviceType, filters.storeId),
+      this.getDeviceSummary(tenant, canonicalDeviceType, filters.storeId, unifiedFilters),
       this.getAbnormalStats(tenant, canonicalDeviceType, filters.storeId),
-      this.listDevices(tenant, { ...filters, deviceType: canonicalDeviceType }, page, pageSize),
+      this.listDevices(tenant, unifiedFilters, page, pageSize),
     ]);
 
     return {

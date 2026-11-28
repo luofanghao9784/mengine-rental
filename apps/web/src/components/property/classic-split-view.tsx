@@ -15,6 +15,7 @@ import {
   ROOM_LEASE_BADGES,
 } from '@/lib/labels';
 import { EXTENDED_AUDIT_ACTION_LABELS } from '@/components/property/property-labels';
+import { formatVacantDaysTableCell } from '@/lib/vacant-days-display';
 
 const WORK_ORDER_STATUS_LABELS: Record<string, string> = {
   PENDING: '待派单',
@@ -74,7 +75,7 @@ export interface ClassicRoomSummary {
   activeContractEnd?: string | null;
   activeLeasePrice?: string | null;
   activeContractDeposit?: string | null;
-  vacantDays: number;
+  vacantDays: number | null;
   wegArrearsDays?: number;
   insideAreaSqm?: string | null;
   orientation?: string | null;
@@ -484,8 +485,8 @@ export function ClassicSplitView({
                           ? '无权查看'
                           : '—'}
                     </td>
-                    <td className="whitespace-nowrap px-2.5 py-1.5 tabular-nums text-[#526077]">
-                      {r.leaseState === 'VACANT' ? `空 ${r.vacantDays} 天` : '—'}
+                    <td className="whitespace-nowrap px-2.5 py-1.5 font-mono font-medium text-[#e11d48] tabular-nums">
+                      {formatVacantDaysTableCell(r.leaseState, r.vacantDays)}
                     </td>
                     <td className="whitespace-nowrap px-2.5 py-1.5 text-right">
                       <div className="inline-flex items-center gap-1.5">
