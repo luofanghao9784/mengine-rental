@@ -64,7 +64,10 @@ export async function computeAccruedUnpaidBills(
       tradeDate: true,
       items: {
         select: {
+          level1Code: true,
           level2Code: true,
+          amount: true,
+          realAmount: true,
           remark: true,
           feeSubject: { select: { subjectName: true } },
         },
@@ -106,20 +109,58 @@ export type CheckoutSettlementDirectionName =
   | 'COLLECT_FROM_COUNTERPARTY'
   | 'NONE';
 
+type MoneyLike = { toString(): string } | string | number;
+
+interface CheckoutBillItemInput {
+  level1Code?: string | null;
+  level2Code?: string | null;
+  amount: MoneyLike;
+  realAmount: MoneyLike;
+}
+
+interface CheckoutDebtBillInput {
+  tradeDirection: string;
+  debtAmount: MoneyLike;
+  sourceType?: string | null;
+  items?: ReadonlyArray<CheckoutBillItemInput>;
+}
+
+/**
+ * 房东退房时，未付押金是否计入欠款。
+ * 待与全房通核对：房东退房表单没有采集（spec:562-563）。内部约定：不计入。
+ * 押金本身可退，公司没有实付的部分在退房时不再补付；否则等于「先欠着押金、退房时再付，付了却不退」。
+ * 只有已开始租期的未付房租等才计入应付。租客合同的未付押金是租客欠公司，仍按原口径计入。
+ */
+export const LANDLORD_CHECKOUT_COUNTS_UNPAID_DEPOSIT = false;
+
+/** 账单里押金分项的未付金额。押金分项按费用科目 121 + deposit 识别，与押金实收算法一致。只在合同周期账单上生效。 */
+function landlordDepositItemOutstanding(bill: CheckoutDebtBillInput): string {
+  if (bill.sourceType !== 'CONTRACT_CYCLE') return '0.00';
+  let sum = '0.00';
+  for (const item of bill.items ?? []) {
+    if (item.level1Code !== '121' || item.level2Code !== 'deposit') continue;
+    const outstanding = toDecimal(item.amount.toString()).minus(item.realAmount.toString());
+    if (outstanding.gt(0)) sum = addMoney(sum, outstanding);
+  }
+  return sum;
+}
+
 /**
  * 退房欠款只累计与合同方向一致的未结账单。
  * 待与全房通核对：房东合同的未结账单是应付（公司欠房东），租客合同的未结账单是应收。
  * 对向账单不计入，避免把不是这笔结算该扣的钱算进来。
+ * 房东合同里的未付押金分项也不计入，见 LANDLORD_CHECKOUT_COUNTS_UNPAID_DEPOSIT。
  */
-export function computeCheckoutDebtSum(
-  unpaidBills: ReadonlyArray<{ tradeDirection: string; debtAmount: { toString(): string } | string | number }>,
-  rentType: CheckoutRentType,
-): string {
+export function computeCheckoutDebtSum(unpaidBills: ReadonlyArray<CheckoutDebtBillInput>, rentType: CheckoutRentType): string {
   const countedDirection = rentType === 'LANDLORD_PAYABLE' ? 'PAYABLE' : 'RECEIVABLE';
-  return unpaidBills.reduce(
-    (total, bill) => (bill.tradeDirection === countedDirection ? addMoney(total, bill.debtAmount) : total),
-    '0.00',
-  );
+  const excludeUnpaidDeposit = rentType === 'LANDLORD_PAYABLE' && !LANDLORD_CHECKOUT_COUNTS_UNPAID_DEPOSIT;
+  return unpaidBills.reduce((total, bill) => {
+    if (bill.tradeDirection !== countedDirection) return total;
+    const debt = excludeUnpaidDeposit
+      ? toDecimal(bill.debtAmount).minus(landlordDepositItemOutstanding(bill))
+      : toDecimal(bill.debtAmount);
+    return debt.gt(0) ? addMoney(total, debt) : total;
+  }, '0.00');
 }
 
 /**

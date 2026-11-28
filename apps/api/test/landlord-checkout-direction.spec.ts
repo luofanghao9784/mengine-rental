@@ -154,6 +154,49 @@ describe('房东退房欠款与结算方向纯函数', () => {
     expect(computeCheckoutDebtSum([], 'TENANT_RECEIVABLE')).toBe('0.00');
   });
 
+  it('押金未付的房东首期账单只把未付租金计入欠款', () => {
+    const unpaidDepositFirstCycle = {
+      tradeDirection: 'PAYABLE',
+      debtAmount: '13000.00',
+      sourceType: 'CONTRACT_CYCLE',
+      items: [
+        { level1Code: '102', level2Code: 'landlord_rent', amount: '1000.00', realAmount: '0.00' },
+        { level1Code: '121', level2Code: 'deposit', amount: '12000.00', realAmount: '0.00' },
+      ],
+    };
+    expect(computeCheckoutDebtSum([unpaidDepositFirstCycle], 'LANDLORD_PAYABLE')).toBe('1000.00');
+    expect(computeCheckoutDebtSum([unpaidDepositFirstCycle], 'TENANT_RECEIVABLE')).toBe('0.00');
+
+    const depositPaid = {
+      ...unpaidDepositFirstCycle,
+      debtAmount: '1000.00',
+      items: [
+        { level1Code: '102', level2Code: 'landlord_rent', amount: '1000.00', realAmount: '0.00' },
+        { level1Code: '121', level2Code: 'deposit', amount: '12000.00', realAmount: '12000.00' },
+      ],
+    };
+    expect(computeCheckoutDebtSum([depositPaid], 'LANDLORD_PAYABLE')).toBe('1000.00');
+
+    const onlyDepositUnpaid = {
+      tradeDirection: 'PAYABLE',
+      debtAmount: '12000.00',
+      sourceType: 'CONTRACT_CYCLE',
+      items: [{ level1Code: '121', level2Code: 'deposit', amount: '12000.00', realAmount: '0.00' }],
+    };
+    expect(computeCheckoutDebtSum([onlyDepositUnpaid], 'LANDLORD_PAYABLE')).toBe('0.00');
+
+    const tenantUnpaidDeposit = {
+      tradeDirection: 'RECEIVABLE',
+      debtAmount: '13000.00',
+      sourceType: 'CONTRACT_CYCLE',
+      items: [
+        { level1Code: '121', level2Code: 'rent', amount: '1000.00', realAmount: '0.00' },
+        { level1Code: '121', level2Code: 'deposit', amount: '12000.00', realAmount: '0.00' },
+      ],
+    };
+    expect(computeCheckoutDebtSum([tenantUnpaidDeposit], 'TENANT_RECEIVABLE')).toBe('13000.00');
+  });
+
   it('结算方向按合同类型和净额正零负决定，不改净额符号', () => {
     const rows: Array<[
       'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
@@ -551,6 +594,7 @@ describe('房东退房结算方向与权限', () => {
     storeId: string;
     memberId?: string | null;
     status?: 'ACTIVE' | 'SETTLED_CLOSED';
+    lifecycleVersion?: 1 | 2;
   }): Promise<{ id: string; version: number; name: string }> {
     const id = randomUUID();
     const phone = nextPhone();
@@ -569,7 +613,7 @@ describe('房东退房结算方向与权限', () => {
           housingId: input.housingId,
           signStatus: 'SIGNED',
           contractStatus: input.status ?? 'ACTIVE',
-          lifecycleVersion: 1,
+          lifecycleVersion: input.lifecycleVersion ?? 1,
           propertyAddressSnapshot: '测试-勿用 示例小区A',
           houseCodeSnapshot: `FY-LC-${id.slice(0, 8)}`,
           counterpartyNameSnapshot: name,
@@ -599,8 +643,9 @@ describe('房东退房结算方向与权限', () => {
     direction: 'PAYABLE' | 'RECEIVABLE';
     amount: string;
     name: string;
-    sourceType?: 'MANUAL_ENTRY' | 'CONTRACT_CYCLE' | 'CHECKOUT_SETTLEMENT';
+    sourceType?: 'MANUAL_ENTRY' | 'CONTRACT_CYCLE' | 'CHECKOUT_SETTLEMENT' | 'DEPOSIT_EARNEST';
     billTerm?: string;
+    items?: Array<{ level1Code: string; level2Code: string; amount: string; realAmount: string }>;
   }): Promise<string> {
     const id = randomUUID();
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
@@ -627,6 +672,33 @@ describe('房东退房结算方向与权限', () => {
           isBadDebt: false,
         },
       });
+      for (const item of input.items ?? []) {
+        const subject =
+          (await tx.feeSubject.findFirst({
+            where: { companyId: DEMO_IDS.companyAlpha, groupCode: item.level1Code, subjectCode: item.level2Code },
+          })) ??
+          (await tx.feeSubject.findFirst({
+            where: { companyId: DEMO_IDS.companyAlpha, groupCode: item.level1Code },
+          }));
+        if (!subject) {
+          throw new Error(`测试夹具缺少费用科目 ${item.level1Code}/${item.level2Code}`);
+        }
+        await tx.financeBillItem.create({
+          data: {
+            companyId: DEMO_IDS.companyAlpha,
+            billId: id,
+            billItemCode: `ZDMX-LC-${randomUUID().slice(0, 8).toUpperCase()}`,
+            feeSubjectId: subject.id,
+            level1Code: item.level1Code,
+            level2Code: item.level2Code,
+            tradeDirection: input.direction,
+            itemTradeDate: new Date('2026-01-01T00:00:00.000Z'),
+            amount: item.amount,
+            realAmount: item.realAmount,
+            costBearingParty: input.direction === 'PAYABLE' ? 'COMPANY' : 'TENANT',
+          },
+        });
+      }
     });
     return id;
   }
@@ -1371,6 +1443,49 @@ describe('房东退房结算方向与权限', () => {
     expect(done.status).toBe(200);
     expect(previewOf(done).contractStatus).toBe('SETTLED_CLOSED');
     expect(await settlementBills(current.id)).toEqual([]);
+  });
+
+  it('金额核对8：房东押金未付时，未付押金不当作公司欠款，只扣已开始租期的未付房租', async () => {
+    const current = await insertContract({
+      label: '核对8-押金未付',
+      rentType: 'LANDLORD_PAYABLE',
+      deposit: '12000.00',
+      housingId: DEMO_IDS.housingAlphaWhole,
+      storeId: DEMO_IDS.storePudong,
+      lifecycleVersion: 2,
+    });
+    await insertBill({
+      contractId: current.id,
+      housingId: DEMO_IDS.housingAlphaWhole,
+      storeId: DEMO_IDS.storePudong,
+      direction: 'PAYABLE',
+      amount: '13000.00',
+      name: current.name,
+      sourceType: 'CONTRACT_CYCLE',
+      billTerm: '1/12期',
+      items: [
+        { level1Code: '102', level2Code: 'landlord_rent', amount: '1000.00', realAmount: '0.00' },
+        { level1Code: '121', level2Code: 'deposit', amount: '12000.00', realAmount: '0.00' },
+      ],
+    });
+    const seen = await preview(current.id, adminToken);
+    expect(seen.status).toBe(200);
+    expectPreviewAmounts(previewOf(seen), {
+      depositHeld: '0.00',
+      proratedRentAmount: '0.00',
+      unpaidBillsTotal: '1000.00',
+      extraDeductTotal: '0.00',
+      extraRefundTotal: '0.00',
+      netRefundOrCollect: '-1000.00',
+      settlementDirection: 'PAY_TO_COUNTERPARTY',
+    });
+    const done = await checkout(current.id, adminToken, current.version);
+    expect(done.status).toBe(200);
+    expectSettlement(await settlementBills(current.id), {
+      direction: 'PAYABLE',
+      amount: '1000.00',
+      bearer: 'COMPANY',
+    });
   });
 
   it('R1超管：工作范围切到单店、城市、全公司时可见合同跟着变，无权门店403', async () => {
