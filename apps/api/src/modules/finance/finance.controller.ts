@@ -49,7 +49,7 @@ export class FinanceController {
     @Query('pageSize') pageSizeStr?: string,
   ) {
     const page = Math.max(1, Number(pageStr || 1));
-    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
+    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 30)));
     const { items, total } = await this.financeService.listBills(
       tenant,
       { tradeDirection, billStatus, quickFilter, keyword, storeId, sourceType, businessType, salesmanMemberId, startDate, endDate },
@@ -109,11 +109,29 @@ export class FinanceController {
   @RequirePermission(AUTH_CODES.FINANCE_BILL_VIEW)
   getBillsBalanceSummary(
     @CurrentTenant() tenant: TenantContext,
+    @Query('tradeDirection') tradeDirection?: string,
+    @Query('billStatus') billStatus?: string,
+    @Query('quickFilter') quickFilter?: string,
+    @Query('keyword') keyword?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('sourceType') sourceType?: string,
+    @Query('businessType') businessType?: string,
+    @Query('salesmanMemberId', new ParseOptionalUuidPipe('salesmanMemberId')) salesmanMemberId?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
-    return this.financeService.getBillsBalanceSummary(tenant, { storeId, startDate, endDate });
+    return this.financeService.getBillsBalanceSummary(tenant, {
+      tradeDirection,
+      billStatus,
+      quickFilter,
+      keyword,
+      storeId,
+      sourceType,
+      businessType,
+      salesmanMemberId,
+      startDate,
+      endDate,
+    });
   }
 
   @Get('bills/:billId')
@@ -186,7 +204,7 @@ export class FinanceController {
     @Query('pageSize') pageSizeStr?: string,
   ) {
     const page = Math.max(1, Number(pageStr || 1));
-    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
+    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 30)));
     const { items, total } = await this.financeService.listFlows(
       tenant,
       { finalAuditStatus, ledgerStatus, storeId, tradeDirection, paymentMethodCode, natureCode, keyword, startDate, endDate },
@@ -194,6 +212,33 @@ export class FinanceController {
       pageSize,
     );
     return paginated(items, page, pageSize, total);
+  }
+
+  @Get('flows/summary')
+  @RequirePermission(AUTH_CODES.FINANCE_FLOW_VIEW)
+  getFlowListSummary(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('finalAuditStatus') finalAuditStatus?: string,
+    @Query('ledgerStatus') ledgerStatus?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('tradeDirection') tradeDirection?: string,
+    @Query('paymentMethodCode') paymentMethodCode?: string,
+    @Query('natureCode') natureCode?: string,
+    @Query('keyword') keyword?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+  ) {
+    return this.financeService.getFlowListSummary(tenant, {
+      finalAuditStatus,
+      ledgerStatus,
+      storeId,
+      tradeDirection,
+      paymentMethodCode,
+      natureCode,
+      keyword,
+      startDate,
+      endDate,
+    });
   }
 
   @Get('flows/export')
