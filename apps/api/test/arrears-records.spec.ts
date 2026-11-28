@@ -349,8 +349,11 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     const probe = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
       token: adminToken,
     });
-    expect(probe.json.data.items.length).toBeGreaterThan(0);
-    const sampleName = probe.json.data.items[0].counterpartyName as string;
+    const fixtureBillId = billIds[0]!;
+    expect(billIds.includes(fixtureBillId)).toBe(true);
+    const sampleBill = probe.json.data.items.find((r: { id: string }) => r.id === fixtureBillId);
+    expect(sampleBill?.id).toBe(fixtureBillId);
+    const sampleName = sampleBill!.counterpartyName as string;
     const adminHit = await req(
       'GET',
       arrearsRecordsUrl(
@@ -358,7 +361,8 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       ),
       { token: adminToken },
     );
-    expect(adminHit.json.data.items.length).toBeGreaterThan(0);
+    expect(adminHit.json.data.items.length).toBe(1);
+    expect(adminHit.json.data.items[0].id).toBe(fixtureBillId);
     const r6Hit = await req(
       'GET',
       arrearsRecordsUrl(
@@ -369,7 +373,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     expect(r6Hit.json.data.items.length).toBe(0);
     const masked = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US'), { token: r6Token });
     expect(masked.status).toBe(200);
-    expect(masked.json.data.items.length).toBeGreaterThan(0);
+    expect(masked.json.data.items.some((r: { id: string }) => r.id === fixtureBillId)).toBe(true);
     for (const row of masked.json.data.items) {
       if (row.tradeDirection === 'RECEIVABLE') {
         expect(row.receivableAmount).toBe(REDACTED_MONEY);
@@ -390,8 +394,8 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   });
 
   it('R9 他公司列表不含本公司账单；带本公司 storeId 返回 404', async () => {
-    expect(billIds.length).toBeGreaterThan(0);
-    const alphaBillId = billIds[0];
+    const alphaBillId = billIds[0]!;
+    expect(billIds.includes(alphaBillId)).toBe(true);
     const cross = await req('GET', '/api/v1/finance/arrears-records', { token: betaToken });
     expect(cross.status).toBe(200);
     expect(cross.json.data.items.some((r: { id: string }) => r.id === alphaBillId)).toBe(false);

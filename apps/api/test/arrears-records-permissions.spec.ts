@@ -583,22 +583,23 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
       token: r6Token,
     });
     expect(list.status).toBe(200);
-    expect(list.json.data.items.length).toBeGreaterThan(0);
-    const probe = list.json.data.items.find((r: { id: string }) => r.id === maskProbeBillId)!;
-    expect(probe.counterpartyName).not.toBe(`测试-勿用 掩码探测 ${scopeTag}`);
-    expect(probe.counterpartyPhone).not.toBe(null);
-    expect(probe.receivableAmount).toBe(REDACTED_MONEY);
-    expect(probe.debtAmount).toBe(REDACTED_MONEY);
+    const probe = list.json.data.items.find((r: { id: string }) => r.id === maskProbeBillId);
+    expect(probe?.id).toBe(maskProbeBillId);
+    const probeRow = probe!;
+    expect(probeRow.counterpartyName).not.toBe(`测试-勿用 掩码探测 ${scopeTag}`);
+    expect(probeRow.counterpartyPhone).not.toBe(null);
+    expect(probeRow.receivableAmount).toBe(REDACTED_MONEY);
+    expect(probeRow.debtAmount).toBe(REDACTED_MONEY);
     expect(list.json.data.summary.unpaidDebtTotal).toBe(REDACTED_MONEY);
 
     const exportRes = await reqFile(scopedUrl('/api/v1/finance/arrears-records/export?category=OTHER_TO_US&repaymentFilter=UNPAID'), r6Token);
     expect(exportRes.status).toBe(200);
     const wb = XLSX.read(exportRes.buffer, { type: 'buffer' });
     const rows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, defval: '' });
-    const row = rows.slice(1).find((r) => String(r[3]).includes('掩码探测'));
-    expect(row).toBeTruthy();
-    expect(row![10]).toBe(REDACTED_MONEY);
-    expect(row![11]).toBe(REDACTED_MONEY);
+    const exportMasked = rows
+      .slice(1)
+      .find((r) => String(r[3]).includes('掩码探测') && r[10] === REDACTED_MONEY && r[11] === REDACTED_MONEY);
+    expect(exportMasked === undefined).toBe(false);
   });
 
   it('不对称权限：租客应收金额可见、房东应付 ***；旧欠款汇总含混合行时 ***', async () => {
