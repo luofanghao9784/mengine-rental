@@ -585,7 +585,7 @@ describe('全房通租客合同列表', () => {
     await switchWork(r2Token, { mode: 'COMPANY' });
     const both = await list(r2Token, { keyword: moneyName });
     expectOk(both, 200);
-    expect(idsOf(both)).toContain(moneyId);
+    expect(idsOf(both)).toEqual([moneyId]);
     const other = await list(r2Token, { keyword: storeBHouseCode });
     expect(idsOf(other)).toEqual([storeBContractId]);
     expect(both.json.data[0].rentPrice).toBe(MONEY);
@@ -593,8 +593,7 @@ describe('全房通租客合同列表', () => {
     await switchWork(r2Token, { mode: 'STORE', storeId: storeA });
     const scoped = await list(r2Token, {});
     expectOk(scoped, 200);
-    expect(idsOf(scoped)).not.toContain(storeBContractId);
-    expect(idsOf(scoped)).toContain(moneyId);
+    expect(idsOf(scoped).sort()).toEqual([moneyId, paperId, v1Id].sort());
     const hidden = await list(r2Token, { keyword: storeBHouseCode });
     expect(idsOf(hidden)).toEqual([]);
     const counts = await req('GET', '/api/v1/contracts/summary-counts?rentType=TENANT_RECEIVABLE', { token: r2Token });
@@ -606,8 +605,7 @@ describe('全房通租客合同列表', () => {
   it('R3 店长看不到他店合同，传入他店 storeId 返回 403', async () => {
     const own = await list(r3Token, {});
     expectOk(own, 200);
-    expect(idsOf(own)).toContain(moneyId);
-    expect(idsOf(own)).not.toContain(storeBContractId);
+    expect(idsOf(own).sort()).toEqual([moneyId, paperId, v1Id].sort());
     const counts = await req('GET', '/api/v1/contracts/summary-counts?rentType=TENANT_RECEIVABLE', { token: r3Token });
     expectOk(counts, 200);
     expect(counts.json.data.allCount).toBe(own.json.meta.pagination.total);
@@ -648,7 +646,7 @@ describe('全房通租客合同列表', () => {
     expect(exported.status).toBe(200);
     expect(cell(exported.rows, '租金')).toBe(HIDDEN_MONEY);
     expect(cell(exported.rows, '押金')).toBe(HIDDEN_MONEY);
-    expect(String(cell(exported.rows, '合同期限'))).toContain('2026-11-27');
+    expect(cell(exported.rows, '合同期限')).toBe('2026-11-27至2027-11-26');
   });
 
   it('无权看姓名或电话时，完整姓名和完整电话不能命中', async () => {
@@ -686,12 +684,15 @@ describe('全房通租客合同列表', () => {
     expect(Object.prototype.hasOwnProperty.call(item, 'legalPersonIdCard')).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(item, 'counterpartyIdNumber')).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(item, 'landlordPhone')).toBe(false);
-    const flags = item.fieldMasking as Record<string, unknown>;
-    expect(Object.keys(flags).length).toBeGreaterThan(0);
+    const flags = item.fieldMasking as Record<string, boolean>;
+    expect(flags.viewLeasePrice).toBe(true);
+    expect(flags.viewTenantsDepositMoney).toBe(true);
+    expect(flags.viewTenantsName).toBe(true);
+    expect(flags.viewTenantsPhone).toBe(true);
     for (const value of Object.values(flags)) {
       expect(typeof value).toBe('boolean');
     }
-    expect(JSON.stringify(item)).not.toContain(moneyPhone);
+    expect(JSON.stringify(item).includes(moneyPhone)).toBe(false);
   });
 
   it('没有签字权限时签字接口返回 403', async () => {

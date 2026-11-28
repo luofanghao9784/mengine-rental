@@ -53,10 +53,12 @@ describe('租客合同列表签字', () => {
         await browser.waitForText(name);
         const before = await browser.evaluate((target: string) => {
           const row = Array.from(document.querySelectorAll('tbody tr')).find((tr) => tr.textContent?.includes(target));
-          return row?.textContent ?? '';
+          return {
+            status: row?.querySelectorAll('td')[1]?.textContent?.trim() ?? '',
+            buttons: Array.from(row?.querySelectorAll('button') ?? []).map((el) => el.textContent?.trim()),
+          };
         }, name);
-        expect(before).toContain('待签字');
-        expect(before).toContain('签字');
+        expect(before).toEqual({ status: '待签字', buttons: ['签字', '更多'] });
 
         await browser.evaluate((target: string) => {
           const row = Array.from(document.querySelectorAll('tbody tr')).find((tr) => tr.textContent?.includes(target));
@@ -66,18 +68,19 @@ describe('租客合同列表签字', () => {
         }, name);
 
         const deadline = Date.now() + 15_000;
-        let after = '';
+        let after = { status: '', buttons: [] as string[] };
         while (Date.now() < deadline) {
           after = await browser.evaluate((target: string) => {
             const row = Array.from(document.querySelectorAll('tbody tr')).find((tr) => tr.textContent?.includes(target));
-            return row?.textContent ?? '';
+            return {
+              status: row?.querySelectorAll('td')[1]?.textContent?.trim() ?? '',
+              buttons: Array.from(row?.querySelectorAll('button') ?? []).map((el) => el.textContent?.trim() ?? ''),
+            };
           }, name);
-          if (after.includes('在租中') && after.includes('查看') && !after.includes('签字')) break;
+          if (after.status === '在租中' && after.buttons[0] === '查看') break;
           await new Promise((resolve) => setTimeout(resolve, 200));
         }
-        expect(after).toContain('在租中');
-        expect(after).toContain('查看');
-        expect(after).not.toContain('签字');
+        expect(after).toEqual({ status: '在租中', buttons: ['查看', '更多'] });
       } finally {
         await browser.close();
       }

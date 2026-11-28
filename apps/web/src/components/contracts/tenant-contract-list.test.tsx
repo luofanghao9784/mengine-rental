@@ -185,12 +185,15 @@ describe('租客合同列表对齐', () => {
   it('五个状态 tab 带计数，且没有待审核', async () => {
     await mount();
     const labels = Array.from(host.querySelectorAll('button')).map((el) => el.textContent?.replace(/\s+/g, '') ?? '');
-    expect(labels).toContain('全部(5)');
-    expect(labels).toContain('待签字(2)');
-    expect(labels).toContain('在租中(2)');
-    expect(labels).toContain('已被续约(0)');
-    expect(labels).toContain('已退房(1)');
-    expect(host.textContent).not.toContain('待审核');
+    expect(labels.filter((label) => /^(全部|待签字|在租中|已被续约|已退房)\(/.test(label))).toEqual([
+      '全部(5)',
+      '待签字(2)',
+      '在租中(2)',
+      '已被续约(0)',
+      '已退房(1)',
+    ]);
+    expect(labels.some((label) => label.includes('待审核'))).toBe(false);
+    expect(host.textContent?.includes('待审核')).toBe(false);
   });
 
   it('状态说明弹窗包含八条原文', async () => {
@@ -198,10 +201,9 @@ describe('租客合同列表对齐', () => {
     await act(async () => {
       buttonByText(host, '状态说明').click();
     });
-    for (const line of CONTRACT_STATUS_HELP_LINES) {
-      expect(host.textContent).toContain(line);
-    }
-    expect(CONTRACT_STATUS_HELP_LINES).toHaveLength(8);
+    const lines = Array.from(host.querySelectorAll('[role="dialog"] li')).map((el) => el.textContent);
+    expect(lines).toEqual([...CONTRACT_STATUS_HELP_LINES]);
+    expect(lines).toHaveLength(8);
   });
 
   it('列头顺序与全房通一致，综合查询占位原文保留', async () => {
@@ -228,13 +230,16 @@ describe('租客合同列表对齐', () => {
     expect(search).toBeInstanceOf(HTMLInputElement);
     expect((search as HTMLInputElement).placeholder).toBe('姓名/电话/物业地址/业务员/门牌号/房间号');
     expect(host.querySelector('a[href="/contracts?tab=templates"]')?.textContent).toBe('合同设置');
-    expect(host.textContent).toContain('2026-11-27 至 2027-11-26');
-    expect(host.textContent).toContain('电子合同');
-    expect(host.textContent).toContain('纸质合同');
-    expect(host.textContent).toContain('第');
-    expect(host.textContent).toContain('页/共');
-    expect(host.textContent).toContain('5');
-    expect(host.textContent).toContain('条');
+    const cells = Array.from(host.querySelectorAll('tbody tr')).map((tr) =>
+      Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim()),
+    );
+    expect(cells.map((row) => row[3])).toEqual(['电子合同', '电子合同', '电子合同', '纸质合同', '电子合同']);
+    expect(cells.map((row) => row[2])).toEqual(['电子', '电子', '电子', '纸质', '电子']);
+    expect(cells[0]?.[7]).toBe('2026-11-27 至 2027-11-26');
+    expect(cells[0]?.[8]).toBe('1500.00');
+    expect(cells[0]?.[9]).toBe('1500.00');
+    const pager = Array.from(host.querySelectorAll('span')).find((el) => el.textContent?.includes('页/共'));
+    expect(pager?.textContent?.replace(/\s+/g, ' ').trim()).toBe('第 1 页/共 5 条');
   });
 
   it('行操作按显示态和数据版本区分，遮蔽金额不会变成 NaN', async () => {
@@ -244,32 +249,31 @@ describe('租客合同列表对齐', () => {
       if (!found) throw new Error(`找不到行 ${parts.join(' / ')}`);
       return found;
     };
+    const buttons = (row: Element) => Array.from(row.querySelectorAll('button')).map((el) => el.textContent?.trim());
+    const cells = (row: Element) => Array.from(row.querySelectorAll('td')).map((td) => td.textContent?.trim());
     const v2 = tr('待签字', '测试-勿用 张三');
-    expect(v2.textContent).toContain('签字');
-    expect(v2.textContent).toContain('-');
+    expect(cells(v2)[12]).toBe('-');
+    expect(buttons(v2)).toEqual(['签字', '更多']);
     await act(async () => {
       buttonByText(v2, '更多').click();
     });
-    expect(v2.textContent).toContain('退房');
-    expect(v2.textContent).toContain('换房');
-    expect(v2.textContent).toContain('续约');
+    expect(buttons(v2)).toEqual(['签字', '更多', '退房', '换房', '续约']);
     await act(async () => {
       buttonByText(v2, '退房').click();
     });
     expect(checkouts).toEqual(['sign-v2']);
 
     const v1 = tr('待签字', '测试-勿用 旧数据');
-    expect(v1.textContent).toContain('签字');
-    expect(v1.textContent).not.toContain('更多');
-    expect(v1.textContent).not.toContain('退房');
+    expect(buttons(v1)).toEqual(['签字']);
 
     const active = tr('在租中');
-    expect(buttonByText(active, '查看').textContent).toBe('查看');
+    expect(buttons(active)).toEqual(['查看', '更多']);
     const settled = tr('已退房');
-    expect(settled.textContent).toContain('上传');
-    expect(settled.textContent).toContain('***');
-    expect(settled.textContent).not.toContain('NaN');
-    expect(tr('将到期').textContent).toContain('待采集');
+    expect(buttons(settled)).toEqual(['上传', '更多']);
+    expect(cells(settled)[8]).toBe('***');
+    expect(cells(settled)[9]).toBe('***');
+    expect(cells(settled).some((cell) => cell?.includes('NaN'))).toBe(false);
+    expect(Array.from(tr('将到期').querySelectorAll('span')).some((el) => el.textContent === '待采集')).toBe(true);
   });
 
   it('没有签字、退房、续约、编辑权限时，对应按钮不出现', async () => {
@@ -279,12 +283,9 @@ describe('租客合同列表对齐', () => {
       if (!found) throw new Error(`找不到行 ${idPart}`);
       return Array.from(found.querySelectorAll('button')).map((el) => el.textContent?.trim());
     };
-    expect(labels('测试-勿用 张三')).not.toContain('签字');
-    expect(labels('测试-勿用 张三')).not.toContain('更多');
-    expect(labels('测试-勿用 张三')).not.toContain('退房');
-    expect(labels('已退房')).not.toContain('上传');
-    expect(labels('已退房')).not.toContain('删除');
-    expect(labels('在租中')).toContain('查看');
+    expect(labels('测试-勿用 张三')).toEqual([]);
+    expect(labels('已退房')).toEqual([]);
+    expect(labels('在租中')).toEqual(['查看']);
   });
 
   it('点待签字 tab 会带上 tabStatus', async () => {

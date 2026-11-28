@@ -312,13 +312,12 @@ describe('合同弹窗搬家后的请求等价', () => {
     await setInputValue(inputByLabel(host, '退款银行卡号'), '6222000000000000');
     await clickText(host, '上一步');
     await clickText(host, '取消');
-    expect(host.textContent).not.toContain('步骤 1/2');
+    expect(host.querySelector('h3')).toBeNull();
     await clickText(host, '再次打开退房');
     await settle();
     expect(inputByLabel(host, '实际退房日').value).toBe('2026-11-27');
-    expect(host.textContent).toContain('步骤 1/2');
-    expect(host.textContent).toContain('正常到期退房');
-    expect(host.textContent).not.toContain('违约清退');
+    expect(host.querySelector('h3')?.textContent?.trim()).toBe('步骤 1/2：退房清算试算 — HT-测试-勿用-001');
+    expect(host.querySelector('[role="combobox"]')?.textContent?.trim()).toBe('正常到期退房');
     await clickText(host, '下一步：填写退款银行卡');
     expect(inputByLabel(host, '退款银行卡号').value).toBe('6222000000000000');
   });
