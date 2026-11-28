@@ -159,7 +159,11 @@ describe('合同弹窗搬家后的请求等价', () => {
     document.body.innerHTML = '';
   });
 
-  it('续约核对账单与提交路径、请求体和幂等标记与 PR15 一致', async () => {
+  it.each([
+    { newDeposit: '1500.00', difference: '0.00', advanceDays: 15, method: 'quarterly' },
+    { newDeposit: '1700.00', difference: '200.00', advanceDays: 0, method: 'quarterly' },
+    { newDeposit: '1200.00', difference: '0.00', advanceDays: 30, method: 'monthly' },
+  ])('续约核对账单与提交路径、请求体和幂等标记：押金 $newDeposit、提前 $advanceDays 天', async ({ newDeposit, difference, advanceDays, method }) => {
     apiRequest.mockImplementation(async (path: string, opts?: { method?: string; body?: unknown }) => {
       calls.push({
         path: String(path),
@@ -205,9 +209,9 @@ describe('合同弹窗搬家后的请求等价', () => {
             creditRatingLabel: '-',
             creditReportConnected: false,
             moveInDate: '2026-11-27',
-            totalRentPayments: 0,
-            overdueCount: 0,
-            maxOverdueDays: 0,
+            totalRentPayments: 2,
+            overdueCount: 1,
+            maxOverdueDays: 3,
           },
         };
       }
@@ -228,10 +232,39 @@ describe('合同弹窗搬家后的请求等价', () => {
       );
     });
     await settle();
+    await clickText(host, '继续');
+    expect(inputByLabel(host, '提前付租').value).toBe('15');
+    await setInputValue(inputByLabel(host, '提前付租'), String(advanceDays));
+    await setInputValue(inputByLabel(host, '房屋押金（元）*'), newDeposit);
+    const depositField = inputByLabel(host, '房屋押金（元）*');
+    expect(depositField.parentElement?.querySelector('p')?.textContent).toBe(`租客应补押金：${difference}元`);
+    if (method === 'monthly') {
+      await clickText(host, '季付');
+      await clickText(document, '月付');
+    }
     await clickText(host, '核对账单');
+    expect(postCalls('/preview-bills')).toEqual([{
+      method: 'POST',
+      path: '/api/v1/contracts/preview-bills',
+      withIdempotency: false,
+      body: {
+        rentType: 'TENANT_RECEIVABLE', businessType: 'WHOLE', housingId: 'h-a', roomId: 'room-a',
+        contractStart: '2026-11-27', contractEnd: '2027-11-26',
+        rentPrice: '1500.00', depositMoney: difference, paymentMethodCode: method,
+        freeRentDays: 0, applyEarnestDeduction: false,
+      },
+    }]);
     await settle();
     await clickText(document, '确认无误并提交签约');
     await settle();
+    const hint = Array.from(host.querySelectorAll('h4')).find((title) => title.textContent === '续租提示')?.parentElement;
+    expect(Array.from(hint?.querySelectorAll('span') ?? [], (span) => span.textContent)).toEqual(['信用评级', '-']);
+    expect(buttonByText(host, '查看信用报告（未接入）').disabled).toBe(true);
+    expect(Array.from(hint?.querySelectorAll('p') ?? [], (paragraph) => paragraph.textContent)).toEqual([
+      '该客户从 2026-11-27 入住至今',
+      '累计交租2次【其中逾期1次，最长逾期时间3天】',
+      '租客：测试-勿用 张三',
+    ]);
     await clickText(document, '继续续约');
     await settle();
 
@@ -243,16 +276,47 @@ describe('合同弹窗搬家后的请求等价', () => {
         body: {
           newContractEnd: '2027-11-26',
           newRentPrice: '1500.00',
-          newDepositMoney: '1500.00',
-          paymentMethodCode: 'quarterly',
+          newDepositMoney: newDeposit,
+          paymentMethodCode: method,
           freeRentDays: 0,
           version: 3,
           contractType: 'STANDARD_ELECTRONIC',
-          advanceDays: 15,
+          advanceDays,
         },
       },
     ]);
+    const body = postCalls('/renew')[0].body;
+    for (const pending of ['salesmanMemberId', 'escalationType', 'otherDeposits', 'otherFees', 'otherInfo', 'remark']) {
+      expect(Object.hasOwn(body as object, pending)).toBe(false);
+    }
     expect(notices).toEqual(['合同 HT-测试-勿用-001 已续约生成新期次账单']);
+  });
+
+  it('续约起始日只读，快捷年限和年月日输入联动结束日期', async () => {
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractRenewModal contract={{ ...CONTRACT, contractStart: '2025-11-27' }}
+            onClose={() => undefined} onCompleted={() => undefined} todayIso="2026-11-01" />
+        </Harness>,
+      );
+    });
+    const start = inputByLabel(host, '合同时间 · 起始日');
+    const end = inputByLabel(host, '结束日期 *');
+    expect(start.value).toBe('2026-11-27');
+    expect(start.readOnly).toBe(true);
+    for (const [button, expected] of [['2年', '2028-11-26'], ['3年', '2029-11-26'], ['1年', '2027-11-26']]) {
+      await clickText(host, button);
+      expect(end.value).toBe(expected);
+    }
+    for (const [label, value, expected] of [
+      ['年', '0', '2026-11-27'], ['月', '2', '2027-01-26'], ['天', '5', '2027-01-31'],
+    ]) {
+      const input = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+      if (!input) throw new Error(`找不到期限输入框：${label}`);
+      await setInputValue(input, value);
+      expect(end.value).toBe(expected);
+    }
   });
 
   it('换房提交的路径和请求体与搬家前一致，且不带幂等标记', async () => {
@@ -400,6 +464,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     expect(inputByLabel(host, '出房价格（元/月）*').disabled).toBe(true);
     expect(inputByLabel(host, '房屋押金（元）*').disabled).toBe(true);
     expect(inputByLabel(host, '结束日期 *').value).toBe('');
+    expect(buttonByText(host, '核对账单').disabled).toBe(true);
 
     await act(async () => {
       root.render(

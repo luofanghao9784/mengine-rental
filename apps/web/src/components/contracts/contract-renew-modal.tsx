@@ -65,6 +65,16 @@ function isMoneyRedacted(value: string | null | undefined): boolean {
   return value === REDACTED_MONEY || Boolean(value?.includes('*'));
 }
 
+function depositIncrease(original: string, updated: string): string | null {
+  const oldMoney = normalizeMoneyInput(original);
+  const newMoney = normalizeMoneyInput(updated);
+  if (![oldMoney, newMoney].every((value) => /^\d+\.\d{2}$/.test(value))) return null;
+  const cents = BigInt(newMoney.replace('.', '')) - BigInt(oldMoney.replace('.', ''));
+  if (cents <= 0) return '0.00';
+  const digits = cents.toString().padStart(3, '0');
+  return `${digits.slice(0, -2)}.${digits.slice(-2)}`;
+}
+
 const PAYMENT_OPTIONS = [
   { code: 'monthly', label: '月付' },
   { code: 'quarterly', label: '季付' },
@@ -162,32 +172,26 @@ export function ContractRenewModal({
 
   if (!contract) return null;
 
-  const originalDeposit = parseFloat(editableMoney(contract.depositMoney) || '0');
-  const newDeposit = parseFloat(form.newDepositMoney || '0');
-  const topUpDeposit = Math.max(newDeposit - originalDeposit, 0);
-  const topUpLabel = moneyHidden ? REDACTED_MONEY : topUpDeposit.toFixed(2);
+  const topUpDeposit = depositIncrease(contract.depositMoney ?? '', form.newDepositMoney);
+  const topUpLabel = moneyHidden ? REDACTED_MONEY : topUpDeposit ?? '—';
 
   const syncEndFromTerm = (years: number, months: number, days: number) => {
     const end = calculateEndDateByTerm(nextStart, years, months, days);
     setForm((prev) => ({ ...prev, newContractEnd: end, termYears: years, termMonths: months, termDays: days }));
   };
 
-  const buildPreviewBody = () => ({
+  // 与 renewContract 共用合同分期试算。应收日为期首，提前天数单独保存在合同上。
+  const buildPreviewBody = (depositDifference: string) => ({
     rentType: 'TENANT_RECEIVABLE',
     businessType: contract.businessType ?? 'WHOLE',
     housingId: contract.housingId,
     roomId: contract.roomId,
-    leaseStarttime: nextStart,
-    leaseEndtime: form.newContractEnd,
-    limitYear: form.termYears,
-    limitMonth: form.termMonths,
-    limitDay: form.termDays,
-    leasePrice: normalizeMoneyInput(form.newRentPrice),
-    depositMoney: normalizeMoneyInput(form.newDepositMoney),
+    contractStart: nextStart,
+    contractEnd: form.newContractEnd,
+    rentPrice: normalizeMoneyInput(form.newRentPrice),
+    depositMoney: depositDifference,
     paymentMethodCode: form.paymentMethodCode,
-    giveDays: form.freeRentDays,
-    advanceDay: form.advanceDays,
-    alignLandlord: false,
+    freeRentDays: form.freeRentDays,
     applyEarnestDeduction: false,
   });
 
@@ -201,7 +205,7 @@ export function ContractRenewModal({
     contractType: form.contractType,
     ...(form.templateId ? { templateId: form.templateId } : {}),
     ...(form.internalRemark.trim() ? { internalRemark: form.internalRemark.trim() } : {}),
-    ...(form.advanceDays ? { advanceDays: form.advanceDays } : {}),
+    advanceDays: form.advanceDays,
   });
 
   const handlePreviewBills = async () => {
@@ -209,12 +213,16 @@ export function ContractRenewModal({
       setModalError('当前账号不可见租金押金，不能办理续约');
       return;
     }
+    if (topUpDeposit === null) {
+      setModalError('请输入有效的房屋押金（最多两位小数）');
+      return;
+    }
     setModalError(null);
     setLoading(true);
     try {
       const preview = await apiRequest<ContractBillPreviewResponse>('/api/v1/contracts/preview-bills', {
         method: 'POST',
-        body: buildPreviewBody(),
+        body: buildPreviewBody(topUpDeposit),
       });
       setBillPreview(preview.data);
       setStep('preview');

@@ -4,8 +4,9 @@ import { randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { generateContractRentStages, hashPassword } from '@mengine/domain-rules';
+import { PrismaClient, runInTenantTx } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -66,6 +67,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
   let betaToken = '';
   let r6Token = '';
   let r7Token = '';
+  let r2Token = '';
   let r3Token = '';
   let r4Token = '';
   let r8Token = '';
@@ -75,7 +77,8 @@ describe('全房通租客续约 QFT（PR15）', () => {
     | { mode: 'CITY'; cityId: string }
     | { mode: 'COMPANY' } = { mode: 'STORE', storeId: DEMO_IDS.storePudong };
   const storeId = DEMO_IDS.storePudong;
-  let communityId: string = DEMO_IDS.communityAlpha1;
+  let communityId: string;
+  let templateId: string;
 
   const createdPositionIds: string[] = [];
   const createdUserIds: string[] = [];
@@ -267,12 +270,12 @@ describe('全房通租客续约 QFT（PR15）', () => {
     };
   }
 
-  async function registerBaseTenant(tag: string, options: { storeId?: string } = {}) {
+  async function registerBaseTenant(tag: string, options: { storeId?: string; advanceDays?: number } = {}) {
     const housing = await createHousing(tag, options.storeId);
     const created = await req('POST', '/api/v1/contracts/register-tenant', {
       token: adminToken,
       body: {
-        ...qftRegisterBody(housing, { paymentMethod: 3 }),
+        ...qftRegisterBody(housing, { paymentMethod: 3, advanceDay: options.advanceDays ?? 0 }),
         name: `测试-勿用 续约${tag}`,
         phone: nextPhone(),
         tenantNature: 'PERSONAL',
@@ -309,6 +312,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
       paymentMethodCode?: string;
       omitOptional?: boolean;
       newContractEnd?: string;
+      advanceDays?: number;
     } = {},
   ) {
     const body = extra.omitOptional
@@ -319,6 +323,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
           newDepositMoney: extra.newDepositMoney ?? BASE_DEPOSIT,
           paymentMethodCode: extra.paymentMethodCode ?? 'quarterly',
           freeRentDays: extra.freeRentDays ?? 0,
+          advanceDays: extra.advanceDays,
           version,
         };
     const renewed = await req('POST', `/api/v1/contracts/${parentId}/renew`, {
@@ -453,6 +458,20 @@ describe('全房通租客续约 QFT（PR15）', () => {
     r6Token = r6.token;
 
     const renewAuthCodes = ['contract:treaty:view', 'contract:treaty:create'];
+    const r2 = await mint({
+      suffix: 'R2',
+      dataRange: 'COMPANY',
+      storeId: DEMO_IDS.storeXuhui,
+      authCodes: renewAuthCodes,
+      flags: viewFlags,
+      displayName: '测试-勿用 续约公司财务',
+    });
+    r2Token = r2.token;
+    expectOk(await req('PUT', '/api/v1/auth/work-context', {
+      token: r2Token,
+      body: { mode: 'STORE', storeId: DEMO_IDS.storeXuhui },
+    }), 200);
+
     const r3 = await mint({
       suffix: 'R3',
       dataRange: 'STORE',
@@ -507,28 +526,27 @@ describe('全房通租客续约 QFT（PR15）', () => {
   afterAll(async () => {
     if (tenantPrisma) {
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
-        if (createdContractIds.length > 0) {
-          await tx.financeBill.updateMany({
-            where: { contractId: { in: createdContractIds } },
-            data: { deletedAt: new Date() },
-          });
-          await tx.contractTreaty.updateMany({
-            where: { id: { in: createdContractIds } },
-            data: { salesmanMemberId: null, deletedAt: new Date() },
-          });
+        const contracts = { in: createdContractIds };
+        await tx.room.updateMany({ where: { id: { in: createdRoomIds } }, data: { activeContractId: null, leaseState: 'VACANT' } });
+        await tx.financeFlowRecord.deleteMany({ where: { allocations: { some: { bill: { contractId: contracts } } } } });
+        await tx.contractRentStage.deleteMany({ where: { contractId: contracts } });
+        await tx.financeBill.deleteMany({ where: { contractId: contracts } });
+        await tx.contractTreaty.deleteMany({ where: { id: contracts } });
+      });
+      if (createdHousingIds.length) {
+        await setAdminWorkContext({ mode: 'COMPANY' });
+        try {
+          for (const id of createdHousingIds) {
+            expectOk(await req('POST', `/api/v1/housings/${id}/soft-delete`, { token: adminToken }), 200);
+            expectOk(await req('DELETE', `/api/v1/recycle-bin/housings/${id}`, { token: adminToken }), 204);
+          }
+        } finally {
+          await setAdminWorkContext(originalAdminWork);
         }
-        if (createdRoomIds.length > 0) {
-          await tx.room.updateMany({
-            where: { id: { in: createdRoomIds } },
-            data: { salesmanMemberId: null, deletedAt: new Date() },
-          });
-        }
-        if (createdHousingIds.length > 0) {
-          await tx.housing.updateMany({
-            where: { id: { in: createdHousingIds } },
-            data: { deletedAt: new Date() },
-          });
-        }
+      }
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        if (templateId) await tx.contractTemplate.delete({ where: { id: templateId } });
+        if (communityId) await tx.propertyCommunity.delete({ where: { id: communityId } });
         for (const id of createdMemberIds) {
           await tx.companyMember.deleteMany({ where: { id } });
         }
@@ -555,7 +573,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expectOk(detail, 200);
     expect(stageAmounts(detail)).toEqual(['1560.00', '1560.00', '1560.00', '1560.00']);
     const depositLines = await depositTopUpOnContract(childId);
-    expect(depositLines.filter((a) => a === '200.00')).toHaveLength(0);
+    expect(depositLines).toHaveLength(0);
   });
 
   it('金额场景2：押金升至 800，补押金账单 200.00，租金仍 1560.00/期', async () => {
@@ -614,6 +632,17 @@ describe('全房通租客续约 QFT（PR15）', () => {
 
   it('续约仅必填项：返回结构与续约合同关键字段一致', async () => {
     const parent = await registerBaseTenant('MIN');
+    templateId = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const template = await tx.contractTemplate.create({ data: {
+        companyId: DEMO_IDS.companyAlpha, businessType: 'WHOLE', rentType: 'TENANT_RECEIVABLE',
+        contractType: 'PAPER_ARCHIVE', templateName: '测试-勿用 原纸质合同模板',
+      } });
+      await tx.contractTreaty.update({
+        where: { id: parent.id },
+        data: { templateId: template.id, advanceDays: 11, contractType: 'PAPER_ARCHIVE', paymentMethodCode: 'half_yearly' },
+      });
+      return template.id;
+    });
     const renewed = await renewParent(parent.id, parent.version, {
       newRentPrice: '520.00',
       omitOptional: true,
@@ -631,14 +660,56 @@ describe('全房通租客续约 QFT（PR15）', () => {
     const link = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.contractTreaty.findFirst({
         where: { id: data.id as string },
-        select: { renewedFromContractId: true },
+        select: {
+          renewedFromContractId: true, contractType: true, templateId: true,
+          internalRemark: true, advanceDays: true, paymentMethodCode: true,
+        },
       }),
     );
-    expect(link?.renewedFromContractId).toBe(parent.id);
+    expect(link).toEqual({
+      renewedFromContractId: parent.id, contractType: 'PAPER_ARCHIVE', templateId: null,
+      internalRemark: null, advanceDays: 5, paymentMethodCode: 'half_yearly',
+    });
     const parentAfter = await req('GET', `/api/v1/contracts/${parent.id}`, { token: adminToken });
     expectOk(parentAfter, 200);
     expect(parentAfter.json.data.isRenewed).toBe(true);
     expect(parentAfter.json.data.contractStatus).toBe('SETTLED_CLOSED');
+  });
+
+  it.each([
+    { deposit: '600.00', difference: '0.00', first: '1560.00', total: '6240.00', advance: 15 },
+    { deposit: '800.00', difference: '200.00', first: '1760.00', total: '6440.00', advance: 0 },
+  ])('押金 $deposit：预览与财务实账的四期金额、合计和应收日一致', async ({ deposit, difference, first, total, advance }) => {
+    const parent = await registerBaseTenant(`PREVIEW-${advance}`, { advanceDays: 11 });
+    const preview = await req('POST', '/api/v1/contracts/preview-bills', {
+      token: adminToken,
+      body: {
+        rentType: 'TENANT_RECEIVABLE', businessType: 'WHOLE', housingId: parent.housing.housingId,
+        roomId: parent.housing.roomId, contractStart: '2027-11-27', contractEnd: RENEW_END,
+        rentPrice: '520.00', depositMoney: difference, paymentMethodCode: 'quarterly',
+        freeRentDays: 0, applyEarnestDeduction: false,
+      },
+    });
+    expectOk(preview, 200);
+    const dates = ['2027-11-27', '2028-02-27', '2028-05-27', '2028-08-27'];
+    const amounts = [first, '1560.00', '1560.00', '1560.00'];
+    expect(preview.json.data).toMatchObject({
+      totalStages: 4, billsToGenerateCount: 4, totalAmount: total, totalRentAmount: '6240.00', depositAmount: difference,
+      stages: dates.map((dueDate, i) => ({
+        dueDate, netRentAmount: '1560.00', depositAmount: i === 0 ? difference : '0.00', stageTotalAmount: amounts[i],
+      })),
+    });
+    const renewed = await renewParent(parent.id, parent.version, { newDepositMoney: deposit, advanceDays: advance });
+    expectOk(renewed, 201);
+    const childId = renewed.json.data.id as string;
+    const saved = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.contractTreaty.findUniqueOrThrow({ where: { id: childId }, select: { advanceDays: true } }),
+    );
+    expect(saved.advanceDays).toBe(advance);
+    const bills = await cycleBills(childId);
+    expect(bills.map((bill) => bill.tradeDate.toISOString().slice(0, 10))).toEqual(dates);
+    expect(bills.map((bill) => bill.receivableAmount.toFixed(2))).toEqual(amounts);
+    expect(await depositTopUpOnContract(childId)).toEqual(difference === '0.00' ? [] : ['200.00']);
   });
 
   it('续租提示场景6：链 A→B，结清 2 期且 1 期逾期 3 天', async () => {
@@ -678,10 +749,11 @@ describe('全房通租客续约 QFT（PR15）', () => {
     }
   });
 
-  it('R3 店长：本店合同可续约，他店合同续约与续租提示均 404', async () => {
-    const own = await registerInStore('R3OWN', DEMO_IDS.storeXuhui);
+  it.each(['R2 公司财务（单店工作范围）', 'R3 店长'])('%s：本店合同可续约，他店合同续约与续租提示均 404', async (role) => {
+    const token = role.startsWith('R2') ? r2Token : r3Token;
+    const own = await registerInStore(`${role.slice(0, 2)}OWN`, DEMO_IDS.storeXuhui);
     const ownRenew = await req('POST', `/api/v1/contracts/${own.id}/renew`, {
-      token: r3Token,
+      token,
       body: {
         newContractEnd: RENEW_END,
         newRentPrice: '520.00',
@@ -694,9 +766,9 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expectOk(ownRenew, 201);
     createdContractIds.push(ownRenew.json.data.id as string);
 
-    const other = await registerBaseTenant('R3OTHER');
+    const other = await registerBaseTenant(`${role.slice(0, 2)}OTHER`);
     const otherRenew = await req('POST', `/api/v1/contracts/${other.id}/renew`, {
-      token: r3Token,
+      token,
       body: {
         newContractEnd: RENEW_END,
         newRentPrice: '520.00',
@@ -707,7 +779,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
       },
     });
     expect(otherRenew.status).toBe(404);
-    const hint = await req('GET', `/api/v1/contracts/${other.id}/renewal-hint`, { token: r3Token });
+    const hint = await req('GET', `/api/v1/contracts/${other.id}/renewal-hint`, { token });
     expect(hint.status).toBe(404);
     const unchanged = await req('GET', `/api/v1/contracts/${other.id}`, { token: adminToken });
     expectOk(unchanged, 200);
@@ -898,7 +970,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expect(depMasked.status).toBe(400);
   });
 
-  it('续租提示沿续约链遍历有上限，深链调用不挂起', async () => {
+  it('连续续约三次后，续租提示仍取最早入住日', async () => {
     const parent = await registerBaseTenant('CHAIN');
     const detail0 = await req('GET', `/api/v1/contracts/${parent.id}`, { token: adminToken });
     expectOk(detail0, 200);
@@ -915,5 +987,58 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expectOk(hint, 200);
     expect(Date.now() - started).toBeLessThan(5000);
     expect(hint.json.data.moveInDate).toBe(LEASE_START);
+  });
+
+  it('超过 50 层的续约链只统计最近 50 份合同', async () => {
+    const root = await registerBaseTenant('DEPTH');
+    const ids = Array.from({ length: 50 }, () => randomUUID());
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const base = await tx.contractTreaty.findUniqueOrThrow({ where: { id: root.id } });
+      // 一次插入模拟历史合同，仅保留此测试假房源和身份快照。
+      await tx.contractTreaty.createMany({ data: ids.map((id, i) => ({
+        id, companyId: base.companyId, housingId: base.housingId, roomId: base.roomId, storeId: base.storeId,
+        rentType: base.rentType, businessType: base.businessType, contractType: base.contractType,
+        propertyAddressSnapshot: base.propertyAddressSnapshot, houseCodeSnapshot: base.houseCodeSnapshot,
+        counterpartyNameSnapshot: base.counterpartyNameSnapshot, counterpartyPhoneEncrypted: base.counterpartyPhoneEncrypted,
+        counterpartyPhoneHash: base.counterpartyPhoneHash, counterpartyPhoneMasked: base.counterpartyPhoneMasked,
+        rentPrice: BASE_RENT, contractNo: `测试-勿用-${id}`, renewedFromContractId: i === 0 ? root.id : ids[i - 1],
+        contractStart: new Date(`${2027 + i}-11-27T00:00:00Z`), contractEnd: new Date(`${2028 + i}-11-26T00:00:00Z`),
+      })) });
+    });
+    createdContractIds.push(...ids);
+    const hint = await req('GET', `/api/v1/contracts/${ids[49]}/renewal-hint`, { token: adminToken });
+    expectOk(hint, 200);
+    expect(hint.json.data.moveInDate).toBe('2027-11-27');
+  });
+
+  it('成环 A↔B：每份合同的前序只读取一次', async () => {
+    const parent = await registerBaseTenant('CYCLE');
+    const renewed = await renewParent(parent.id, parent.version);
+    expectOk(renewed, 201);
+    const childId = renewed.json.data.id as string;
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.contractTreaty.update({ where: { id: parent.id }, data: { renewedFromContractId: childId } }),
+    );
+    // 成环即使重复读到上限也会返回同一天；同时记录真实数据库的前序查询。
+    const traced = new PrismaClient({ log: [{ emit: 'event', level: 'query' }] });
+    const visited: string[] = [];
+    traced.$on('query', ({ query, params }) => {
+      const projection = query.split(' FROM ')[0];
+      if (projection.includes('"renewed_from_contract_id"') && !projection.includes('"contract_no"')) {
+        visited.push(JSON.parse(params)[0]);
+      }
+    });
+    const observer = vi.spyOn(tenantPrisma, 'withTenant').mockImplementation((companyId, work) =>
+      runInTenantTx(traced, companyId, work),
+    );
+    try {
+      const hint = await req('GET', `/api/v1/contracts/${childId}/renewal-hint`, { token: adminToken });
+      expectOk(hint, 200);
+      expect(hint.json.data.moveInDate).toBe(LEASE_START);
+      expect(visited).toEqual([childId, parent.id]);
+    } finally {
+      observer.mockRestore();
+      await traced.$disconnect();
+    }
   });
 });

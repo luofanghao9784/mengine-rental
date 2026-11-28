@@ -122,6 +122,10 @@ describe('租客续约弹窗 QFT', () => {
         </QueryClientProvider>,
       );
     });
+    const amounts = ['出房价格（元/月）*', '房屋押金（元）*'].map((label) =>
+      Array.from(host.querySelectorAll('label')).find((el) => el.textContent === label)?.parentElement?.querySelector('input')?.value,
+    );
+    expect(amounts).toEqual(['***', '***']);
     const previewBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('核对账单'));
     expect(previewBtn?.hasAttribute('disabled')).toBe(true);
   });

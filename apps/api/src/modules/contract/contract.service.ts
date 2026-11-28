@@ -3129,7 +3129,7 @@ export class ContractService {
           housekeeperMemberId: tenant.memberId,
           ...(input.templateId !== undefined ? { templateId: input.templateId } : {}),
           ...(input.internalRemark !== undefined ? { internalRemark: input.internalRemark } : {}),
-          ...(input.advanceDays !== undefined ? { advanceDays: input.advanceDays } : { advanceDays: parent.advanceDays }),
+          advanceDays: input.advanceDays,
         },
       });
 
