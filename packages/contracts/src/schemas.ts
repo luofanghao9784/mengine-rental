@@ -401,6 +401,26 @@ export const RenewContractRequestSchema = z.object({
   freeRentDays: z.number().int().min(0).default(0),
   version: z.number().int().min(1),
 });
+export const TenantCheckoutSettlementLineSchema = z.object({
+  key: z.string().max(64).optional(),
+  feeName: z.string().min(1).max(120),
+  amount: nonNegativeMoneySchema,
+  periodLabel: z.string().max(120).nullable().optional(),
+  comment: z.string().max(255).optional(),
+  manuallyEdited: z.boolean().optional(),
+  level1Code: z.string().max(16).nullable().optional(),
+  level2Code: z.string().max(64).nullable().optional(),
+});
+
+export const CheckoutPreviewQuerySchema = z.object({
+  actualCheckoutDate: dateStringSchema.optional(),
+  checkoutNature: z.enum(['NORMAL', 'BREACH', 'NO_DEAL']).optional(),
+  penaltyAmount: nonNegativeMoneySchema.optional(),
+  prepaidElectricityQuantity: nonNegativeMoneySchema.optional(),
+  prepaidElectricityUnitPrice: nonNegativeMoneySchema.optional(),
+  energyDeductTotal: nonNegativeMoneySchema.optional(),
+});
+
 export const ExecuteCheckoutRequestSchema = z.object({
   actualCheckoutDate: dateStringSchema,
   checkoutTypeCode: z.string().min(1).max(64),
@@ -412,13 +432,26 @@ export const ExecuteCheckoutRequestSchema = z.object({
       z.object({
         label: z.string().min(1).max(120),
         direction: z.enum(['DEDUCT', 'REFUND']),
-        amount: decimalMoneySchema,
+        amount: nonNegativeMoneySchema,
         feeSubjectId: uuidSchema.optional(),
       }),
     )
     .default([]),
   bypassApprovalGate: z.boolean().default(false),
   version: z.number().int().min(1),
+  checkoutNature: z.enum(['NORMAL', 'BREACH', 'NO_DEAL']).optional(),
+  penaltyAmount: nonNegativeMoneySchema.optional(),
+  prepaidElectricity: z
+    .object({
+      quantity: nonNegativeMoneySchema,
+      unitPrice: nonNegativeMoneySchema,
+    })
+    .nullable()
+    .optional(),
+  energyDeductTotal: nonNegativeMoneySchema.optional(),
+  settlementRefundLines: z.array(TenantCheckoutSettlementLineSchema).optional(),
+  settlementDeductLines: z.array(TenantCheckoutSettlementLineSchema).optional(),
+  checkoutRemark: z.string().max(500).optional(),
 });
 export const CreateContractTemplateRequestSchema = z.object({
   templateName: z.string().min(1).max(160),
