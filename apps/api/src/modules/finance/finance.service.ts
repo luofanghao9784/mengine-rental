@@ -34,6 +34,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
+import { sortBillItemsForSettlement } from './finance-settlement-order';
 
 const contractAuditSelect = {
   lifecycleVersion: true, contractStatus: true, signStatus: true, rentType: true,
@@ -401,7 +402,7 @@ export class FinanceService {
           salesman: { select: { displayName: true } },
           butler: { select: { displayName: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
-          flowAllocations: { include: { flow: true } },
+          flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
         },
       });
       if (!bill) {
@@ -429,37 +430,16 @@ export class FinanceService {
         })),
         flows: bill.flowAllocations.map((al) => ({
           id: al.flow.id,
+          billItemId: al.billItemId,
           serialNumber: al.flow.serialNumber,
           tradeDirection: al.flow.tradeDirection,
           paymentMethodCode: al.flow.paymentMethodCode,
-          allocatedAmount: toMoneyStr(al.allocatedAmount),
+          allocatedAmount: signedAllocationForBillItem(bill.tradeDirection, al.billItem.tradeDirection, al.allocatedAmount),
           finalAuditStatus: al.flow.finalAuditStatus,
           isReversed: al.flow.isReversed,
           transactionAt: al.flow.transactionAt.toISOString(),
         })),
       };
-    });
-  }
-
-  /** 核销分摊顺序：同单据方向明细在前，抵扣明细在后；同类按退房常用科目序与 id 稳定排序。 */
-  private sortBillItemsForSettlement(
-    bill: Prisma.FinanceBillGetPayload<{ include: { items: true } }>,
-  ): typeof bill.items {
-    const primaryDir = bill.tradeDirection;
-    const level2Order = ['deposit', 'rent', 'tenant_mgmt', 'electricity_fee', 'late_fee', 'overdue_rent'] as const;
-    const level2Rank = (code: string) => {
-      const idx = level2Order.indexOf(code as (typeof level2Order)[number]);
-      return idx >= 0 ? idx : 50;
-    };
-    return [...bill.items].sort((a, b) => {
-      const aPrimary = a.tradeDirection === primaryDir ? 0 : 1;
-      const bPrimary = b.tradeDirection === primaryDir ? 0 : 1;
-      if (aPrimary !== bPrimary) return aPrimary - bPrimary;
-      const byLevel2 = level2Rank(a.level2Code) - level2Rank(b.level2Code);
-      if (byLevel2 !== 0) return byLevel2;
-      const byKey = `${a.level1Code}:${a.level2Code}`.localeCompare(`${b.level1Code}:${b.level2Code}`);
-      if (byKey !== 0) return byKey;
-      return a.id.localeCompare(b.id);
     });
   }
 
@@ -502,7 +482,7 @@ export class FinanceService {
     flowId: string,
     payAmt: ReturnType<typeof toDecimal>,
   ): Promise<void> {
-    const orderedItems = this.sortBillItemsForSettlement(bill);
+    const orderedItems = sortBillItemsForSettlement(bill);
     const offsetDirection = bill.tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
     const hasOffsetItems = orderedItems.some((item) => item.tradeDirection === offsetDirection);
     const currentDebt = toDecimal(bill.debtAmount);

@@ -131,6 +131,7 @@ interface BillDetail extends BillRow {
   }>;
   flows?: Array<{
     id: string;
+    billItemId: string;
     serialNumber: string;
     tradeDirection: 'RECEIVABLE' | 'PAYABLE';
     paymentMethodCode: string;
@@ -2832,7 +2833,7 @@ function FinanceContent() {
                   billDetail.flows.map((fl) => {
                     const st = FLOW_STAGE_BADGES[fl.finalAuditStatus] || FLOW_STAGE_BADGES.PENDING;
                     return (
-                      <tr key={fl.id}>
+                      <tr key={`${fl.id}:${fl.billItemId}`}>
                         <td className="font-mono font-semibold text-[#245ce5]">{fl.serialNumber}</td>
                         <td>{fl.tradeDirection === 'PAYABLE' ? '支出' : '收入'}</td>
                         <td>{PAYMENT_METHOD_LABELS[fl.paymentMethodCode] || fl.paymentMethodCode}</td>

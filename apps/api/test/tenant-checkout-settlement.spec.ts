@@ -11,7 +11,7 @@ import {
   buildDefaultCompanyCoreFieldConfig,
   buildDefaultPositionCorePermissions,
 } from '@mengine/contracts';
-import { Prisma } from '@mengine/database';
+import { Prisma, type TradeDirection } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import {
   REDACTED_MONEY,
@@ -26,6 +26,7 @@ import {
   redactSettlementCommentNumbers,
   toMoneyStr,
 } from '@mengine/domain-rules';
+import { sortBillItemsForSettlement } from '../src/modules/finance/finance-settlement-order';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 import { redactTenantCheckoutSettlementForActor } from '../src/modules/contract/tenant-checkout-runtime';
@@ -91,6 +92,20 @@ describe('租客退房结算 API 脱敏与注释', () => {
     expect(settlement.settlementDisplayTotal).toBe('-2289.96');
     expect(settlement.netRefundOrCollect).toBe('2289.96');
   });
+});
+
+it('分摊读取乱序明细：同向优先，再按科目与 ID 排序，保留原单顺序', () => {
+  const row = (id: string, level2Code: string, tradeDirection: TradeDirection = 'PAYABLE') =>
+    ({ id, level1Code: '121', level2Code, tradeDirection });
+  const items = [
+    row('offset', 'deposit', 'RECEIVABLE'),
+    row('rent-b', 'rent'),
+    row('deposit', 'deposit'),
+    row('rent-a', 'rent'),
+  ];
+  const ordered = sortBillItemsForSettlement({ tradeDirection: 'PAYABLE', items });
+  expect(ordered.map((item) => item.id)).toEqual(['deposit', 'rent-a', 'rent-b', 'offset']);
+  expect(items.map((item) => item.id)).toEqual(['offset', 'rent-b', 'deposit', 'rent-a']);
 });
 
 describe('权限码回归', () => {
@@ -1347,9 +1362,13 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     await assertBillFinanceInvariants(settledBillId);
   });
 
-  async function checkoutMixedSettlementFixture(label: string) {
+  async function checkoutMixedSettlementFixture(label: string, settlementRefundLines?: Array<{
+    feeName: string; amount: string; level1Code: string | null; level2Code: string | null;
+  }>) {
     const current = await insertTenantSeasonV2Fixture({ label, withSeasonBill: true });
-    const done = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '600.00' });
+    const done = await tenantCheckout(current.id, adminToken, current.version, {
+      penaltyAmount: '600.00', settlementRefundLines,
+    });
     expect(done.status).toBe(200);
     await expectCheckoutSettlementBill(current.id, {
       direction: 'PAYABLE',
@@ -1385,6 +1404,19 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     const listed = (list.json.data as unknown as typeof flowPayload[]).find((f) => f.id === flowPayload.id);
     expect(listed).toBeDefined();
     sumSignedItemDetails(listed!.itemDetails, '1689.96');
+    const detail = await req('GET', `/api/v1/finance/bills/${billId}`, { token: adminToken });
+    expect(detail.status).toBe(200);
+    const { items, flows } = detail.json.data as {
+      items: Array<{ id: string; level2Code: string }>;
+      flows: Array<{ id: string; billItemId: string; allocatedAmount: string }>;
+    };
+    const billFlows = flows.filter((flow) => flow.id === flowPayload.id);
+    expect(billFlows).toHaveLength(5);
+    const subjects = new Map(items.map((item) => [item.id, item.level2Code]));
+    expect(Object.fromEntries(billFlows.map((flow) => [subjects.get(flow.billItemId), flow.allocatedAmount]))).toEqual({
+      deposit: '600.00', rent: '1483.70', tenant_mgmt: '158.26', electricity_fee: '48.00', late_fee: '-600.00',
+    });
+    sumSignedItemDetails(billFlows, '1689.96');
     const exportBin = await app.inject({
       method: 'GET',
       url: `/api/v1/finance/flows/export?viewMode=items&keyword=${encodeURIComponent(flowPayload.serialNumber)}`,
@@ -1392,12 +1424,14 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     });
     expect(exportBin.statusCode).toBe(200);
     const wb = XLSX.read(exportBin.rawPayload, { type: 'buffer' });
-    const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, defval: '' });
-    const payCol = 26;
-    const serialCol = 0;
-    const exportRows = rows.filter((row) => row[serialCol] === flowPayload.serialNumber);
-    expect(exportRows.length).toBe(5);
-    const exportSum = exportRows.reduce((acc, row) => acc + Number(row[payCol] || 0), 0);
+    type ExportRow = { 财务流水号: string; 收支原因: string; 实付金额: number; 收付标记: string };
+    const rows = XLSX.utils.sheet_to_json<ExportRow>(wb.Sheets[wb.SheetNames[0]!]!);
+    const exportRows = rows.filter((row) => row.财务流水号 === flowPayload.serialNumber);
+    expect(exportRows).toHaveLength(5);
+    expect(exportRows.filter((row) => row.收支原因.startsWith('违约金：'))).toEqual([
+      expect.objectContaining({ 实付金额: -600, 收付标记: '支出' }),
+    ]);
+    const exportSum = exportRows.reduce((acc, row) => acc + row.实付金额, 0);
     expect(exportSum.toFixed(2)).toBe('1689.96');
     const { flowId } = { flowId: flowPayload.id };
     const bill = await reloadCheckoutBill(billId);
@@ -1463,9 +1497,9 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(reversedOrig.isReversed).toBe(true);
     expect(reversedOrig.allocations.length).toBe(5);
     const listedOrig = (
-      flowList.json.data as unknown as Array<{ id: string; linkedBills: unknown[]; itemDetails: unknown[] }>
+      flowList.json.data as unknown as Array<{ id: string; linkedBills: Array<{ billCode: string }>; itemDetails: unknown[] }>
     ).find((f) => f.id === flowId);
-    expect(listedOrig?.linkedBills.length).toBeGreaterThan(0);
+    expect(listedOrig?.linkedBills.map((linked) => linked.billCode)).toEqual([billBefore.billCode]);
     expect(listedOrig?.itemDetails.length).toBe(5);
   });
 
@@ -1590,7 +1624,11 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   });
 
   it('混向结算单：分笔 1000 + 689.96 后逐条结清', async () => {
-    const { current, billId } = await checkoutMixedSettlementFixture('混向分笔');
+    // 模拟用户调整应退行顺序：押金最后录入，分笔核销仍须先结押金。
+    const refundLines = [...CHECKOUT_SETTLEMENT_LINES_CASE1].reverse().map((line) => ({
+      ...line, feeName: `测试-勿用 ${line.level2Code}`,
+    }));
+    const { current, billId } = await checkoutMixedSettlementFixture('混向分笔', refundLines);
     await settleCheckoutBill(current.id, '1000.00');
     let bill = await reloadCheckoutBill(billId);
     expect(bill.billStatus).toBe('PARTIAL');

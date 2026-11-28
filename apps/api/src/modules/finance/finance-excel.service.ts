@@ -518,11 +518,7 @@ export class FinanceExcelService {
               item?.feeSubject?.subjectName || item?.level2Code || '综合款项',
               isRecv ? '房租或押金类收入' : '房租或押金类支出',
               item?.remark || item?.feeSubject?.subjectName || '',
-              item && item.tradeDirection !== alloc?.bill.tradeDirection
-                ? '抵扣'
-                : isRecv
-                  ? '收入'
-                  : '支出',
+              isRecv ? '收入' : '支出',
               item ? Number(item.lateMoney) : Number(f.lateAmount),
               item ? Number(item.amount) : Number(f.tradeAmount),
               isRecv ? amt : '',
