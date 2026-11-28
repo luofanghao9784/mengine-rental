@@ -216,6 +216,55 @@ function inputByPlaceholder(host: ParentNode, placeholder: string): HTMLInputEle
   return found;
 }
 
+function comboboxByLabel(scope: ParentNode, labelText: string): HTMLButtonElement {
+  const label = Array.from(scope.querySelectorAll('label')).find((el) =>
+    (el.textContent ?? '').trim().startsWith(labelText),
+  );
+  const trigger = label?.parentElement?.querySelector<HTMLButtonElement>('button[role="combobox"]');
+  if (!trigger) throw new Error(`找不到下拉：${labelText}`);
+  return trigger;
+}
+
+async function openOptionList(trigger: HTMLButtonElement): Promise<HTMLButtonElement[]> {
+  await act(async () => {
+    trigger.click();
+  });
+  const listboxes = Array.from(document.querySelectorAll<HTMLElement>('[role="listbox"]'));
+  const listbox = listboxes[listboxes.length - 1];
+  if (!listbox) throw new Error('下拉选项未展开');
+  return Array.from(listbox.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+}
+
+function optionValues(options: HTMLButtonElement[]): Array<string | null> {
+  return options.map((el) => el.getAttribute('data-value'));
+}
+
+function optionLabels(options: HTMLButtonElement[]): string[] {
+  return options.map((el) => (el.textContent ?? '').trim());
+}
+
+function formContaining(scope: ParentNode, text: string): HTMLFormElement {
+  const form = Array.from(scope.querySelectorAll('form')).find((el) => (el.textContent ?? '').includes(text));
+  if (!(form instanceof HTMLFormElement)) throw new Error(`找不到弹窗表单：${text}`);
+  return form;
+}
+
+function paymentMethodBill() {
+  return {
+    ...billItems()[0]!,
+    id: '测试-勿用-BILL-01',
+    billCode: '测试-勿用-BILL-01',
+    storeName: '测试-勿用 门店A',
+    houseCode: '测试-勿用-H-01',
+    propertyAddressSnapshot: '测试-勿用 小区A',
+    counterpartyName: '测试-勿用 张三',
+    receivableAmount: '10.00',
+    debtAmount: '10.00',
+    tradeDate: '2026-11-01',
+    billStatus: 'PENDING',
+  };
+}
+
 function Harness() {
   const [client] = useState(
     () =>
@@ -916,6 +965,113 @@ describe('财务页拆标签后的共享状态', () => {
     expect(textIncludes(host, '流水合计加载中…')).toBe(true);
     expect(host.textContent).not.toContain('¥400.00');
     expect(host.textContent).not.toContain('收入流水合计');
+  });
+
+  it('单笔核销弹窗的收支方式含现金，选现金后请求体 paymentMethodCode 为 cash', async () => {
+    nav.tab = 'bills';
+    const defaultRequest = apiRequest.getMockImplementation()!;
+    const bill = paymentMethodBill();
+    apiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/finance/bills?page=1&pageSize=30') {
+        return {
+          data: [bill],
+          meta: { requestId: 'test', timestamp: '', pagination: { page: 1, pageSize: 30, total: 1 } },
+        };
+      }
+      if (path === `/api/v1/finance/bills/${bill.id}/settle`) {
+        return { data: {} };
+      }
+      return defaultRequest(path);
+    });
+
+    await mount();
+    await clickText(host, '核销');
+    await settle();
+
+    const form = formContaining(document.body, '核销平账');
+    const trigger = comboboxByLabel(form, '收支方式');
+    const options = await openOptionList(trigger);
+    expect(optionValues(options)).toEqual(['wechat_pay', 'alipay', 'bank_transfer', 'cash']);
+    expect(optionLabels(options)).toEqual(['微信线上支付', '支付宝', '银行对公/对私转账', '现金收讫']);
+
+    const cashOption = options.find((el) => el.getAttribute('data-value') === 'cash');
+    if (!cashOption) throw new Error('未找到现金收讫选项');
+    await act(async () => {
+      cashOption.click();
+    });
+    expect(trigger.textContent?.trim()).toBe('现金收讫');
+
+    await clickText(form, '幂等确认入账');
+    await settle();
+
+    const settleCall = apiRequest.mock.calls.find((call) => String(call[0]).endsWith('/settle'));
+    if (!settleCall) throw new Error('未提交核销请求');
+    expect(String(settleCall[0])).toBe(`/api/v1/finance/bills/${bill.id}/settle`);
+    expect(settleCall[1]).toEqual(
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.objectContaining({
+          paymentMethodCode: 'cash',
+          tradeAmount: '10.00',
+          version: 1,
+        }),
+      }),
+    );
+  });
+
+  it('记账弹窗的交易方式选项与单笔核销完全一致', async () => {
+    nav.tab = 'bills';
+    Object.defineProperties(HTMLDialogElement.prototype, {
+      showModal: { configurable: true, value: () => undefined },
+      close: { configurable: true, value: () => undefined },
+    });
+
+    await mount();
+    await clickText(host, '记账');
+    await settle();
+
+    const dialog = document.querySelector('dialog');
+    if (!(dialog instanceof HTMLDialogElement)) throw new Error('未打开记账弹窗');
+    const trigger = comboboxByLabel(dialog, '交易方式');
+    const options = await openOptionList(trigger);
+    expect(optionValues(options)).toEqual(['wechat_pay', 'alipay', 'bank_transfer', 'cash']);
+    expect(optionLabels(options)).toEqual(['微信线上支付', '支付宝', '银行对公/对私转账', '现金收讫']);
+  });
+
+  it('批量核销弹窗的收付款方式选项与单笔核销完全一致', async () => {
+    nav.tab = 'bills';
+    const defaultRequest = apiRequest.getMockImplementation()!;
+    const bill = paymentMethodBill();
+    apiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/finance/bills?page=1&pageSize=30') {
+        return {
+          data: [bill],
+          meta: { requestId: 'test', timestamp: '', pagination: { page: 1, pageSize: 30, total: 1 } },
+        };
+      }
+      return defaultRequest(path);
+    });
+
+    await mount();
+    const selectAll = host.querySelector<HTMLInputElement>('input[aria-label="全选待核销账单"]');
+    if (!selectAll) throw new Error('未找到全选待核销账单');
+    await act(async () => {
+      selectAll.click();
+    });
+    const batchButton = Array.from(host.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('批量生成流水'),
+    );
+    if (!batchButton) throw new Error('未找到批量生成流水按钮');
+    await act(async () => {
+      batchButton.click();
+    });
+    await settle();
+
+    const form = formContaining(document.body, '批量核销并生成流水');
+    const trigger = comboboxByLabel(form, '收付款方式');
+    const options = await openOptionList(trigger);
+    expect(optionValues(options)).toEqual(['wechat_pay', 'alipay', 'bank_transfer', 'cash']);
+    expect(optionLabels(options)).toEqual(['微信线上支付', '支付宝', '银行对公/对私转账', '现金收讫']);
   });
 });
 

@@ -43,6 +43,7 @@ import {
   qftFlowAuditCellLabel,
   INVOICE_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
+  PAYMENT_METHOD_OPTIONS,
   READ_SYNC_LABELS,
 } from '@/lib/labels';
 
@@ -1595,10 +1596,9 @@ function FinanceContent() {
                     className="min-w-[112px]"
                   >
                     <option value="">请选择</option>
-                    <option value="wechat_pay">微信线上支付</option>
-                    <option value="alipay">支付宝</option>
-                    <option value="bank_transfer">银行转账</option>
-                    <option value="cash">现金收讫</option>
+                    {PAYMENT_METHOD_OPTIONS.map(({ value, label }) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
                   </MwSelect>
                 </div>
 
@@ -3063,9 +3063,9 @@ function FinanceContent() {
                   onChange={(e) => setSettleMethod(e.target.value)}
                   className="mt-1 w-full"
                 >
-                  <option value="wechat_pay">微信线上支付</option>
-                  <option value="alipay">支付宝</option>
-                  <option value="bank_transfer">银行转账</option>
+                  {PAYMENT_METHOD_OPTIONS.map(({ value, label }) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
                 </MwSelect>
               </div>
               <div>
@@ -3202,10 +3202,9 @@ function FinanceContent() {
                   onChange={(e) => setBillCreateForm({ ...billCreateForm, paymentMethodCode: e.target.value })}
                   className="mt-1 w-full"
                 >
-                  <option value="wechat_pay">微信线上支付</option>
-                  <option value="alipay">支付宝</option>
-                  <option value="bank_transfer">银行转账</option>
-                  <option value="cash">现金</option>
+                  {PAYMENT_METHOD_OPTIONS.map(({ value, label }) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
                 </MwSelect>
               </div>
           </div>
@@ -3536,10 +3535,9 @@ function FinanceContent() {
                   onChange={(e) => setBatchSettleForm({ ...batchSettleForm, paymentMethodCode: e.target.value })}
                   className="w-full"
                 >
-                  <option value="wechat_pay">微信线上支付</option>
-                  <option value="alipay">支付宝</option>
-                  <option value="bank_transfer">银行对公/对私转账</option>
-                  <option value="cash">现金收讫</option>
+                  {PAYMENT_METHOD_OPTIONS.map(({ value, label }) => (
+                    <option key={value} value={value}>{label}</option>
+                  ))}
                 </MwSelect>
               </div>
               <div>

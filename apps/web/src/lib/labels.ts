@@ -155,6 +155,12 @@ export const PAYMENT_METHOD_LABELS: Record<string, string> = {
   cash: '现金收讫',
 };
 
+/** 交易方式下拉选项，由 PAYMENT_METHOD_LABELS 派生，保证各处下拉顺序与文案一致。 */
+export const PAYMENT_METHOD_OPTIONS = Object.entries(PAYMENT_METHOD_LABELS).map(([value, label]) => ({
+  value,
+  label,
+}));
+
 export const SNAPSHOT_KEY_LABELS: Record<string, string> = {
   contractNo: '合同编号',
   address: '物业地址',
