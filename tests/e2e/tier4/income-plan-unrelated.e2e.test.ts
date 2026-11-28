@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, it } from 'vitest';
 import { assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
 import { CdpBrowser } from '../lib/cdp-browser.js';
