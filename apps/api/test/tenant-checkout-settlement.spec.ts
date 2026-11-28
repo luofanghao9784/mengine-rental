@@ -1161,7 +1161,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     const maskedData = (maskedDetail.json as { data: Record<string, unknown> }).data;
     expect(maskedData.counterpartyNameSnapshot).not.toBe(`测试-勿用 李四-租客信息掩码`);
     expect(maskedData.counterpartyNameSnapshot).toMatch(/\*/);
-    expect(String(maskedData.counterpartyPhoneMasked)).toBe('***********');
+    expect(String(maskedData.counterpartyPhoneMasked)).toBe(REDACTED_MONEY);
     expect(maskedData.refundBank).toBeNull();
     expect(maskedData.idAddress).toBeNull();
     expect(Object.prototype.hasOwnProperty.call(maskedData, 'counterpartyIdNumber')).toBe(false);
