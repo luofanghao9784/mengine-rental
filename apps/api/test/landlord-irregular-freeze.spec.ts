@@ -5,6 +5,8 @@ import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { z } from 'zod';
+import type { PayOtherFeeRowSchema } from '@mengine/contracts';
 import { hashPassword, toMoneyStr } from '@mengine/domain-rules';
 import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
@@ -243,7 +245,10 @@ describe('房东合同不规则付款旧净额冻结', () => {
     return { token: login.json.data?.tokens?.accessToken as string, memberId };
   }
 
-  async function registerIrregularLandlord(label: string): Promise<string> {
+  async function registerIrregularLandlord(
+    label: string,
+    withdraw?: Array<z.input<typeof PayOtherFeeRowSchema>>,
+  ): Promise<string> {
     const phone = nextPhone();
     const reg = await req('POST', '/api/v1/housings/register', {
       token: adminToken,
@@ -266,6 +271,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
         paymentMethod: -1,
         extendType: 3,
         extendRepairAmount: REPAIR_BEFORE,
+        withdraw,
         irregularPayList: [
           { payCount: 1, ...PERIOD1, stageAmount: GROSS_RENT },
           { payCount: 2, ...PERIOD2, stageAmount: PERIOD2_RENT },
@@ -669,6 +675,30 @@ describe('房东合同不规则付款旧净额冻结', () => {
     });
     const saved = await loadContract(housingId);
     expect(JSON.stringify(saved.otherExpensesSnapshot), '快照必须保持原样').toBe(beforeSnapshot);
+    const nullFee = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: {
+        version: before.json.data?.version,
+        needRemakeBill: false,
+        coverWithdraw: null,
+      },
+    });
+    expect(nullFee.status, 'coverWithdraw 为 null 必须返回 400，不再当成未传').toBe(400);
+    const afterNull = await loadContract(housingId);
+    expect(JSON.stringify(afterNull.otherExpensesSnapshot), '拒绝 null 后快照仍不变').toBe(beforeSnapshot);
+    const objectFee = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: {
+        version: before.json.data?.version,
+        needRemakeBill: false,
+        withdraw: { costName: '测试-勿用 扣款', costMethod: 1, costMoney: '200.00' },
+      },
+    });
+    expect(objectFee.status, 'withdraw 为对象必须返回 400').toBe(400);
+    const afterObject = await loadContract(housingId);
+    expect(afterObject.withdrawTermsSnapshot, '拒绝非数组后退租扣款快照仍不变').toEqual(
+      beforeContract.withdrawTermsSnapshot,
+    );
   });
 
   it('expendBillList 提交新分期时坏期号不阻断重算', async () => {
@@ -710,7 +740,16 @@ describe('房东合同不规则付款旧净额冻结', () => {
       body: {
         version: before.json.data?.version,
         needRemakeBill: false,
-        withdraw: [{ costName: '测试-勿用 扣款', costMethod: 1, costMoney: '200.00' }],
+        withdraw: [
+          {
+            costName: '测试-勿用 扣款',
+            costMethod: 1,
+            costMoney: '200.00',
+            dicId: '测试-勿用-dic',
+            feeSubjectId: '00000000-0000-4000-8000-0000000000aa',
+            remark: '测试-勿用 备注',
+          },
+        ],
       },
     });
     expect(saveOnly.status, '只改退租扣款应能仅保存').toBe(200);
@@ -721,13 +760,70 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(rows.find((row) => row.payCount === 1)?.stageAmount, '回推必须用改费用前的旧条款，毛租仍是 9000').toBe(
       GROSS_RENT,
     );
-    const snapshot = saved.withdrawTermsSnapshot as Array<{ costName?: string; costMoney?: string }>;
+    const snapshot = saved.withdrawTermsSnapshot as Array<{
+      costName?: string;
+      costMoney?: string;
+      dicId?: string;
+      feeSubjectId?: string;
+      remark?: string;
+    }>;
     expect(snapshot?.[0]?.costName, '退租条款快照应随合同写入').toBe('测试-勿用 扣款');
     expect(String(snapshot?.[0]?.costMoney), '快照金额为本次提交的 200').toBe('200.00');
+    expect(snapshot?.[0]?.dicId, '快照保留 dicId').toBe('测试-勿用-dic');
+    expect(snapshot?.[0]?.feeSubjectId, '快照保留 feeSubjectId').toBe('00000000-0000-4000-8000-0000000000aa');
+    expect(snapshot?.[0]?.remark, '快照保留 remark').toBe('测试-勿用 备注');
     const bills = await activeBills(housingId);
     expect(toMoneyStr(bills.find((bill) => bill.billTerm === '第1期')!.receivableAmount), '仅保存不改账单').toBe(
       NET_BEFORE,
     );
+  });
+
+  it('仅改退租扣款备注不冻结旧净额分期且更新快照', async () => {
+    const originalFee = {
+      costName: '测试-勿用 扣款',
+      costMethod: 2,
+      costMoney: '200.00',
+      remark: '测试-勿用 旧备注',
+    };
+    const revisedFee = { ...originalFee, remark: '测试-勿用 新备注' };
+    const housingId = await registerIrregularLandlord('fee-remark', [originalFee]);
+    await rewriteLegacyNet(
+      housingId,
+      [
+        { payCount: 1, ...PERIOD1, netPayableOrReceivable: NET_BEFORE },
+        { payCount: 2, ...PERIOD2, netPayableOrReceivable: '8800.00' },
+      ],
+      { stage1Amount: NET_BEFORE },
+    );
+
+    const beforeContract = await loadContract(housingId);
+    expect((beforeContract.contractExtrasJson as JsonRecord).rentStageAmountKind).toBeUndefined();
+    expect(beforeContract.withdrawTermsSnapshot).toEqual([originalFee]);
+    const before = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    expect(before.status).toBe(200);
+    expect(stageOf(before, 1), '保存前详情当期租金为毛租').toBe(GROSS_RENT);
+
+    const saveOnly = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: {
+        version: before.json.data?.version,
+        needRemakeBill: false,
+        withdraw: [revisedFee],
+      },
+    });
+    expect(saveOnly.status, '只改备注应能仅保存').toBe(200);
+
+    const saved = await loadContract(housingId);
+    expect((saved.contractExtrasJson as JsonRecord).rentStageAmountKind, '只改备注不得打上 GROSS').toBeUndefined();
+    expect(JSON.stringify(saved.irregularPayConfig), '旧分期配置应逐字节不变').toBe(
+      JSON.stringify(beforeContract.irregularPayConfig),
+    );
+    expect(saved.withdrawTermsSnapshot, '快照只更新备注').toEqual([revisedFee]);
+
+    const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    expect(after.status).toBe(200);
+    expect(billOf(after, '第1期'), '第 1 期账单仍为 11500.00').toBe(NET_BEFORE);
+    expect(stageOf(after, 1), '保存后详情当期租金仍为 9000.00').toBe(GROSS_RENT);
   });
 
   it('未标记的非不规则合同仅保存后详情当期租金仍按旧条款', async () => {
