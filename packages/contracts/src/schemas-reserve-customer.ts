@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { BusinessTypeSchema, decimalMoneySchema, uuidSchema } from './schemas';
+import { isReserveCustomerForbiddenStorageValue } from './reserve-customer-display';
 
 /** 求租 / 求购 tab 过滤 */
 export const RESERVE_CUSTOMER_DEMAND_KIND_VALUES = ['RENT', 'BUY'] as const;
@@ -141,27 +142,51 @@ const qftCreateReserveCustomerSchema = z
 export const CreateReserveCustomerRequestSchema = z.union([qftCreateReserveCustomerSchema, legacyCreateReserveCustomerSchema]);
 export type CreateReserveCustomerRequest = z.infer<typeof CreateReserveCustomerRequestSchema>;
 
-export const UpdateReserveCustomerRequestSchema = z.object({
-  clientSurname: z.string().min(1).max(64).optional(),
-  salutation: z.string().max(24).nullable().optional(),
-  phone: z.string().min(1).max(64).optional(),
-  seekRentAddress: z.string().max(255).nullable().optional(),
-  contactType: ReserveCustomerContactTypeSchema.optional(),
-  dataSource: z.string().max(64).nullable().optional(),
-  layoutRooms: z.string().max(24).nullable().optional(),
-  purposeCode: z.string().max(64).nullable().optional(),
-  rentScope: ReserveCustomerRentScopeSchema.optional(),
-  minArea: positiveAreaSchema,
-  maxArea: positiveAreaSchema,
-  businessType: BusinessTypeSchema.nullable().optional(),
-  minMoney: decimalMoneySchema.nullable().optional(),
-  maxMoney: decimalMoneySchema.nullable().optional(),
-  urgencyLevel: z.string().max(32).nullable().optional(),
-  clientState: z.enum(['FOLLOWING', 'BOOKED', 'SIGNED', 'LOST']).optional(),
-  publicOrPrivate: z.union([z.literal(1), z.literal(2)]).optional(),
-  followUpNow: z.boolean().optional(),
-  followUpNote: z.string().max(1000).optional(),
-});
+export const UpdateReserveCustomerRequestSchema = z
+  .object({
+    clientSurname: z.string().min(1).max(64).optional(),
+    salutation: z.string().max(24).nullable().optional(),
+    phone: z.string().min(1).max(64).optional(),
+    seekRentAddress: z.string().max(255).nullable().optional(),
+    contactType: ReserveCustomerContactTypeSchema.optional(),
+    dataSource: z.string().max(64).nullable().optional(),
+    sourceChannelCode: z.string().max(64).nullable().optional(),
+    layoutRooms: z.string().max(64).nullable().optional(),
+    purposeCode: z.string().max(64).nullable().optional(),
+    rentScope: ReserveCustomerRentScopeSchema.optional(),
+    minArea: positiveAreaSchema,
+    maxArea: positiveAreaSchema,
+    businessType: BusinessTypeSchema.nullable().optional(),
+    minMoney: decimalMoneySchema.nullable().optional(),
+    maxMoney: decimalMoneySchema.nullable().optional(),
+    urgencyLevel: z.string().max(32).nullable().optional(),
+    clientState: z.enum(['FOLLOWING', 'BOOKED', 'SIGNED', 'LOST']).optional(),
+    publicOrPrivate: z.union([z.literal(1), z.literal(2)]).optional(),
+    followUpNow: z.boolean().optional(),
+    followUpNote: z.string().max(1000).optional(),
+  })
+  .superRefine((data, ctx) => {
+    for (const [path, value] of [
+      ['purposeCode', data.purposeCode],
+      ['sourceChannelCode', data.sourceChannelCode],
+      ['layoutRooms', data.layoutRooms],
+    ] as const) {
+      if (value != null && value !== '' && isReserveCustomerForbiddenStorageValue(value)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '不得写入展示占位文案',
+          path: [path],
+        });
+      }
+    }
+    if (data.rentScope === 'CENTRALIZED') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '新编辑不得将求租类型设为集中（旧口径）',
+        path: ['rentScope'],
+      });
+    }
+  });
 
 export const RESERVE_CUSTOMER_EXPORT_HEADERS = [
   '店面',

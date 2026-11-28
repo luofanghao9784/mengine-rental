@@ -44,6 +44,7 @@ import { ReserveCustomerFormModal } from './reserve-customer-form-modal';
 import {
   RESERVE_CUSTOMER_EXPORT_ENDPOINT,
   RESERVE_CUSTOMER_REQUIRED_FIELDS,
+  RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT,
   buildReserveCustomerQftCreateBody,
   buildReserveCustomerQftEditBody,
   buildReserveCustomerQftListQuery,
@@ -364,29 +365,58 @@ describe('储备客源请求', () => {
     expect(validateReserveCustomerQftCreateForm({ ...filled, maxMoney: '' })).toBe('请填写价格');
   });
 
-  it('编辑回显电话为空，提交时电话留空不带 phone 键，掩码不会被回填', () => {
-    const form = reserveCustomerRowToQftEditForm(SAMPLE_ROW);
-    expect(form.phone).toBe('');
-    expect(form.minArea).toBe('30.00');
-    expect(form.maxMoney).toBe('2000.00');
-    expect(form.layoutRooms).toBe('2室');
-    const body = buildReserveCustomerQftEditBody(form, SAMPLE_ROW);
-    expect(Object.keys(body)).not.toContain('phone');
-    expect(JSON.stringify(body)).not.toContain('138****0000');
-    expect(body).toMatchObject({ rentScope: 'WHOLE', layoutRooms: '2室', minMoney: '1000.00', maxMoney: '2000.00' });
-    expect(buildReserveCustomerQftEditBody({ ...form, phone: '13900000009' }, SAMPLE_ROW)).toMatchObject({
+  it('编辑回显电话为空，未改字段时不提交；改电话才带 phone 键', () => {
+    const baseline = reserveCustomerRowToQftEditForm(SAMPLE_ROW);
+    expect(baseline.phone).toBe('');
+    expect(baseline.minArea).toBe('30.00');
+    expect(baseline.layoutRooms).toBe('2室');
+    expect(buildReserveCustomerQftEditBody(baseline, baseline)).toEqual({});
+    expect(buildReserveCustomerQftEditBody({ ...baseline, phone: '13900000009' }, baseline)).toMatchObject({
       phone: '13900000009',
     });
   });
 
-  it('B1 旧口径集中+join_demand 只改着急程度时不提交 rentScope/layoutRooms，避免清空库字段', () => {
-    const form = reserveCustomerRowToQftEditForm(LEGACY_ROW);
-    expect(form.rentScope).toBe('CENTRALIZED');
-    expect(form.layoutRooms).toBe('');
-    const body = buildReserveCustomerQftEditBody({ ...form, urgencyLevel: 'LOW' }, LEGACY_ROW);
-    expect(body).toMatchObject({ urgencyLevel: 'LOW' });
-    expect(body).not.toHaveProperty('rentScope');
-    expect(body).not.toHaveProperty('layoutRooms');
+  it('B1 旧口径集中+join_demand 只改着急程度时不提交 rentScope/layoutRooms/purposeCode', () => {
+    const baseline = reserveCustomerRowToQftEditForm(LEGACY_ROW);
+    expect(baseline.rentScope).toBe('CENTRALIZED');
+    expect(baseline.layoutRooms).toBe('合租求租（旧口径）');
+    expect(baseline.purposeCode).toBe('lease_self_occupation');
+    const body = buildReserveCustomerQftEditBody({ ...baseline, urgencyLevel: 'LOW' }, baseline);
+    expect(body).toEqual({ urgencyLevel: 'LOW' });
+  });
+
+  it('B5 用途 null / 未知旧码只改着急程度时请求体不含 purposeCode', () => {
+    const nullPurpose = reserveCustomerRowToQftEditForm({ ...SAMPLE_ROW, purposeCode: null, purposeLabel: '' });
+    expect(nullPurpose.purposeCode).toBe('');
+    expect(
+      buildReserveCustomerQftEditBody({ ...nullPurpose, urgencyLevel: 'LOW' }, nullPurpose),
+    ).toEqual({ urgencyLevel: 'LOW' });
+
+    const unknownPurpose = reserveCustomerRowToQftEditForm({
+      ...SAMPLE_ROW,
+      purposeCode: 'lease_xyz',
+      purposeLabel: '待采集',
+    });
+    expect(unknownPurpose.purposeCode).toBe('lease_xyz');
+    expect(
+      buildReserveCustomerQftEditBody({ ...unknownPurpose, urgencyLevel: 'MEDIUM' }, unknownPurpose),
+    ).toEqual({ urgencyLevel: 'MEDIUM' });
+  });
+
+  it('编辑改客户来源时 diff 提交 sourceChannelCode', () => {
+    const baseline = reserveCustomerRowToQftEditForm({ ...SAMPLE_ROW, sourceChannelCode: null });
+    expect(baseline.sourceChannelCode).toBe(RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT);
+    expect(
+      buildReserveCustomerQftEditBody({ ...baseline, sourceChannelCode: '58同城' }, baseline),
+    ).toEqual({ sourceChannelCode: '58同城' });
+  });
+
+  it('B6 旧口径主动改户型或求租类型为不限时请求体包含 layoutRooms / rentScope', () => {
+    const baseline = reserveCustomerRowToQftEditForm(LEGACY_ROW);
+    expect(buildReserveCustomerQftEditBody({ ...baseline, layoutRooms: '2室' }, baseline)).toEqual({
+      layoutRooms: '2室',
+    });
+    expect(buildReserveCustomerQftEditBody({ ...baseline, rentScope: 'ANY' }, baseline)).toEqual({ rentScope: 'ANY' });
   });
 
   it('B1 列表展示集中旧口径与旧户型文案，不折成「不限」', () => {

@@ -1,0 +1,181 @@
+import {
+  formatReserveCustomerLayoutLabel,
+  isLegacyDemandTypeCode,
+  RESERVE_CUSTOMER_SOURCE_ALL_LABEL,
+} from './reserve-customer-display';
+import {
+  RESERVE_CUSTOMER_PURPOSE_OPTIONS,
+  RESERVE_CUSTOMER_SOURCE_OPTIONS,
+} from './schemas-reserve-customer';
+
+/** 储备客源录入/编辑弹窗字段快照；编辑保存时与打开时的 baseline 做 diff。 */
+export interface ReserveCustomerQftFormSnapshot {
+  storeId: string;
+  groupId: string;
+  salesmanMemberId: string;
+  sourceChannelCode: string;
+  clientSurname: string;
+  salutation: string;
+  contactType: 'PHONE' | 'WECHAT' | 'QQ';
+  phone: string;
+  minArea: string;
+  maxArea: string;
+  rentScope: 'WHOLE' | 'JOINT' | 'ANY' | 'CENTRALIZED';
+  layoutRooms: string;
+  purposeCode: string;
+  minMoney: string;
+  maxMoney: string;
+  seekRentAddress: string;
+  urgencyLevel: 'HIGH' | 'MEDIUM' | 'LOW';
+}
+
+export interface ReserveCustomerEditRowInput {
+  storeId: string;
+  groupId?: string | null;
+  salesmanMemberId?: string | null;
+  sourceChannelCode?: string | null;
+  clientSurname: string;
+  salutation?: string | null;
+  contactType?: string | null;
+  businessType?: string | null;
+  rentScope?: string | null;
+  demandTypeCode?: string | null;
+  layoutRooms?: string | null;
+  purposeCode?: string | null;
+  minArea?: string | null;
+  maxArea?: string | null;
+  minMoney?: string | null;
+  maxMoney?: string | null;
+  seekRentAddress?: string | null;
+  urgencyLevel?: string | null;
+}
+
+function areaOrNull(value: string): string | null {
+  const v = value.trim();
+  return v ? v : null;
+}
+
+function sourceForStorage(code: string): string | null {
+  if (!code || code === RESERVE_CUSTOMER_SOURCE_ALL_LABEL) return null;
+  return code;
+}
+
+function rentScopeFromRow(row: ReserveCustomerEditRowInput): ReserveCustomerQftFormSnapshot['rentScope'] {
+  if (row.businessType === 'CENTRALIZED') return 'CENTRALIZED';
+  const rs = row.rentScope;
+  if (rs === 'WHOLE' || rs === 'JOINT' || rs === 'ANY') return rs;
+  if (row.businessType === 'WHOLE') return 'WHOLE';
+  if (row.businessType === 'JOINT') return 'JOINT';
+  return 'ANY';
+}
+
+/** 编辑弹窗打开时的 baseline（与表单控件值一致，用途/来源存库内原始码，不含展示文案）。 */
+export function reserveCustomerRowToEditFormSnapshot(row: ReserveCustomerEditRowInput): ReserveCustomerQftFormSnapshot {
+  let sourceChannelCode = RESERVE_CUSTOMER_SOURCE_ALL_LABEL;
+  if (row.sourceChannelCode) {
+    const raw = row.sourceChannelCode;
+    if ((RESERVE_CUSTOMER_SOURCE_OPTIONS as readonly string[]).includes(raw)) {
+      sourceChannelCode = raw;
+    } else {
+      sourceChannelCode = raw;
+    }
+  }
+  const layoutRooms = isLegacyDemandTypeCode(row.demandTypeCode)
+    ? formatReserveCustomerLayoutLabel(row.demandTypeCode, row.layoutRooms)
+    : (row.layoutRooms ?? '');
+
+  return {
+    storeId: row.storeId,
+    groupId: row.groupId ?? '',
+    salesmanMemberId: row.salesmanMemberId ?? '',
+    sourceChannelCode,
+    clientSurname: row.clientSurname,
+    salutation: row.salutation ?? '',
+    contactType: (row.contactType as ReserveCustomerQftFormSnapshot['contactType']) || 'PHONE',
+    phone: '',
+    minArea: row.minArea ?? '',
+    maxArea: row.maxArea ?? '',
+    rentScope: rentScopeFromRow(row),
+    layoutRooms,
+    purposeCode: row.purposeCode ?? '',
+    minMoney: row.minMoney ?? '',
+    maxMoney: row.maxMoney ?? '',
+    seekRentAddress: row.seekRentAddress ?? '',
+    urgencyLevel: (row.urgencyLevel as ReserveCustomerQftFormSnapshot['urgencyLevel']) || 'MEDIUM',
+  };
+}
+
+function moneyForPatch(value: string): string | null {
+  const t = value.trim();
+  if (!t) return null;
+  const n = Number(t);
+  if (!Number.isFinite(n)) return t;
+  return n.toFixed(2);
+}
+
+/**
+ * 编辑 PATCH：仅包含相对 baseline 有变化的字段。
+ * 电话仅在有新输入时带上 phone 键。
+ */
+export function buildReserveCustomerEditPatch(
+  form: ReserveCustomerQftFormSnapshot,
+  baseline: ReserveCustomerQftFormSnapshot,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+
+  if (form.clientSurname.trim() !== baseline.clientSurname.trim()) {
+    body.clientSurname = form.clientSurname.trim();
+  }
+  const salutation = form.salutation.trim() || null;
+  const baseSalutation = baseline.salutation.trim() || null;
+  if (salutation !== baseSalutation) body.salutation = salutation;
+
+  if (form.contactType !== baseline.contactType) body.contactType = form.contactType;
+
+  if (form.seekRentAddress.trim() !== baseline.seekRentAddress.trim()) {
+    body.seekRentAddress = form.seekRentAddress.trim() || null;
+  }
+
+  const minArea = areaOrNull(form.minArea);
+  const baseMinArea = areaOrNull(baseline.minArea);
+  if (minArea !== baseMinArea) body.minArea = minArea;
+
+  const maxArea = areaOrNull(form.maxArea);
+  const baseMaxArea = areaOrNull(baseline.maxArea);
+  if (maxArea !== baseMaxArea) body.maxArea = maxArea;
+
+  const minMoney = moneyForPatch(form.minMoney);
+  const baseMinMoney = moneyForPatch(baseline.minMoney);
+  if (minMoney !== baseMinMoney) body.minMoney = minMoney;
+
+  const maxMoney = moneyForPatch(form.maxMoney);
+  const baseMaxMoney = moneyForPatch(baseline.maxMoney);
+  if (maxMoney !== baseMaxMoney) body.maxMoney = maxMoney;
+
+  if (form.urgencyLevel !== baseline.urgencyLevel) body.urgencyLevel = form.urgencyLevel;
+
+  if (form.purposeCode !== baseline.purposeCode) {
+    body.purposeCode = form.purposeCode.trim() ? form.purposeCode.trim() : null;
+  }
+
+  const src = sourceForStorage(form.sourceChannelCode);
+  const baseSrc = sourceForStorage(baseline.sourceChannelCode);
+  if (src !== baseSrc) body.sourceChannelCode = src;
+
+  if (form.rentScope !== baseline.rentScope) {
+    body.rentScope = form.rentScope;
+  }
+
+  if (form.layoutRooms !== baseline.layoutRooms) {
+    body.layoutRooms = form.layoutRooms.trim() ? form.layoutRooms.trim() : null;
+  }
+
+  const phone = form.phone.trim();
+  if (phone) body.phone = phone;
+
+  return body;
+}
+
+export function isUnknownReserveCustomerPurposeCode(code: string): boolean {
+  return Boolean(code) && !(RESERVE_CUSTOMER_PURPOSE_OPTIONS as readonly string[]).includes(code);
+}

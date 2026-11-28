@@ -3,6 +3,7 @@
 import React from 'react';
 import { X } from 'lucide-react';
 import {
+  formatReserveCustomerPurposeLabel,
   RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS,
   RESERVE_CUSTOMER_PURPOSE_OPTIONS,
   RESERVE_CUSTOMER_SALUTATION_OPTIONS,
@@ -64,6 +65,33 @@ export function ReserveCustomerFormModal({
   const create = mode === 'create';
   const patch = (partial: Partial<ReserveCustomerQftFormValues>) => onFormChange({ ...form, ...partial });
   const title = create ? '录入求租' : '编辑储备客源';
+
+  const rentScopeOptions = create
+    ? RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS
+    : [
+        ...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
+        ...(form.rentScope === 'CENTRALIZED'
+          ? [{ value: 'CENTRALIZED' as const, label: '集中（旧口径）' }]
+          : []),
+      ];
+
+  const layoutSelectOptions: Array<{ value: string; label: string }> = [];
+  if (!create) layoutSelectOptions.push({ value: '', label: '请选择' });
+  if (!create && form.layoutRooms && !RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS.includes(form.layoutRooms as never)) {
+    layoutSelectOptions.push({ value: form.layoutRooms, label: form.layoutRooms });
+  }
+  layoutSelectOptions.push(...RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS.map((o) => ({ value: o, label: o })));
+
+  const purposeSelectOptions: Array<{ value: string; label: string }> = RESERVE_CUSTOMER_PURPOSE_OPTIONS.map((o) => ({
+    value: o,
+    label: o,
+  }));
+  if (!create && form.purposeCode && !RESERVE_CUSTOMER_PURPOSE_OPTIONS.includes(form.purposeCode as never)) {
+    purposeSelectOptions.unshift({
+      value: form.purposeCode,
+      label: formatReserveCustomerPurposeLabel(form.purposeCode) || '请选择',
+    });
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#191b2e]/35 p-4">
@@ -253,13 +281,7 @@ export function ReserveCustomerFormModal({
                 onChange={(e) => patch({ rentScope: e.target.value as ReserveCustomerQftFormValues['rentScope'] })}
                 className="w-full"
               >
-                {(create
-                  ? RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS
-                  : [
-                      ...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
-                      { value: 'CENTRALIZED' as const, label: '集中（旧口径）' },
-                    ]
-                ).map((o) => (
+                {rentScopeOptions.map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
                   </option>
@@ -276,10 +298,9 @@ export function ReserveCustomerFormModal({
                 onChange={(e) => patch({ layoutRooms: e.target.value })}
                 className="w-full"
               >
-                {create ? <option value="">请选择</option> : null}
-                {RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS.map((o) => (
-                  <option key={o} value={o}>
-                    {o}
+                {layoutSelectOptions.map((o) => (
+                  <option key={o.value || '__empty'} value={o.value}>
+                    {o.label}
                   </option>
                 ))}
               </MwSelect>
@@ -296,10 +317,11 @@ export function ReserveCustomerFormModal({
                 onChange={(e) => patch({ purposeCode: e.target.value })}
                 className="w-full"
               >
-                <option value="">请选择</option>
-                {RESERVE_CUSTOMER_PURPOSE_OPTIONS.map((o) => (
-                  <option key={o} value={o}>
-                    {o}
+                {!create && !form.purposeCode ? <option value="">请选择</option> : null}
+                {create ? <option value="">请选择</option> : null}
+                {purposeSelectOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
                   </option>
                 ))}
               </MwSelect>

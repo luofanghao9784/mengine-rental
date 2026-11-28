@@ -1,4 +1,9 @@
-import { isLegacyDemandTypeCode, RESERVE_CUSTOMER_SOURCE_ALL_LABEL } from '@mengine/contracts';
+import {
+  buildReserveCustomerEditPatch,
+  reserveCustomerRowToEditFormSnapshot,
+  RESERVE_CUSTOMER_SOURCE_ALL_LABEL,
+  type ReserveCustomerQftFormSnapshot,
+} from '@mengine/contracts';
 import { normalizeMoneyInput } from '@/lib/format';
 import { buildBatchSalesmanBody } from './reserve-housing-requests';
 import type { ReserveCustomerScopeTab } from './reserve-customer-columns';
@@ -10,6 +15,8 @@ export { buildBatchSalesmanBody };
 export const RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT = RESERVE_CUSTOMER_SOURCE_ALL_LABEL;
 
 export const RESERVE_CUSTOMER_BATCH_SALESMAN_ENDPOINT = '/api/v1/crm/reserve-customers/batch-salesman';
+
+export type ReserveCustomerQftFormValues = ReserveCustomerQftFormSnapshot;
 
 export interface ReserveCustomerQftListQueryInput {
   scopeTab: ReserveCustomerScopeTab;
@@ -38,26 +45,6 @@ export function buildReserveCustomerQftListQuery(input: ReserveCustomerQftListQu
 
 export const RESERVE_CUSTOMER_EXPORT_ENDPOINT = '/api/v1/crm/reserve-customers/export';
 
-export interface ReserveCustomerQftFormValues {
-  storeId: string;
-  groupId: string;
-  salesmanMemberId: string;
-  sourceChannelCode: string;
-  clientSurname: string;
-  salutation: string;
-  contactType: 'PHONE' | 'WECHAT' | 'QQ';
-  phone: string;
-  minArea: string;
-  maxArea: string;
-  rentScope: 'WHOLE' | 'JOINT' | 'ANY' | 'CENTRALIZED';
-  layoutRooms: string;
-  purposeCode: string;
-  minMoney: string;
-  maxMoney: string;
-  seekRentAddress: string;
-  urgencyLevel: 'HIGH' | 'MEDIUM' | 'LOW';
-}
-
 export function createEmptyReserveCustomerQftForm(
   defaults: { storeId?: string; salesmanMemberId?: string } = {},
 ): ReserveCustomerQftFormValues {
@@ -82,39 +69,37 @@ export function createEmptyReserveCustomerQftForm(
   };
 }
 
-/** 编辑弹窗回显：电话只有掩码，回显为空；旧口径户型 / 集中不折成空或「不限」。 */
-export function reserveCustomerRowToQftEditForm(row: ReserveCustomerRow): ReserveCustomerQftFormValues {
-  const rentScope: ReserveCustomerQftFormValues['rentScope'] =
-    row.businessType === 'CENTRALIZED'
-      ? 'CENTRALIZED'
-      : row.rentScope === 'WHOLE' || row.rentScope === 'JOINT'
-        ? row.rentScope
-        : row.businessType === 'WHOLE'
-          ? 'WHOLE'
-          : row.businessType === 'JOINT'
-            ? 'JOINT'
-            : 'ANY';
+export function rowToEditFormInput(row: ReserveCustomerRow) {
   return {
     storeId: row.storeId,
-    groupId: row.groupId ?? '',
-    salesmanMemberId: row.salesmanMemberId ?? '',
-    sourceChannelCode: row.sourceChannelCode
-      ? row.sourceChannelLabel ?? row.sourceChannelCode
-      : RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT,
+    groupId: row.groupId,
+    salesmanMemberId: row.salesmanMemberId,
+    sourceChannelCode: row.sourceChannelCode,
     clientSurname: row.clientSurname,
-    salutation: row.salutation ?? '',
-    contactType: (row.contactType as ReserveCustomerQftFormValues['contactType']) || 'PHONE',
-    phone: '',
-    minArea: row.minArea ?? '',
-    maxArea: row.maxArea ?? '',
-    rentScope,
-    layoutRooms: isLegacyDemandTypeCode(row.demandTypeCode) ? '' : row.layoutRooms ?? '',
-    purposeCode: row.purposeLabel || row.purposeCode || '自住',
-    minMoney: row.minMoney ?? '',
-    maxMoney: row.maxMoney ?? '',
-    seekRentAddress: row.seekRentAddress ?? '',
-    urgencyLevel: (row.urgencyLevel as ReserveCustomerQftFormValues['urgencyLevel']) || 'MEDIUM',
+    salutation: row.salutation,
+    contactType: row.contactType,
+    businessType: row.businessType,
+    rentScope: row.rentScope,
+    demandTypeCode: row.demandTypeCode,
+    layoutRooms: row.layoutRooms,
+    purposeCode: row.purposeCode,
+    minArea: row.minArea,
+    maxArea: row.maxArea,
+    minMoney: row.minMoney,
+    maxMoney: row.maxMoney,
+    seekRentAddress: row.seekRentAddress,
+    urgencyLevel: row.urgencyLevel,
   };
+}
+
+/** 编辑弹窗回显 baseline（与打开时表单一致）。 */
+export function captureReserveCustomerEditBaseline(row: ReserveCustomerRow): ReserveCustomerQftFormValues {
+  return reserveCustomerRowToEditFormSnapshot(rowToEditFormInput(row));
+}
+
+/** @deprecated 使用 captureReserveCustomerEditBaseline；与 reserveCustomerRowToQftEditForm 相同 */
+export function reserveCustomerRowToQftEditForm(row: ReserveCustomerRow): ReserveCustomerQftFormValues {
+  return captureReserveCustomerEditBaseline(row);
 }
 
 /** 录入弹窗的星号字段（验收表第 7 行）。 */
@@ -171,40 +156,12 @@ export function buildReserveCustomerQftCreateBody(form: ReserveCustomerQftFormVa
   };
 }
 
-/**
- * 编辑请求体：旧口径的集中 / join_demand 等不把折算值写回；
- * 电话留空不带 phone 键。
- */
+/** 编辑：仅提交相对 baseline 有变化的字段。 */
 export function buildReserveCustomerQftEditBody(
   form: ReserveCustomerQftFormValues,
-  row?: Pick<ReserveCustomerRow, 'businessType' | 'demandTypeCode'>,
+  baseline: ReserveCustomerQftFormValues,
 ): Record<string, unknown> {
-  const body: Record<string, unknown> = {
-    clientSurname: form.clientSurname.trim(),
-    salutation: form.salutation.trim() || null,
-    contactType: form.contactType,
-    seekRentAddress: form.seekRentAddress.trim() || null,
-    purposeCode: form.purposeCode || null,
-    minArea: areaOrNull(form.minArea),
-    maxArea: areaOrNull(form.maxArea),
-    minMoney: form.minMoney.trim() ? normalizeMoneyInput(form.minMoney) : null,
-    maxMoney: form.maxMoney.trim() ? normalizeMoneyInput(form.maxMoney) : null,
-    urgencyLevel: form.urgencyLevel,
-  };
-  if (form.phone.trim()) body.phone = form.phone.trim();
-
-  const legacyCentralized = row?.businessType === 'CENTRALIZED';
-  const legacyDemand = isLegacyDemandTypeCode(row?.demandTypeCode);
-  if (!legacyCentralized) {
-    body.rentScope = form.rentScope;
-  } else if (form.rentScope !== 'CENTRALIZED' && form.rentScope !== 'ANY') {
-    body.rentScope = form.rentScope;
-  }
-  if (!legacyDemand && form.layoutRooms.trim()) {
-    body.layoutRooms = form.layoutRooms;
-  }
-
-  return body;
+  return buildReserveCustomerEditPatch(form, baseline);
 }
 
 export function buildReserveCustomerFollowUpBody(

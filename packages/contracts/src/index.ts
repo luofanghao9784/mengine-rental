@@ -7,3 +7,4 @@ export * from './schemas-patrol-plan';
 export * from './schemas-reserve-housing';
 export * from './schemas-reserve-customer';
 export * from './reserve-customer-display';
+export * from './reserve-customer-edit-patch';

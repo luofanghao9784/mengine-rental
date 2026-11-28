@@ -61,8 +61,8 @@ import {
   buildReserveCustomerQftCreateBody,
   buildReserveCustomerQftEditBody,
   buildReserveCustomerQftListQuery,
+  captureReserveCustomerEditBaseline,
   createEmptyReserveCustomerQftForm,
-  reserveCustomerRowToQftEditForm,
   validateReserveCustomerQftCreateForm,
   type ReserveCustomerQftFormValues,
 } from './reserve-customer-requests';
@@ -129,6 +129,7 @@ export function ReserveCustomerTab({
   const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
   const [formState, setFormState] = useState<ReserveCustomerQftFormValues>(() => createEmptyReserveCustomerQftForm());
   const [editingCustomer, setEditingCustomer] = useState<ReserveCustomerRow | null>(null);
+  const [editFormBaseline, setEditFormBaseline] = useState<ReserveCustomerQftFormValues | null>(null);
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
   const [batchSalesmanOpen, setBatchSalesmanOpen] = useState(false);
   const [batchSalesmanSaving, setBatchSalesmanSaving] = useState(false);
@@ -219,6 +220,7 @@ export function ReserveCustomerTab({
     setModalError(null);
     setFormMode('create');
     setEditingCustomer(null);
+    setEditFormBaseline(null);
     setFormState(
       createEmptyReserveCustomerQftForm({
         storeId: storeFilter || stores?.[0]?.id || '',
@@ -232,7 +234,9 @@ export function ReserveCustomerTab({
     setModalError(null);
     setFormMode('edit');
     setEditingCustomer(rc);
-    setFormState(reserveCustomerRowToQftEditForm(rc));
+    const baseline = captureReserveCustomerEditBaseline(rc);
+    setEditFormBaseline(baseline);
+    setFormState(baseline);
     setFormOpen(true);
   };
 
@@ -255,10 +259,10 @@ export function ReserveCustomerTab({
           body: buildReserveCustomerQftCreateBody(formState),
         });
         onNotice('已录入储备租客求租线索');
-      } else if (editingCustomer) {
+      } else if (editingCustomer && editFormBaseline) {
         await apiRequest(`/api/v1/crm/reserve-customers/${editingCustomer.id}`, {
           method: 'PATCH',
-          body: buildReserveCustomerQftEditBody(formState, editingCustomer),
+          body: buildReserveCustomerQftEditBody(formState, editFormBaseline),
         });
         onNotice('已保存储备客源信息');
       }

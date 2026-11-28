@@ -9,7 +9,6 @@ import {
   formatReserveCustomerPurposeLabel,
   formatReserveCustomerRentTypeLabel,
   formatReserveCustomerSourceLabel,
-  isLegacyDemandTypeCode,
   type CreateReserveCustomerRequest,
   type ReserveHousingQftFields,
   type UpdateReserveCustomerRequest,
@@ -1282,24 +1281,16 @@ export class CrmService {
 
       let businessTypePatch: 'WHOLE' | 'JOINT' | 'CENTRALIZED' | null | undefined;
       if (input.rentScope !== undefined) {
-        if (input.rentScope === 'CENTRALIZED') businessTypePatch = 'CENTRALIZED';
-        else if (input.rentScope === 'ANY') {
-          // 序列化把「集中」折成 ANY 时不能把库里 CENTRALIZED 清空。
-          businessTypePatch = existing.businessType === 'CENTRALIZED' ? 'CENTRALIZED' : null;
-        } else businessTypePatch = input.rentScope;
+        if (input.rentScope === 'ANY') businessTypePatch = null;
+        else businessTypePatch = input.rentScope;
       } else if (input.businessType !== undefined) {
         businessTypePatch = input.businessType;
       }
 
       let demandTypeCodePatch: string | null | undefined;
       if (input.layoutRooms !== undefined) {
-        if (input.layoutRooms === null || input.layoutRooms === '') {
-          if (!isLegacyDemandTypeCode(existing.demandTypeCode)) {
-            demandTypeCodePatch = null;
-          }
-        } else {
-          demandTypeCodePatch = input.layoutRooms;
-        }
+        demandTypeCodePatch =
+          input.layoutRooms === null || input.layoutRooms === '' ? null : input.layoutRooms;
       }
 
       const updated = await tx.reserveCustomer.update({
@@ -1320,6 +1311,7 @@ export class CrmService {
           ...(input.dataSource !== undefined ? { dataSource: input.dataSource } : {}),
           ...(demandTypeCodePatch !== undefined ? { demandTypeCode: demandTypeCodePatch } : {}),
           ...(input.purposeCode !== undefined ? { purposeCode: input.purposeCode } : {}),
+          ...(input.sourceChannelCode !== undefined ? { sourceChannelCode: input.sourceChannelCode } : {}),
           ...(input.minArea !== undefined ? { minArea: input.minArea } : {}),
           ...(input.maxArea !== undefined ? { maxArea: input.maxArea } : {}),
           ...(input.minMoney !== undefined ? { minMoney: input.minMoney } : {}),

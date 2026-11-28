@@ -26,11 +26,13 @@ export const RESERVE_CUSTOMER_LEGACY_PURPOSE_LABELS: Record<string, string> = {
   lease_warehouse: '库房',
 };
 
-const LEGACY_DEMAND_TYPE_LABELS: Record<string, string> = {
+export const RESERVE_CUSTOMER_LEGACY_DEMAND_TYPE_LABELS: Record<string, string> = {
   join_demand: '合租求租（旧口径）',
   whole_demand: '整租求租（旧口径）',
   buy_demand: '买房求购（旧口径）',
 };
+
+const LEGACY_DEMAND_TYPE_LABELS = RESERVE_CUSTOMER_LEGACY_DEMAND_TYPE_LABELS;
 
 export function isLegacyDemandTypeCode(value: string | null | undefined): boolean {
   return value === 'join_demand' || value === 'whole_demand' || value === 'buy_demand';
@@ -55,6 +57,16 @@ export function formatReserveCustomerRentTypeLabel(businessType: string | null |
   if (businessType === 'JOINT') return '合租';
   if (businessType === 'CENTRALIZED') return '集中（旧口径）';
   return '不限';
+}
+
+/** 展示层占位文案不得写入数据库。 */
+export function isReserveCustomerForbiddenStorageValue(value: string | null | undefined): boolean {
+  if (value == null || value === '') return false;
+  if (value === RESERVE_CUSTOMER_PENDING_COLLECT_LABEL) return true;
+  if (value === RESERVE_CUSTOMER_SOURCE_ALL_LABEL) return true;
+  if (value.includes('（旧口径）')) return true;
+  if (Object.values(RESERVE_CUSTOMER_LEGACY_DEMAND_TYPE_LABELS).includes(value)) return true;
+  return false;
 }
 
 export function formatReserveCustomerLayoutLabel(
