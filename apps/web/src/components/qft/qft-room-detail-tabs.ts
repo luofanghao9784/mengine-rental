@@ -60,4 +60,5 @@ export const QFT_ROOM_DETAIL_IMPLEMENTED: QftRoomDetailTabKey[] = [
   'memos',
   'deposits',
   'contracts',
+  'meters',
 ];
