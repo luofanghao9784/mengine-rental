@@ -9,6 +9,7 @@ import {
   encryptPii,
   applyQftCashierAutoFinalSkip,
   computeQftFinanceBalanceSummary,
+  evaluateFieldPermissions,
   evaluateFlowAuditTransition,
   maskBankAccount,
   subMoney,
@@ -18,6 +19,11 @@ import {
   type FlowAuditStageName,
   type FlowStageStatus,
 } from '@mengine/domain-rules';
+import {
+  redactCheckoutSettlementBillViewForActor,
+  resolveTenantCheckoutMoneyVisible,
+} from '../contract/tenant-checkout-runtime';
+import { loadContractCoreFieldContext } from '../contract/tenant-registration.helper';
 import {
   assertHousingOperationalInScope,
   assertRoomOperationalInScope,
@@ -396,7 +402,7 @@ export class FinanceService {
       if (!bill) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
       }
-      return {
+      const base = {
         ...this.serializeBill(bill),
         items: bill.items.map((it) => ({
           id: it.id,
@@ -422,11 +428,46 @@ export class FinanceService {
           tradeDirection: al.flow.tradeDirection,
           paymentMethodCode: al.flow.paymentMethodCode,
           allocatedAmount: toMoneyStr(al.allocatedAmount),
+          tradeAmount: toMoneyStr(al.flow.tradeAmount),
           finalAuditStatus: al.flow.finalAuditStatus,
           isReversed: al.flow.isReversed,
           transactionAt: al.flow.transactionAt.toISOString(),
         })),
       };
+      if (bill.sourceType !== 'CHECKOUT_SETTLEMENT' || !bill.contractId) {
+        return base;
+      }
+      const contract = await tx.contractTreaty.findFirst({
+        where: { id: bill.contractId, deletedAt: null },
+        select: {
+          rentType: true,
+          businessType: true,
+          creatorMemberId: true,
+          salesmanMemberId: true,
+          housekeeperMemberId: true,
+        },
+      });
+      if (!contract || contract.rentType !== 'TENANT_RECEIVABLE') {
+        return base;
+      }
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const actor = {
+        isSuperManager: tenant.isSuperManager,
+        fieldFlags: evaluateFieldPermissions(tenant),
+        companyCoreConfig: coreCtx.companyCoreConfig,
+        positionCorePerms: coreCtx.positionCorePerms,
+      };
+      const selfMatch = {
+        isCreator: contract.creatorMemberId === tenant.memberId,
+        isSalesman: contract.salesmanMemberId === tenant.memberId,
+        isButler: contract.housekeeperMemberId === tenant.memberId,
+      };
+      const moneyVisible = resolveTenantCheckoutMoneyVisible({
+        actor,
+        businessType: contract.businessType,
+        selfMatch,
+      });
+      return redactCheckoutSettlementBillViewForActor(moneyVisible, base);
     });
   }
 
@@ -698,10 +739,14 @@ export class FinanceService {
         },
       });
 
-      // Allocate settlement sequentially across bill items
+      const offsetDirection = bill.tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
+      const hasOffsetItems = bill.items.some((item) => item.tradeDirection === offsetDirection);
+      const isFullSettlement = payAmt.gte(currentDebt);
+
       let remaining = payAmt;
       for (const item of bill.items) {
         if (remaining.lte(0)) break;
+        if (hasOffsetItems && item.tradeDirection !== bill.tradeDirection) continue;
         const itemOutstanding = toDecimal(item.amount).minus(item.realAmount);
         if (itemOutstanding.lte(0)) continue;
         const alloc = remaining.gt(itemOutstanding) ? itemOutstanding : remaining;
@@ -725,6 +770,17 @@ export class FinanceService {
       const nextReal = toDecimal(bill.realAmount).plus(payAmt);
       const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
       const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
+
+      if (hasOffsetItems && isFullSettlement && nextStatus === 'SETTLED') {
+        for (const item of bill.items) {
+          if (toDecimal(item.realAmount).comparedTo(item.amount) !== 0) {
+            await tx.financeBillItem.update({
+              where: { id: item.id },
+              data: { realAmount: toMoneyStr(item.amount) },
+            });
+          }
+        }
+      }
 
       await tx.financeBill.update({
         where: { id: bill.id },

@@ -380,8 +380,6 @@ export class GovernanceService {
             c.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION || c.contractStatus === 'CHECKING_OUT'
           );
           if (isCurrentCheckout && nextStatus === 'APPROVED') {
-            const expectedVersion =
-              typeof snap.expectedVersion === 'number' ? snap.expectedVersion : undefined;
             const frozen = snap.tenantV2Settlement as FinalizeCheckoutParams['frozenTenantV2Settlement'] | undefined;
             await finalizeCheckoutInTx(tx, tenant.companyId, tenant.memberId, tenant.requestId, {
               contractId: a.bizEntityId,
@@ -392,7 +390,6 @@ export class GovernanceService {
               refundBankName: snap.refundBankName ? String(snap.refundBankName) : null,
               refundAccountEncrypted: snap.refundAccountEncrypted ? String(snap.refundAccountEncrypted) : null,
               refundAccountMasked: snap.refundAccountMasked ? String(snap.refundAccountMasked) : null,
-              expectedVersion,
               checkoutNature:
                 snap.checkoutNature === 'NORMAL' || snap.checkoutNature === 'BREACH' || snap.checkoutNature === 'NO_DEAL'
                   ? snap.checkoutNature
