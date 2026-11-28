@@ -600,9 +600,9 @@ export class FinanceExcelService {
       b.propertyAddressSnapshot || '',
       String(b.tradeDate ?? ''),
       b.overdueDays ?? 0,
-      /^\d+(\.\d+)?$/.test(b.receivableAmount) ? Number(b.receivableAmount) : b.receivableAmount,
-      /^\d+(\.\d+)?$/.test(b.realAmount) ? Number(b.realAmount) : b.realAmount,
-      /^\d+(\.\d+)?$/.test(b.debtAmount) ? Number(b.debtAmount) : b.debtAmount,
+      /^-?\d+(\.\d+)?$/.test(b.receivableAmount) ? Number(b.receivableAmount) : b.receivableAmount,
+      /^-?\d+(\.\d+)?$/.test(b.realAmount) ? Number(b.realAmount) : b.realAmount,
+      /^-?\d+(\.\d+)?$/.test(b.debtAmount) ? Number(b.debtAmount) : b.debtAmount,
       b.billStatus ?? '',
     ]);
     const stamp = new Date().toISOString().slice(0, 10);

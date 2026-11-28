@@ -26,6 +26,8 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 
 const ARREARS_FIELD_PENDING = '-';
+/** 与合同列表导出一致：无电话权限时全遮蔽（非 maskPhone 二次掩码）。 */
+const ARREARS_HIDDEN_PHONE = '***********';
 
 type ArrearsBillDb = Prisma.FinanceBillGetPayload<{
   include: {
@@ -131,7 +133,7 @@ function resolveCounterpartyNameVisible(actor: FieldRedactionActor, tenant: Tena
   return resolveFieldVisible(actor, {
     party: flagParty,
     businessType: coreBizType(bill.housing?.businessType),
-    field: flagParty === 'LANDLORD' ? 'name' : 'name',
+    field: 'name',
     selfMatch: billSelfMatch(tenant, bill),
   });
 }
@@ -167,10 +169,14 @@ function isBillEligibleForArrears(bill: ArrearsBillDb): boolean {
   return resolveArrearsRepaymentStatus(statusInput) != null;
 }
 
+function counterpartyPhoneForArrears(masked: string | null | undefined, phoneVisible: boolean): string | null {
+  if (masked == null || masked.trim() === '') return null;
+  if (phoneVisible) return masked;
+  return ARREARS_HIDDEN_PHONE;
+}
+
 function serializeArrearsRecord(
   bill: ArrearsBillDb,
-  tenant: TenantContext,
-  actor: FieldRedactionActor,
   amountVisible: boolean,
   nameVisible: boolean,
   phoneVisible: boolean,
@@ -195,7 +201,7 @@ function serializeArrearsRecord(
     doorNumber: bill.housing?.doorNumber ?? ARREARS_FIELD_PENDING,
     counterpartyName: redactText(bill.counterpartyName, nameVisible, 'name') ?? bill.counterpartyName,
     counterpartyType: bill.counterpartyType,
-    counterpartyPhone: redactText(bill.contract?.counterpartyPhoneMasked ?? null, phoneVisible, 'phone'),
+    counterpartyPhone: counterpartyPhoneForArrears(bill.contract?.counterpartyPhoneMasked ?? null, phoneVisible),
     tradeDate: bill.tradeDate.toISOString().slice(0, 10),
     receivableAmount: redactMoney(bill.receivableAmount, amountVisible) ?? '0.00',
     realAmount: redactMoney(bill.realAmount, amountVisible) ?? '0.00',
@@ -369,7 +375,7 @@ export class ArrearsService {
         const amountVisible = resolveBillAmountVisibleForArrears(actor, tenant, bill);
         const nameVisible = resolveCounterpartyNameVisible(actor, tenant, bill);
         const phoneVisible = resolveCounterpartyPhoneVisible(actor, tenant, bill);
-        return serializeArrearsRecord(bill, tenant, actor, amountVisible, nameVisible, phoneVisible);
+        return serializeArrearsRecord(bill, amountVisible, nameVisible, phoneVisible);
       });
 
       const summaryRows = filtered.map((bill) => {
