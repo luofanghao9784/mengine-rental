@@ -761,6 +761,9 @@ export function PropertyContent() {
       const res = await apiRequest<RoomRow[]>(`/api/v1/rooms?${roomListQueryString}`);
       return { items: res.data, total: res.meta?.pagination?.total ?? res.data.length };
     },
+    // 切到「房东信息」tab 会换 query key（快照模式），切回来时先用上一次的页数据，
+    // 避免表格闪一下空态。分页与筛选变化仍走新的 key，不会串数据。
+    placeholderData: (previous) => previous,
   });
   const roomsRaw = roomsPage?.items;
   /** 服务端返回的真实总条数（不是已加载条数）。 */
