@@ -56,7 +56,6 @@ describe('全房通房东合同列表', () => {
   const createdHousingIds: string[] = [];
   const createdRoomIds: string[] = [];
   const createdContractIds: string[] = [];
-  const createdStoreIds: string[] = [];
 
   async function req(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -304,14 +303,12 @@ describe('全房通房东合同列表', () => {
     });
     expectOk(storeARes, 201);
     storeA = storeARes.json.data.id as string;
-    createdStoreIds.push(storeA);
     const storeBRes = await req('POST', '/api/v1/org/stores', {
       token: adminToken,
       body: { cityId: DEMO_IDS.cityShanghai, storeCode: `LCLB${stamp}`, storeName: '测试-勿用 门店B', isHeadquarters: false },
     });
     expectOk(storeBRes, 201);
     storeB = storeBRes.json.data.id as string;
-    createdStoreIds.push(storeB);
 
     const viewFlags = {
       viewTenantsName: true,
@@ -400,7 +397,6 @@ describe('全房通房东合同列表', () => {
         if (createdHousingIds.length > 0) await tx.housing.updateMany({ where: { id: { in: createdHousingIds } }, data: { deletedAt: new Date() } });
         if (createdMemberIds.length > 0) await tx.companyMember.deleteMany({ where: { id: { in: createdMemberIds } } });
         if (createdPositionIds.length > 0) await tx.positionRole.deleteMany({ where: { id: { in: createdPositionIds } } });
-        if (createdStoreIds.length > 0) await tx.storeFront.deleteMany({ where: { id: { in: createdStoreIds } } });
       });
       if (createdUserIds.length > 0) {
         await tenantPrisma.runtime.userAccount.deleteMany({ where: { id: { in: createdUserIds } } });
