@@ -488,7 +488,7 @@ function FinanceContent() {
       (await apiRequest<{ id: string; subjectName: string }[]>('/api/v1/legal-subjects')).data,
   });
 
-  const { data: billBalanceSummary } = useQuery({
+  const { data: billBalanceSummary, isError: billBalanceSummaryFailed } = useQuery({
     queryKey: ['finance-bill-balance-summary', profile?.companyId, billFilterQueryString],
     enabled: Boolean(profile && (tab === 'bills' || tab === 'flows' || tab === 'unposted') && summaryExpanded),
     queryFn: async () =>
@@ -500,7 +500,7 @@ function FinanceContent() {
       ).data,
   });
 
-  const { data: flowListSummary } = useQuery({
+  const { data: flowListSummary, isError: flowListSummaryFailed } = useQuery({
     queryKey: ['finance-flow-summary', profile?.companyId, flowFilterQueryString],
     enabled: Boolean(profile && (tab === 'flows' || tab === 'unposted' || tab === 'reversals') && summaryExpanded),
     queryFn: async () =>
@@ -1035,14 +1035,6 @@ function FinanceContent() {
   const allSettleableSelected =
     settleableBills.length > 0 && settleableBills.every((b) => selectedBillIds.includes(b.id));
 
-  const billTotals = useMemo(() => {
-    const recv = bills.reduce((s, b) => s + Number(b.receivableAmount || 0), 0);
-    const real = bills.reduce((s, b) => s + Number(b.realAmount || 0), 0);
-    const debt = bills.reduce((s, b) => s + Number(b.debtAmount || 0), 0);
-    const overdueCnt = bills.filter((b) => b.isOverdue && b.billStatus !== 'SETTLED').length;
-    return { recv, real, debt, overdueCnt };
-  }, [bills]);
-
   const flowList = useMemo(() => flows ?? [], [flows]);
   const pagedFlows = flowList;
 
@@ -1078,19 +1070,7 @@ function FinanceContent() {
         });
       }
     }
-    const start = (page - 1) * pageSize;
-    return { items: rows.slice(start, start + pageSize), total: rows.length };
-  }, [flowList, page, pageSize]);
-
-  const flowTotals = useMemo(() => {
-    let income = 0;
-    let expense = 0;
-    for (const f of flowList) {
-      const amt = Number(f.tradeAmount || 0);
-      if (f.tradeDirection === 'PAYABLE') expense += amt;
-      else income += amt;
-    }
-    return { income, expense, net: income - expense };
+    return { items: rows };
   }, [flowList]);
 
   const pagedInvoices = useMemo(() => {
@@ -1952,12 +1932,10 @@ function FinanceContent() {
                           {billBalanceSummary.expense.paid}
                         </div>
                       </>
+                    ) : billBalanceSummaryFailed ? (
+                      <span>收支余额统计加载失败：—</span>
                     ) : (
-                      <>
-                        <span>应收付合计：<strong className="text-[#191b2e]">¥{billTotals.recv.toFixed(2)}</strong></span>
-                        <span className="ml-4 text-[#216c54]">已实收付合计：<strong>¥{billTotals.real.toFixed(2)}</strong></span>
-                        <span className="ml-4 text-[#a43e42]">剩余未结合计：<strong>¥{billTotals.debt.toFixed(2)}</strong></span>
-                      </>
+                      <span>收支余额统计加载中…</span>
                     )}
                   </div>
                 )}
@@ -2280,17 +2258,10 @@ function FinanceContent() {
                           总笔数：<strong>{flowListSummary.totalCount}</strong> 笔
                         </span>
                       </>
+                    ) : flowListSummaryFailed ? (
+                      <span>流水合计加载失败：—</span>
                     ) : (
-                      <>
-                        <span className="text-[#216c54]">收入流水合计：<strong>¥{flowTotals.income.toFixed(2)}</strong></span>
-                        <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowTotals.expense.toFixed(2)}</strong></span>
-                        <span className={flowTotals.net >= 0 ? 'text-[#245ce5]' : 'text-[#a43e42]'}>
-                          净流入额：<strong>¥{flowTotals.net.toFixed(2)}</strong>
-                        </span>
-                        <span>
-                          总笔数：<strong>{flowsTotal}</strong> 笔
-                        </span>
-                      </>
+                      <span>流水合计加载中…</span>
                     )}
                   </div>
                 )}
@@ -2405,7 +2376,7 @@ function FinanceContent() {
                 page={page}
                 pageSize={pageSize}
                 pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
-                total={flattenedFlowItems.total}
+                total={flowsTotal}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
                   setPageSize(n);
