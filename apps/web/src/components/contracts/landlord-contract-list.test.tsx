@@ -313,9 +313,16 @@ describe('房东合同列表对齐', () => {
 
   it('有登记与签字权限时显示登记房东与待签字行签字', async () => {
     await mount();
-    expect(host.textContent?.includes('登记房东')).toBe(true);
-    const signRow = Array.from(host.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes('待签字'));
-    expect(signRow?.textContent?.includes('签字')).toBe(true);
+    const registerBtn = Array.from(host.querySelectorAll('button')).find((el) => el.textContent?.trim() === '登记房东');
+    expect(registerBtn).toBeDefined();
+    const signRow = Array.from(host.querySelectorAll('tbody tr')).find((tr) => {
+      const cells = Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim());
+      return cells[1] === '待签字';
+    });
+    const signBtn = signRow
+      ? Array.from(signRow.querySelectorAll('button')).find((el) => el.textContent?.trim() === '签字')
+      : undefined;
+    expect(signBtn).toBeDefined();
   });
 
   it('没有登记与签字权限时不显示对应按钮', async () => {

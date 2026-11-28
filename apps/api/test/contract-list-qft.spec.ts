@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hashPassword, REDACTED_PHONE } from '@mengine/domain-rules';
+import { hashPassword } from '@mengine/domain-rules';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -24,6 +24,7 @@ function requireE2ESeedPassword(): string {
 const SEED_PASSWORD = requireE2ESeedPassword();
 const MONEY = '1500.00';
 const HIDDEN_MONEY = '***';
+const HIDDEN_PHONE = '***********';
 
 const CORE_VISIBLE = {
   landlordFields: {
@@ -692,7 +693,7 @@ describe('全房通租客合同列表', () => {
     expect(idsOf(byPhone)).toEqual([]);
     const phoneByDoor = await list(phoneBlindToken, { keyword: moneyDoor });
     expect(idsOf(phoneByDoor)).toEqual([moneyId]);
-    expect(phoneByDoor.json.data[0].counterpartyPhoneMasked).toBe(REDACTED_PHONE);
+    expect(phoneByDoor.json.data[0].counterpartyPhoneMasked).toBe(HIDDEN_PHONE);
     const visibleName = await list(r3Token, { keyword: moneyName });
     expect(idsOf(visibleName)).toEqual([moneyId]);
     const visiblePhone = await list(r3Token, { keyword: moneyPhone });
@@ -702,7 +703,7 @@ describe('全房通租客合同列表', () => {
 
     const exported = await exportRows(phoneBlindToken, { keyword: moneyHouseCode });
     expect(exported.status).toBe(200);
-    expect(cell(exported.rows, '租客电话')).toBe(REDACTED_PHONE);
+    expect(cell(exported.rows, '租客电话')).toBe(HIDDEN_PHONE);
     expect(cell(exported.rows, '租金')).toBe(MONEY);
   });
 

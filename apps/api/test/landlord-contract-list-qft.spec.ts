@@ -6,7 +6,9 @@ import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hashPassword, maskPhone, REDACTED_PHONE } from '@mengine/domain-rules';
+import { hashPassword, maskPhone } from '@mengine/domain-rules';
+
+const HIDDEN_PHONE = '***********';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -47,6 +49,9 @@ describe('全房通房东合同列表', () => {
   let landlordDoor = '';
   let tenantMoneyId = '';
   let tenantPhone = '';
+  let tenantBlastIds: string[] = [];
+  let tenantBlastExpectedOrder: string[] = [];
+  let tenantBlastNameOrder: string[] = [];
   let landlordStoreBId = '';
   let landlordId2 = '';
   let landlordPendingId = '';
@@ -378,6 +383,30 @@ describe('全房通房东合同列表', () => {
     tenantMoneyId = tenantRow.id;
     tenantPhone = tenantRow.phone;
 
+    const blastTags = ['TB1', 'TB2', 'TB3', 'TB4'] as const;
+    const blastRows: Array<{ id: string; tag: (typeof blastTags)[number]; at: Date }> = [];
+    for (const tag of blastTags) {
+      const row = await registerTenant(storeA, `${stamp}${tag}`);
+      blastRows.push({
+        id: row.id,
+        tag,
+        at: new Date(
+          tag === 'TB1'
+            ? '2026-11-10T12:00:00.000Z'
+            : tag === 'TB2'
+              ? '2026-11-15T12:00:00.000Z'
+              : '2026-11-16T12:00:00.000Z',
+        ),
+      });
+    }
+    tenantBlastIds = blastRows.map((row) => row.id);
+    const expectedBlast = [...blastRows].sort((a, b) => {
+      const byTime = b.at.getTime() - a.at.getTime();
+      return byTime !== 0 ? byTime : b.id.localeCompare(a.id);
+    });
+    tenantBlastExpectedOrder = expectedBlast.map((row) => row.id);
+    tenantBlastNameOrder = expectedBlast.map((row) => `测试-勿用 租客${stamp}${row.tag}`);
+
     for (let i = 0; i < 6; i += 1) {
       const batch = await registerLandlord(storeA, `S${stamp}${i}`);
       sortLandlordIds.push(batch.contractId);
@@ -424,6 +453,16 @@ describe('全房通房东合同列表', () => {
       await tx.contractTreaty.updateMany({
         where: { id: { in: sortLandlordIds.slice(0, 3) } },
         data: { contractEnd: tieEnd },
+      });
+      for (const row of blastRows) {
+        await tx.contractTreaty.update({
+          where: { id: row.id },
+          data: { createdAt: row.at },
+        });
+      }
+      await tx.contractTreaty.update({
+        where: { id: tenantMoneyId },
+        data: { createdAt: new Date('2026-11-09T08:00:00.000Z') },
       });
     });
   });
@@ -485,7 +524,7 @@ describe('全房通房东合同列表', () => {
     const res = await list(r6MaskToken, 'LANDLORD_PAYABLE', { keyword: landlordDoor });
     expectOk(res, 200);
     const item = res.json.data.find((row: { id: string }) => row.id === landlordId);
-    expect(item?.counterpartyPhoneMasked).toBe(REDACTED_PHONE);
+    expect(item?.counterpartyPhoneMasked).toBe(HIDDEN_PHONE);
     expect(item?.counterpartyNameSnapshot).toBe(`${landlordName[0]}${'*'.repeat(landlordName.length - 1)}`);
     const exp = await app.inject({
       method: 'GET',
@@ -498,7 +537,7 @@ describe('全房通房东合同列表', () => {
     const headers = rows[0] ?? [];
     const phoneIdx = headers.findIndex((h) => h === '房东电话');
     expect(phoneIdx).toBeGreaterThanOrEqual(0);
-    expect(rows[1]?.[phoneIdx]).toBe(REDACTED_PHONE);
+    expect(rows[1]?.[phoneIdx]).toBe(HIDDEN_PHONE);
   });
 
   it('R6 无房东租金押金权限时列表与导出均为 ***', async () => {
@@ -685,15 +724,32 @@ describe('全房通房东合同列表', () => {
     expect(descOrder).toEqual([...tieIds].sort((a, b) => b.localeCompare(a)));
   });
 
-  it('blast-radius：租客种子合同字段不变；有权列表电话仍为部分掩码（排序次级键见房东用例）', async () => {
-    const res = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '100' });
+  it('blast-radius：租客列表与导出 createdAt 倒序、平局 id desc（M3/M7）', async () => {
+    const res = await list(adminToken, 'TENANT_RECEIVABLE', { storeId: storeA, pageSize: '100' });
     expectOk(res, 200);
-    const rows = res.json.data as Array<{ createdAt?: string }>;
-    for (let i = 0; i < rows.length - 1; i += 1) {
-      const a = rows[i]!.createdAt ?? '';
-      const b = rows[i + 1]!.createdAt ?? '';
-      expect(a >= b).toBe(true);
-    }
+    const orderInList = res.json.data
+      .filter((row: { id: string }) => tenantBlastIds.includes(row.id))
+      .map((row: { id: string }) => row.id);
+    expect(orderInList).toEqual(tenantBlastExpectedOrder);
+
+    const exportRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/contracts/export?rentType=TENANT_RECEIVABLE&storeId=${encodeURIComponent(storeA)}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(exportRes.statusCode).toBe(200);
+    const wb = XLSX.read(exportRes.rawPayload, { type: 'buffer' });
+    const sheetRows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, raw: false });
+    const headers = sheetRows[0] ?? [];
+    const nameIdx = headers.findIndex((h) => h === '租客姓名');
+    expect(nameIdx).toBeGreaterThanOrEqual(0);
+    const namesInExport = sheetRows
+      .slice(1)
+      .map((row) => row[nameIdx])
+      .filter((name): name is string => Boolean(name) && name.startsWith('测试-勿用 租客'));
+    const blastNamesInExport = tenantBlastNameOrder.filter((name) => namesInExport.includes(name));
+    expect(blastNamesInExport).toEqual(tenantBlastNameOrder);
+
     const item = res.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
     expect(item).toMatchObject({
       rentPrice: TENANT_MONEY,

@@ -12,10 +12,6 @@
     "./redacted-money": {
       "types": "./src/redacted-money.ts",
       "default": "./src/redacted-money.ts"
-    },
-    "./redacted-phone": {
-      "types": "./src/redacted-phone.ts",
-      "default": "./src/redacted-phone.ts"
     }
   },
   "scripts": {
