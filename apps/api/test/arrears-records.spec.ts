@@ -22,7 +22,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   let adminToken = '';
   let betaToken = '';
   let feeSubjectId = '';
-  let storeId = '';
+  const storeId = DEMO_IDS.storePudong;
   const stamp = Date.now().toString().slice(-6);
   const arrearsScopeTag = `ARR-E2E-${stamp}`;
   const billIds: string[] = [];
@@ -135,8 +135,6 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const subject = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'RECEIVABLE' } });
       feeSubjectId = subject.id;
-      const store = await tx.storeFront.findFirstOrThrow({ where: { companyId: DEMO_IDS.companyAlpha } });
-      storeId = store.id;
     });
 
     const createPos = await req('POST', '/api/v1/rbac/positions', {
