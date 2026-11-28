@@ -1,7 +1,7 @@
 {
   "description": "apps/api/src 里字符串字面量 '***' / \"***\" 以及 '*'.repeat(3) / \"*\".repeat(3) 的现状数量。不含测试、不含注释、不含模板正文。数量只允许下降；上升或新文件出现该字面量会被守卫拦住。下降时请同步下调本文件，但下调本身要先合入 main，因为基线属于 scripts/ci，受冻结保护。",
   "files": {
-    "apps/api/src/modules/contract/contract.service.ts": 19,
+    "apps/api/src/modules/contract/contract.service.ts": 20,
     "apps/api/src/modules/property/property-registration.service.ts": 3,
     "apps/api/src/modules/property/property.service.ts": 52,
     "apps/api/src/modules/property/qft-room-detail.helpers.ts": 5

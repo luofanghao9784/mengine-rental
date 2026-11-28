@@ -366,12 +366,8 @@ describe('财务页拆标签后的共享状态', () => {
     await goto('flows');
     await settle();
     expect(host.textContent?.includes('第 1 页/共 40 条')).toBe(true);
-    expect(
-      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]'),
-    ).toBeTruthy();
-    expect(
-      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]'),
-    ).toBeNull();
+    expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]')).not.toBeNull();
+    expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]')).toBeNull();
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=30')).toBe(true);
 
     await clickText(host, '账单');
@@ -418,12 +414,8 @@ describe('财务页拆标签后的共享状态', () => {
     await clickLabel(host, '下一页');
     await settle();
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=2&pageSize=30')).toBe(true);
-    expect(
-      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]'),
-    ).toBeTruthy();
-    expect(
-      host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]'),
-    ).toBeNull();
+    expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]')).not.toBeNull();
+    expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]')).toBeNull();
     await clickText(host, '展开收支余额统计');
     await settle();
     expect(paths().some((path) => path.startsWith('/api/v1/finance/flows/summary?'))).toBe(true);
