@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES, type ReserveHousingQftFields } from '@mengine/contracts';
+import {
+  ERROR_CODES,
+  RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
+  RESERVE_CUSTOMER_EXPORT_HEADERS,
+  type CreateReserveCustomerRequest,
+  type ReserveHousingQftFields,
+  type UpdateReserveCustomerRequest,
+} from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   encryptPii,
@@ -81,6 +88,21 @@ export const RESERVE_HOUSING_EXPORT_HEADERS = [
   '跟进人',
   '房源状态',
 ] as const;
+
+export interface ReserveCustomerListFilters {
+  demandKind?: string;
+  purposeCode?: string;
+  groupId?: string;
+  clientSurname?: string;
+  phone?: string;
+  onlyMine?: boolean;
+  publicOrPrivate?: number;
+  clientState?: string;
+  urgencyLevel?: string;
+  demandTypeCode?: string;
+  salesmanMemberId?: string;
+  storeId?: string;
+}
 
 @Injectable()
 export class CrmService {
@@ -847,32 +869,121 @@ export class CrmService {
     });
   }
 
-  async listReserveCustomers(
+  private static readonly RESERVE_CUSTOMER_URGENCY_LABEL: Record<string, string> = {
+    HIGH: '着急',
+    MEDIUM: '一般',
+    LOW: '不着急',
+  };
+
+  private static readonly RESERVE_CUSTOMER_STATE_LABEL: Record<string, string> = {
+    FOLLOWING: '跟进中',
+    BOOKED: '已预约',
+    SIGNED: '已签约',
+    LOST: '已流失',
+  };
+
+  private static rentScopeOf(businessType: string | null): 'WHOLE' | 'JOINT' | 'ANY' {
+    if (businessType === 'WHOLE') return 'WHOLE';
+    if (businessType === 'JOINT') return 'JOINT';
+    return 'ANY';
+  }
+
+  private static rentScopeLabel(scope: 'WHOLE' | 'JOINT' | 'ANY'): string {
+    return scope === 'WHOLE' ? '整租' : scope === 'JOINT' ? '合租' : '不限';
+  }
+
+  private static formatRange(min: Prisma.Decimal | null, max: Prisma.Decimal | null): string {
+    if (!min && !max) return '';
+    return `${min ? toMoneyStr(min) : ''}-${max ? toMoneyStr(max) : ''}`;
+  }
+
+  /** 电话搜索只对能看到完整电话的角色开放；其余角色一律不命中，避免按电话探测库里有没有这个客户。 */
+  private buildReserveCustomerFilterConditions(
     tenant: TenantContext,
-    filters: {
-      publicOrPrivate?: number;
-      clientState?: string;
-      urgencyLevel?: string;
-      demandTypeCode?: string;
-      salesmanMemberId?: string;
-      storeId?: string;
-    },
-    page = 1,
-    pageSize = 20,
+    filters: ReserveCustomerListFilters,
+  ): Prisma.ReserveCustomerWhereInput[] {
+    const phone = filters.phone?.trim();
+    return [
+      workStoreWhere(tenant, filters.storeId),
+      ...(filters.demandKind ? [{ demandKind: filters.demandKind }] : []),
+      ...(filters.purposeCode ? [{ purposeCode: filters.purposeCode }] : []),
+      ...(filters.groupId ? [{ groupId: filters.groupId }] : []),
+      ...(filters.clientSurname?.trim()
+        ? [{ clientSurname: { contains: filters.clientSurname.trim(), mode: Prisma.QueryMode.insensitive } }]
+        : []),
+      ...(phone
+        ? [tenant.isSuperManager ? { phoneHash: hmacBlindIndex(phone) } : { id: { in: [] as string[] } }]
+        : []),
+      ...(filters.publicOrPrivate ? [{ publicOrPrivate: filters.publicOrPrivate }] : []),
+      ...(filters.clientState ? [{ clientState: filters.clientState }] : []),
+      ...(filters.urgencyLevel ? [{ urgencyLevel: filters.urgencyLevel }] : []),
+      ...(filters.demandTypeCode ? [{ demandTypeCode: filters.demandTypeCode }] : []),
+      ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
+      ...(filters.onlyMine
+        ? [{ OR: [{ salesmanMemberId: tenant.memberId }, { followerMemberId: tenant.memberId }] }]
+        : []),
+    ];
+  }
+
+  private async loadMemberNames(tx: Prisma.TransactionClient, ids: Array<string | null | undefined>) {
+    const unique = Array.from(new Set(ids.filter((v): v is string => Boolean(v))));
+    const members = unique.length
+      ? await tx.companyMember.findMany({ where: { id: { in: unique } }, select: { id: true, displayName: true } })
+      : [];
+    return new Map(members.map((m) => [m.id, m.displayName]));
+  }
+
+  private serializeReserveCustomerRow(
+    c: Prisma.ReserveCustomerGetPayload<{ include: { store: { select: { storeName: true } } } }>,
+    memberName: Map<string, string>,
   ) {
+    const logs = Array.isArray(c.followUpLogs) ? c.followUpLogs : [];
+    return {
+      id: c.id,
+      storeId: c.storeId,
+      storeName: c.store.storeName,
+      groupId: c.groupId ?? null,
+      demandKind: c.demandKind,
+      contactType: c.contactType ?? null,
+      dataSource: c.dataSource ?? RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
+      createdByMemberId: c.createdByMemberId ?? null,
+      createdByName: c.createdByMemberId ? memberName.get(c.createdByMemberId) ?? null : null,
+      clientSurname: c.clientSurname,
+      salutation: c.salutation,
+      phoneMasked: c.phoneMasked,
+      seekRentAddress: c.seekRentAddress,
+      businessType: c.businessType,
+      rentScope: CrmService.rentScopeOf(c.businessType),
+      demandTypeCode: c.demandTypeCode,
+      layoutRooms: c.demandTypeCode ?? null,
+      purposeCode: c.purposeCode,
+      sourceChannelCode: c.sourceChannelCode,
+      minArea: c.minArea ? toMoneyStr(c.minArea) : null,
+      maxArea: c.maxArea ? toMoneyStr(c.maxArea) : null,
+      minMoney: c.minMoney ? toMoneyStr(c.minMoney) : null,
+      maxMoney: c.maxMoney ? toMoneyStr(c.maxMoney) : null,
+      urgencyLevel: c.urgencyLevel,
+      clientState: c.clientState,
+      publicOrPrivate: c.publicOrPrivate,
+      salesmanMemberId: c.salesmanMemberId ?? null,
+      salesmanName: c.salesmanMemberId ? memberName.get(c.salesmanMemberId) ?? null : null,
+      followerMemberId: c.followerMemberId ?? null,
+      followUpAt: c.followUpAt?.toISOString() ?? null,
+      followUpCount: logs.length,
+      followUpLogs: logs,
+      createdAt: c.createdAt.toISOString(),
+    };
+  }
+
+  private buildReserveCustomerWhere(tenant: TenantContext, filters: ReserveCustomerListFilters) {
+    return {
+      AND: [this.buildReserveCustomerScopeWhere(tenant), ...this.buildReserveCustomerFilterConditions(tenant, filters)],
+    } satisfies Prisma.ReserveCustomerWhereInput;
+  }
+
+  async listReserveCustomers(tenant: TenantContext, filters: ReserveCustomerListFilters, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveCustomerScopeWhere(tenant);
-      const where: Prisma.ReserveCustomerWhereInput = {
-        AND: [
-          scopeWhere,
-          workStoreWhere(tenant, filters.storeId),
-          ...(filters.publicOrPrivate ? [{ publicOrPrivate: filters.publicOrPrivate }] : []),
-          ...(filters.clientState ? [{ clientState: filters.clientState }] : []),
-          ...(filters.urgencyLevel ? [{ urgencyLevel: filters.urgencyLevel }] : []),
-          ...(filters.demandTypeCode ? [{ demandTypeCode: filters.demandTypeCode }] : []),
-          ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
-        ],
-      };
+      const where = this.buildReserveCustomerWhere(tenant, filters);
 
       const [items, total] = await Promise.all([
         tx.reserveCustomer.findMany({
@@ -885,32 +996,50 @@ export class CrmService {
         tx.reserveCustomer.count({ where }),
       ]);
 
-      return {
-        items: items.map((c) => ({
-          id: c.id,
-          storeId: c.storeId,
-          storeName: c.store.storeName,
-          clientSurname: c.clientSurname,
-          salutation: c.salutation,
-          phoneMasked: c.phoneMasked,
-          seekRentAddress: c.seekRentAddress,
-          businessType: c.businessType,
-          demandTypeCode: c.demandTypeCode,
-          purposeCode: c.purposeCode,
-          sourceChannelCode: c.sourceChannelCode,
-          minMoney: c.minMoney ? toMoneyStr(c.minMoney) : null,
-          maxMoney: c.maxMoney ? toMoneyStr(c.maxMoney) : null,
-          urgencyLevel: c.urgencyLevel,
-          clientState: c.clientState,
-          publicOrPrivate: c.publicOrPrivate,
-          salesmanMemberId: c.salesmanMemberId ?? null,
-          followerMemberId: c.followerMemberId ?? null,
-          followUpAt: c.followUpAt?.toISOString() ?? null,
-          followUpLogs: Array.isArray(c.followUpLogs) ? c.followUpLogs : [],
-          createdAt: c.createdAt.toISOString(),
-        })),
-        total,
-      };
+      const memberName = await this.loadMemberNames(
+        tx,
+        items.flatMap((c) => [c.createdByMemberId, c.salesmanMemberId]),
+      );
+      return { items: items.map((c) => this.serializeReserveCustomerRow(c, memberName)), total };
+    });
+  }
+
+  /** 导出与列表同口径：同一套作用域、同一套筛选、不含电话（含掩码）。 */
+  async exportReserveCustomersXlsx(tenant: TenantContext, filters: ReserveCustomerListFilters): Promise<Buffer> {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const rows = await tx.reserveCustomer.findMany({
+        where: this.buildReserveCustomerWhere(tenant, filters),
+        include: { store: { select: { storeName: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 5000,
+      });
+      const memberName = await this.loadMemberNames(
+        tx,
+        rows.flatMap((c) => [c.createdByMemberId, c.salesmanMemberId]),
+      );
+
+      const matrix: Array<Array<string | number>> = rows.map((c) => {
+        const row = this.serializeReserveCustomerRow(c, memberName);
+        return [
+          row.storeName,
+          row.clientSurname,
+          row.seekRentAddress ?? '',
+          CrmService.rentScopeLabel(row.rentScope),
+          row.layoutRooms ?? '',
+          CrmService.formatRange(c.minArea, c.maxArea),
+          CrmService.formatRange(c.minMoney, c.maxMoney),
+          row.sourceChannelCode ?? '',
+          row.purposeCode ?? '',
+          row.salesmanName ?? '',
+          row.urgencyLevel ? CrmService.RESERVE_CUSTOMER_URGENCY_LABEL[row.urgencyLevel] ?? row.urgencyLevel : '',
+          row.followUpCount,
+          CrmService.RESERVE_CUSTOMER_STATE_LABEL[row.clientState] ?? row.clientState,
+          row.dataSource,
+          row.createdByName ?? '',
+          row.createdAt.slice(0, 10),
+        ];
+      });
+      return buildQftExcelBuffer([...RESERVE_CUSTOMER_EXPORT_HEADERS], matrix);
     });
   }
 
@@ -942,25 +1071,31 @@ export class CrmService {
     };
   }
 
-  async createReserveCustomer(
-    tenant: TenantContext,
-    input: {
-      storeId?: string;
-      groupId?: string | null;
-      clientSurname: string;
-      salutation?: string | null;
-      phone: string;
-      seekRentAddress?: string | null;
-      businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT' | null;
-      demandTypeCode?: string | null;
-      purposeCode?: string | null;
-      sourceChannelCode?: string | null;
-      minMoney?: string | null;
-      maxMoney?: string | null;
-      urgencyLevel?: string | null;
-      publicOrPrivate: 1 | 2;
-    },
-  ) {
+  /** 电话掩码（138****0000）不能当真值写回，创建与编辑都拒绝。 */
+  private assertNoReserveCustomerMaskedWriteBack(input: { phone?: string | null }): void {
+    if (input.phone != null && isMaskedPlaceholder(input.phone)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '联系电话为脱敏占位，不能写回；请填写完整号码',
+      );
+    }
+  }
+
+  async createReserveCustomer(tenant: TenantContext, input: CreateReserveCustomerRequest) {
+    this.assertNoReserveCustomerMaskedWriteBack(input);
+    const qft = 'rentScope' in input ? input : null;
+    const legacy = 'rentScope' in input ? null : input;
+    if (qft && qft.demandKind !== 'RENT') {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '求购录入表单待采集，暂不接受求购',
+      );
+    }
+    const businessType = qft ? (qft.rentScope === 'ANY' ? null : qft.rentScope) : legacy?.businessType ?? null;
+    const demandTypeCode = qft ? qft.layoutRooms : legacy?.demandTypeCode ?? null;
+
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
       assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
@@ -973,6 +1108,28 @@ export class CrmService {
       }))) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联分组不存在');
       }
+
+      let salesmanMemberId = tenant.memberId;
+      if (qft?.salesmanMemberId && qft.salesmanMemberId !== tenant.memberId) {
+        if (tenant.dataRange === 'SELF') {
+          throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '无权指定其他业务员');
+        }
+        const salesman = await tx.companyMember.findFirst({
+          where: {
+            id: qft.salesmanMemberId,
+            companyId: tenant.companyId,
+            storeId,
+            employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
+            isDisabled: false,
+          },
+          select: { id: true },
+        });
+        if (!salesman) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选业务员不存在或不在该门店');
+        }
+        salesmanMemberId = salesman.id;
+      }
+
       const policy = await this.loadProtectPolicyInTx(tx, tenant.companyId);
       const pHash = hmacBlindIndex(input.phone);
 
@@ -995,7 +1152,7 @@ export class CrmService {
           where: {
             companyId: tenant.companyId,
             deletedAt: null,
-            salesmanMemberId: tenant.memberId,
+            salesmanMemberId,
             publicOrPrivate: input.publicOrPrivate,
           },
         });
@@ -1013,23 +1170,29 @@ export class CrmService {
           companyId: tenant.companyId,
           storeId,
           groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
+          demandKind: 'RENT',
+          contactType: qft?.contactType ?? null,
+          dataSource: (qft?.dataSource ?? '').trim() || RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
+          createdByMemberId: tenant.memberId,
           clientSurname: input.clientSurname,
           salutation: input.salutation ?? null,
           phoneEncrypted: encryptPii(input.phone),
           phoneHash: pHash,
           phoneMasked: maskPhone(input.phone),
           seekRentAddress: input.seekRentAddress ?? null,
-          businessType: input.businessType ?? null,
-          demandTypeCode: input.demandTypeCode ?? null,
+          businessType,
+          demandTypeCode,
           purposeCode: input.purposeCode ?? null,
           sourceChannelCode: input.sourceChannelCode ?? null,
+          minArea: qft?.minArea ?? null,
+          maxArea: qft?.maxArea ?? null,
           minMoney: input.minMoney ?? null,
           maxMoney: input.maxMoney ?? null,
           urgencyLevel: input.urgencyLevel ?? 'MEDIUM',
           clientState: 'FOLLOWING',
           publicOrPrivate: input.publicOrPrivate,
-          salesmanMemberId: tenant.memberId,
-          followerMemberId: tenant.memberId,
+          salesmanMemberId,
+          followerMemberId: salesmanMemberId,
           followUpAt: new Date(),
         },
         include: { store: { select: { storeName: true } } },
@@ -1037,6 +1200,7 @@ export class CrmService {
 
       return {
         id: created.id,
+        demandKind: created.demandKind,
         clientSurname: created.clientSurname,
         salutation: created.salutation,
         phoneMasked: created.phoneMasked,
@@ -1044,35 +1208,27 @@ export class CrmService {
         publicOrPrivate: created.publicOrPrivate,
         salesmanMemberId: created.salesmanMemberId,
         followerMemberId: created.followerMemberId,
+        createdByMemberId: created.createdByMemberId,
+        dataSource: created.dataSource,
         storeName: created.store.storeName,
       };
     });
   }
 
-  async updateReserveCustomer(
-    tenant: TenantContext,
-    id: string,
-    input: {
-      clientSurname?: string;
-      salutation?: string | null;
-      phone?: string;
-      seekRentAddress?: string | null;
-      businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT' | null;
-      minMoney?: string | null;
-      maxMoney?: string | null;
-      urgencyLevel?: string | null;
-      clientState?: 'FOLLOWING' | 'BOOKED' | 'SIGNED' | 'LOST';
-      publicOrPrivate?: 1 | 2;
-      followUpNow?: boolean;
-      followUpNote?: string;
-    },
-  ) {
+  async updateReserveCustomer(tenant: TenantContext, id: string, input: UpdateReserveCustomerRequest) {
+    this.assertNoReserveCustomerMaskedWriteBack(input);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.reserveCustomer.findFirst({ where: { id, deletedAt: null } });
       if (!existing) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve customer not found');
       }
       await this.assertReserveCustomerInScope(tx, tenant, existing.id);
+
+      const nextMinArea = input.minArea !== undefined ? input.minArea : existing.minArea?.toString() ?? null;
+      const nextMaxArea = input.maxArea !== undefined ? input.maxArea : existing.maxArea?.toString() ?? null;
+      if (nextMinArea && nextMaxArea && Number(nextMinArea) > Number(nextMaxArea)) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '面积下限不能大于上限');
+      }
 
       const policy = await this.loadProtectPolicyInTx(tx, tenant.companyId);
       if (input.phone !== undefined && policy.preventDuplicatePhone) {
@@ -1115,6 +1271,10 @@ export class CrmService {
       }
 
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
+      const nextBusinessType =
+        input.rentScope !== undefined
+          ? input.rentScope === 'ANY' ? null : input.rentScope
+          : input.businessType;
 
       const updated = await tx.reserveCustomer.update({
         where: { id },
@@ -1129,7 +1289,13 @@ export class CrmService {
               }
             : {}),
           ...(input.seekRentAddress !== undefined ? { seekRentAddress: input.seekRentAddress } : {}),
-          ...(input.businessType !== undefined ? { businessType: input.businessType } : {}),
+          ...(nextBusinessType !== undefined ? { businessType: nextBusinessType } : {}),
+          ...(input.contactType !== undefined ? { contactType: input.contactType } : {}),
+          ...(input.dataSource !== undefined ? { dataSource: input.dataSource } : {}),
+          ...(input.layoutRooms !== undefined ? { demandTypeCode: input.layoutRooms } : {}),
+          ...(input.purposeCode !== undefined ? { purposeCode: input.purposeCode } : {}),
+          ...(input.minArea !== undefined ? { minArea: input.minArea } : {}),
+          ...(input.maxArea !== undefined ? { maxArea: input.maxArea } : {}),
           ...(input.minMoney !== undefined ? { minMoney: input.minMoney } : {}),
           ...(input.maxMoney !== undefined ? { maxMoney: input.maxMoney } : {}),
           ...(input.clientState !== undefined ? { clientState: input.clientState } : {}),
