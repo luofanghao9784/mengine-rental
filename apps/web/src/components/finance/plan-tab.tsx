@@ -159,7 +159,7 @@ export function PlanTabRoot({
     mutationFn: async (values: IncomePlanFormValues) => {
       await apiRequest('/api/v1/finance/income-plans', {
         method: 'POST',
-        body: JSON.stringify({ ...values, payMode: 'EVEN' }),
+        body: values,
       });
     },
     onSuccess: () => {

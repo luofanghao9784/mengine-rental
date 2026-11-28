@@ -1,7 +1,7 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import type { CreateIncomePlanRequest } from '@mengine/contracts';
 import { ERROR_CODES } from '@mengine/contracts';
-import type { Prisma } from '@mengine/database';
+import type { Prisma, TenantTxClient } from '@mengine/database';
 import {
   compareMoney,
   evaluateFieldPermissions,
@@ -174,35 +174,37 @@ export class IncomePlanService {
   }
 
   async getPlan(tenant: TenantContext, planId: string) {
-    return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const plan = await tx.incomeExpenditurePlan.findFirst({
-        where: { AND: [workStoreWhere(tenant), buildIncomePlanScopeWhere(tenant), { id: planId }] },
-        include: {
-          store: { select: { storeName: true } },
-          creator: { select: { displayName: true } },
-          periods: { orderBy: { seq: 'asc' } },
-        },
-      });
-      if (!plan) {
-        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '收支计划不存在或超出权限');
-      }
-      const flags = evaluateFieldPermissions(tenant);
-      const visible = incomePlanAmountVisible(tenant.isSuperManager, flags, plan.kindCode);
-      const row = this.mapRow(tenant, plan);
-      return {
-        ...row,
-        payMode: plan.payMode,
-        firstDueDate: plan.firstDueDate.toISOString().slice(0, 10),
-        intervalMonths: plan.intervalMonths,
-        periods: plan.periods.map((p) => ({
-          seq: p.seq,
-          dueDate: p.dueDate.toISOString().slice(0, 10),
-          amount: redactMoney(toMoneyStr(p.amount.toString()), visible),
-          completedAmount: redactMoney(toMoneyStr(p.completedAmount.toString()), visible),
-          status: p.status,
-        })),
-      };
+    return this.prisma.withTenant(tenant.companyId, (tx) => this.readPlan(tx, tenant, planId));
+  }
+
+  private async readPlan(tx: TenantTxClient, tenant: TenantContext, planId: string) {
+    const plan = await tx.incomeExpenditurePlan.findFirst({
+      where: { AND: [workStoreWhere(tenant), buildIncomePlanScopeWhere(tenant), { id: planId }] },
+      include: {
+        store: { select: { storeName: true } },
+        creator: { select: { displayName: true } },
+        periods: { orderBy: { seq: 'asc' } },
+      },
     });
+    if (!plan) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '收支计划不存在或超出权限');
+    }
+    const flags = evaluateFieldPermissions(tenant);
+    const visible = incomePlanAmountVisible(tenant.isSuperManager, flags, plan.kindCode);
+    const row = this.mapRow(tenant, plan);
+    return {
+      ...row,
+      payMode: plan.payMode,
+      firstDueDate: plan.firstDueDate.toISOString().slice(0, 10),
+      intervalMonths: plan.intervalMonths,
+      periods: plan.periods.map((p) => ({
+        seq: p.seq,
+        dueDate: p.dueDate.toISOString().slice(0, 10),
+        amount: redactMoney(toMoneyStr(p.amount.toString()), visible),
+        completedAmount: redactMoney(toMoneyStr(p.completedAmount.toString()), visible),
+        status: p.status,
+      })),
+    };
   }
 
   async createPlan(tenant: TenantContext, input: CreateIncomePlanRequest) {
@@ -259,7 +261,7 @@ export class IncomePlanService {
         },
         select: { id: true },
       });
-      return this.getPlan(tenant, created.id);
+      return this.readPlan(tx, tenant, created.id);
     });
   }
 

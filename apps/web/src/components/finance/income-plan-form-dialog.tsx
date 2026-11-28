@@ -162,6 +162,7 @@ export function IncomePlanFormDialog({
             <span className="text-[#a43e42]">*</span>
             {direction === 'RECEIVABLE' ? '应收种类' : '应支种类'}
             <MwSelect
+              aria-label={direction === 'RECEIVABLE' ? '应收种类' : '应支种类'}
               value={kindCode}
               onChange={(e) => setKindCode(e.target.value)}
               options={kindOptions.map((k) => ({ value: k, label: k }))}
@@ -180,7 +181,7 @@ export function IncomePlanFormDialog({
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="text-[#a43e42]">*</span>计划总金额
-              <input className="mw-input mt-1 w-full" value={totalAmount} onChange={(e) => setTotalAmount(e.target.value)} />
+              <input name="totalAmount" className="mw-input mt-1 w-full" value={totalAmount} onChange={(e) => setTotalAmount(e.target.value)} />
             </label>
             <label className="block">
               <span className="text-[#a43e42]">*</span>
@@ -250,6 +251,7 @@ export function IncomePlanFormDialog({
               <span className="text-[#a43e42]">*</span>具体关联人或单位
               <input
                 className="mw-input mt-1 w-full"
+                name="relatedPartyName"
                 value={relatedPartyName}
                 onChange={(e) => setRelatedPartyName(e.target.value)}
               />
