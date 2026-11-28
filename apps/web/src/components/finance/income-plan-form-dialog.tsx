@@ -10,7 +10,7 @@ import {
   PLAN_RELATED_PARTY_TYPES,
   RECEIVABLE_PLAN_KIND_CODES,
   evenPerPeriodAmountPreview,
-} from '@mengine/domain-rules';
+} from '@/lib/income-plan-ui-constants';
 
 type PlanDirection = 'RECEIVABLE' | 'PAYABLE';
 
