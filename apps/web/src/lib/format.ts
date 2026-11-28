@@ -15,3 +15,12 @@ export function normalizeMoneyInput(raw: string, fallback = '0.00'): string {
   if (cleanInt === '0' && cleanFrac === '00') return '0.00';
   return `${neg ? '-' : ''}${cleanInt}.${cleanFrac}`;
 }
+
+/**
+ * 工单金额单元格。服务端已按权限决定是否返回掩码，前端只照原样显示：
+ * 数字加货币符号，非数字（例如 `***` 掩码）不补符号，也不解析成数字。
+ */
+export function formatMoneyCell(amount: string | null | undefined): string {
+  if (amount == null || amount === '') return '—';
+  return /^\d+(\.\d+)?$/.test(amount) ? `¥${amount}` : amount;
+}

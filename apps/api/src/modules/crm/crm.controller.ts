@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import {
   AUTH_CODES,
   BatchTransferCrmSalesmanSchema,
@@ -12,6 +13,7 @@ import {
   uuidSchema,
 } from '@mengine/contracts';
 import { DomainHttpException, paginated } from '../../common/http-envelope';
+import { sendExcelReply } from '../../common/excel.util';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { CrmService } from './crm.service';
@@ -31,6 +33,9 @@ export class CrmController {
     @Query('plateType') plateType?: string,
     @Query('auditStatus') auditStatus?: string,
     @Query('businessType') businessType?: string,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('onlyMine') onlyMine?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
@@ -39,12 +44,59 @@ export class CrmController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.crmService.listReserveHousings(
       tenant,
-      { plateType, auditStatus, businessType, storeId },
+      { plateType, auditStatus, businessType, storeId, groupId, doorNumber, onlyMine: onlyMine === 'true' },
       page,
       pageSize,
     );
     return paginated(items, page, pageSize, total);
   }
+
+  /** 导出房源：与列表同口径、同遮蔽，Excel 走 Fastify 直接回二进制。 */
+  @Get('reserve-housings/export')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  async exportReserveHousings(
+    @CurrentTenant() tenant: TenantContext,
+    @Res() reply: FastifyReply,
+    @Query('plateType') plateType?: string,
+    @Query('auditStatus') auditStatus?: string,
+    @Query('businessType') businessType?: string,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('onlyMine') onlyMine?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    const buffer = await this.crmService.exportReserveHousingsXlsx(tenant, {
+      plateType,
+      auditStatus,
+      businessType,
+      storeId,
+      groupId,
+      doorNumber,
+      onlyMine: onlyMine === 'true',
+    });
+    sendExcelReply(reply, `储备房源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
+  }
+
+  /** 操作日志：只读本模块实体的审计流水。 */
+  @Get('reserve-housings/operation-logs')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  async listReserveHousingOperationLogs(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('page') pageStr?: string,
+    @Query('pageSize') pageSizeStr?: string,
+  ) {
+    const page = Math.max(1, Number(pageStr || 1));
+    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
+    const { items, total } = await this.crmService.listReserveHousingOperationLogs(tenant, page, pageSize);
+    return paginated(items, page, pageSize, total);
+  }
+
+  @Get('reserve-housings/:id')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  getReserveHousing(@CurrentTenant() tenant: TenantContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.crmService.getReserveHousingDetail(tenant, id);
+  }
+
 
   @Post('reserve-housings/batch-salesman')
   @HttpCode(HttpStatus.OK)

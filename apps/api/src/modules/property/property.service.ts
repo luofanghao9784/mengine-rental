@@ -14,6 +14,7 @@ import {
   projectRoomWithFieldMasking,
   REDACTED_MONEY,
   redactAggregate,
+  redactMoney,
   resolveEffectiveRules,
   resolveFieldVisible,
   subMoney,
@@ -39,6 +40,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { workOrderMoneyVisible } from '../operations/operations.service';
 import {
   assertMembersInCompany,
   PropertyStaffService,
@@ -3963,6 +3965,7 @@ export class PropertyService {
         });
 
       const activeEarnest = depositBills.filter((b) => b.billStatus !== 'CANCELLED');
+      const workOrderAmountVisible = workOrderMoneyVisible(tenant);
       const availableTabs = [
         'BASIC',
         'LANDLORD',
@@ -4213,8 +4216,8 @@ export class PropertyService {
             source: w.source,
             description: w.description,
             orderStatus: w.orderStatus,
-            collectCost: toMoneyStr(w.collectCost),
-            partsCost: toMoneyStr(w.partsCost),
+            collectCost: redactMoney(w.collectCost, workOrderAmountVisible),
+            partsCost: redactMoney(w.partsCost, workOrderAmountVisible),
             assigneeName: w.assignee?.displayName ?? null,
             createdAt: w.createdAt.toISOString().slice(0, 10),
           })),
@@ -4227,7 +4230,7 @@ export class PropertyService {
             source: w.source,
             description: w.description,
             orderStatus: w.orderStatus,
-            collectCost: toMoneyStr(w.collectCost),
+            collectCost: redactMoney(w.collectCost, workOrderAmountVisible),
             assigneeName: w.assignee?.displayName ?? null,
             createdAt: w.createdAt.toISOString().slice(0, 10),
           })),
@@ -4599,6 +4602,7 @@ export class PropertyService {
           : [];
 
       const perms = evaluateFieldPermissions(tenant);
+      const workOrderAmountVisible = workOrderMoneyVisible(tenant);
       const selfMatch = {
         isCreator: housing.creatorMemberId === tenant.memberId,
         isSalesman: housing.salesmanMemberId === tenant.memberId,
@@ -5034,7 +5038,7 @@ export class PropertyService {
             roomNumber: roomLabelMap.get(w.roomId) || '-',
             description: w.description,
             orderStatus: w.orderStatus,
-            collectCost: toMoneyStr(w.collectCost),
+            collectCost: redactMoney(w.collectCost, workOrderAmountVisible),
           })),
         tenantContracts: contracts
           .filter((c) => c.rentType === 'TENANT_RECEIVABLE')
@@ -5201,7 +5205,7 @@ export class PropertyService {
             roomNumber: roomLabelMap.get(w.roomId) || '-',
             description: w.description,
             orderStatus: w.orderStatus,
-            collectCost: toMoneyStr(w.collectCost),
+            collectCost: redactMoney(w.collectCost, workOrderAmountVisible),
           })),
         cleanings: workOrders
           .filter((w) => w.kind === 'CLEANING')
@@ -5211,7 +5215,7 @@ export class PropertyService {
             roomNumber: roomLabelMap.get(w.roomId) || '-',
             description: w.description,
             orderStatus: w.orderStatus,
-            collectCost: toMoneyStr(w.collectCost),
+            collectCost: redactMoney(w.collectCost, workOrderAmountVisible),
           })),
         patrols: patrolTasks.map((p) => ({
           id: p.id,

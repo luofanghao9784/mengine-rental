@@ -38,7 +38,7 @@ import {
 } from '@/components/property/property-labels';
 import { RoomMediaItem, RoomMediaSection } from '@/components/room-media-section';
 import { apiRequest } from '@/lib/api';
-import { normalizeMoneyInput } from '@/lib/format';
+import { formatMoneyCell, normalizeMoneyInput } from '@/lib/format';
 import {
   APPROVAL_STATUS_BADGES,
   ASSET_CATEGORY_LABELS,
@@ -2198,7 +2198,7 @@ export function RoomDetailModal({
                                 <td className="px-3 py-2.5 text-[#191b2e]">{w.description}</td>
                                 <td className="whitespace-nowrap px-3 py-2.5 text-[#526077]">{w.assigneeName || '待指派'}</td>
                                 <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">
-                                  ¥{w.collectCost} / ¥{w.partsCost}
+                                  {formatMoneyCell(w.collectCost)} / {formatMoneyCell(w.partsCost)}
                                 </td>
                                 <td className="whitespace-nowrap px-3 py-2.5">
                                   <span className={WORK_ORDER_STATUS_BADGES[w.orderStatus]?.className || ''}>
@@ -2255,7 +2255,7 @@ export function RoomDetailModal({
                                 </td>
                                 <td className="px-3 py-2.5 text-[#191b2e]">{w.description}</td>
                                 <td className="whitespace-nowrap px-3 py-2.5 text-[#526077]">{w.assigneeName || '待指派'}</td>
-                                <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">¥{w.collectCost}</td>
+                                <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">{formatMoneyCell(w.collectCost)}</td>
                                 <td className="whitespace-nowrap px-3 py-2.5">
                                   <span className={WORK_ORDER_STATUS_BADGES[w.orderStatus]?.className || ''}>
                                     {WORK_ORDER_STATUS_BADGES[w.orderStatus]?.label || w.orderStatus}
