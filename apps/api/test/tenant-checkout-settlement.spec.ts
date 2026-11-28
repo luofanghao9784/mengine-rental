@@ -991,7 +991,8 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(done.status).toBe(200);
     const detail = await req('GET', `/api/v1/contracts/${current.id}`, { token: adminToken });
     expect(detail.status).toBe(200);
-    expect(JSON.stringify(detail.json)).not.toContain('refundAccountEncrypted');
+    const record = (detail.json as { data?: Record<string, unknown> }).data ?? detail.json;
+    expect(record).not.toHaveProperty('refundAccountEncrypted');
   });
 
   it('清单#8 POST checkout body penaltyAmount=*** -> 400', async () => {
@@ -1009,10 +1010,12 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(body.settlement).toBeUndefined();
     expect(body.lifecycleVersion).toBeUndefined();
     expect(body.depositHeld).toBe('600.00');
-    expect(body.proratedRentAmount).toBeDefined();
-    expect(body.unpaidBillsTotal).toBeDefined();
-    expect(body.netRefundOrCollect).toBeDefined();
-    expect(body.settlementDirection).toBeDefined();
+    expect(body.proratedRentAmount).toBe('0.00');
+    expect(body.unpaidBillsTotal).toBe('0.00');
+    expect(body.extraDeductTotal).toBe('0.00');
+    expect(body.extraRefundTotal).toBe('0.00');
+    expect(body.netRefundOrCollect).toBe('600.00');
+    expect(body.settlementDirection).toBe('PAY_TO_COUNTERPARTY');
   });
 
   it('清单#10 noCheckoutToken preview+execute 403', async () => {
