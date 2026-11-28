@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import IotPage from '@/app/iot/page';
+import { QftRoomDetailModal } from '@/components/qft/qft-room-detail-modal';
 import { IotBindDialog, csvCell, iotExportNotice, type IotDeviceRow, type IotSummary } from './iot-shared';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -133,6 +134,17 @@ describe('智能硬件审核回归', () => {
           id: '测试-勿用-房间', housingId: '测试-勿用-房源', storeId: '测试-勿用-门店', communityName: '测试-勿用 小区',
         }] } };
       }
+      if (url.pathname.endsWith('/detail-modal')) {
+        return { data: {
+          modalTitle: '测试-勿用 房间',
+          tabCounts: { meters: 0 },
+          tenantIntent: {},
+          rightRail: {
+            media: { photos: [] },
+            smartDevices: [{ deviceType: 'HOT_WATER_METER' }],
+          },
+        } };
+      }
       if (url.pathname.endsWith('/records')) return { data: [] };
       if (url.pathname.endsWith('/notify-targets')) {
         return { data: { abnormalNotifyRoles: ['BUTLER'], recipients: [{
@@ -215,6 +227,14 @@ describe('智能硬件审核回归', () => {
     const serials = Array.from(host.querySelectorAll('tbody tr td')).map((cell) => cell.textContent);
     expect(serials).not.toContain('测试-勿用-序列号-1');
     expect(host.textContent).toContain('共 34 条');
+  });
+
+  it('房源列表房间详情的水电页签生成对应表计和房间链接', async () => {
+    await render(<QftRoomDetailModal roomId="测试-勿用-房间" initialTab="meters" onClose={vi.fn()} />);
+    const link = host.querySelector<HTMLAnchorElement>('a[href^="/iot?"]');
+    expect(link?.textContent?.trim()).toBe('前往水电充值/抄表');
+    expect(new URL(link!.href).searchParams.get('roomId')).toBe('测试-勿用-房间');
+    expect(new URL(link!.href).searchParams.get('tab')).toBe('HOT_WATER_METER');
   });
 
   it('房间详情链接打开对应水表与充值抄表入口', async () => {
