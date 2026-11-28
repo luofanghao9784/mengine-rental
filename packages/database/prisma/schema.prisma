@@ -423,6 +423,8 @@ model Company {
   decorateReports             DecorateReport[]
   propertyAssets              PropertyAsset[]
   goodsWorkOrders             GoodsWorkOrder[]
+  incomeExpenditurePlans      IncomeExpenditurePlan[]
+  incomeExpenditurePlanPeriods IncomeExpenditurePlanPeriod[]
   financialAuditLogs        FinancialAuditLog[]
   auditTodoAlerts          AuditTodoAlert[]
   domainOutboxEvents       DomainOutboxEvent[]
@@ -628,6 +630,7 @@ model StoreFront {
   decorateReports         DecorateReport[]
   propertyAssets          PropertyAsset[]
   goodsWorkOrders         GoodsWorkOrder[]
+  incomeExpenditurePlans  IncomeExpenditurePlan[]
 
   @@unique([companyId, storeCode])
   @@index([companyId, cityId])
@@ -854,6 +857,7 @@ model CompanyMember {
   adminApplications      AdminApprovalApplication[] @relation("AdminAppApplicant")
   outingRecords          HrOutingRecord[]           @relation("OutingMember")
   assignedLandlordJoins  WechatLandlordJoin[]       @relation("LandlordJoinAssignee")
+  createdIncomePlans     IncomeExpenditurePlan[]    @relation("PlanCreator")
 
   @@unique([companyId, userId])
   @@unique([companyId, userNumber])
@@ -1084,6 +1088,7 @@ model Housing {
   decorateReports         DecorateReport[]
   propertyAssets          PropertyAsset[]
   goodsWorkOrders         GoodsWorkOrder[]
+  incomeExpenditurePlans  IncomeExpenditurePlan[]
   patrolTasks             PatrolTask[]
 
   @@index([companyId, storeId, businessType])
@@ -1670,6 +1675,7 @@ model FinanceBill {
   items           FinanceBillItem[]
   flowAllocations FinanceFlowAllocation[]
   invoiceRecords  InvoiceRecord[]
+  incomePlanPeriods IncomeExpenditurePlanPeriod[]
 
   @@unique([companyId, billCode])
   @@index([companyId, billStatus, tradeDirection, tradeDate])
@@ -3260,4 +3266,79 @@ model GoodsWorkOrder {
   @@index([companyId, operationType, orderStatus])
   @@index([companyId, roomId])
   @@map("goods_work_orders")
+}
+
+enum IncomeExpenditurePlanAuditStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum IncomeExpenditurePlanPayMode {
+  EVEN
+  IRREGULAR
+}
+
+enum IncomeExpenditurePlanPeriodStatus {
+  PENDING
+  PARTIAL
+  COMPLETED
+}
+
+model IncomeExpenditurePlan {
+  id                String                           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId         String                           @map("company_id") @db.Uuid
+  storeId           String                           @map("store_id") @db.Uuid
+  planDirection     TradeDirection                   @map("plan_direction")
+  housingId         String?                          @map("housing_id") @db.Uuid
+  kindCode          String                           @map("kind_code") @db.VarChar(120)
+  reasonText        String                           @map("reason_text") @db.VarChar(500)
+  relatedPartyType  String                           @map("related_party_type") @db.VarChar(32)
+  relatedPartyName  String                           @map("related_party_name") @db.VarChar(200)
+  totalAmount       Decimal                          @map("total_amount") @db.Decimal(14, 2)
+  periodCount       Int                              @map("period_count")
+  intervalMonths    Int                              @map("interval_months")
+  payMode           IncomeExpenditurePlanPayMode     @default(EVEN) @map("pay_mode")
+  firstDueDate      DateTime                         @map("first_due_date") @db.Date
+  remark            String?                          @db.VarChar(500)
+  auditStatus       IncomeExpenditurePlanAuditStatus @default(PENDING) @map("audit_status")
+  createdByMemberId String                           @map("created_by_member_id") @db.Uuid
+  version           Int                              @default(1)
+  createdAt         DateTime                         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime                         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt         DateTime?                        @map("deleted_at") @db.Timestamptz(6)
+
+  company   Company                      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  store     StoreFront                   @relation(fields: [storeId], references: [id])
+  housing   Housing?                     @relation(fields: [housingId], references: [id], onDelete: SetNull)
+  creator   CompanyMember                @relation("PlanCreator", fields: [createdByMemberId], references: [id])
+  periods   IncomeExpenditurePlanPeriod[]
+
+  @@index([companyId, storeId, planDirection, auditStatus])
+  @@index([companyId, housingId])
+  @@index([companyId, createdByMemberId])
+  @@map("income_expenditure_plans")
+}
+
+model IncomeExpenditurePlanPeriod {
+  id              String                            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId       String                            @map("company_id") @db.Uuid
+  planId          String                            @map("plan_id") @db.Uuid
+  seq             Int
+  dueDate         DateTime                          @map("due_date") @db.Date
+  amount          Decimal                           @db.Decimal(14, 2)
+  completedAmount Decimal                           @default(0) @map("completed_amount") @db.Decimal(14, 2)
+  billId          String?                           @map("bill_id") @db.Uuid
+  status          IncomeExpenditurePlanPeriodStatus @default(PENDING)
+  createdAt       DateTime                          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime                          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  plan    IncomeExpenditurePlan   @relation(fields: [planId], references: [id], onDelete: Cascade)
+  bill    FinanceBill?            @relation(fields: [billId], references: [id], onDelete: SetNull)
+
+  @@unique([planId, seq])
+  @@index([companyId, planId])
+  @@index([companyId, dueDate])
+  @@map("income_expenditure_plan_periods")
 }

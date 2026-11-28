@@ -6,3 +6,5 @@ export * from './rule-inheritance';
 export * from './contract-finance';
 export * from './leasing-rules';
 export * from './contract-lifecycle';
+export * from './income-plan-kinds';
+export * from './income-plan';
