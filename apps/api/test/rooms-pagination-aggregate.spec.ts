@@ -64,7 +64,6 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
   const createdBillIds: string[] = [];
 
   const stamp = Date.now().toString().slice(-6);
-  const prefix = `测试-勿用-${stamp}`;
   const communityId = DEMO_IDS.communityAlpha1;
   /** 150 间假房间所在的集中式项目。 */
   let scenarioHousingId = '';

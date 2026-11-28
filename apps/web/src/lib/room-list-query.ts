@@ -1,4 +1,7 @@
-import { REDACTED_MONEY } from '@mengine/domain-rules';
+// 注意：这里不能 import `@mengine/domain-rules`。那个包的 index 会 `export * from './crypto'`，
+// 而 `crypto.ts` 依赖 `node:crypto`，一旦被客户端组件间接引入，Next.js 会报
+// `UnhandledSchemeError: Reading from "node:crypto" is not handled by plugins`。
+// 因此占位判断改成结构判定（不是合法金额数字即为占位），不引入服务端依赖、也不复制星号字面量。
 
 /**
  * 整租 / 合租 / 集中列表的分页参数构造。
@@ -7,6 +10,12 @@ import { REDACTED_MONEY } from '@mengine/domain-rules';
  * 待与全房通核对；服务端上限 100，前端不会超过它。
  */
 export const QFT_ROOM_LIST_DEFAULT_PAGE_SIZE = 30;
+
+/**
+ * 每页条数下拉的可选项。30 是全房通量级（约 27–30 条/页，内部约定、待核对），
+ * 100 是接口上限；中间仍留 50 方便运营一次看更多。
+ */
+export const QFT_ROOM_LIST_PAGE_SIZE_OPTIONS = [30, 50, 100] as const;
 
 /**
  * 房态图、经典分屏与各种「选房间」弹窗仍然需要一次性拿到足量房间（按项目分组、
@@ -188,10 +197,14 @@ export function buildRoomListFilterSignature(input: RoomListFilterInput): string
   return buildRoomListFilterParams(input).toString();
 }
 
-/** 金额展示：不可见时后端返回 `REDACTED_MONEY`，这里原样显示，不拼货币符号。 */
+/**
+ * 金额展示。服务端在金额不可见时返回脱敏占位字符串（不是合法金额数字），
+ * 这里原样显示、不拼货币符号；因此不能用 `Number(...)` 去解析。
+ */
 export function formatRoomListAggregateMoney(value: string | null | undefined): string {
   if (value == null || value === '') return '—';
-  if (value === REDACTED_MONEY) return REDACTED_MONEY;
+  // 合法金额只可能是数字（可带小数点与负号），其余一律当作脱敏占位原样展示
+  if (!/^-?\d+(\.\d+)?$/.test(value)) return value;
   return `¥${value}元`;
 }
 

@@ -8,6 +8,7 @@ import {
   formatRoomListAggregateMoney,
   formatRoomListTotalMeta,
   QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
+  QFT_ROOM_LIST_PAGE_SIZE_OPTIONS,
   QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE,
   roomListPagingParams,
   usesServerRoomPagination,
@@ -58,6 +59,8 @@ const TABLE_STATE = { viewMode: 'table' as const, subView: 'rooms' as const };
 describe('房源列表分页参数构造', () => {
   it('默认每页 30 条（内部约定，待与全房通核对），列表视图走服务端分页', () => {
     expect(QFT_ROOM_LIST_DEFAULT_PAGE_SIZE).toBe(30);
+    expect(QFT_ROOM_LIST_PAGE_SIZE_OPTIONS).toContain(QFT_ROOM_LIST_DEFAULT_PAGE_SIZE);
+    expect(QFT_ROOM_LIST_PAGE_SIZE_OPTIONS.some((size) => size > 100)).toBe(false);
     expect(usesServerRoomPagination(TABLE_STATE)).toBe(true);
     const params = roomListPagingParams(TABLE_STATE, 1, QFT_ROOM_LIST_DEFAULT_PAGE_SIZE);
     expect(params).toEqual({ page: 1, pageSize: 30 });

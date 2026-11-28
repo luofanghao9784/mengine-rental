@@ -101,6 +101,7 @@ import {
   formatRoomListTotalMeta,
   QFT_ROOM_LIST_DEBOUNCE_MS,
   QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
+  QFT_ROOM_LIST_PAGE_SIZE_OPTIONS,
   QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE,
   type RoomListFilterInput,
   type RoomListQueryState,
@@ -3021,6 +3022,7 @@ export function PropertyContent() {
               }}
               leftSummary={leftRoomSummary}
               rightMeta={rightRoomMeta}
+              pageSizeOptions={QFT_ROOM_LIST_PAGE_SIZE_OPTIONS}
             />
           </div>
         )}
@@ -3036,6 +3038,7 @@ export function PropertyContent() {
               onPageSizeChange: setPageSize,
               leftSummary: leftRoomSummary,
               rightMeta: rightRoomMeta,
+              pageSizeOptions: QFT_ROOM_LIST_PAGE_SIZE_OPTIONS,
             }}
             beforeTable={selectedRoomIds.length > 0 && (
               <div className="mx-3.5 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#bfd6ff] bg-[#f4f8ff] px-3 py-1.5 text-[12px]">
