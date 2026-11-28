@@ -11,6 +11,7 @@ import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
 import { ApplicationsTab } from '@/components/approvals/applications-tab';
+import { ApprovalBusinessClassTabs, ApprovalSettingsDialog, type ApprovalBusinessClass } from '@/components/settings/approval-settings-dialog';
 import { apiRequest } from '@/lib/api';
 import {
   APPROVAL_SCENE_LABELS,
@@ -180,19 +181,6 @@ const EXTRA_KEYS: Record<string, string> = {
   netRefundOrCollect: '净应退(+)/应收(-)',
 };
 
-const GATE_LABELS: Array<{ key: string; label: string }> = [
-  { key: 'tenantsBefore', label: '租客签前审核' },
-  { key: 'tenantsAfter', label: '租客签后复核' },
-  { key: 'housingBefore', label: '房东签前审核' },
-  { key: 'housingAfter', label: '房东签后复核' },
-  { key: 'tenantCheckout', label: '租客退房审批' },
-  { key: 'landlordCheckout', label: '房东退房审批' },
-  { key: 'earnestRegister', label: '定金登记审批' },
-  { key: 'earnestRefund', label: '定金退款审批' },
-  { key: 'repairPreAudit', label: '工单报修前置审' },
-  { key: 'repairCreditPost', label: '工单入账后置审' },
-];
-
 function ApprovalsContent() {
   const { profile, hasPermission } = useAuth();
   const router = useRouter();
@@ -211,7 +199,7 @@ function ApprovalsContent() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [gateModalOpen, setGateModalOpen] = useState(false);
-  const [gateConfig, setGateConfig] = useState<Record<string, boolean>>({});
+  const [businessClass, setBusinessClass] = useState<ApprovalBusinessClass>('WHOLE_JOINT');
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'snapshot' | 'steps'>('snapshot');
 
@@ -239,38 +227,9 @@ function ApprovalsContent() {
       ).data,
   });
 
-  const openGateModal = async () => {
+  const openGateModal = () => {
     setErrorMsg(null);
-    try {
-      const res = await apiRequest<Array<{ ruleKey: string; effectiveValue: Record<string, unknown> }>>(
-        '/api/v1/rules/effective?ruleDomain=AUDIT_GATE',
-      );
-      const gates = res.data.find((r) => r.ruleKey === 'contract_gates')?.effectiveValue || {};
-      const next: Record<string, boolean> = {};
-      for (const item of GATE_LABELS) {
-        next[item.key] = Boolean(gates[item.key]);
-      }
-      setGateConfig(next);
-      setGateModalOpen(true);
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    }
-  };
-
-  const handleSaveGates = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!profile) return;
-    setErrorMsg(null);
-    try {
-      await apiRequest(`/api/v1/rules/COMPANY/${profile.companyId}`, {
-        method: 'PUT',
-        body: { ruleDomain: 'AUDIT_GATE', ruleKey: 'contract_gates', rulePayload: gateConfig },
-      });
-      setGateModalOpen(false);
-      setStatusNotice('已保存企业级 10 场景审批闸口开关配置');
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    }
+    setGateModalOpen(true);
   };
 
   const { data: sceneCounts } = useQuery({
@@ -343,6 +302,17 @@ function ApprovalsContent() {
     }
   };
 
+  const handleBatchApprove = async () => {
+    const targets = pagedApprovals.filter((row) => row.auditStatus === 'PENDING' || row.auditStatus === 'IN_REVIEW');
+    if (targets.length === 0) {
+      setStatusNotice('当前没有可批量通过的审批');
+      return;
+    }
+    for (const row of targets) {
+      await handleDecision(row, 'APPROVE');
+    }
+  };
+
   const handleAckAlert = async (id: string) => {
     await apiRequest(`/api/v1/audit-alerts/${id}/acknowledge`, { method: 'POST' });
     await Promise.all([
@@ -384,14 +354,23 @@ function ApprovalsContent() {
             </div>
 
             <div className="flex items-center gap-2 py-1.5">
+              {hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && (
+                <button
+                  type="button"
+                  onClick={() => void handleBatchApprove()}
+                  className="mw-btn-secondary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium"
+                >
+                  批量审批
+                </button>
+              )}
               {hasPermission(AUTH_CODES.SYSTEM_RULES_MANAGE) && (
                 <button
                   type="button"
-                  onClick={() => void openGateModal()}
+                  onClick={openGateModal}
                   className="mw-btn-secondary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium"
                 >
                   <Settings2 className="h-3.5 w-3.5 text-[#245ce5]" />
-                  审批开关设置
+                  审批设置
                 </button>
               )}
             </div>
@@ -413,7 +392,12 @@ function ApprovalsContent() {
 
           {/* TAB 1: BUSINESS APPROVALS (Left Vertical 10+ Scene Sidebar + Right Dense Table) */}
           {tab === 'business' && (
-            <div className="flex min-h-[540px] flex-1 flex-col md:flex-row">
+            <div className="flex min-h-[540px] flex-1 flex-col">
+              <div className="border-b border-[#e5eaf2] bg-white px-4">
+                <ApprovalBusinessClassTabs value={businessClass} onChange={setBusinessClass} />
+              </div>
+              {/* 集中类其余菜单待与全房通核对，内部约定与整租合租类显示同一组场景。 */}
+              <div className="flex min-h-0 flex-1 flex-col md:flex-row">
               <aside className="w-full shrink-0 space-y-0.5 border-b border-[#e5eaf2] bg-[#fafbfd] p-2 md:w-[172px] md:border-b-0 md:border-r">
                 {QFT_10_SCENES.map((sc) => {
                   const cnt = sc.code === '' ? totalPendingCount : (sceneCounts?.[sc.code] ?? 0);
@@ -632,6 +616,7 @@ function ApprovalsContent() {
                   }
                 />
               </div>
+            </div>
             </div>
           )}
 
@@ -880,33 +865,14 @@ function ApprovalsContent() {
           )}
         </div>
 
-        {/* AUDIT_GATE Settings Modal */}
-        {gateModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleSaveGates(e)} className="w-full max-w-lg space-y-4 rounded-[20px] bg-white p-6 shadow-2xl">
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">业务审批开关设置</h3>
-              <p className="text-[12px] text-[#647189]">
-                开启后，对应签约/退房/退定金/报修单将自动挂起进入审批队列；审批通过后实时联动合同、房态与财务账单。
-              </p>
-              <div className="grid grid-cols-2 gap-2.5 text-[12px]">
-                {GATE_LABELS.map((item) => (
-                  <label key={item.key} className="flex items-center justify-between rounded-[10px] border border-[#dce4ec] bg-[#f8fbff] px-3 py-2">
-                    <span className="font-medium text-[#191b2e]">{item.label}</span>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(gateConfig[item.key])}
-                      onChange={(e) => setGateConfig({ ...gateConfig, [item.key]: e.target.checked })}
-                    />
-                  </label>
-                ))}
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setGateModalOpen(false)} className="mw-btn-secondary px-3.5 py-2 text-[12px]">取消</button>
-                <button type="submit" className="mw-btn-primary px-4 py-2 text-[12px]">保存审批规则</button>
-              </div>
-            </form>
-          </div>
-        )}
+        <ApprovalSettingsDialog
+          open={gateModalOpen}
+          onClose={() => setGateModalOpen(false)}
+          onSaved={() => {
+            setGateModalOpen(false);
+            setStatusNotice('已保存企业级 10 场景审批闸口开关配置');
+          }}
+        />
 
         {/* Centered 2-Tab Approval Detail Modal */}
         {(() => {

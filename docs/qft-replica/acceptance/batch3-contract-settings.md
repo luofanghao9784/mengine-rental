@@ -45,7 +45,7 @@
 租客租前审核打开后，新登记租客合同由 `contractBeforeSigning` 写成 `contractStatus = PENDING_BEFORE_AUDIT`、`beforeAuditStatus = PENDING`。
 
 - 「不能生成合同」的现有表现：`POST /contracts/:id/sign` 返回 409，消息为 `Contract must be TO_BE_SIGNED to sign (current: PENDING_BEFORE_AUDIT)`。
-- 「不能生成应收房租」的现有表现：此后 `POST /bills` 若明细科目含 `rent` / `overdue_rent` / `landlord_rent`，`assertContractAllowsFinance` 返回 409，消息为 `租前审核通过后才可操作应收应支`。
+- 「不能生成应收房租」的现有表现：此后 `POST /api/v1/finance/bills` 若明细科目含 `rent` / `overdue_rent` / `landlord_rent`，`assertContractAllowsFinance` 返回 409，消息为 `租前审核通过后才可操作应收应支`。
 - 登记事务里的 `generateScheduleBillsInTx` 仍会写入分期账单。这是现有代码，本 PR 不改。全房通是否要求登记当下就不落账单，待采集。
 
 租客退房审批打开后，`executeCheckout` 把合同改为 `CHECKING_OUT` 并挂 `TENANT_CHECKOUT` 审批，不调用 `finalizeCheckoutInTx`。关闭后同一接口直接结算到 `SETTLED_CLOSED`。

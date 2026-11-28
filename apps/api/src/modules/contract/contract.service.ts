@@ -181,12 +181,25 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { workStoreWhere } from '../../common/work-context';
+import { resolveAllowedStoreIds, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
 import { computeAccruedUnpaidBills, computeCheckoutDeposit, finalizeCheckoutInTx } from './checkout-finalizer';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
+import {
+  canManageContractSettings,
+  contractTypesForMedium,
+  gateDialogBooleans,
+  mergeContractGatePayload,
+  projectContractTemplate,
+  readStampPersonIds,
+  STAMP_CHANNEL_NOT_CONNECTED,
+  templateVisibleToStores,
+  type ContractGateDialogKey,
+  type TemplateMedium,
+} from './contract-template-qft';
+import { sanitizeContractTemplateHtml } from './template-html';
 import {
   assertHasAnyContractPermission,
   assertMembersExistInCompany,
@@ -3305,41 +3318,422 @@ export class ContractService {
     return this.getContractDetail(tenant, contractId);
   }
 
-  async listTemplates(companyId: string, filters: { businessType?: string; rentType?: string }) {
-    return this.prisma.withTenant(companyId, async (tx) => {
-      return tx.contractTemplate.findMany({
+  async listTemplates(
+    tenant: TenantContext,
+    filters: {
+      businessType?: string;
+      rentType?: string;
+      contractKind?: string;
+      contractType?: string;
+      templateMedium?: TemplateMedium;
+      includeInactive?: boolean;
+    },
+  ) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const mediumTypes = filters.templateMedium ? contractTypesForMedium(filters.templateMedium) : null;
+      if (mediumTypes && mediumTypes.length === 0) return [];
+      if (filters.contractType && mediumTypes && !mediumTypes.includes(filters.contractType)) return [];
+      const showInactive = Boolean(filters.includeInactive) && canManageContractSettings(tenant);
+      const rows = await tx.contractTemplate.findMany({
         where: {
-          isActive: true,
+          ...(showInactive ? {} : { isActive: true }),
           ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
           ...(filters.rentType ? { rentType: filters.rentType as Prisma.EnumRentTypeFilter } : {}),
+          ...(filters.contractKind ? { contractKind: filters.contractKind } : {}),
+          ...(filters.contractType
+            ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter }
+            : mediumTypes
+              ? { contractType: { in: [...mediumTypes] as Prisma.EnumContractTypeFilter['in'] } }
+              : {}),
         },
+        include: { legalSubject: { select: { subjectName: true } } },
         orderBy: { createdAt: 'desc' },
       });
+      return this.projectTemplateRows(tx, tenant, rows);
+    });
+  }
+
+  async getTemplate(tenant: TenantContext, templateId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const row = await this.findVisibleTemplate(tx, tenant, templateId);
+      const [projected] = await this.projectTemplateRows(tx, tenant, [row]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
     });
   }
 
   async createTemplate(
-    companyId: string,
+    tenant: TenantContext,
     input: {
       templateName: string;
       businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
       rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
       contractType: 'STANDARD_ELECTRONIC' | 'PAPER_ARCHIVE' | 'ENTRUST_MANAGED' | 'SUBLEASE_AGREEMENT' | 'ENTERPRISE_BULK';
       legalSubjectId?: string | null;
+      contractKind?: 'STANDARD' | 'NON_STANDARD';
+      applicableStoreIds?: string[];
+      houseTypeCode?: string | null;
+      trustType?: number | null;
+      templateContentHtml?: string | null;
     },
   ) {
-    return this.prisma.withTenant(companyId, async (tx) => {
-      return tx.contractTemplate.create({
+    this.assertCanManageContractSettings(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const applicableStoreIds = await this.normalizeApplicableStores(tx, tenant, input.applicableStoreIds);
+      if (input.legalSubjectId) await this.assertLegalSubject(tx, input.legalSubjectId);
+      const created = await tx.contractTemplate.create({
         data: {
-          companyId,
+          companyId: tenant.companyId,
           templateName: input.templateName,
           businessType: input.businessType,
           rentType: input.rentType,
           contractType: input.contractType,
           legalSubjectId: input.legalSubjectId ?? null,
+          contractKind: input.contractKind ?? 'STANDARD',
+          applicableStoreIds,
+          houseTypeCode: input.houseTypeCode ?? null,
+          trustType: input.trustType ?? null,
+          templateContentHtml: input.templateContentHtml
+            ? sanitizeContractTemplateHtml(input.templateContentHtml)
+            : null,
+          stampPersonOnly: false,
+        },
+        include: { legalSubject: { select: { subjectName: true } } },
+      });
+      const [projected] = await this.projectTemplateRows(tx, tenant, [created]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
+    });
+  }
+
+  async updateTemplate(
+    tenant: TenantContext,
+    templateId: string,
+    input: {
+      templateName?: string;
+      businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
+      rentType?: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
+      contractType?: 'STANDARD_ELECTRONIC' | 'PAPER_ARCHIVE' | 'ENTRUST_MANAGED' | 'SUBLEASE_AGREEMENT' | 'ENTERPRISE_BULK';
+      legalSubjectId?: string | null;
+      contractKind?: 'STANDARD' | 'NON_STANDARD';
+      applicableStoreIds?: string[];
+      houseTypeCode?: string | null;
+      trustType?: number | null;
+      subjectCount?: number;
+      templateContentHtml?: string | null;
+      isActive?: boolean;
+    },
+  ) {
+    this.assertCanManageContractSettings(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      const data: Prisma.ContractTemplateUpdateInput = {};
+      if (input.templateName !== undefined) data.templateName = input.templateName;
+      if (input.businessType !== undefined) data.businessType = input.businessType;
+      if (input.rentType !== undefined) data.rentType = input.rentType;
+      if (input.contractType !== undefined) data.contractType = input.contractType;
+      if (input.contractKind !== undefined) data.contractKind = input.contractKind;
+      if (input.houseTypeCode !== undefined) data.houseTypeCode = input.houseTypeCode;
+      if (input.trustType !== undefined) data.trustType = input.trustType;
+      if (input.subjectCount !== undefined) data.subjectCount = input.subjectCount;
+      if (input.isActive !== undefined) data.isActive = input.isActive;
+      if (input.templateContentHtml !== undefined) {
+        data.templateContentHtml = input.templateContentHtml
+          ? sanitizeContractTemplateHtml(input.templateContentHtml)
+          : null;
+      }
+      if (input.legalSubjectId !== undefined) {
+        if (input.legalSubjectId) {
+          await this.assertLegalSubject(tx, input.legalSubjectId);
+          data.legalSubject = { connect: { id: input.legalSubjectId } };
+        } else if (existing.legalSubjectId) {
+          data.legalSubject = { disconnect: true };
+        }
+      }
+      if (input.applicableStoreIds !== undefined) {
+        data.applicableStoreIds = await this.normalizeApplicableStores(tx, tenant, input.applicableStoreIds);
+      }
+      const updated = await tx.contractTemplate.update({
+        where: { id: existing.id },
+        data,
+        include: { legalSubject: { select: { subjectName: true } } },
+      });
+      const [projected] = await this.projectTemplateRows(tx, tenant, [updated]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
+    });
+  }
+
+  async setTemplateStamp(
+    tenant: TenantContext,
+    templateId: string,
+    input: { stampPersonOnly: boolean; personMemberIds: string[] },
+  ) {
+    this.assertCanManageContractSettings(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      const personMemberIds = Array.from(new Set(input.personMemberIds));
+      if (personMemberIds.length > 0) {
+        const members = await tx.companyMember.findMany({
+          where: { id: { in: personMemberIds }, isDisabled: false },
+          select: { id: true },
+        });
+        if (members.length !== personMemberIds.length) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '盖章人不存在');
+        }
+      }
+      const beforeCount = readStampPersonIds(existing.stampConfig).length;
+      const stampConfig = {
+        personMemberIds,
+        channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
+      };
+      const updated = await tx.contractTemplate.update({
+        where: { id: existing.id },
+        data: { stampPersonOnly: input.stampPersonOnly, stampConfig },
+        include: { legalSubject: { select: { subjectName: true } } },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'ContractTemplate',
+        entityId: existing.id,
+        actionCode: 'CONTRACT_TEMPLATE_STAMP',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        beforeState: { stampPersonOnly: existing.stampPersonOnly, personCount: beforeCount },
+        afterState: {
+          stampPersonOnly: input.stampPersonOnly,
+          personCount: personMemberIds.length,
+          channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
         },
       });
+      const [projected] = await this.projectTemplateRows(tx, tenant, [updated]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
     });
+  }
+
+  async markTemplateStamped(tenant: TenantContext, templateId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      const personIds = readStampPersonIds(existing.stampConfig);
+      if (existing.stampPersonOnly && !personIds.includes(tenant.memberId)) {
+        throw new DomainHttpException(
+          HttpStatus.FORBIDDEN,
+          ERROR_CODES.FORBIDDEN,
+          '当前用户不在企业盖章人名单',
+        );
+      }
+      await tx.contractTemplate.update({
+        where: { id: existing.id },
+        data: {
+          stampConfig: {
+            personMemberIds: personIds,
+            markedStampedByMemberId: tenant.memberId,
+            markedStampedAt: new Date().toISOString(),
+            channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
+          },
+        },
+      });
+      return {
+        marked: true,
+        channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
+        viewerIsStampPerson: !existing.stampPersonOnly || personIds.includes(tenant.memberId),
+      };
+    });
+  }
+
+  async getContractGates(tenant: TenantContext) {
+    this.assertCompanyGateWriter(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const config = await tx.businessRuleConfig.findUnique({
+        where: {
+          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+            companyId: tenant.companyId,
+            scopeType: 'COMPANY',
+            scopeId: tenant.companyId,
+            ruleDomain: 'AUDIT_GATE',
+            ruleKey: 'contract_gates',
+          },
+        },
+        select: { rulePayload: true },
+      });
+      const payload =
+        config?.rulePayload && typeof config.rulePayload === 'object' && !Array.isArray(config.rulePayload)
+          ? (config.rulePayload as Record<string, unknown>)
+          : {};
+      return gateDialogBooleans(payload);
+    });
+  }
+
+  async mergeContractGates(tenant: TenantContext, patch: Partial<Record<ContractGateDialogKey, boolean>>) {
+    this.assertCompanyGateWriter(tenant);
+    const touched = (Object.keys(patch) as ContractGateDialogKey[]).filter((key) => patch[key] !== undefined);
+    if (touched.length === 0) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '没有可保存的审批开关');
+    }
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const where = {
+        companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+          companyId: tenant.companyId,
+          scopeType: 'COMPANY' as const,
+          scopeId: tenant.companyId,
+          ruleDomain: 'AUDIT_GATE' as const,
+          ruleKey: 'contract_gates',
+        },
+      };
+      const existing = await tx.businessRuleConfig.findUnique({ where });
+      const before =
+        existing?.rulePayload && typeof existing.rulePayload === 'object' && !Array.isArray(existing.rulePayload)
+          ? (existing.rulePayload as Record<string, unknown>)
+          : {};
+      const after = mergeContractGatePayload(before, patch);
+      const saved = await tx.businessRuleConfig.upsert({
+        where,
+        create: {
+          companyId: tenant.companyId,
+          scopeType: 'COMPANY',
+          scopeId: tenant.companyId,
+          ruleDomain: 'AUDIT_GATE',
+          ruleKey: 'contract_gates',
+          rulePayload: after as Prisma.InputJsonValue,
+          updatedById: tenant.memberId,
+        },
+        update: {
+          rulePayload: after as Prisma.InputJsonValue,
+          updatedById: tenant.memberId,
+        },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'BusinessRuleConfig',
+        entityId: saved.id,
+        actionCode: 'CONTRACT_GATES_MERGED',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        beforeState: gateDialogBooleans(before),
+        afterState: gateDialogBooleans(after),
+      });
+      return gateDialogBooleans(after);
+    });
+  }
+
+  private assertCanManageContractSettings(tenant: TenantContext) {
+    if (!canManageContractSettings(tenant)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少合同设置权限');
+    }
+  }
+
+  private assertCompanyGateWriter(tenant: TenantContext) {
+    this.assertCanManageContractSettings(tenant);
+    if (!isUnrestrictedScope(tenant)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '仅公司级管理员可修改审批开关');
+    }
+  }
+
+  private async normalizeApplicableStores(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    raw: string[] | undefined,
+  ): Promise<string[]> {
+    const allowed = resolveAllowedStoreIds(tenant);
+    if (raw === undefined) {
+      if (isUnrestrictedScope(tenant)) return [];
+      return allowed ?? [];
+    }
+    const ids = Array.from(new Set(raw));
+    if (ids.length === 0) {
+      if (allowed !== null) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '适用店面为空表示全部店面，超出当前工作范围',
+        );
+      }
+      return [];
+    }
+    const stores = await tx.storeFront.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      select: { id: true },
+    });
+    if (stores.length !== ids.length) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '适用店面不存在');
+    }
+    if (allowed !== null && ids.some((id) => !allowed.includes(id))) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '适用店面超出当前工作范围',
+      );
+    }
+    return ids;
+  }
+
+  private async assertLegalSubject(tx: Prisma.TransactionClient, legalSubjectId: string) {
+    const subject = await tx.legalContractSubject.findFirst({
+      where: { id: legalSubjectId, isActive: true },
+      select: { id: true },
+    });
+    if (!subject) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同主体不存在');
+    }
+  }
+
+  private async findVisibleTemplate(tx: Prisma.TransactionClient, tenant: TenantContext, templateId: string) {
+    const row = await tx.contractTemplate.findFirst({
+      where: { id: templateId },
+      include: { legalSubject: { select: { subjectName: true } } },
+    });
+    if (!row || !templateVisibleToStores(row.applicableStoreIds, resolveAllowedStoreIds(tenant))) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+    }
+    return row;
+  }
+
+  private async projectTemplateRows(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    rows: Array<Prisma.ContractTemplateGetPayload<{ include: { legalSubject: { select: { subjectName: true } } } }>>,
+  ) {
+    const allowed = resolveAllowedStoreIds(tenant);
+    const stores = await tx.storeFront.findMany({
+      where: { deletedAt: null },
+      select: { id: true, storeName: true },
+    });
+    const storeNameById = new Map(stores.map((store) => [store.id, store.storeName]));
+    return rows
+      .filter((row) => templateVisibleToStores(row.applicableStoreIds, allowed))
+      .map((row) =>
+        projectContractTemplate(
+          {
+            id: row.id,
+            templateName: row.templateName,
+            businessType: row.businessType,
+            rentType: row.rentType,
+            contractType: row.contractType,
+            contractKind: row.contractKind,
+            houseTypeCode: row.houseTypeCode,
+            trustType: row.trustType,
+            subjectCount: row.subjectCount,
+            legalSubjectId: row.legalSubjectId,
+            legalSubjectName: row.legalSubject?.subjectName ?? null,
+            applicableStoreIds: row.applicableStoreIds,
+            stampPersonOnly: row.stampPersonOnly,
+            stampConfig: row.stampConfig,
+            templateContentHtml: row.templateContentHtml,
+            isActive: row.isActive,
+          },
+          tenant,
+          storeNameById,
+        ),
+      );
   }
 
   async listEnterpriseContracts(companyId: string, customerState?: string, page = 1, pageSize = 20) {

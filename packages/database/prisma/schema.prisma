@@ -1309,6 +1309,10 @@ model ContractTemplate {
   trustType           Int?         @map("trust_type")
   templateContentHtml String?      @map("template_content_html") @db.Text
   signerPositionsJson Json         @default("[]") @map("signer_positions_json")
+  contractKind        String       @default("STANDARD") @map("contract_kind") @db.VarChar(32)
+  applicableStoreIds  Json         @default("[]") @map("applicable_store_ids")
+  stampPersonOnly     Boolean      @default(false) @map("stamp_person_only")
+  stampConfig         Json?        @map("stamp_config")
   isActive            Boolean      @default(true) @map("is_active")
   createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
