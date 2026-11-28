@@ -7,8 +7,6 @@ import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { hashPassword, maskPhone } from '@mengine/domain-rules';
-
-const HIDDEN_PHONE = '***********';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -26,6 +24,7 @@ const TENANT_MONEY = '1500.00';
 const LANDLORD_MONEY = '1000.00';
 const LANDLORD_DEPOSIT = '2000.00';
 const HIDDEN_MONEY = '***';
+const HIDDEN_PHONE = '***********';
 
 describe('全房通房东合同列表', () => {
   let app: NestFastifyApplication;
@@ -383,7 +382,8 @@ describe('全房通房东合同列表', () => {
     tenantMoneyId = tenantRow.id;
     tenantPhone = tenantRow.phone;
 
-    const blastTags = ['TB1', 'TB2', 'TB3', 'TB4'] as const;
+    // With six tied rows, the database's incidental order is less likely to match id desc.
+    const blastTags = ['TB1', 'TB2', 'TB3', 'TB4', 'TB5', 'TB6', 'TB7', 'TB8'] as const;
     const blastRows: Array<{ id: string; tag: (typeof blastTags)[number]; at: Date }> = [];
     for (const tag of blastTags) {
       const row = await registerTenant(storeA, `${stamp}${tag}`);
@@ -747,7 +747,7 @@ describe('全房通房东合同列表', () => {
       .slice(1)
       .map((row) => row[nameIdx])
       .filter((name): name is string => Boolean(name) && name.startsWith('测试-勿用 租客'));
-    const blastNamesInExport = tenantBlastNameOrder.filter((name) => namesInExport.includes(name));
+    const blastNamesInExport = namesInExport.filter((name) => tenantBlastNameOrder.includes(name));
     expect(blastNamesInExport).toEqual(tenantBlastNameOrder);
 
     const item = res.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
