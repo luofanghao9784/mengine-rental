@@ -185,7 +185,14 @@ import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
-import { computeAccruedUnpaidBills, computeCheckoutDeposit, finalizeCheckoutInTx } from './checkout-finalizer';
+import {
+  computeAccruedUnpaidBills,
+  computeCheckoutDebtSum,
+  computeCheckoutDeposit,
+  finalizeCheckoutInTx,
+  redactCheckoutPreviewForActor,
+  resolveCheckoutSettlementDirection,
+} from './checkout-finalizer';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
 import {
   assertHasAnyContractPermission,
@@ -3117,10 +3124,7 @@ export class ContractService {
       await this.assertContractInScope(tx, tenant, c);
 
       const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, actualCheckoutDate);
-      const debtSum = unpaidBills.reduce(
-        (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-        '0.00',
-      );
+      const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
       const preview = calculateCheckoutPreview({
         depositMoney: await computeCheckoutDeposit(tx, c),
@@ -3128,6 +3132,25 @@ export class ContractService {
         contractStart: c.contractStart.toISOString().slice(0, 10),
         actualCheckoutDate,
         unpaidBillDebtSum: debtSum,
+      });
+      const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
+      const coreCtx = await loadContractCoreFieldContext(tx, companyId, tenant.positionId);
+      const redacted = redactCheckoutPreviewForActor({
+        actor: {
+          isSuperManager: tenant.isSuperManager,
+          fieldFlags: evaluateFieldPermissions(tenant),
+          companyCoreConfig: coreCtx.companyCoreConfig,
+          positionCorePerms: coreCtx.positionCorePerms,
+        },
+        rentType: c.rentType,
+        businessType: c.businessType,
+        selfMatch: {
+          isCreator: c.creatorMemberId === tenant.memberId,
+          isSalesman: c.salesmanMemberId === tenant.memberId,
+          isButler: c.housekeeperMemberId === tenant.memberId,
+        },
+        preview,
+        unpaidBills,
       });
 
       const [latestWechat, gateConfig] = await Promise.all([
@@ -3153,15 +3176,9 @@ export class ContractService {
 
       return {
         contractId: c.id,
-        ...preview,
-        unpaidBills: unpaidBills.map((b) => ({
-          id: b.id,
-          billCode: b.billCode,
-          billTerm: b.billTerm,
-          tradeDirection: b.tradeDirection,
-          debtAmount: toMoneyStr(b.debtAmount),
-          tradeDate: b.tradeDate.toISOString().slice(0, 10),
-        })),
+        ...redacted.preview,
+        settlementDirection: settlement.settlementDirection,
+        unpaidBills: redacted.unpaidBills,
         latestWechatCheckout: latestWechat
           ? {
               id: latestWechat.id,
@@ -3234,10 +3251,7 @@ export class ContractService {
           throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '该合同已有待处理的退房审批');
         }
         const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate);
-        const debtSum = unpaidBills.reduce(
-          (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-          '0.00',
-        );
+        const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
         const preview = calculateCheckoutPreview({
           depositMoney: await computeCheckoutDeposit(tx, c),
           monthlyRent: toMoneyStr(c.rentPrice),

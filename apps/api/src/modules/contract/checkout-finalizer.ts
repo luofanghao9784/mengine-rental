@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, type CoreBizType } from '@mengine/contracts';
 import { Prisma, type ContractTreaty } from '@mengine/database';
 import {
   addMoney,
@@ -8,12 +8,18 @@ import {
   encryptPii,
   maskBankAccount,
   NEW_CONTRACT_LIFECYCLE_VERSION,
+  redactMoney,
+  resolveBillAmountVisible,
+  resolveFieldVisible,
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
+  type FieldRedactionActor,
+  type FieldRedactionSelfMatch,
 } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
+import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 
 export interface FinalizeCheckoutParams {
   contractId: string;
@@ -51,10 +57,18 @@ export async function computeAccruedUnpaidBills(
       id: true,
       billCode: true,
       billTerm: true,
+      sourceType: true,
       tradeDirection: true,
       receivableAmount: true,
       debtAmount: true,
       tradeDate: true,
+      items: {
+        select: {
+          level2Code: true,
+          remark: true,
+          feeSubject: { select: { subjectName: true } },
+        },
+      },
     },
     orderBy: { tradeDate: 'asc' },
   });
@@ -85,6 +99,191 @@ export async function computeCheckoutDeposit(
   return toMoneyStr(balance.isNegative() ? 0 : balance);
 }
 
+export type CheckoutRentType = 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
+
+export type CheckoutSettlementDirectionName =
+  | 'PAY_TO_COUNTERPARTY'
+  | 'COLLECT_FROM_COUNTERPARTY'
+  | 'NONE';
+
+/**
+ * 退房欠款只累计与合同方向一致的未结账单。
+ * 待与全房通核对：房东合同的未结账单是应付（公司欠房东），租客合同的未结账单是应收。
+ * 对向账单不计入，避免把不是这笔结算该扣的钱算进来。
+ */
+export function computeCheckoutDebtSum(
+  unpaidBills: ReadonlyArray<{ tradeDirection: string; debtAmount: { toString(): string } | string | number }>,
+  rentType: CheckoutRentType,
+): string {
+  const countedDirection = rentType === 'LANDLORD_PAYABLE' ? 'PAYABLE' : 'RECEIVABLE';
+  return unpaidBills.reduce(
+    (total, bill) => (bill.tradeDirection === countedDirection ? addMoney(total, bill.debtAmount) : total),
+    '0.00',
+  );
+}
+
+/**
+ * 净额的正负号保持「押金 − 欠款 − 折算 ± 调整」，不因合同类型翻转。
+ * 待与全房通核对：正数是押金余额。租客合同由公司退给租客，开应付；
+ * 房东合同由房东退给公司，开应收。负数方向相反。零不生成结算单。
+ */
+export function resolveCheckoutSettlementDirection(
+  netRefundOrCollect: string,
+  rentType: CheckoutRentType,
+): {
+  settlementDirection: CheckoutSettlementDirectionName;
+  tradeDirection: 'PAYABLE' | 'RECEIVABLE' | null;
+} {
+  const net = toDecimal(netRefundOrCollect);
+  if (net.isZero()) {
+    return { settlementDirection: 'NONE', tradeDirection: null };
+  }
+  const positivePaysCounterparty = rentType === 'TENANT_RECEIVABLE';
+  const payToCounterparty = positivePaysCounterparty ? net.isPositive() : net.isNegative();
+  if (payToCounterparty) {
+    return { settlementDirection: 'PAY_TO_COUNTERPARTY', tradeDirection: 'PAYABLE' };
+  }
+  return { settlementDirection: 'COLLECT_FROM_COUNTERPARTY', tradeDirection: 'RECEIVABLE' };
+}
+
+interface CheckoutPreviewMoney {
+  depositHeld: string;
+  proratedRentAmount: string;
+  unpaidBillsTotal: string;
+  extraDeductTotal: string;
+  extraRefundTotal: string;
+  netRefundOrCollect: string;
+}
+
+interface CheckoutUnpaidBillInput {
+  id: string;
+  billCode: string;
+  billTerm: string | null;
+  sourceType?: string | null;
+  tradeDirection: string;
+  debtAmount: { toString(): string } | string | number;
+  tradeDate: Date | string;
+  items?: Array<{
+    level2Code?: string | null;
+    remark?: string | null;
+    feeSubject?: { subjectName?: string | null } | null;
+  }>;
+}
+
+export interface CheckoutUnpaidBillView {
+  id: string;
+  billCode: string;
+  billTerm: string | null;
+  tradeDirection: string;
+  debtAmount: string;
+  tradeDate: string;
+}
+
+function projectCheckoutMoney(value: string, visible: boolean): string {
+  const shown = redactMoney(value, visible);
+  if (shown == null) {
+    throw new Error('退房预览金额在可见时不应为空');
+  }
+  return shown;
+}
+
+function formatCheckoutTradeDate(value: Date | string): string {
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return value.slice(0, 10);
+}
+
+/** 与房源账单列表同一套押金信号，避免退房预览和账单列表对同一行给出不同可见性。 */
+function checkoutBillHasDepositSignal(bill: CheckoutUnpaidBillInput): boolean {
+  if (bill.sourceType === 'DEPOSIT_EARNEST') return true;
+  if (isFirstHostingPayableCycleBill({ sourceType: bill.sourceType ?? undefined, billTerm: bill.billTerm })) return true;
+  if (typeof bill.billTerm === 'string' && bill.billTerm.startsWith('1/')) return true;
+  return (bill.items ?? []).some((item) => {
+    const code = item.level2Code ?? '';
+    const remark = item.remark ?? '';
+    const subjectName = item.feeSubject?.subjectName ?? '';
+    return code === 'deposit' || code.toLowerCase().includes('deposit') || subjectName.includes('押') || remark.includes('押');
+  });
+}
+
+function billTradeDirection(value: string): 'RECEIVABLE' | 'PAYABLE' | null {
+  if (value === 'RECEIVABLE' || value === 'PAYABLE') return value;
+  return null;
+}
+
+/**
+ * 退房预览的金额脱敏。合计与净额只要有一项不可见就整笔遮蔽，不把可见行加出来再返回。
+ * 欠款合计在全部可见时返回公式原值，不把应收和应付重新加总。
+ */
+export function redactCheckoutPreviewForActor(input: {
+  actor: FieldRedactionActor;
+  rentType: CheckoutRentType;
+  businessType: CoreBizType;
+  selfMatch?: FieldRedactionSelfMatch;
+  preview: CheckoutPreviewMoney;
+  unpaidBills: ReadonlyArray<CheckoutUnpaidBillInput>;
+}): { preview: CheckoutPreviewMoney; unpaidBills: CheckoutUnpaidBillView[] } {
+  const party = input.rentType === 'LANDLORD_PAYABLE' ? 'LANDLORD' : 'TENANT';
+  const targetBase = {
+    party,
+    businessType: input.businessType,
+    selfMatch: input.selfMatch,
+  } as const;
+  const depositVisible = resolveFieldVisible(input.actor, { ...targetBase, field: 'deposit' });
+  const rentVisible = resolveFieldVisible(input.actor, { ...targetBase, field: 'rent' });
+  const countedDirection = input.rentType === 'LANDLORD_PAYABLE' ? 'PAYABLE' : 'RECEIVABLE';
+  const debtGateVisible = resolveBillAmountVisible(input.actor, {
+    tradeDirection: countedDirection,
+    hasDepositSignal: false,
+    isFirstHostingPayableCycle: false,
+    businessType: input.businessType,
+    selfMatch: input.selfMatch,
+  });
+
+  const unpaidBills = input.unpaidBills.map((bill) => {
+    const tradeDirection = billTradeDirection(bill.tradeDirection);
+    const visible =
+      tradeDirection != null &&
+      resolveBillAmountVisible(input.actor, {
+        tradeDirection,
+        hasDepositSignal: checkoutBillHasDepositSignal(bill),
+        isFirstHostingPayableCycle: isFirstHostingPayableCycleBill({
+          sourceType: bill.sourceType ?? undefined,
+          billTerm: bill.billTerm,
+        }),
+        businessType: input.businessType,
+        selfMatch: input.selfMatch,
+      });
+    return {
+      visible,
+      view: {
+        id: bill.id,
+        billCode: bill.billCode,
+        billTerm: bill.billTerm,
+        tradeDirection: bill.tradeDirection,
+        debtAmount: projectCheckoutMoney(toMoneyStr(bill.debtAmount), visible),
+        tradeDate: formatCheckoutTradeDate(bill.tradeDate),
+      },
+    };
+  });
+
+  const anyBillHidden = unpaidBills.some((bill) => !bill.visible);
+  const componentVisible = depositVisible && rentVisible;
+  const unpaidVisible = debtGateVisible && !anyBillHidden;
+  const netVisible = componentVisible && unpaidVisible;
+
+  return {
+    preview: {
+      depositHeld: projectCheckoutMoney(input.preview.depositHeld, depositVisible),
+      proratedRentAmount: projectCheckoutMoney(input.preview.proratedRentAmount, rentVisible),
+      unpaidBillsTotal: projectCheckoutMoney(input.preview.unpaidBillsTotal, unpaidVisible),
+      extraDeductTotal: projectCheckoutMoney(input.preview.extraDeductTotal, componentVisible),
+      extraRefundTotal: projectCheckoutMoney(input.preview.extraRefundTotal, componentVisible),
+      netRefundOrCollect: projectCheckoutMoney(input.preview.netRefundOrCollect, netVisible),
+    },
+    unpaidBills: unpaidBills.map((bill) => bill.view),
+  };
+}
+
 /**
  * Shared atomic QFT checkout finalization used by both direct checkout and TENANT_CHECKOUT/LANDLORD_CHECKOUT approval execution.
  */
@@ -112,10 +311,7 @@ export async function finalizeCheckoutInTx(
 
   const checkoutDateCutoff = new Date(`${params.actualCheckoutDate}T23:59:59Z`);
   const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, params.actualCheckoutDate);
-  const debtSum = unpaidBills.reduce(
-    (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-    '0.00',
-  );
+  const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
   const preview = calculateCheckoutPreview({
     depositMoney: await computeCheckoutDeposit(tx, c),
@@ -142,8 +338,9 @@ export async function finalizeCheckoutInTx(
   });
 
   const netDec = toDecimal(preview.netRefundOrCollect);
-  if (!netDec.isZero()) {
-    const direction = netDec.isPositive() ? 'PAYABLE' : 'RECEIVABLE';
+  const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
+  if (settlement.tradeDirection) {
+    const direction = settlement.tradeDirection;
     const counterpartyType = c.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'LANDLORD';
     const absAmt = toMoneyStr(netDec.abs());
     const subj =
