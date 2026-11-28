@@ -24,6 +24,7 @@ import {
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
 import { RoomMediaItem, RoomMediaSection } from '@/components/room-media-section';
+import { IotRoomMeterLink } from '@/components/iot/iot-room-meter-link';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
@@ -2164,9 +2165,7 @@ export function RoomDetailModal({
                         <Droplets className="h-4 w-4 text-[#245ce5]" />
                         水电抄表与充值流水 ({profileData.meterRecords.length})
                       </h3>
-                      <Link href="/iot" className="mw-btn-secondary px-3 py-1.5 text-[12px]">
-                        前往水电充值/抄表
-                      </Link>
+                      <IotRoomMeterLink roomId={room.id} devices={profileData.smartDevices} />
                     </div>
                     {profileData.meterRecords.length === 0 ? (
                       <EmptyTabNotice text="暂无水电表计读数或充值变更记录" />

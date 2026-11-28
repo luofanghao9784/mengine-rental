@@ -3,6 +3,7 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus } from 'lucide-react';
+import { IotRoomMeterLink } from '@/components/iot/iot-room-meter-link';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { apiRequest } from '@/lib/api';
 import { CONTRACT_MEDIUM_LABELS } from '@/components/property/property-labels';
@@ -639,6 +640,15 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
             </table>
           </div>
         </div>
+      )}
+
+      {data && activeTab === 'meters' && (
+        <section className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[14px] font-semibold text-[#191b2e]">
+            水电抄表与充值流水 ({data.tabCounts?.meters ?? 0})
+          </h3>
+          <IotRoomMeterLink roomId={roomId} devices={data.rightRail.smartDevices} />
+        </section>
       )}
 
       {data && !QFT_ROOM_DETAIL_IMPLEMENTED.includes(activeTab) && (
