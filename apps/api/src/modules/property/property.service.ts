@@ -724,7 +724,7 @@ export class PropertyService {
         ownerFloorPrice: canSeeFloor && h.ownerFloorPrice ? toMoneyStr(h.ownerFloorPrice) : null,
         rooms: h.rooms.map((r) => {
           const roomProj = projectRoomWithFieldMasking(
-            { ...r, vacantDays: deriveRoomVacantDays(r, vacantSinceMap, now, h.createdAt) },
+            { ...r, vacantDays: deriveRoomVacantDays(r, vacantSinceMap, now) },
             tenant,
           );
           const roomSelf = {
@@ -4916,7 +4916,7 @@ export class PropertyService {
         },
         rooms: housing.rooms.map((r) => {
           const proj = projectRoomWithFieldMasking(
-            { ...r, vacantDays: deriveRoomVacantDays(r, bundleVacantSinceMap, bundleVacantNow, housing.createdAt) },
+            { ...r, vacantDays: deriveRoomVacantDays(r, bundleVacantSinceMap, bundleVacantNow) },
             tenant,
           );
           const roomSelf = {

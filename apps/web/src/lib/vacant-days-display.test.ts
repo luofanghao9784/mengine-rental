@@ -70,15 +70,15 @@ const BASE_FILTER: RoomListFilterInput = {
 };
 
 describe('空置期前端展示口径（验收表 R-27）', () => {
-  it('表格列：空置显示精确数字（含 120），已租 / 非空置显示 0，空置起点缺失显示 -', () => {
+  it('表格列：空置显示精确数字（含 120），已租显示 0，已定和已到期显示 -，空置起点缺失显示 -', () => {
     expect(formatVacantDaysTableCell('VACANT', 8)).toBe('8');
     expect(formatVacantDaysTableCell('VACANT', 0)).toBe('0');
     expect(formatVacantDaysTableCell('VACANT', 120)).toBe('120');
     expect(formatVacantDaysTableCell('VACANT', null)).toBe('-');
     expect(formatVacantDaysTableCell('LEASED', 0)).toBe('0');
     expect(formatVacantDaysTableCell('LEASED', 30)).toBe('0');
-    expect(formatVacantDaysTableCell('RESERVED', 5)).toBe('0');
-    expect(formatVacantDaysTableCell('EXPIRED', 10)).toBe('0');
+    expect(formatVacantDaysTableCell('RESERVED', 5)).toBe('-');
+    expect(formatVacantDaysTableCell('EXPIRED', 10)).toBe('-');
   });
 
   it('房态图卡片：超过 99 天显示「空 99+ 天」，99 天以内精确显示，缺失显示「空 - 天」', () => {

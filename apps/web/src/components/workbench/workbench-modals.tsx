@@ -885,6 +885,7 @@ export function VacancyDetailModal({
 
   const filtered = data.vacancy.vacantRoomsList.filter((r) => {
     if (bizFilter && r.businessType !== bizFilter) return false;
+    if (r.vacantDays == null) return !bucketFilter;
     if (bucketFilter === '0_7' && r.vacantDays > 7) return false;
     if (bucketFilter === '8_15' && (r.vacantDays < 8 || r.vacantDays > 15)) return false;
     if (bucketFilter === '16_30' && (r.vacantDays < 16 || r.vacantDays > 30)) return false;
@@ -945,7 +946,7 @@ export function VacancyDetailModal({
                       {r.businessType === 'WHOLE' ? '整租' : r.businessType === 'JOINT' ? '合租' : '集中式'}
                     </td>
                     <td className="px-3 py-2.5 font-mono tabular-nums">¥{r.pricingAmount}</td>
-                    <td className="px-3 py-2.5 font-semibold text-[#ea5455] tabular-nums">{r.vacantDays} 天</td>
+                    <td className="px-3 py-2.5 font-semibold text-[#ea5455] tabular-nums">{r.vacantDays == null ? '-' : `${r.vacantDays} 天`}</td>
                     <td className="px-3 py-2.5 text-[#526077]">{r.butlerName}</td>
                     <td className="px-3 py-2.5">
                       <Link

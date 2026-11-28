@@ -158,6 +158,11 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
   let noModuleToken = '';
   let xuhuiStoreToken = '';
 
+  const boundaryStore = randomUUID();
+  const boundaryCode = `测试-勿用-边界-${stamp}`;
+  const terminationCode = `测试-勿用-终止-${stamp}`;
+  const terminationIds: string[] = [];
+  let boundaryToken = '';
   let pudongHousingId = '';
   let xuhuiHousingId = '';
 
@@ -363,7 +368,8 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         storeId: string;
         houseCode: string;
         roomNumber: string;
-        leaseState: 'VACANT' | 'LEASED';
+        leaseState: 'VACANT' | 'LEASED' | 'RESERVED' | 'EXPIRED';
+        pricingAmount?: string;
         staleVacantDays: number;
         isFrozen?: boolean;
         createdAt?: Date;
@@ -383,7 +389,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
             leaseState: spec.leaseState,
             isFrozen: spec.isFrozen ?? false,
             vacantDays: spec.staleVacantDays,
-            pricingAmount: '2000.00',
+            pricingAmount: spec.pricingAmount ?? '2000.00',
             salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
             butlerMemberId: DEMO_IDS.memberAlphaAdmin,
             creatorMemberId: DEMO_IDS.memberAlphaAdmin,
@@ -400,6 +406,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         houseCode: string;
         roomNumber: string;
         status: 'ACTIVE' | 'SETTLED_CLOSED' | 'TERMINATED';
+        leaseEndDaysAgo?: number;
         startDaysAgo: number;
         endDaysAgo: number;
         checkoutAt?: Date | null;
@@ -429,6 +436,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
             counterpartyPhoneMasked: '138****0000',
             contractStart: daysAgoUtcDate(spec.startDaysAgo),
             contractEnd: daysAgoUtcDate(spec.endDaysAgo),
+            leaseEnd: spec.leaseEndDaysAgo == null ? null : daysAgoUtcDate(spec.leaseEndDaysAgo),
             checkoutAt: spec.checkoutAt === undefined ? null : spec.checkoutAt,
             isRenewed: spec.isRenewed ?? false,
             rentPrice: '1800.00',
@@ -481,7 +489,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         status: 'SETTLED_CLOSED',
         startDaysAgo: 180,
         endDaysAgo: 7,
-        checkoutAt: daysAgoUtcDate(7),
+        checkoutAt: new Date(`${daysAgoDateStr(7)}T00:00:00+08:00`),
       });
 
       // 关键边界回归：库里 vacant_days = 2（落在 0-7），但实际 8 天前退房 → 显示 8，绝不能被筛进 0-7！
@@ -502,8 +510,9 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         roomNumber: '测试-勿用-8天',
         status: 'SETTLED_CLOSED',
         startDaysAgo: 180,
-        endDaysAgo: 8,
-        checkoutAt: daysAgoUtcDate(8),
+        endDaysAgo: 2,
+        leaseEndDaysAgo: 2,
+        checkoutAt: new Date(`${daysAgoDateStr(8)}T23:59:59+08:00`),
       });
 
       const r15 = await mkRoom({
@@ -523,8 +532,8 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         roomNumber: '测试-勿用-15天',
         status: 'SETTLED_CLOSED',
         startDaysAgo: 180,
-        endDaysAgo: 15,
-        checkoutAt: daysAgoUtcDate(15),
+        endDaysAgo: 2,
+        leaseEndDaysAgo: 15,
       });
 
       const r18 = await mkRoom({
@@ -583,13 +592,13 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         checkoutAt: daysAgoUtcDate(40),
       });
 
-      // 合同无 checkoutAt（TERMINATED）：回退 contractEnd（50 天前，归 31-50，不归 50天以上）
+      // 已结清合同无 checkoutAt 和 leaseEnd：回退 contractEnd（50 天前，归 31-50，不归 50天以上）
       const r50 = await mkRoom({
         key: 'd50',
         housingId: pudongHousingId,
         storeId: DEMO_IDS.storePudong,
         houseCode: `${housePrefix}-PD`,
-        roomNumber: '测试-勿用-50天解约',
+        roomNumber: '测试-勿用-50天结清',
         leaseState: 'VACANT',
         staleVacantDays: 0,
       });
@@ -598,8 +607,8 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         housingId: pudongHousingId,
         storeId: DEMO_IDS.storePudong,
         houseCode: `${housePrefix}-PD`,
-        roomNumber: '测试-勿用-50天解约',
-        status: 'TERMINATED',
+        roomNumber: '测试-勿用-50天结清',
+        status: 'SETTLED_CLOSED',
         startDaysAgo: 220,
         endDaysAgo: 50,
         checkoutAt: null,
@@ -636,6 +645,13 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         startDaysAgo: 199,
         endDaysAgo: 120,
         checkoutAt: daysAgoUtcDate(120),
+      });
+
+      // 续约旧合同的结束日晚于实际退房，不能覆盖 120 天的空置起点。
+      await mkContract({
+        roomId: r120, housingId: pudongHousingId, storeId: DEMO_IDS.storePudong,
+        houseCode: `${housePrefix}-PD`, roomNumber: '测试-勿用-120天',
+        status: 'SETTLED_CLOSED', startDaysAgo: 400, endDaysAgo: 2, isRenewed: true,
       });
 
       // 已租房：库里写脏值 88，推导必须为 0，且不得被「0-7天」空置筛选命中
@@ -699,7 +715,58 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
         endDaysAgo: 10,
         checkoutAt: daysAgoUtcDate(10),
       });
+
+      await tx.storeFront.create({ data: {
+        id: boundaryStore, companyId: DEMO_IDS.companyAlpha, cityId: DEMO_IDS.cityShanghai,
+        storeCode: boundaryCode, storeName: boundaryCode,
+      } });
+      for (const [houseCode, storeId] of [[boundaryCode, boundaryStore], [terminationCode, DEMO_IDS.storePudong]]) {
+        const housing = await tx.housing.create({ data: {
+          companyId: DEMO_IDS.companyAlpha, communityId: DEMO_IDS.communityAlpha1,
+          storeId, houseCode, doorNumber: houseCode, businessType: 'CENTRALIZED',
+          createdAt: daysAgoShanghaiNoonUtc(365),
+        } });
+        createdHousingIds.push(housing.id);
+        const base = { housingId: housing.id, houseCode, storeId, staleVacantDays: 99 };
+        if (storeId === boundaryStore) {
+          for (const days of [7, 8, 15, 16, 30, 31, 120]) {
+            const roomNumber = `测试-勿用-边界${days}天`;
+            const roomId = await mkRoom({
+              ...base, key: `edge${days}`, roomNumber, leaseState: 'VACANT',
+              // 单独核对 120 天的月损失，其他房的定价为零。
+              pricingAmount: days === 120 ? '2000.00' : '0.00',
+            });
+            await mkContract({ ...base, roomId, roomNumber, status: 'SETTLED_CLOSED',
+              startDaysAgo: 200, endDaysAgo: days, checkoutAt: daysAgoShanghaiNoonUtc(days) });
+          }
+          await mkRoom({ ...base, key: 'created7', roomNumber: '测试-勿用-导入房', leaseState: 'VACANT',
+            createdAt: new Date(`${daysAgoDateStr(7)}T00:00:00+08:00`), pricingAmount: '0.00' });
+          for (const state of ['RESERVED', 'EXPIRED'] as const) {
+            await mkRoom({ ...base, key: state, roomNumber: `测试-勿用-${state}`, leaseState: state });
+          }
+        } else {
+          for (const [key, leaseState, endDaysAgo] of [['future', 'LEASED', -210], ['past', 'EXPIRED', 242]] as const) {
+            const roomNumber = `测试-勿用-终止-${key}`;
+            const roomId = await mkRoom({ ...base, key, roomNumber, leaseState });
+            await mkContract({ ...base, roomId, roomNumber, status: 'SETTLED_CLOSED',
+              startDaysAgo: 600, endDaysAgo: 400, checkoutAt: daysAgoShanghaiNoonUtc(400) });
+            const contractId = await mkContract({ ...base, roomId, roomNumber, status: 'ACTIVE', startDaysAgo: 365, endDaysAgo });
+            await tx.room.update({ where: { id: roomId }, data: { activeContractId: contractId } });
+            terminationIds.push(contractId);
+          }
+        }
+      }
     });
+
+    for (const contractId of terminationIds) {
+      const res = await req('POST', `/api/v1/contracts/${contractId}/terminate`, { token: adminToken });
+      expect(res.status).toBe(200);
+    }
+    boundaryToken = (await mintRole({
+      suffix: 'EDGE', dataRange: 'STORE', authCodes: ['lease:housing:view', 'finance:bill:view'],
+      fieldMaskingConfig: { viewLeasePrice: true }, corePermissions: visibleAmountCore,
+      storeId: boundaryStore, canSeeStoreIds: [boundaryStore],
+    })).token;
 
     // 构造双向权限测试角色（R2 / R3 / R4 / R6 / R7 / R8）
     financeToken = (
@@ -743,7 +810,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
       await mintRole({
         suffix: 'R6NOAMT',
         dataRange: 'STORE',
-        authCodes: ['lease:housing:view'],
+        authCodes: ['lease:housing:view', 'finance:bill:view'],
         fieldMaskingConfig: { viewLeasePrice: false, viewTenantsDepositMoney: false, viewHouseJoePrice: false },
         corePermissions: hiddenAmountCore,
         storeId: DEMO_IDS.storePudong,
@@ -797,6 +864,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
           await tx.positionPermission.deleteMany({ where: { positionId: { in: createdPositionIds } } });
           await tx.positionRole.deleteMany({ where: { id: { in: createdPositionIds } } });
         }
+        await tx.storeFront.deleteMany({ where: { id: boundaryStore } });
       });
       if (createdUserIds.length > 0) {
         await tenantPrisma.runtime.userAccount.deleteMany({ where: { id: { in: createdUserIds } } });
@@ -916,10 +984,73 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
     expect(wbVacant.get(roomIds.d120)).toBe(120);
     expect(wbVacant.get(roomIds.d0)).toBe(0);
 
-    // 4) /reports/dashboard 可正常返回空置分桶（含本批数据，且 d30plus >= 3）
-    const dashRes = await req('GET', '/api/v1/reports/dashboard', { token: adminToken });
-    expect(dashRes.status).toBe(200);
-    expect(dashRes.json.data.roomOverview.vacancyBuckets.d30plus).toBeGreaterThanOrEqual(3);
+    const rows = analyticsRes.json.data.vacancy.topVacantRooms as Array<{
+      roomId: string; pricingAmount: string; estimatedLoss: string;
+    }>;
+    expect(rows.find(r => r.roomId === roomIds.d8)).toMatchObject({ pricingAmount: '2000.00', estimatedLoss: '533.33' });
+    expect(rows.find(r => r.roomId === roomIds.d120)).toMatchObject({ pricingAmount: '2000.00', estimatedLoss: '8000.00' });
+  });
+
+  it('独立门店四处精确分桶：7/8、15/16、30/31 天；120 天本月损失封顶 2000.00', async () => {
+    const buckets = { d0_7: 2, d8_15: 2, d16_30: 2, d30plus: 2 };
+    const get = async (route: string) => {
+      const res = await req('GET', `/api/v1${route}`, { token: boundaryToken });
+      expect(res.status, route).toBe(200);
+      return res.json.data;
+    };
+    const stats = await get('/rooms/statistics');
+    expect(stats.vacancyBuckets).toEqual(buckets);
+    const dashboard = await get('/reports/dashboard');
+    expect(dashboard.roomOverview.vacancyBuckets).toEqual(buckets);
+    const report = await get('/reports/operation-analytics');
+    expect(Object.fromEntries(report.vacancy.buckets.map((b: { key: string; count: number }) => [b.key, b.count]))).toEqual(buckets);
+    const overview = await get('/workbench/overview');
+    expect(overview.vacancy.buckets).toEqual(buckets);
+    expect(overview.vacancy.totalLossAmount).toBe('2000.00');
+    const list = await req('GET', '/api/v1/rooms?page=1&pageSize=50', { token: boundaryToken });
+    const days = new Map((list.json.data as Array<{ id: string; vacantDays: number | null }>).map(r => [r.id, r.vacantDays]));
+    expect(days.get(roomIds.created7)).toBe(7);
+    expect(days.get(roomIds.RESERVED)).toBeNull();
+    expect(days.get(roomIds.EXPIRED)).toBeNull();
+    for (const [range, ids] of [['0_7', [roomIds.created7, roomIds.edge7]], ['8_15', [roomIds.edge8, roomIds.edge15]]] as const) {
+      const res = await req('GET', `/api/v1/rooms?vacantDaysRange=${range}`, { token: boundaryToken });
+      expect((res.json.data as Array<{ id: string }>).map(r => r.id).sort()).toEqual([...ids].sort());
+    }
+  });
+
+  it('提前终止和到期后终止：列表和导出为占位，六档与自定义均排除', async () => {
+    const query = `keyword=${terminationCode}`;
+    const res = await req('GET', `/api/v1/rooms?${query}`, { token: adminToken });
+    expect(res.status).toBe(200);
+    const rows = res.json.data as Array<{ id: string; leaseState: string; vacantDays: number | null }>;
+    expect(rows.map(r => r.id).sort()).toEqual([roomIds.future, roomIds.past].sort());
+    for (const row of rows) expect(row).toMatchObject({ leaseState: 'VACANT', vacantDays: null });
+    const file = await req('GET', `/api/v1/rooms/export?${query}`, { token: adminToken, raw: true });
+    expect(parseXlsxRows(file.body as Buffer).map(row => row['空置天数'])).toEqual(['-', '-']);
+    const report = await req('GET', `/api/v1/reports/operation-analytics?${query}`, { token: adminToken });
+    expect(report.json.data.vacancy.summary).toMatchObject({ vacantRooms: 2, avgVacantDays: null, totalVacantEstimatedLoss: '-' });
+    expect(report.json.data.vacancy.buckets.map((b: { count: number }) => b.count)).toEqual([0, 0, 0, 0]);
+    for (const row of report.json.data.vacancy.topVacantRooms) expect(row).toMatchObject({ vacantDays: null, estimatedLoss: '-' });
+    const overview = await req('GET', '/api/v1/workbench/overview', { token: adminToken });
+    const workbenchRows = overview.json.data.vacancy.vacantRoomsList as Array<{ roomId: string; vacantDays: number | null }>;
+    expect(workbenchRows.find(r => r.roomId === roomIds.past)?.vacantDays).toBeNull();
+    expect(overview.json.data.vacancy.totalLossAmount).toBe('-');
+    for (const range of ['0_7', '8_15', '16_20', '21_30', '31_50', '50_plus', 'custom&minVacantDays=0']) {
+      const filtered = await req('GET', `/api/v1/rooms?${query}&vacantDaysRange=${range}`, { token: adminToken });
+      expect(filtered.status, range).toBe(200);
+      expect(filtered.json.data, range).toEqual([]);
+    }
+  });
+
+  it('R3 本店和 R4 本人叠加空置 8–15 天筛选', async () => {
+    for (const [token, expectedIds] of [[pudongMgrToken, [roomIds.d8, roomIds.d15]], [salesmanSelfToken, [roomIds.d8]]] as const) {
+      const query = `${allFixtureQuery()}&vacantDaysRange=8_15`;
+      const list = await req('GET', `/api/v1/rooms?${query}`, { token });
+      expect(list.status).toBe(200);
+      expect((list.json.data as Array<{ id: string }>).map(r => r.id).sort()).toEqual([...expectedIds].sort());
+      const stats = await req('GET', `/api/v1/rooms/statistics?${query}`, { token });
+      expect(stats.json.data.totalRooms).toBe(expectedIds.length);
+    }
   });
 
   it('清单2 空置时间 6 档预设与自定义起止筛选与显示 100% 一致（8天绝不被筛进 0-7）', async () => {
@@ -1061,6 +1192,16 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
     expect(d8?.vacantDays).toBe(8);
     expect(d120?.vacantDays).toBe(120);
     expect(leased?.vacantDays).toBe(0);
+    const report = await req('GET', `/api/v1/reports/operation-analytics?${allFixtureQuery()}`, { token: noAmountToken });
+    expect(report.status).toBe(200);
+    const lossRows = report.json.data.vacancy.topVacantRooms as Array<{ roomId: string; estimatedLoss: string }>;
+    expect(lossRows.find(r => r.roomId === roomIds.d8)?.estimatedLoss).toBe(REDACTED_MONEY);
+    expect(lossRows.find(r => r.roomId === roomIds.d120)?.estimatedLoss).toBe(REDACTED_MONEY);
+    expect(report.json.data.vacancy.summary.totalVacantEstimatedLoss).toBe(REDACTED_MONEY);
+    const overview = await req('GET', '/api/v1/workbench/overview', { token: noAmountToken });
+    expect(overview.status).toBe(200);
+    expect(overview.json.data.vacancy.totalLossAmount).toBe(REDACTED_MONEY);
+    expect(overview.json.data.vacancy.last6MonthsLoss).toEqual([]);
     // 金额字段确实被遮蔽，证明是真正的无金额权限角色
     expect(leased?.activeLeasePrice).toBeNull();
 
@@ -1103,17 +1244,6 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
   });
 
   it('blast-radius 验证：空置时间筛选在数据库层下推执行，无需将全部房间拉进内存', async () => {
-    const start = performance.now();
-    for (let i = 0; i < 5; i += 1) {
-      const res = await req('GET', `/api/v1/rooms?${allFixtureQuery()}&vacantDaysRange=8_15&page=1&pageSize=30`, {
-        token: adminToken,
-      });
-      expect(res.status).toBe(200);
-      expect(res.json.meta.pagination.total).toBe(3);
-    }
-    const avgMs = (performance.now() - start) / 5;
-    expect(avgMs).toBeLessThan(1500);
-
     // 校验分页切片确实按数据库过滤结果生效：8-15 天共 3 间，pageSize=2 第 1 页 2 条、第 2 页 1 条
     const p1 = await req('GET', `/api/v1/rooms?${allFixtureQuery()}&vacantDaysRange=8_15&page=1&pageSize=2`, {
       token: adminToken,

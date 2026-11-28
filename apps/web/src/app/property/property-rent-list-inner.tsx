@@ -865,8 +865,8 @@ export function PropertyContent() {
           return (a.activeContractEnd || '').localeCompare(b.activeContractEnd || '') * mul;
         }
         if (tableSort.field === 'vacantDays') {
-          const av = a.leaseState === 'VACANT' ? (a.vacantDays ?? -1) : 0;
-          const bv = b.leaseState === 'VACANT' ? (b.vacantDays ?? -1) : 0;
+          const av = a.vacantDays ?? -1;
+          const bv = b.vacantDays ?? -1;
           return (av - bv) * mul;
         }
         return 0;

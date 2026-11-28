@@ -35,7 +35,7 @@ export const QFT_VACANT_DAYS_RANGE_LABELS: Record<string, string> = {
 
 /**
  * 列表表格「空置期」列展示文本（验收表 R-27）：
- * - 已租 / 已定 / 已到期：固定显示 `0`
+ * - 已租显示 `0`；已定 / 已到期待与全房通核对，显示占位
  * - 空置但无法推导空置起点（`null`）：显示 `-`
  * - 空置有值：显示精确数字（如 `120`，不截断）
  */
@@ -43,7 +43,8 @@ export function formatVacantDaysTableCell(
   leaseState: string,
   vacantDays: number | null | undefined,
 ): string {
-  if (leaseState !== 'VACANT') return '0';
+  if (leaseState === 'LEASED') return '0';
+  if (leaseState !== 'VACANT') return '-';
   if (vacantDays == null || !Number.isFinite(vacantDays)) return '-';
   return String(vacantDays);
 }

@@ -40,7 +40,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { deriveRoomVacantDays, loadRoomVacantSinceMap } from '../property/vacant-days.helper';
+import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 
@@ -2898,11 +2898,13 @@ export class OperationsService {
         if (r.leaseState === 'EXPIRED') expiredRooms += 1;
         if (r.leaseState === 'VACANT') {
           vacantRooms += 1;
-          const derivedVacantDays = deriveRoomVacantDays(r, vacantSinceMap, vacNow) ?? 0;
-          if (derivedVacantDays <= 7) vacancyBuckets.d0_7 += 1;
-          else if (derivedVacantDays <= 15) vacancyBuckets.d8_15 += 1;
-          else if (derivedVacantDays <= 30) vacancyBuckets.d16_30 += 1;
-          else vacancyBuckets.d30plus += 1;
+          const derivedVacantDays = deriveRoomVacantDays(r, vacantSinceMap, vacNow);
+          if (derivedVacantDays !== null) {
+            if (derivedVacantDays <= 7) vacancyBuckets.d0_7 += 1;
+            else if (derivedVacantDays <= 15) vacancyBuckets.d8_15 += 1;
+            else if (derivedVacantDays <= 30) vacancyBuckets.d16_30 += 1;
+            else vacancyBuckets.d30plus += 1;
+          }
         }
         const b = byBusinessType[r.businessType];
         if (b) {
@@ -3545,6 +3547,10 @@ export class OperationsService {
       // 3. 空置率统计 (Vacancy Analytics)
       const vacNow = new Date();
       const vacSinceMap = await loadRoomVacantSinceMap(tx, filteredRooms);
+      const lossVisible = await loadVacancyLossVisibility(tx, tenant);
+      const maskedStores = new Set<string>();
+      const maskedBuckets = new Set<number>();
+      const unknownStores = new Set<string>();
       const vacBucketList = [
         { key: 'd0_7', label: '0 - 7 天（新空置）', count: 0, monthlyRentLoss: '0.00' },
         { key: 'd8_15', label: '8 - 15 天（关注）', count: 0, monthlyRentLoss: '0.00' },
@@ -3575,7 +3581,7 @@ export class OperationsService {
         communityName: string;
         storeName: string;
         businessType: string;
-        vacantDays: number;
+        vacantDays: number | null;
         cumulativeVacantDays: number;
         pricingAmount: string;
         estimatedLoss: string;
@@ -3594,20 +3600,26 @@ export class OperationsService {
         if (r.leaseState === 'LEASED') leasedCountAll += 1;
         if (r.leaseState === 'RESERVED') reservedCountAll += 1;
         if (r.leaseState === 'VACANT') {
-          const derivedVacantDays = deriveRoomVacantDays(r, vacSinceMap, vacNow) ?? 0;
+          const derivedVacantDays = deriveRoomVacantDays(r, vacSinceMap, vacNow);
+          const visible = lossVisible(r);
+          if (!visible) maskedStores.add(r.storeId);
           vacantCount += 1;
-          totalVacantDays += derivedVacantDays;
-          totalVacantMonthlyLoss = addMoney(totalVacantMonthlyLoss, r.pricingAmount);
-          const estLoss = toMoneyStr(toDecimal(r.pricingAmount).div(30).mul(derivedVacantDays));
-          totalVacantEstimatedLoss = addMoney(totalVacantEstimatedLoss, estLoss);
-
           vs.vacantRooms += 1;
-          vs.vacantDaysSum += derivedVacantDays;
+          totalVacantMonthlyLoss = addMoney(totalVacantMonthlyLoss, r.pricingAmount);
           vs.monthlyRentLoss = addMoney(vs.monthlyRentLoss, r.pricingAmount);
-
-          const bIdx = derivedVacantDays <= 7 ? 0 : derivedVacantDays <= 15 ? 1 : derivedVacantDays <= 30 ? 2 : 3;
-          vacBucketList[bIdx].count += 1;
-          vacBucketList[bIdx].monthlyRentLoss = addMoney(vacBucketList[bIdx].monthlyRentLoss, r.pricingAmount);
+          let estLoss: string | null = null;
+          if (derivedVacantDays === null) {
+            unknownStores.add(r.storeId);
+          } else {
+            totalVacantDays += derivedVacantDays;
+            vs.vacantDaysSum += derivedVacantDays;
+            estLoss = toMoneyStr(toDecimal(r.pricingAmount).div(30).mul(derivedVacantDays));
+            totalVacantEstimatedLoss = addMoney(totalVacantEstimatedLoss, estLoss);
+            const bIdx = derivedVacantDays <= 7 ? 0 : derivedVacantDays <= 15 ? 1 : derivedVacantDays <= 30 ? 2 : 3;
+            if (!visible) maskedBuckets.add(bIdx);
+            vacBucketList[bIdx].count += 1;
+            vacBucketList[bIdx].monthlyRentLoss = addMoney(vacBucketList[bIdx].monthlyRentLoss, r.pricingAmount);
+          }
 
           vacantRoomRows.push({
             roomId: r.id,
@@ -3618,14 +3630,14 @@ export class OperationsService {
             businessType: r.businessType,
             vacantDays: derivedVacantDays,
             cumulativeVacantDays: r.cumulativeVacantDays,
-            pricingAmount: toMoneyStr(r.pricingAmount),
-            estimatedLoss: estLoss,
+            pricingAmount: redactMoney(r.pricingAmount, visible)!,
+            estimatedLoss: redactMoney(estLoss, visible) ?? '-',
           });
         }
         vacStoreMap.set(r.storeId, vs);
       }
 
-      vacantRoomRows.sort((a, b) => b.vacantDays - a.vacantDays || Number(b.pricingAmount) - Number(a.pricingAmount));
+      vacantRoomRows.sort((a, b) => (b.vacantDays ?? -1) - (a.vacantDays ?? -1) || Number(b.pricingAmount) - Number(a.pricingAmount));
 
       // 4. 剩余价值统计 (Contract Residual Value Analytics)
       const billDebtByContract = new Map<string, string>();
@@ -3698,19 +3710,19 @@ export class OperationsService {
             vacantRooms: vacantCount,
             reservedRooms: reservedCountAll,
             vacancyRate: filteredRooms.length > 0 ? Number(((vacantCount / filteredRooms.length) * 100).toFixed(1)) : 0,
-            avgVacantDays: vacantCount > 0 ? Number((totalVacantDays / vacantCount).toFixed(1)) : 0,
-            totalVacantMonthlyLoss,
-            totalVacantEstimatedLoss,
+            avgVacantDays: unknownStores.size ? null : vacantCount > 0 ? Number((totalVacantDays / vacantCount).toFixed(1)) : 0,
+            totalVacantMonthlyLoss: redactMoney(totalVacantMonthlyLoss, maskedStores.size === 0),
+            totalVacantEstimatedLoss: redactMoney(unknownStores.size ? null : totalVacantEstimatedLoss, maskedStores.size === 0) ?? '-',
           },
-          buckets: vacBucketList,
+          buckets: vacBucketList.map((b, i) => ({ ...b, monthlyRentLoss: redactMoney(b.monthlyRentLoss, !maskedBuckets.has(i)) })),
           byStore: Array.from(vacStoreMap.values()).map((s) => ({
             storeId: s.storeId,
             storeName: s.storeName,
             totalRooms: s.totalRooms,
             vacantRooms: s.vacantRooms,
             vacancyRate: s.totalRooms > 0 ? Number(((s.vacantRooms / s.totalRooms) * 100).toFixed(1)) : 0,
-            avgVacantDays: s.vacantRooms > 0 ? Number((s.vacantDaysSum / s.vacantRooms).toFixed(1)) : 0,
-            monthlyRentLoss: s.monthlyRentLoss,
+            avgVacantDays: unknownStores.has(s.storeId) ? null : s.vacantRooms > 0 ? Number((s.vacantDaysSum / s.vacantRooms).toFixed(1)) : 0,
+            monthlyRentLoss: redactMoney(s.monthlyRentLoss, !maskedStores.has(s.storeId)),
           })),
           topVacantRooms: vacantRoomRows,
         },

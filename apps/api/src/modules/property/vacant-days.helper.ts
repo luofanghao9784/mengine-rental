@@ -1,11 +1,38 @@
-import type { Prisma } from '@mengine/database';
+import type { Prisma, Room } from '@mengine/database';
 import {
   computeVacantDays,
+  evaluateFieldPermissions,
+  resolveFieldVisible,
   resolveVacantDaysFilterRange,
   shanghaiDayIndexToDateStr,
   toShanghaiDayIndex,
+  VACANT_DAYS_DISPLAY_POLICY,
+  VACANT_DAYS_FILTER_STATE,
   vacantDaysRangeToDateBounds,
 } from '@mengine/domain-rules';
+import type { TenantContext } from '../../common/tenant.context';
+import { loadCoreFieldAccessContext } from './property-registration.service';
+
+/** 空置损失沿用租客租金的字段权限、核心权限及本人匹配。 */
+export async function loadVacancyLossVisibility(tx: Prisma.TransactionClient, tenant: TenantContext) {
+  const core = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+  const actor = {
+    ...core,
+    isSuperManager: tenant.isSuperManager,
+    fieldFlags: evaluateFieldPermissions(tenant),
+  };
+  return (room: Pick<Room, 'businessType' | 'creatorMemberId' | 'salesmanMemberId' | 'butlerMemberId'>) =>
+    resolveFieldVisible(actor, {
+      party: 'TENANT',
+      field: 'rent',
+      businessType: room.businessType,
+      selfMatch: {
+        isCreator: room.creatorMemberId === tenant.memberId,
+        isSalesman: room.salesmanMemberId === tenant.memberId,
+        isButler: room.butlerMemberId === tenant.memberId,
+      },
+    });
+}
 
 type VacantDaysTxClient = Pick<Prisma.TransactionClient, 'contractTreaty' | 'room'>;
 
@@ -35,11 +62,13 @@ export interface RoomForVacantDaysDerivation {
 }
 
 function effectiveEndedContractDayIndex(c: {
+  contractStatus: string;
   checkoutAt: Date | null;
   leaseEnd: Date | null;
   contractEnd: Date;
 }): number | null {
   if (c.checkoutAt != null) return toShanghaiDayIndex(c.checkoutAt);
+  if (c.contractStatus === 'TERMINATED') return null;
   if (c.leaseEnd != null) return toShanghaiDayIndex(c.leaseEnd);
   return toShanghaiDayIndex(c.contractEnd);
 }
@@ -49,14 +78,15 @@ function effectiveEndedContractDayIndex(c: {
  *
  * 只查当前 `leaseState === 'VACANT'` 的房间；若入参没有空置房，0 次 SQL 查询。
  * 优先级：`checkoutAt`（退房 / 换房 / 转租实际日期）→ `leaseEnd` → `contractEnd`，
- * 同一房间有多份已结束租客合同时取最大日期。
+ * 同一房间取最大日期；若有未记录退房时间的终止合同，则回空先后无法证实。
  */
 export async function loadRoomVacantSinceMap(
   tx: VacantDaysTxClient,
   rooms: ReadonlyArray<{ id: string; leaseState: string }>,
-): Promise<Map<string, string>> {
-  const vacantRoomIds = Array.from(new Set(rooms.filter((r) => r.leaseState === 'VACANT').map((r) => r.id)));
-  const result = new Map<string, string>();
+): Promise<Map<string, string | null>> {
+  const vacantRooms = rooms.filter((r) => r.leaseState === VACANT_DAYS_DISPLAY_POLICY.counting);
+  const vacantRoomIds = [...new Set(vacantRooms.map((r) => r.id))];
+  const result = new Map<string, string | null>();
   if (vacantRoomIds.length === 0) return result;
 
   const endedContracts = await tx.contractTreaty.findMany({
@@ -66,6 +96,7 @@ export async function loadRoomVacantSinceMap(
     },
     select: {
       roomId: true,
+      contractStatus: true,
       checkoutAt: true,
       leaseEnd: true,
       contractEnd: true,
@@ -76,7 +107,10 @@ export async function loadRoomVacantSinceMap(
   for (const c of endedContracts) {
     if (!c.roomId) continue;
     const dayIdx = effectiveEndedContractDayIndex(c);
-    if (dayIdx === null) continue;
+    if (dayIdx === null) {
+      result.set(c.roomId, null);
+      continue;
+    }
     const prev = maxDayIdxMap.get(c.roomId);
     if (prev === undefined || dayIdx > prev) {
       maxDayIdxMap.set(c.roomId, dayIdx);
@@ -84,7 +118,7 @@ export async function loadRoomVacantSinceMap(
   }
 
   for (const [roomId, dayIdx] of maxDayIdxMap.entries()) {
-    result.set(roomId, shanghaiDayIndexToDateStr(dayIdx));
+    if (!result.has(roomId)) result.set(roomId, shanghaiDayIndexToDateStr(dayIdx));
   }
   return result;
 }
@@ -93,20 +127,16 @@ export async function loadRoomVacantSinceMap(
  * 推导单个房间的实时空置天数。
  *
  * 空置起点推导顺序（不加数据库迁移）：
- * 1. 最近一份已结束租客合同的 `COALESCE(checkoutAt, leaseEnd, contractEnd)`
- * 2. 房间登记时间 `room.createdAt`（或可选传入的所属房源登记时间 `fallbackCreatedAt`）
+ * 1. 有已结束租客合同时采用批量查询结果，包括未记录回空时间的 null。
+ * 2. 房间登记时间 `room.createdAt`（待与全房通核对，Excel 导入只能确认建房时间）
  * 3. 仍缺失时传 `null`，由 `computeVacantDays` 返回 `null`（前端显示 `-`）
  */
 export function deriveRoomVacantDays(
   room: RoomForVacantDaysDerivation,
-  latestEndedDateMap: ReadonlyMap<string, string>,
+  latestEndedDateMap: ReadonlyMap<string, string | null>,
   now: Date = new Date(),
-  fallbackCreatedAt?: Date | string | null,
 ): number | null {
-  if (room.leaseState !== 'VACANT') {
-    return computeVacantDays({ leaseState: room.leaseState, vacantSince: null, now });
-  }
-  const vacantSince = latestEndedDateMap.get(room.id) ?? room.createdAt ?? fallbackCreatedAt ?? null;
+  const vacantSince = latestEndedDateMap.has(room.id) ? latestEndedDateMap.get(room.id) : room.createdAt;
   return computeVacantDays({
     leaseState: room.leaseState,
     vacantSince,
@@ -136,29 +166,20 @@ export function buildVacantDaysPrismaWhere(
     return { id: { in: [] } };
   }
 
-  // min=0 且无上限：仅限制为当前空置房
-  if (bounds.maxVacantSinceExclusiveUtc === null && bounds.minVacantSinceInclusiveUtc === null) {
-    return { leaseState: 'VACANT' };
-  }
-
-  const withContractAnd: Prisma.RoomWhereInput[] = [
-    { contractTreaties: { some: ENDED_TENANT_CONTRACT_WHERE } },
+  // 待与全房通核对：终止合同未写退房时间时，未知起点在所有区间均不命中。
+  const excludedContractDates: Prisma.ContractTreatyWhereInput[] = [
+    { contractStatus: 'TERMINATED', checkoutAt: null },
   ];
-
   if (bounds.maxVacantSinceExclusiveUtc !== null && bounds.maxVacantSinceUtcDate !== null) {
-    withContractAnd.push({
-      contractTreaties: {
-        none: {
-          ...ENDED_TENANT_CONTRACT_WHERE,
-          OR: [
-            { checkoutAt: { gte: bounds.maxVacantSinceExclusiveUtc } },
-            { checkoutAt: null, leaseEnd: { gt: bounds.maxVacantSinceUtcDate } },
-            { checkoutAt: null, leaseEnd: null, contractEnd: { gt: bounds.maxVacantSinceUtcDate } },
-          ],
-        },
-      },
-    });
+    excludedContractDates.push(
+      { checkoutAt: { gte: bounds.maxVacantSinceExclusiveUtc } },
+      { checkoutAt: null, leaseEnd: { gt: bounds.maxVacantSinceUtcDate } },
+      { checkoutAt: null, leaseEnd: null, contractEnd: { gt: bounds.maxVacantSinceUtcDate } },
+    );
   }
+  const withContractAnd: Prisma.RoomWhereInput[] = [
+    { contractTreaties: { none: { ...ENDED_TENANT_CONTRACT_WHERE, OR: excludedContractDates } } },
+  ];
 
   if (bounds.minVacantSinceInclusiveUtc !== null && bounds.minVacantSinceUtcDate !== null) {
     withContractAnd.push({
@@ -173,6 +194,8 @@ export function buildVacantDaysPrismaWhere(
         },
       },
     });
+  } else {
+    withContractAnd.push({ contractTreaties: { some: ENDED_TENANT_CONTRACT_WHERE } });
   }
 
   const createdAtFilter: Prisma.DateTimeFilter = {
@@ -189,7 +212,7 @@ export function buildVacantDaysPrismaWhere(
 
   return {
     AND: [
-      { leaseState: 'VACANT' },
+      { leaseState: VACANT_DAYS_FILTER_STATE },
       {
         OR: [{ AND: withContractAnd }, withoutContractBranch],
       },

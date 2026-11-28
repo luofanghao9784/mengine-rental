@@ -61,7 +61,7 @@ describe('空置期（vacantDays）纯函数推导与天数对账', () => {
     expect(formatVacantDaysCard(100)).toBe('99+');
   });
 
-  it('天数对账4：已租房（以及已定 / 已到期非空置房态）→ 固定返回 0', () => {
+  it('天数对账4：已租显示 0，已定和已到期的天数待采集', () => {
     expect(
       computeVacantDays({
         leaseState: 'LEASED',
@@ -75,14 +75,14 @@ describe('空置期（vacantDays）纯函数推导与天数对账', () => {
         vacantSince: '2026-01-01',
         now: FIXED_TODAY,
       }),
-    ).toBe(0);
+    ).toBeNull();
     expect(
       computeVacantDays({
         leaseState: 'EXPIRED',
         vacantSince: '2026-01-01',
         now: FIXED_TODAY,
       }),
-    ).toBe(0);
+    ).toBeNull();
   });
 
   it('天数对账5：冻结期 10 天（内部约定不暂停）→ 仍计入', () => {

@@ -46,6 +46,12 @@ export const VACANT_DAYS_CARD_CAP = 99;
 
 export type VacantLeaseState = 'VACANT' | 'RESERVED' | 'LEASED' | 'EXPIRED';
 
+/** 待与全房通核对：已定和已到期缺少天数样本，暂显示占位。 */
+export const VACANT_DAYS_DISPLAY_POLICY = { counting: 'VACANT', zero: 'LEASED' } as const;
+
+/** 待与全房通核对：空置时间只筛明确空置房，独立于「未租」筛选。 */
+export const VACANT_DAYS_FILTER_STATE = 'VACANT';
+
 export interface VacantFrozenRange {
   start: Date | string;
   end?: Date | string | null;
@@ -226,13 +232,14 @@ function countOverlappingFrozenDays(
 /**
  * 读取时推导房间空置期（单位：天，按 `Asia/Shanghai` 日历日）。
  *
- * - 非 `VACANT` 房态（`LEASED` / `RESERVED` / `EXPIRED`）：固定返回 `0`（已租房显示 0）。
+ * - 已租显示 0，待核对的已定、已到期显示占位。
  * - `VACANT` 房态但无法推导 `vacantSince`：返回 `null`（前端显示 `-`）。
  * - `VACANT` 房态且存在 `vacantSince`：
  *   `Math.max(0, (todayShanghaiDay - vacantSinceShanghaiDay) - frozenOverlap + startOffset)`。
  */
 export function computeVacantDays(input: ComputeVacantDaysInput): number | null {
-  if (input.leaseState !== 'VACANT') return 0;
+  if (input.leaseState === VACANT_DAYS_DISPLAY_POLICY.zero) return 0;
+  if (input.leaseState !== VACANT_DAYS_DISPLAY_POLICY.counting) return null;
   const sinceIdx = toShanghaiDayIndex(input.vacantSince);
   if (sinceIdx === null) return null;
   const nowIdx = toShanghaiDayIndex(input.now ?? new Date());

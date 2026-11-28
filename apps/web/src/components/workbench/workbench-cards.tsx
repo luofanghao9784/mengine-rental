@@ -627,8 +627,8 @@ export function WorkbenchCardRenderer({
           />
         ) : (
           <QftHeroProgressCard
-            heroValue={oc.monthlyVacancyRate}
-            heroUnit="%"
+            heroValue={oc.monthlyVacancyRate ?? '-'}
+            heroUnit={oc.monthlyVacancyRate == null ? undefined : '%'}
             heroPillLabel="月综合空置率"
             rows={[
               {
