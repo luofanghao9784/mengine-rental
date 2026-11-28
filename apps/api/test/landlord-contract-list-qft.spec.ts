@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hashPassword, REDACTED_PHONE } from '@mengine/domain-rules';
+import { hashPassword, maskPhone, REDACTED_PHONE } from '@mengine/domain-rules';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -46,6 +46,7 @@ describe('全房通房东合同列表', () => {
   let landlordPhone2 = '';
   let landlordDoor = '';
   let tenantMoneyId = '';
+  let tenantPhone = '';
   let landlordStoreBId = '';
   let landlordId2 = '';
   let landlordPendingId = '';
@@ -255,6 +256,7 @@ describe('全房通房东合同列表', () => {
     expectOk(detail, 200);
     const roomId = detail.json.data.rooms[0].id as string;
     createdRoomIds.push(roomId);
+    const phone = `1388000${tag.slice(-4).padStart(4, '0')}`.slice(0, 11);
     const tenant = await req('POST', '/api/v1/contracts/register-tenant', {
       token: adminToken,
       body: {
@@ -263,7 +265,7 @@ describe('全房通房东合同列表', () => {
         businessType: 'WHOLE',
         tenantNature: 'PERSONAL',
         name: `测试-勿用 租客${tag}`,
-        phone: `1388000${tag.slice(-4).padStart(4, '0')}`.slice(0, 11),
+        phone,
         leaseStarttime: '2026-11-27',
         leaseEndtime: '2027-11-26',
         leasePrice: TENANT_MONEY,
@@ -273,7 +275,7 @@ describe('全房通房东合同列表', () => {
     });
     expectOk(tenant, 201);
     createdContractIds.push(tenant.json.data.id as string);
-    return tenant.json.data.id as string;
+    return { id: tenant.json.data.id as string, phone };
   }
 
   beforeAll(async () => {
@@ -372,7 +374,9 @@ describe('全房通房东合同列表', () => {
     const storeBLd = await registerLandlord(storeB, `B${stamp}`);
     landlordStoreBId = storeBLd.contractId;
 
-    tenantMoneyId = await registerTenant(storeA, stamp);
+    const tenantRow = await registerTenant(storeA, stamp);
+    tenantMoneyId = tenantRow.id;
+    tenantPhone = tenantRow.phone;
 
     for (let i = 0; i < 6; i += 1) {
       const batch = await registerLandlord(storeA, `S${stamp}${i}`);
@@ -685,23 +689,17 @@ describe('全房通房东合同列表', () => {
     const res = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '100' });
     expectOk(res, 200);
     const rows = res.json.data as Array<{ createdAt?: string }>;
-    let prev = '';
-    for (const row of rows) {
-      const d = row.createdAt ?? '';
-      if (prev && d > prev) {
-        throw new Error(`租客列表 createdAt 日期不应升序：${d} 在 ${prev} 之后`);
-      }
-      prev = d;
+    for (let i = 0; i < rows.length - 1; i += 1) {
+      const a = rows[i]!.createdAt ?? '';
+      const b = rows[i + 1]!.createdAt ?? '';
+      expect(a >= b).toBe(true);
     }
     const item = res.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
     expect(item).toMatchObject({
       rentPrice: TENANT_MONEY,
       depositMoney: TENANT_MONEY,
       rentType: 'TENANT_RECEIVABLE',
+      counterpartyPhoneMasked: maskPhone(tenantPhone),
     });
-    const visible = res.json.data.find(
-      (row: { counterpartyPhoneMasked?: string }) => row.counterpartyPhoneMasked && /\d{3}\*{4}\d{4}/.test(row.counterpartyPhoneMasked),
-    );
-    expect(visible?.counterpartyPhoneMasked).toBeDefined();
   });
 });
