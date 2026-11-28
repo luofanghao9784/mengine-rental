@@ -322,6 +322,70 @@ describe('合同弹窗搬家后的请求等价', () => {
     expect(inputByLabel(host, '退款银行卡号').value).toBe('6222000000000000');
   });
 
+  it('遮蔽金额不会变成续约或换房的默认值，原条件换房不提交星号或 0.00', async () => {
+    const hidden = { ...CONTRACT, rentPrice: '***', depositMoney: '***', contractEnd: '***' };
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractRenewModal contract={hidden} onClose={() => undefined} onCompleted={() => undefined} />
+        </Harness>,
+      );
+    });
+    expect(inputByLabel(host, '新月租金').value).toBe('');
+    expect(inputByLabel(host, '新押金 (含差额)').value).toBe('');
+    expect(inputByLabel(host, '新到期日期').value).toBe('');
+
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractExchangeModal contract={hidden} companyId="company-a" onClose={() => undefined} onCompleted={() => undefined} />
+        </Harness>,
+      );
+    });
+    await settle();
+    expect(inputByLabel(host, '新月租').value).toBe('');
+    expect(inputByLabel(host, '新押金').value).toBe('');
+    const combo = host.querySelector('[role="combobox"]');
+    if (!(combo instanceof HTMLButtonElement)) throw new Error('找不到空置房间下拉');
+    await act(async () => {
+      combo.click();
+    });
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.includes('202'));
+    if (!(option instanceof HTMLButtonElement)) throw new Error('找不到第二间空置房');
+    await act(async () => {
+      option.click();
+    });
+    await setInputValue(inputByLabel(host, '换房生效日期'), '2026-12-01');
+    await clickText(host, '按原合同条件平移换房');
+    await clickText(host, '原条件迁移房间并重设门锁');
+    await settle();
+    expect(postCalls('/exchange')).toEqual([]);
+    expect(host.textContent).toContain('金额不可见，请填写新租金和新押金');
+
+    await clickText(host, '重签新租金合同');
+    await setInputValue(inputByLabel(host, '新月租'), '1600.00');
+    await setInputValue(inputByLabel(host, '新押金'), '1600.00');
+    await clickText(host, '确认换房并重签');
+    await settle();
+    expect(postCalls('/exchange')).toEqual([
+      {
+        path: '/api/v1/contracts/c-1/exchange',
+        method: 'POST',
+        withIdempotency: false,
+        body: {
+          targetRoomId: 'room-b',
+          exchangeDate: '2026-12-01',
+          mode: 'RE_SIGN',
+          newRentPrice: '1600.00',
+          newDepositMoney: '1600.00',
+          paymentMethodCode: 'monthly',
+          serviceFee: '0.00',
+          version: 3,
+        },
+      },
+    ]);
+  });
+
   it('列表壳按收付方向标记，房东本批不包进壳', () => {
     const shell = document.createElement('div');
     document.body.appendChild(shell);

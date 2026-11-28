@@ -245,9 +245,8 @@ function contractCategoryWhere(_category: string | undefined): Prisma.ContractTr
   return {};
 }
 
-function contractKindWhere(kind: string | undefined): Prisma.ContractTreatyWhereInput {
-  if (kind === '电子') return { contractType: 'STANDARD_ELECTRONIC' };
-  if (kind === '纸质') return { contractType: 'PAPER_ARCHIVE' };
+/** 待与全房通核对：合同种类选项未采集。电子合同 / 纸质合同是合同类型，用 contractType。 */
+function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
   return {};
 }
 
@@ -264,44 +263,145 @@ function contractSignedWhere(flag: string | undefined): Prisma.ContractTreatyWhe
   return {};
 }
 
-function contractListOrder(expireSort: string | undefined): Prisma.ContractTreatyOrderByWithRelationInput {
-  if (expireSort === 'asc') return { contractEnd: 'asc' };
-  if (expireSort === 'desc') return { contractEnd: 'desc' };
-  return { createdAt: 'desc' };
+const CONTRACT_BUSINESS_TYPES = ['WHOLE', 'JOINT', 'CENTRALIZED'] as const;
+
+type ContractFieldKey = 'name' | 'phone' | 'salesman' | 'start' | 'end';
+
+/**
+ * 行级可见才允许用这个字段匹配或排序。
+ * 全局 view* 关了：没有分支。
+ * 核心字段未保护，或职位核心权限开了：按业务类型整段匹配。
+ * 只有「录入人 / 业务员 / 管家本人」豁免时：再加成员 id 条件，和 evaluateCoreFieldEffectiveAccess 一致。
+ */
+function visibleFieldBranches(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
+  field: ContractFieldKey,
+  match: Prisma.ContractTreatyWhereInput,
+): Prisma.ContractTreatyWhereInput[] {
+  const perms = evaluateFieldPermissions(tenant);
+  const landlord = rentType === 'LANDLORD_PAYABLE';
+  const globalVisible = tenant.isSuperManager || (
+    field === 'name' ? (landlord ? perms.viewHouseName : perms.viewTenantsName)
+      : field === 'phone' ? (landlord ? perms.viewHousePhone : perms.viewTenantsPhone)
+        : field === 'salesman' ? perms.viewTenantsSalesmanName
+          : field === 'start' ? perms.viewLeaseStarttime
+            : perms.viewLeaseEndtime
+  );
+  if (!globalVisible) return [];
+  if (tenant.isSuperManager) return [match];
+  // 列表展示对房东的业务员和起止日期不走核心字段，搜索和排序保持同一口径。
+  if (landlord && (field === 'salesman' || field === 'start' || field === 'end')) return [match];
+
+  const party = landlord ? 'LANDLORD' : 'TENANT';
+  const fieldKey = field === 'name'
+    ? (landlord ? 'landlordName' : 'tenantName')
+    : field === 'phone'
+      ? (landlord ? 'landlordPhone' : 'tenantPhone')
+      : field === 'salesman'
+        ? 'salesmanName'
+        : field === 'start'
+          ? 'startDate'
+          : 'endDate';
+  const branches: Prisma.ContractTreatyWhereInput[] = [];
+  for (const businessType of CONTRACT_BUSINESS_TYPES) {
+    const openToOthers = canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, {
+      isCreator: false,
+      isSalesman: false,
+      isButler: false,
+    });
+    if (openToOthers) {
+      branches.push({ businessType, ...match });
+      continue;
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isCreator: true })) {
+      branches.push({ businessType, creatorMemberId: tenant.memberId, ...match });
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isSalesman: true })) {
+      branches.push({ businessType, salesmanMemberId: tenant.memberId, ...match });
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isButler: true })) {
+      branches.push({ businessType, housekeeperMemberId: tenant.memberId, ...match });
+    }
+  }
+  return branches;
+}
+
+function contractListOrder(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  filters: ContractListQuery,
+): Prisma.ContractTreatyOrderByWithRelationInput {
+  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') return { createdAt: 'desc' };
+  if (!tenant.isSuperManager) {
+    const perms = evaluateFieldPermissions(tenant);
+    const landlord = filters.rentType === 'LANDLORD_PAYABLE';
+    const types = filters.businessType
+      ? [filters.businessType as (typeof CONTRACT_BUSINESS_TYPES)[number]]
+      : [...CONTRACT_BUSINESS_TYPES];
+    const everyRowVisible = perms.viewLeaseEndtime && (landlord || types.every((businessType) =>
+      canAccessContractCoreField(tenant, coreCtx, businessType, 'TENANT', 'endDate', {
+        isCreator: false,
+        isSalesman: false,
+        isButler: false,
+      }),
+    ));
+    if (!everyRowVisible) return { createdAt: 'desc' };
+  }
+  return { contractEnd: filters.expireSort };
 }
 
 /**
- * 综合查询不能当预言机：无权看姓名就不匹配姓名，无权看电话就不匹配电话盲索引。
+ * 综合查询不能当预言机：掩码后看不见的姓名、电话、业务员不参与匹配。
  * 电话只在 11 位数字时按 hmacBlindIndex 精确匹配。合同号、房源编号、地址、房间号始终可搜。
  */
 function contractKeywordWhere(
   tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
   rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
   keyword: string | undefined,
 ): Prisma.ContractTreatyWhereInput {
   const kw = keyword?.trim();
   if (!kw) return {};
-  const perms = evaluateFieldPermissions(tenant);
-  const landlord = rentType === 'LANDLORD_PAYABLE';
-  const canSeeName = tenant.isSuperManager || (landlord ? perms.viewHouseName : perms.viewTenantsName);
-  const canSeePhone = tenant.isSuperManager || (landlord ? perms.viewHousePhone : perms.viewTenantsPhone);
-  const canSeeSalesman = tenant.isSuperManager || perms.viewTenantsSalesmanName;
   const or: Prisma.ContractTreatyWhereInput[] = [
     { contractNo: { contains: kw, mode: 'insensitive' } },
     { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
     { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
     { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
+    ...visibleFieldBranches(tenant, coreCtx, rentType, 'name', { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } }),
+    ...visibleFieldBranches(tenant, coreCtx, rentType, 'salesman', { salesman: { is: { displayName: { contains: kw, mode: 'insensitive' } } } }),
   ];
-  if (canSeeName) or.push({ counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } });
-  if (canSeeSalesman) or.push({ salesman: { is: { displayName: { contains: kw, mode: 'insensitive' } } } });
-  if (canSeePhone && /^\d{11}$/.test(kw)) or.push({ counterpartyPhoneHash: hmacBlindIndex(kw) });
+  if (/^\d{11}$/.test(kw)) {
+    or.push(...visibleFieldBranches(tenant, coreCtx, rentType, 'phone', { counterpartyPhoneHash: hmacBlindIndex(kw) }));
+  }
   return { OR: or };
 }
 
-function contractListWhere(tenant: TenantContext, filters: ContractListQuery): Prisma.ContractTreatyWhereInput {
+function contractStartWhere(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  filters: ContractListQuery,
+): Prisma.ContractTreatyWhereInput {
+  const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
+  const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
+  if (!start && !end) return {};
+  const range: Prisma.ContractTreatyWhereInput = {
+    contractStart: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) },
+  };
+  const branches = visibleFieldBranches(tenant, coreCtx, filters.rentType, 'start', range);
+  if (branches.length === 0) return { id: { in: [] } };
+  return { OR: branches };
+}
+
+function contractListWhere(
+  tenant: TenantContext,
+  filters: ContractListQuery,
+  coreCtx: ContractCoreFieldContext,
+): Prisma.ContractTreatyWhereInput {
   const and: Prisma.ContractTreatyWhereInput[] = [];
   if (filters.tabStatus) and.push(contractTabWhere(filters.tabStatus, filters.rentType));
-  const keywordWhere = contractKeywordWhere(tenant, filters.rentType, filters.keyword);
+  const keywordWhere = contractKeywordWhere(tenant, coreCtx, filters.rentType, filters.keyword);
   if (keywordWhere.OR) and.push(keywordWhere);
   const kindWhere = contractKindWhere(filters.contractKind);
   if (Object.keys(kindWhere).length > 0) and.push(kindWhere);
@@ -311,18 +411,14 @@ function contractListWhere(tenant: TenantContext, filters: ContractListQuery): P
   if (Object.keys(uploadedWhere).length > 0) and.push(uploadedWhere);
   const signedWhere = contractSignedWhere(filters.isSigned);
   if (Object.keys(signedWhere).length > 0) and.push(signedWhere);
-  const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
-  const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
+  const startWhere = contractStartWhere(tenant, coreCtx, filters);
+  if (Object.keys(startWhere).length > 0) and.push(startWhere);
   return {
     ...contractReadWhere(tenant, filters.rentType, filters.storeId),
     ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
     ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
     ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
     ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-    // 全房通「合同开始」按起租日闭区间筛选，不再用租期重叠。
-    ...(start || end
-      ? { contractStart: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } }
-      : {}),
     ...(and.length > 0 ? { AND: and } : {}),
   };
 }
@@ -665,6 +761,13 @@ export class ContractService {
         rentType: c.rentType,
         contractStatus: c.contractStatus,
         displayStatus: display.displayStatus,
+        signStatus: c.signStatus,
+        isRenewed: c.isRenewed,
+        isFrozen: c.isFrozen,
+        signedAt: c.signedAt ?? null,
+        beforeAuditStatus: c.beforeAuditStatus,
+        afterAuditStatus: c.afterAuditStatus,
+        now,
       }),
       signStatus: c.signStatus,
       beforeAuditStatus: c.beforeAuditStatus,
@@ -712,9 +815,11 @@ export class ContractService {
 
   async listContracts(tenant: TenantContext, filters: ContractListQuery, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where = contractListWhere(tenant, filters);
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const where = contractListWhere(tenant, filters, coreCtx);
+      const orderBy = contractListOrder(tenant, coreCtx, filters);
 
-      const [items, total, coreCtx] = await Promise.all([
+      const [items, total] = await Promise.all([
         tx.contractTreaty.findMany({
           where,
           include: {
@@ -723,12 +828,11 @@ export class ContractService {
             salesman: { select: { displayName: true } },
             helper: { select: { displayName: true } },
           },
-          orderBy: contractListOrder(filters.expireSort),
+          orderBy,
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),
         tx.contractTreaty.count({ where }),
-        loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
       ]);
 
       const now = new Date();
@@ -795,17 +899,16 @@ export class ContractService {
       ROOM_EXCHANGE: '换房合同',
     };
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where = contractListWhere(tenant, filters);
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const where = contractListWhere(tenant, filters, coreCtx);
+      const orderBy = contractListOrder(tenant, coreCtx, filters);
 
-      const [rowsRaw, coreCtx] = await Promise.all([
-        tx.contractTreaty.findMany({
-          where,
-          include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
-          orderBy: contractListOrder(filters.expireSort),
-          take: 3000,
-        }),
-        loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
-      ]);
+      const rowsRaw = await tx.contractTreaty.findMany({
+        where,
+        include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
+        orderBy,
+        take: 3000,
+      });
 
       const today = shanghaiContractToday(new Date());
       const rows = rowsRaw.map((c) => {

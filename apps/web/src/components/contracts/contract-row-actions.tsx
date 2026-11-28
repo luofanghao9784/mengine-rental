@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { ContractRowActionDecision } from '@mengine/domain-rules';
 
 export function ContractRowActions({
@@ -31,16 +32,33 @@ export function ContractRowActions({
   onRemove: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const [menuBox, setMenuBox] = useState<{ top: number; right: number } | null>(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const place = () => {
+      const rect = moreRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setMenuBox({ top: rect.bottom + 4, right: Math.max(8, window.innerWidth - rect.right) });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [open]);
   const more: Array<{ label: string; onClick: () => void }> = [];
   if (decision.checkout && canCheckout) more.push({ label: '退房', onClick: onCheckout });
   if (decision.exchange && canCheckout) more.push({ label: '换房', onClick: onExchange });
   if (decision.renew && canRenew) more.push({ label: '续约', onClick: onRenew });
-  if (decision.remove && canEdit) more.push({ label: '删除', onClick: onRemove });
+  if (decision.remove && canEdit) more.push({ label: '删除（未接入）', onClick: onRemove });
 
   const primary = decision.sign && canSign
     ? { label: '签字', onClick: onSign }
-    : decision.upload && canSign
-      ? { label: '上传', onClick: onUpload }
+      : decision.upload && canSign
+      ? { label: '上传（未接入）', onClick: onUpload }
       : decision.view
         ? { label: '查看', onClick: onView }
         : null;
@@ -56,14 +74,19 @@ export function ContractRowActions({
       {more.length > 0 && (
         <div className="relative">
           <button
+            ref={moreRef}
             type="button"
             onClick={() => setOpen((value) => !value)}
             className="mw-qft-btn-more"
           >
             更多
           </button>
-          {open && (
-            <div className="absolute right-0 z-20 mt-1 w-24 rounded-[8px] border border-[#dce4ec] bg-white p-1 text-[12px] shadow-lg">
+          {open && menuBox && createPortal(
+            <div
+              data-row-menu
+              style={{ top: menuBox.top, right: menuBox.right }}
+              className="fixed z-40 w-24 rounded-[8px] border border-[#dce4ec] bg-white p-1 text-[12px] shadow-lg"
+            >
               {more.map((item) => (
                 <button
                   key={item.label}
@@ -77,7 +100,8 @@ export function ContractRowActions({
                   {item.label}
                 </button>
               ))}
-            </div>
+            </div>,
+            document.body,
           )}
         </div>
       )}

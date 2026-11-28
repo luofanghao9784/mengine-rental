@@ -23,13 +23,18 @@ interface VacantRoom {
   pricingAmount: string;
 }
 
+function editableMoney(value: string | null | undefined): string {
+  if (!value || !/^\d+(\.\d{1,2})?$/.test(value)) return '';
+  return value;
+}
+
 function initialExchangeForm(contract: ContractExchangeTarget) {
   return {
     targetRoomId: '',
     exchangeDate: new Date().toISOString().slice(0, 10),
     mode: 'RE_SIGN' as 'RE_SIGN' | 'ORIGINAL_TERMS',
-    newRentPrice: contract.rentPrice ?? '0.00',
-    newDepositMoney: contract.depositMoney ?? '0.00',
+    newRentPrice: editableMoney(contract.rentPrice),
+    newDepositMoney: editableMoney(contract.depositMoney),
     paymentMethodCode: 'monthly',
     serviceFee: '0.00',
   };
@@ -82,6 +87,12 @@ export function ContractExchangeModal({
   const handleConfirmExchange = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!exchangeForm.targetRoomId) return;
+    const rentRaw = exchangeForm.mode === 'ORIGINAL_TERMS' ? editableMoney(contract.rentPrice) : exchangeForm.newRentPrice;
+    const depositRaw = exchangeForm.mode === 'ORIGINAL_TERMS' ? editableMoney(contract.depositMoney) : exchangeForm.newDepositMoney;
+    if (!rentRaw || !depositRaw) {
+      setModalError('金额不可见，请填写新租金和新押金');
+      return;
+    }
     setModalError(null);
     onBeforeSubmit?.();
     try {
@@ -91,12 +102,8 @@ export function ContractExchangeModal({
           targetRoomId: exchangeForm.targetRoomId,
           exchangeDate: exchangeForm.exchangeDate,
           mode: exchangeForm.mode,
-          newRentPrice: normalizeMoneyInput(
-            exchangeForm.mode === 'ORIGINAL_TERMS' ? (contract.rentPrice ?? '0.00') : exchangeForm.newRentPrice,
-          ),
-          newDepositMoney: normalizeMoneyInput(
-            exchangeForm.mode === 'ORIGINAL_TERMS' ? (contract.depositMoney ?? '0.00') : exchangeForm.newDepositMoney,
-          ),
+          newRentPrice: normalizeMoneyInput(rentRaw),
+          newDepositMoney: normalizeMoneyInput(depositRaw),
           paymentMethodCode: exchangeForm.paymentMethodCode,
           serviceFee: normalizeMoneyInput(exchangeForm.serviceFee || '0.00'),
           version: contract.version,

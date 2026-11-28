@@ -21,7 +21,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
-import { REDACTED_MONEY, redactAggregate } from '../../../../../packages/domain-rules/src/redacted-money';
+import { REDACTED_MONEY, redactAggregate } from '@mengine/domain-rules/redacted-money';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -901,10 +901,6 @@ function ContractsContent() {
                   setTenantModalState({ open: true, mode: 'create' });
                 }}
                 onSign={(row) => void handleSign(row)}
-                onUpload={(row) => {
-                  setModalError(null);
-                  setPaperSignTarget(row);
-                }}
                 onCheckout={(row) => setCheckoutTarget(row)}
                 onExchange={(row) => setExchangeTarget(row)}
                 onRenew={(row) => openRenewModal(row)}

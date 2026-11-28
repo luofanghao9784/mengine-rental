@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { contractAllowedActions, deriveContractDisplay, shanghaiContractToday } from '../src/contract-lifecycle';
 import { resolveContractRowActions } from '../src/contract-row-actions';
 
 const tenant = 'TENANT_RECEIVABLE' as const;
@@ -117,5 +118,97 @@ describe('租客合同行操作门', () => {
     expect(row.sign).toBe(false);
     expect(row.checkout).toBe(false);
     expect(row.pendingCollection).toBe(false);
+  });
+
+  it('退房中不给出退房和换房，租后审核超时不给出续约', () => {
+    const now = new Date('2026-11-28T04:00:00Z');
+    const checkingOut = resolveContractRowActions({
+      lifecycleVersion: 2,
+      rentType: tenant,
+      contractStatus: 'CHECKING_OUT',
+      displayStatus: '在租中',
+      signStatus: 'SIGNED',
+      now,
+    });
+    expect(checkingOut.checkout).toBe(false);
+    expect(checkingOut.exchange).toBe(false);
+    expect(checkingOut.renew).toBe(false);
+    expect(checkingOut.view).toBe(true);
+
+    const overdue = resolveContractRowActions({
+      lifecycleVersion: 2,
+      rentType: tenant,
+      contractStatus: 'PENDING_AFTER_AUDIT',
+      displayStatus: '在租中',
+      signStatus: 'SIGNED',
+      afterAuditStatus: 'PENDING',
+      signedAt: new Date(now.getTime() - 31 * 86_400_000),
+      now,
+    });
+    expect(overdue.checkout).toBe(true);
+    expect(overdue.exchange).toBe(true);
+    expect(overdue.renew).toBe(false);
+  });
+
+  it('新数据的退换续与接口操作门一致', () => {
+    const now = new Date('2026-11-28T04:00:00Z');
+    const today = shanghaiContractToday(now);
+    const statuses = ['DRAFT', 'PENDING_BEFORE_AUDIT', 'TO_BE_SIGNED', 'ACTIVE', 'PENDING_AFTER_AUDIT', 'CHECKING_OUT', 'RECTIFYING', 'SETTLED_CLOSED', 'TERMINATED'];
+    const signStatuses = ['PENDING_SIGN', 'SIGNED'];
+    const audits = ['NOT_REQUIRED', 'PENDING', 'REJECTED'];
+    const signedAts = [null, new Date(now.getTime() - 86_400_000), new Date(now.getTime() - 31 * 86_400_000)];
+    const ranges = [
+      { contractStart: new Date('2026-12-01T00:00:00Z'), contractEnd: new Date('2027-12-01T00:00:00Z') },
+      { contractStart: new Date('2026-11-01T00:00:00Z'), contractEnd: new Date('2027-11-01T00:00:00Z') },
+      { contractStart: new Date('2026-11-01T00:00:00Z'), contractEnd: new Date('2026-12-10T00:00:00Z') },
+      { contractStart: new Date('2026-01-01T00:00:00Z'), contractEnd: new Date('2026-11-01T00:00:00Z') },
+    ];
+    const displayAllows = (displayStatus: string, isTenant: boolean) => {
+      if (['待签字', '在租中', '合约中', '将搬入', '将到期', '已到期'].includes(displayStatus)) {
+        return { checkout: true, exchange: isTenant, renew: true };
+      }
+      return { checkout: false, exchange: false, renew: false };
+    };
+    for (const contractStatus of statuses) {
+      for (const signStatus of signStatuses) {
+        for (const isRenewed of [false, true]) {
+          for (const housingDeleted of [false, true]) {
+            for (const beforeAuditStatus of audits) {
+              for (const afterAuditStatus of audits) {
+                for (const signedAt of signedAts) {
+                  for (const range of ranges) {
+                    for (const rentType of [tenant, landlord]) {
+                      const state = {
+                        lifecycleVersion: 2,
+                        contractStatus,
+                        signStatus,
+                        rentType,
+                        isRenewed,
+                        isFrozen: false,
+                        signedAt,
+                        beforeAuditStatus,
+                        afterAuditStatus,
+                      };
+                      const display = deriveContractDisplay({
+                        ...state,
+                        ...range,
+                        housingDeletedAt: housingDeleted ? today : null,
+                      }, today);
+                      const allowed = contractAllowedActions(state, now);
+                      const row = resolveContractRowActions({ ...state, displayStatus: display.displayStatus, now });
+                      const shown = displayAllows(display.displayStatus, rentType === tenant);
+                      const label = `${contractStatus}/${display.displayStatus}/${rentType}`;
+                      expect(row.checkout, label).toBe(shown.checkout && allowed.checkout);
+                      expect(row.exchange, label).toBe(shown.exchange && allowed.exchange);
+                      expect(row.renew, label).toBe(shown.renew && allowed.renew);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   });
 });

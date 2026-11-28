@@ -3,7 +3,7 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ContractRowActionDecision } from '@mengine/domain-rules';
-import { REDACTED_MONEY } from '../../../../../packages/domain-rules/src/redacted-money';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Download, Plus, Search } from 'lucide-react';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
@@ -50,6 +50,7 @@ export interface TenantContractRow {
   afterAuditStatus: string;
   storeName?: string | null;
   displayStatus: string;
+  displayBadge?: string | null;
   contractType?: string;
   propertyAddressSnapshot: string;
   roomNumberSnapshot: string | null;
@@ -73,9 +74,8 @@ interface Counts {
   settledCount: number;
 }
 
-function kindLabel(contractType: string | undefined): string {
-  if (contractType === 'STANDARD_ELECTRONIC') return '电子';
-  if (contractType === 'PAPER_ARCHIVE') return '纸质';
+/** 合同种类的真实选项未采集。待与全房通核对。电子 / 纸质显示在「合同类型」列。 */
+function kindLabel(): string {
   return '待采集';
 }
 
@@ -111,7 +111,6 @@ export function TenantContractList({
   canEdit,
   onRegister,
   onSign,
-  onUpload,
   onCheckout,
   onExchange,
   onRenew,
@@ -126,7 +125,6 @@ export function TenantContractList({
   canEdit: boolean;
   onRegister: () => void;
   onSign: (row: TenantContractRow) => void;
-  onUpload: (row: TenantContractRow) => void;
   onCheckout: (row: TenantContractRow) => void;
   onExchange: (row: TenantContractRow) => void;
   onRenew: (row: TenantContractRow) => void;
@@ -138,8 +136,8 @@ export function TenantContractList({
   const [keywordDraft, setKeywordDraft] = useState('');
   const [keyword, setKeyword] = useState('');
   const [businessType, setBusinessType] = useState('');
+  const [contractType, setContractType] = useState('');
   const [contractNature, setContractNature] = useState('');
-  const [contractKind, setContractKind] = useState('');
   const [storeId, setStoreId] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -155,8 +153,8 @@ export function TenantContractList({
   if (tabStatus) params.set('tabStatus', tabStatus);
   if (keyword) params.set('keyword', keyword);
   if (businessType) params.set('businessType', businessType);
+  if (contractType) params.set('contractType', contractType);
   if (contractNature) params.set('contractNature', contractNature);
-  if (contractKind) params.set('contractKind', contractKind);
   if (storeId) params.set('storeId', storeId);
   if (startDate) params.set('startDate', startDate);
   if (endDate) params.set('endDate', endDate);
@@ -179,8 +177,8 @@ export function TenantContractList({
     setKeywordDraft('');
     setKeyword('');
     setBusinessType('');
+    setContractType('');
     setContractNature('');
-    setContractKind('');
     setStoreId('');
     setStartDate('');
     setEndDate('');
@@ -250,24 +248,25 @@ export function TenantContractList({
           <option value="CENTRALIZED">集中</option>
         </FilterSelect>
         <PendingSelect label="合同类别" />
-        {/* 待复核：raw1 把新签/续签称作合同类型，spec:484 把电子/纸质称作合同类型。筛选先按 raw1。 */}
-        <FilterSelect label="合同类型" value={contractNature} onChange={setContractNature} onPage={() => setPage(1)}>
+        {/* 已复核：合同类型以 spec:484 与 G-K01 为准，电子合同 / 纸质合同。 */}
+        <FilterSelect label="合同类型" value={contractType} onChange={setContractType} onPage={() => setPage(1)}>
           <option value="">全部</option>
-          <option value="NEW_SIGN">新签</option>
-          <option value="RENEWAL">续签</option>
+          <option value="STANDARD_ELECTRONIC">电子合同</option>
+          <option value="PAPER_ARCHIVE">纸质合同</option>
         </FilterSelect>
-        <PendingSelect label="合同性质" />
+        {/* 新签 / 续约对应登记表单的合同性质。租赁 / 非租赁未采集。 */}
+        <FilterSelect label="合同性质" value={contractNature} onChange={setContractNature} onPage={() => setPage(1)}>
+          <option value="">全部</option>
+          <option value="NEW_SIGN">新签合同</option>
+          <option value="RENEWAL">续约合同</option>
+        </FilterSelect>
         <label className="flex items-center gap-1 text-[#647189]">
           合同开始
           <input aria-label="合同开始起" type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
           至
           <input aria-label="合同开始止" type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
         </label>
-        <FilterSelect label="合同种类" value={contractKind} onChange={setContractKind} onPage={() => setPage(1)}>
-          <option value="">全部</option>
-          <option value="电子">电子</option>
-          <option value="纸质">纸质</option>
-        </FilterSelect>
+        <PendingSelect label="合同种类" />
         <FilterSelect label="店" value={storeId} onChange={setStoreId} onPage={() => setPage(1)}>
           <option value="">全部</option>
           {stores.map((store) => (
@@ -337,8 +336,8 @@ export function TenantContractList({
               data.items.map((row) => (
                 <tr key={row.id}>
                   <td>{row.storeName || '—'}</td>
-                  <td>{row.displayStatus}</td>
-                  <td>{kindLabel(row.contractType)}</td>
+                  <td>{row.displayBadge ? `${row.displayStatus} ${row.displayBadge}` : row.displayStatus}</td>
+                  <td>{kindLabel()}</td>
                   <td>{typeLabel(row.contractType)}</td>
                   <td>{[row.propertyAddressSnapshot, row.roomNumberSnapshot].filter(Boolean).join(' ')}</td>
                   <td>{row.counterpartyNameSnapshot}</td>
@@ -359,7 +358,7 @@ export function TenantContractList({
                       canEdit={canEdit}
                       onSign={() => onSign(row)}
                       onView={() => setPreviewRow(row)}
-                      onUpload={() => onUpload(row)}
+                      onUpload={() => onNotice('上传未接入')}
                       onCheckout={() => onCheckout(row)}
                       onExchange={() => onExchange(row)}
                       onRenew={() => onRenew(row)}

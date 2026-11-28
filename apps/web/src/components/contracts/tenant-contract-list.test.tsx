@@ -76,6 +76,7 @@ const ROWS: TenantContractRow[] = [
   row({
     id: 'active',
     displayStatus: '在租中',
+    displayBadge: '退房中',
     rowActions: { ...closed, view: true, checkout: true, exchange: true, renew: true },
   }),
   row({
@@ -110,6 +111,10 @@ async function settle() {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
   }
+}
+
+function menuLabels(): string[] {
+  return Array.from(document.querySelectorAll('[data-row-menu] button')).map((el) => el.textContent?.replace(/\s+/g, '') ?? '');
 }
 
 function buttonByText(scope: ParentNode, name: string): HTMLButtonElement {
@@ -171,7 +176,6 @@ describe('租客合同列表对齐', () => {
             canEdit={perms.canEdit ?? true}
             onRegister={() => undefined}
             onSign={(item) => signed.push(item.id)}
-            onUpload={() => undefined}
             onCheckout={(item) => checkouts.push(item.id)}
             onExchange={() => undefined}
             onRenew={() => undefined}
@@ -236,7 +240,8 @@ describe('租客合同列表对齐', () => {
       Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim()),
     );
     expect(cells.map((row) => row[3])).toEqual(['电子合同', '电子合同', '电子合同', '纸质合同', '电子合同']);
-    expect(cells.map((row) => row[2])).toEqual(['电子', '电子', '电子', '纸质', '电子']);
+    expect(cells.map((row) => row[2])).toEqual(['待采集', '待采集', '待采集', '待采集', '待采集']);
+    expect(cells[2]?.[1]).toBe('在租中 退房中');
     expect(cells[0]?.[7]).toBe('2026-11-27 至 2027-11-26');
     expect(cells[0]?.[8]).toBe('1500.00');
     expect(cells[0]?.[9]).toBe('1500.00');
@@ -276,9 +281,10 @@ describe('租客合同列表对齐', () => {
     await act(async () => {
       buttonByText(v2, '更多').click();
     });
-    expect(buttons(v2)).toEqual(['签字', '更多', '退房', '换房', '续约']);
+    expect(buttons(v2)).toEqual(['签字', '更多']);
+    expect(menuLabels()).toEqual(['退房', '换房', '续约']);
     await act(async () => {
-      buttonByText(v2, '退房').click();
+      buttonByText(document, '退房').click();
     });
     expect(checkouts).toEqual(['sign-v2']);
 
@@ -288,18 +294,23 @@ describe('租客合同列表对齐', () => {
     const active = tr('在租中');
     expect(buttons(active)).toEqual(['查看', '更多']);
     const settled = tr('已退房');
-    expect(buttons(settled)).toEqual(['上传', '更多']);
+    expect(buttons(settled)).toEqual(['上传（未接入）', '更多']);
+    await act(async () => {
+      buttonByText(settled, '上传（未接入）').click();
+    });
+    expect(notices).toEqual(['上传未接入']);
     await act(async () => {
       buttonByText(settled, '更多').click();
     });
-    expect(buttons(settled)).toEqual(['上传', '更多', '删除']);
+    expect(buttons(settled)).toEqual(['上传（未接入）', '更多']);
+    expect(menuLabels()).toEqual(['删除（未接入）']);
     await act(async () => {
-      buttonByText(settled, '删除').click();
+      buttonByText(document, '删除（未接入）').click();
     });
     await act(async () => {
       buttonByText(host, '确认删除').click();
     });
-    expect(notices).toEqual(['删除未接入']);
+    expect(notices).toEqual(['上传未接入', '删除未接入']);
     expect(calls.every((path) => !path.toLowerCase().includes('delete'))).toBe(true);
     expect(cells(settled)[8]).toBe('***');
     expect(cells(settled)[9]).toBe('***');
@@ -326,5 +337,24 @@ describe('租客合同列表对齐', () => {
     });
     await settle();
     expect(calls.some((path) => decodeURIComponent(path).includes('tabStatus=待签字'))).toBe(true);
+  });
+
+  it('合同类型是电子合同和纸质合同，合同性质是新签和续约，合同种类待采集', async () => {
+    await mount();
+    const open = async (label: string) => {
+      const control = host.querySelector(`[aria-label="${label}"]`);
+      if (!(control instanceof HTMLElement)) throw new Error(`找不到${label}`);
+      await act(async () => {
+        control.click();
+      });
+      const labels = Array.from(document.querySelectorAll('[role="option"]')).map((el) => el.textContent?.trim());
+      await act(async () => {
+        control.click();
+      });
+      return labels;
+    };
+    expect(await open('合同类型')).toEqual(['全部', '电子合同', '纸质合同']);
+    expect(await open('合同性质')).toEqual(['全部', '新签合同', '续约合同']);
+    expect(await open('合同种类')).toEqual(['待采集']);
   });
 });

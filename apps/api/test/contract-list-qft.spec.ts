@@ -769,12 +769,14 @@ describe('全房通租客合同列表', () => {
 
   it('合同种类、是否签字、是否上传、到期排序、合同类别和合同开始按约定筛选', async () => {
     await switchWork(adminToken, { mode: 'STORE', storeId: storeA });
-    const paper = await list(adminToken, { contractKind: '纸质' });
+    const paper = await list(adminToken, { contractType: 'PAPER_ARCHIVE' });
     expect(idsOf(paper)).toEqual([paperId]);
-    const electronic = await list(adminToken, { contractKind: '电子' });
+    const electronic = await list(adminToken, { contractType: 'STANDARD_ELECTRONIC' });
     expect(idsOf(electronic).sort()).toEqual([moneyId, v1Id].sort());
-    const unknownKind = await list(adminToken, { contractKind: '未知' });
-    expect(unknownKind.json.meta.pagination.total).toBe(3);
+    const kindIgnored = await list(adminToken, { contractKind: '纸质' });
+    expect(kindIgnored.json.meta.pagination.total).toBe(3);
+    const renewal = await list(adminToken, { contractNature: 'RENEWAL' });
+    expect(idsOf(renewal)).toEqual([]);
 
     const signed = await list(adminToken, { isSigned: 'true' });
     expect(idsOf(signed)).toEqual([paperId]);
@@ -799,5 +801,208 @@ describe('全房通租客合同列表', () => {
 
     const bySalesman = await list(adminToken, { keyword: salesmanName });
     expect(idsOf(bySalesman)).toEqual([moneyId]);
+  });
+
+  it('核心字段保护且全局查看开启时，姓名电话业务员和合同开始不能命中，到期排序退回默认顺序', async () => {
+    await switchWork(adminToken, { mode: 'COMPANY' });
+    const hidden = await mint({
+      suffix: 'CORE',
+      dataRange: 'STORE',
+      storeId: storeA,
+      authCodes: ['contract:treaty:view'],
+      flags: {
+        viewTenantsName: true,
+        viewTenantsPhone: true,
+        viewLeasePrice: true,
+        viewTenantsDepositMoney: true,
+        viewLeaseStarttime: true,
+        viewLeaseEndtime: true,
+        viewTenantsSalesmanName: true,
+        viewTenantsContractNature: true,
+      },
+      core: {
+        ...CORE_VISIBLE,
+        tenantFields: {
+          ...CORE_VISIBLE.tenantFields,
+          tenantName: false,
+          tenantPhone: false,
+          salesmanName: false,
+          startDate: false,
+          endDate: false,
+        },
+        salesmanSelfBypass: true,
+        creatorSelfBypass: false,
+        butlerSelfBypass: false,
+      },
+      displayName: '测试-勿用 核心关',
+    });
+    await switchWork(hidden.token, { mode: 'STORE', storeId: storeA });
+    const selfHousing = await createHousing(storeA, `HX${Date.now().toString().slice(-6)}`);
+    const selfName = `测试-勿用 本人${Date.now().toString().slice(-4)}`;
+    const selfPhone = '13800006731';
+    const selfId = await registerTenant({
+      roomId: selfHousing.roomId,
+      housingId: selfHousing.housingId,
+      name: selfName,
+      phone: selfPhone,
+      start: '2026-11-27',
+      end: '2027-11-26',
+      salesmanMemberId: hidden.memberId,
+    });
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.contractTreaty.update({ where: { id: selfId }, data: { salesmanMemberId: hidden.memberId } });
+    });
+
+    const coreWhere = {
+      companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+        companyId: DEMO_IDS.companyAlpha,
+        scopeType: 'COMPANY' as const,
+        scopeId: DEMO_IDS.companyAlpha,
+        ruleDomain: 'CRM_PROTECT' as const,
+        ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+      },
+    };
+    const existing = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.businessRuleConfig.findUnique({ where: coreWhere, select: { rulePayload: true } }),
+    );
+    expect(existing?.rulePayload).toBeTruthy();
+    const previous = existing?.rulePayload;
+    const payload = JSON.parse(JSON.stringify(previous)) as Record<string, { tenantFields?: Record<string, boolean>; salesmanSelfBypass?: boolean }>;
+    for (const biz of ['WHOLE', 'JOINT', 'CENTRALIZED']) {
+      payload[biz] = payload[biz] ?? { tenantFields: {} };
+      payload[biz].tenantFields = {
+        ...(payload[biz].tenantFields ?? {}),
+        tenantName: true,
+        tenantPhone: true,
+        salesmanName: true,
+        startDate: true,
+        endDate: true,
+      };
+      payload[biz].salesmanSelfBypass = true;
+    }
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.businessRuleConfig.update({ where: coreWhere, data: { rulePayload: payload as never } });
+    });
+    try {
+      const adminHit = await list(adminToken, { keyword: moneyName, storeId: storeA });
+      expect(idsOf(adminHit)).toEqual([moneyId]);
+
+      const byName = await list(hidden.token, { keyword: moneyName });
+      expect(idsOf(byName)).toEqual([]);
+      const byPhone = await list(hidden.token, { keyword: moneyPhone });
+      expect(idsOf(byPhone)).toEqual([]);
+      const bySalesman = await list(hidden.token, { keyword: salesmanName });
+      expect(idsOf(bySalesman)).toEqual([]);
+      const byDate = await list(hidden.token, { startDate: '2026-11-27', endDate: '2026-11-27' });
+      expect(idsOf(byDate)).toEqual([selfId]);
+
+      const plain = await list(hidden.token, {});
+      const asc = await list(hidden.token, { expireSort: 'asc' });
+      const desc = await list(hidden.token, { expireSort: 'desc' });
+      expect(idsOf(asc)).toEqual(idsOf(plain));
+      expect(idsOf(desc)).toEqual(idsOf(plain));
+      const adminAsc = await list(adminToken, { storeId: storeA, expireSort: 'asc' });
+      expect(idsOf(adminAsc)[0]).toBe(paperId);
+      expect(idsOf(plain)[0]).not.toBe(paperId);
+
+      const selfByName = await list(hidden.token, { keyword: selfName });
+      expect(idsOf(selfByName)).toEqual([selfId]);
+      const selfByPhone = await list(hidden.token, { keyword: selfPhone });
+      expect(idsOf(selfByPhone)).toEqual([selfId]);
+
+      const masked = await list(hidden.token, { keyword: moneyHouseCode });
+      expect(idsOf(masked)).toEqual([moneyId]);
+      expect(masked.json.data[0].counterpartyNameSnapshot).not.toBe(moneyName);
+      expect(masked.json.data[0].contractStart).toBe('***');
+      expect(masked.json.data[0].contractEnd).toBe('***');
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.businessRuleConfig.update({ where: coreWhere, data: { rulePayload: previous as never } });
+      });
+    }
+  });
+
+  it('v1 待签字的退房换房续约接口返回 409 且状态不变，v2 待签字通过操作门', async () => {
+    await switchWork(adminToken, { mode: 'COMPANY' });
+    const stamp = Date.now().toString().slice(-6);
+    async function unsigned(tag: string, phone: string) {
+      const housing = await createHousing(storeA, tag);
+      const id = await registerTenant({
+        roomId: housing.roomId,
+        housingId: housing.housingId,
+        name: `测试-勿用 门${tag}`,
+        phone,
+        start: '2026-11-27',
+        end: '2027-11-26',
+      });
+      const detail = await req('GET', `/api/v1/contracts/${id}`, { token: adminToken });
+      expectOk(detail, 200);
+      return { id, version: detail.json.data.version as number };
+    }
+    const old = await unsigned(`V1${stamp}`, '13800006732');
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.contractTreaty.update({ where: { id: old.id }, data: { lifecycleVersion: 1 } });
+    });
+    const vacant = await createHousing(storeA, `EX${stamp}`);
+    const checkoutBody = {
+      actualCheckoutDate: '2026-11-28',
+      checkoutTypeCode: 'normal_expire',
+      refundAccountName: '测试-勿用 张三',
+      refundBankName: '中国工商银行',
+      refundAccountNo: '6222000000000000',
+      adjustments: [],
+      version: old.version,
+    };
+    const renewBody = {
+      newContractEnd: '2028-11-26',
+      newRentPrice: MONEY,
+      newDepositMoney: MONEY,
+      paymentMethodCode: 'monthly',
+      freeRentDays: 0,
+      version: old.version,
+    };
+    const exchangeBody = {
+      targetRoomId: vacant.roomId,
+      exchangeDate: '2026-11-28',
+      newRentPrice: MONEY,
+      newDepositMoney: MONEY,
+      paymentMethodCode: 'monthly',
+      mode: 'RE_SIGN',
+      serviceFee: '0.00',
+      version: old.version,
+    };
+    const checkoutDenied = await req('POST', `/api/v1/contracts/${old.id}/checkout`, { token: adminToken, body: checkoutBody });
+    const renewDenied = await req('POST', `/api/v1/contracts/${old.id}/renew`, { token: adminToken, body: renewBody });
+    const exchangeDenied = await req('POST', `/api/v1/contracts/${old.id}/exchange`, { token: adminToken, body: exchangeBody });
+    expect(checkoutDenied.status).toBe(409);
+    expect(renewDenied.status).toBe(409);
+    expect(exchangeDenied.status).toBe(409);
+    const still = await req('GET', `/api/v1/contracts/${old.id}`, { token: adminToken });
+    expectOk(still, 200);
+    expect(still.json.data.contractStatus).toBe('TO_BE_SIGNED');
+    expect(still.json.data.version).toBe(old.version);
+
+    const checkoutContract = await unsigned(`C2${stamp}`, '13800006733');
+    const checked = await req('POST', `/api/v1/contracts/${checkoutContract.id}/checkout`, {
+      token: adminToken,
+      body: { ...checkoutBody, version: checkoutContract.version },
+    });
+    expect(checked.status).toBe(200);
+
+    const renewContract = await unsigned(`C3${stamp}`, '13800006734');
+    const renewed = await req('POST', `/api/v1/contracts/${renewContract.id}/renew`, {
+      token: adminToken,
+      body: { ...renewBody, version: renewContract.version },
+    });
+    expect(renewed.status).toBe(201);
+    if (typeof renewed.json?.data?.id === 'string') createdContractIds.push(renewed.json.data.id);
+
+    const exchangeContract = await unsigned(`C4${stamp}`, '13800006735');
+    const exchanged = await req('POST', `/api/v1/contracts/${exchangeContract.id}/exchange`, {
+      token: adminToken,
+      body: { ...exchangeBody, targetRoomId: vacant.roomId, version: exchangeContract.version },
+    });
+    expect(exchanged.status).toBe(200);
+    if (typeof exchanged.json?.data?.id === 'string') createdContractIds.push(exchanged.json.data.id);
   });
 });

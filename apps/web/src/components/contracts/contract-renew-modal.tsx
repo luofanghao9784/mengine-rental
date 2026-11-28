@@ -15,15 +15,21 @@ export interface ContractRenewTarget {
 }
 
 function addOneYear(dateStr: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return '';
   const yr = Number(dateStr.slice(0, 4)) + 1;
   return `${yr}${dateStr.slice(4)}`;
+}
+
+function editableMoney(value: string | null | undefined): string {
+  if (!value || !/^\d+(\.\d{1,2})?$/.test(value)) return '';
+  return value;
 }
 
 function initialRenewForm(contract: ContractRenewTarget) {
   return {
     newContractEnd: addOneYear(contract.contractEnd),
-    newRentPrice: contract.rentPrice ?? '0.00',
-    newDepositMoney: contract.depositMoney ?? '0.00',
+    newRentPrice: editableMoney(contract.rentPrice),
+    newDepositMoney: editableMoney(contract.depositMoney),
     paymentMethodCode: 'monthly',
     freeRentDays: 0,
   };
