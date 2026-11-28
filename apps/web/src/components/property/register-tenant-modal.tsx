@@ -1144,7 +1144,7 @@ export function RegisterTenantModal({
       leasePrice: normalizeMoneyInput(leasePrice, '0.00'),
       priceUnit,
       depositMoney: normalizeMoneyInput(depositMoney, '0.00'),
-      paymentMethod: isIrregular ? -1 : Math.max(1, paymentMethod),
+      paymentMethod: isIrregular ? -1 : paymentMethod,
       beforePostpone,
       advanceDay,
       fixedDay: beforePostpone === 'FIXED' ? fixedDay : null,

@@ -42,11 +42,11 @@ import {
   UpsertHrWarehouseSchema,
   UpsertWechatAnnouncementSchema,
 } from '@mengine/contracts';
-import { EXCEL_MIME_XLSX } from '../../common/excel.util';
+import { buildQftExcelBuffer, EXCEL_MIME_XLSX } from '../../common/excel.util';
 import { DomainHttpException, paginated } from '../../common/http-envelope';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
-import { OperationsService } from './operations.service';
+import { OperationsService, type WorkOrderListFilters } from './operations.service';
 import {
   type AdminAppListResult,
   type HrDutiesListResult,
@@ -72,9 +72,87 @@ function parsePositiveIntQuery(raw: string | undefined, defaultValue: number, fi
   return parsed;
 }
 
-const ExtendedUpdateWorkOrderSchema = UpdateWorkOrderRequestSchema.extend({
+const ExtendedUpdateWorkOrderSchema = UpdateWorkOrderRequestSchema.omit({
+  collectCost: true,
+  partsCost: true,
+}).extend({
   butlerMemberId: z.string().uuid().nullable().optional(),
+  collectCost: z.string().max(64).optional(),
+  partsCost: z.string().max(64).optional(),
+  visitRatingAt: z.string().datetime().nullable().optional(),
+  dispatchedAt: z.string().datetime().nullable().optional(),
+  tenantCommentText: z.string().max(500).nullable().optional(),
+  tenantCommentRating: z.number().int().min(1).max(5).nullable().optional(),
 });
+
+function readWorkOrderFilters(input: {
+  source?: string;
+  kind?: string;
+  orderStatus?: string;
+  creditPostStatus?: string;
+  storeId?: string;
+  butlerMemberId?: string;
+  keyword?: string;
+  categoryCode?: string;
+  doorNumber?: string;
+  statMonth?: string;
+}): WorkOrderListFilters {
+  return input;
+}
+
+const REPAIR_EXPORT_COLUMNS: Array<[string, string]> = [
+  ['维修编号', 'orderNo'],
+  ['房源编号', 'houseCode'],
+  ['店面', 'storeName'],
+  ['物业地址', 'roomLabel'],
+  ['登记时间', 'createdAt'],
+  ['报修物品', 'repairItemLabel'],
+  ['上报事件', 'description'],
+  ['维修类型', 'categoryCode'],
+  ['业务类型', 'businessTypeLabel'],
+  ['责任归属', 'responsibilityLabel'],
+  ['登记人', 'registrarLabel'],
+  ['期望时间', 'expectedVisitAt'],
+  ['客户反馈', 'customerFeedback'],
+  ['维修人员', 'assigneeName'],
+  ['任务领取', 'taskClaimLabel'],
+  ['进展', 'progressLabel'],
+  ['完成时间', 'completedAtLabel'],
+  ['收租客费', 'collectCost'],
+  ['配件费', 'partsCost'],
+  ['是否交回', 'handbackLabel'],
+  ['完成结果', 'visitResultLabel'],
+  ['回访时间', 'visitRatingAt'],
+];
+
+const CLEANING_EXPORT_COLUMNS: Array<[string, string]> = [
+  ['保洁编号', 'orderNo'],
+  ['房源编号', 'houseCode'],
+  ['店面', 'storeName'],
+  ['物业地址', 'roomLabel'],
+  ['户型', 'layoutText'],
+  ['登记时间', 'createdAt'],
+  ['保洁类型', 'categoryCode'],
+  ['保洁详情', 'description'],
+  ['业务类型', 'businessTypeLabel'],
+  ['责任归属', 'responsibilityLabel'],
+  ['登记人', 'registrarLabel'],
+  ['期望时间', 'expectedVisitAt'],
+  ['客户电话', 'customerPhone'],
+  ['保洁人员', 'assigneeName'],
+  ['任务领取', 'taskClaimLabel'],
+  ['进展', 'progressLabel'],
+  ['完成时间', 'completedAtLabel'],
+  ['收租客费', 'collectCost'],
+  ['是否交差', 'handbackLabel'],
+  ['回访结果', 'visitResultLabel'],
+  ['回访时间', 'visitRatingAt'],
+  ['审核入账', 'creditPostLabel'],
+  ['是否允许直接进门', 'allowDirectEnterLabel'],
+  ['派单人', 'dispatcherName'],
+  ['派单时间', 'dispatchedAt'],
+  ['工单管家', 'butlerName'],
+];
 
 const UpsertShiftPlanSchema = z.object({
   memberId: z.string().uuid().nullable().optional(),
@@ -105,8 +183,95 @@ export class OperationsController {
   // ============================================================================
   @Get('work-orders/summary')
   @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
-  getWorkOrderSummary(@CurrentTenant() tenant: TenantContext) {
-    return this.operationsService.getWorkOrderSummary(tenant);
+  getWorkOrderSummary(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('source') source?: string,
+    @Query('kind') kind?: string,
+    @Query('orderStatus') orderStatus?: string,
+    @Query('creditPostStatus') creditPostStatus?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('butlerMemberId', new ParseOptionalUuidPipe('butlerMemberId')) butlerMemberId?: string,
+    @Query('keyword') keyword?: string,
+    @Query('categoryCode') categoryCode?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('statMonth') statMonth?: string,
+  ) {
+    return this.operationsService.getWorkOrderSummary(
+      tenant,
+      readWorkOrderFilters({
+        source,
+        kind,
+        orderStatus,
+        creditPostStatus,
+        storeId,
+        butlerMemberId,
+        keyword,
+        categoryCode,
+        doorNumber,
+        statMonth,
+      }),
+    );
+  }
+
+  @Get('work-orders/export')
+  @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
+  async exportWorkOrders(
+    @CurrentTenant() tenant: TenantContext,
+    @Res() reply: FastifyReply,
+    @Query('source') source?: string,
+    @Query('kind') kind?: string,
+    @Query('orderStatus') orderStatus?: string,
+    @Query('creditPostStatus') creditPostStatus?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('butlerMemberId', new ParseOptionalUuidPipe('butlerMemberId')) butlerMemberId?: string,
+    @Query('keyword') keyword?: string,
+    @Query('categoryCode') categoryCode?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('statMonth') statMonth?: string,
+  ) {
+    const filters = readWorkOrderFilters({
+      source,
+      kind,
+      orderStatus,
+      creditPostStatus,
+      storeId,
+      butlerMemberId,
+      keyword,
+      categoryCode,
+      doorNumber,
+      statMonth,
+    });
+    const pageSize = 100;
+    const first = await this.operationsService.listWorkOrders(tenant, filters, 1, pageSize);
+    const items = [...first.items];
+    let page = 2;
+    while (items.length < first.total && page <= 100) {
+      const next = await this.operationsService.listWorkOrders(tenant, filters, page, pageSize);
+      if (next.items.length === 0) break;
+      items.push(...next.items);
+      page += 1;
+    }
+    if (items.length < first.total) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '导出条数超过上限');
+    }
+    const columns = kind === 'CLEANING' ? CLEANING_EXPORT_COLUMNS : REPAIR_EXPORT_COLUMNS;
+    const rows = items.map((item) =>
+      columns.map(([, key]) => {
+        const value = (item as Record<string, unknown>)[key];
+        if (value == null) return '';
+        return String(value);
+      }),
+    );
+    const buffer = buildQftExcelBuffer(
+      columns.map(([label]) => label),
+      rows,
+      '第1页',
+    );
+    const fileName = encodeURIComponent(`维修保洁_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    reply
+      .header('Content-Type', EXCEL_MIME_XLSX)
+      .header('Content-Disposition', `attachment; filename*=UTF-8''${fileName}`)
+      .send(buffer);
   }
 
   @Get('work-orders/shift-plans')
@@ -167,6 +332,9 @@ export class OperationsController {
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('butlerMemberId', new ParseOptionalUuidPipe('butlerMemberId')) butlerMemberId?: string,
     @Query('keyword') keyword?: string,
+    @Query('categoryCode') categoryCode?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('statMonth') statMonth?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -174,7 +342,18 @@ export class OperationsController {
     const pageSize = Math.min(100, parsePositiveIntQuery(pageSizeStr, 20, 'pageSize'));
     const { items, total } = await this.operationsService.listWorkOrders(
       tenant,
-      { source, kind, orderStatus, creditPostStatus, storeId, butlerMemberId, keyword },
+      readWorkOrderFilters({
+        source,
+        kind,
+        orderStatus,
+        creditPostStatus,
+        storeId,
+        butlerMemberId,
+        keyword,
+        categoryCode,
+        doorNumber,
+        statMonth,
+      }),
       page,
       pageSize,
     );
@@ -230,6 +409,9 @@ export class OperationsController {
     @Body(new ZodValidationPipe(PostWorkOrderToFinanceRequestSchema))
     body: ReturnType<typeof PostWorkOrderToFinanceRequestSchema.parse>,
   ) {
+    if (!tenant.isSuperManager && !tenant.authCodes.includes(AUTH_CODES.FINANCE_BILL_CREATE)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少财务账单权限，不能入账');
+    }
     return this.operationsService.postWorkOrderToFinance(tenant, orderId, body);
   }
 

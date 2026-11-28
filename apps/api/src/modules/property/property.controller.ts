@@ -53,10 +53,20 @@ import {
 } from '../../common/tenant.context';
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { assertHasAnyPermission } from './property-staff.service';
-import { PropertyService } from './property.service';
+import { PropertyService, type RoomListFilters } from './property.service';
 import { RoomMediaService } from './room-media.service';
+import { normalizeRoomListPage, normalizeRoomListPageSize } from './room-list-pagination';
 
 const FlexibleBodySchema = z.object({}).passthrough();
+
+/**
+ * 列表与统计共用的一层：把 query 上的字符串原样搬进服务层筛选对象。
+ * 不做转换、不做缺省，转换（page / pageSize 夹取）只在 `normalizeRoomList*` 里。
+ * 加新筛选项时两处都在这里改一次，避免列表有、统计没有。
+ */
+function roomListFiltersFromQuery(query: RoomListFilters): RoomListFilters {
+  return { ...query };
+}
 
 const DualRoomCreateSchema = z.object({
   housingId: uuidSchema,
@@ -653,6 +663,7 @@ export class PropertyController {
     @Query('staffRole') staffRole?: string,
     @Query('staffMemberId', new ParseOptionalUuidPipe('staffMemberId')) staffMemberId?: string,
     @Query('decorationState') decorationState?: string,
+    @Query('roomTypeName') roomTypeName?: string,
   ) {
     const buffer = await this.propertyService.exportRoomsXlsx(tenant, {
       businessType,
@@ -682,6 +693,7 @@ export class PropertyController {
       staffRole,
       staffMemberId,
       decorationState,
+      roomTypeName,
     });
     sendExcelReply(reply, `房源房间台账_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
   }
@@ -734,14 +746,15 @@ export class PropertyController {
     @Query('staffRole') staffRole?: string,
     @Query('staffMemberId', new ParseOptionalUuidPipe('staffMemberId')) staffMemberId?: string,
     @Query('decorationState') decorationState?: string,
+    @Query('roomTypeName') roomTypeName?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
-    const page = Math.max(1, Number(pageStr || 1));
-    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
+    const page = normalizeRoomListPage(pageStr);
+    const pageSize = normalizeRoomListPageSize(pageSizeStr);
     const { items, total } = await this.propertyService.listRooms(
       tenant,
-      {
+      roomListFiltersFromQuery({
         businessType,
         leaseState,
         subState,
@@ -776,7 +789,8 @@ export class PropertyController {
         staffRole,
         staffMemberId,
         decorationState,
-      },
+        roomTypeName,
+      }),
       page,
       pageSize,
     );
@@ -792,14 +806,91 @@ export class PropertyController {
     return this.propertyService.createRoom(tenant, body);
   }
 
+  /**
+   * 底栏聚合。**必须**接收与 `GET /rooms` 同一组筛选参数：
+   * 底栏「合计 N 间」与列表条数并排显示，只带 businessType + storeId
+   * 会让两处数字在搜索 / 更多筛选后不一致（R-41 / R-44）。
+   */
   @Get('rooms/statistics')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   getRoomStatistics(
     @CurrentTenant() tenant: TenantContext,
     @Query('businessType') businessType?: string,
+    @Query('leaseState') leaseState?: string,
+    @Query('subState') subState?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('keyword') keyword?: string,
+    @Query('minPrice') minPrice?: string,
+    @Query('maxPrice') maxPrice?: string,
+    @Query('minVacantDays') minVacantDays?: string,
+    @Query('onlyDirty') onlyDirty?: string,
+    @Query('onlyFrozen') onlyFrozen?: string,
+    @Query('onlyWegArrears') onlyWegArrears?: string,
+    @Query('orientation') orientation?: string,
+    @Query('minFloor') minFloor?: string,
+    @Query('maxFloor') maxFloor?: string,
+    @Query('minArea') minArea?: string,
+    @Query('maxArea') maxArea?: string,
+    @Query('minFloorPrice') minFloorPrice?: string,
+    @Query('maxFloorPrice') maxFloorPrice?: string,
+    @Query('hasPrivateBath') hasPrivateBath?: string,
+    @Query('hasBalcony') hasBalcony?: string,
+    @Query('hasAirConditioner') hasAirConditioner?: string,
+    @Query('hasSmartLock') hasSmartLock?: string,
+    @Query('hasSmartMeter') hasSmartMeter?: string,
+    @Query('salesmanMemberId', new ParseOptionalUuidPipe('salesmanMemberId')) salesmanMemberId?: string,
+    @Query('butlerMemberId', new ParseOptionalUuidPipe('butlerMemberId')) butlerMemberId?: string,
+    @Query('houseTag') houseTag?: string,
+    @Query('burnHouseOnly') burnHouseOnly?: string,
+    @Query('onlyConfiguring') onlyConfiguring?: string,
+    @Query('onlyExpired') onlyExpired?: string,
+    @Query('searchField') searchField?: string,
+    @Query('searchValue') searchValue?: string,
+    @Query('staffRole') staffRole?: string,
+    @Query('staffMemberId', new ParseOptionalUuidPipe('staffMemberId')) staffMemberId?: string,
+    @Query('decorationState') decorationState?: string,
+    @Query('roomTypeName') roomTypeName?: string,
   ) {
-    return this.propertyService.getRoomStatistics(tenant, { businessType, storeId });
+    return this.propertyService.getRoomStatistics(
+      tenant,
+      roomListFiltersFromQuery({
+        businessType,
+        leaseState,
+        subState,
+        storeId,
+        keyword,
+        minPrice,
+        maxPrice,
+        minVacantDays,
+        onlyDirty,
+        onlyFrozen,
+        onlyWegArrears,
+        orientation,
+        minFloor,
+        maxFloor,
+        minArea,
+        maxArea,
+        minFloorPrice,
+        maxFloorPrice,
+        hasPrivateBath,
+        hasBalcony,
+        hasAirConditioner,
+        hasSmartLock,
+        hasSmartMeter,
+        salesmanMemberId,
+        butlerMemberId,
+        houseTag,
+        burnHouseOnly,
+        onlyConfiguring,
+        onlyExpired,
+        searchField,
+        searchValue,
+        staffRole,
+        staffMemberId,
+        decorationState,
+        roomTypeName,
+      }),
+    );
   }
 
   @Post('rooms/batch-pricing')

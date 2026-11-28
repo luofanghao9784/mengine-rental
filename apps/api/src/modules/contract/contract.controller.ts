@@ -3,8 +3,10 @@ import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
   AUTH_CODES,
+  BusinessTypeSchema,
   ContractSignRequestSchema,
   ContractTabStatusSchema,
+  ContractTypeSchema,
   CreateBlacklistRequestSchema,
   CreateCaChannelRequestSchema,
   CreateContractTemplateRequestSchema,
@@ -25,6 +27,63 @@ import { ContractService } from './contract.service';
 
 const FlexibleContractBodySchema = z.object({}).passthrough();
 
+const ContractKindSchema = z.enum(['STANDARD', 'NON_STANDARD']);
+const TemplateMediumSchema = z.enum(['ELECTRONIC', 'PAPER', 'DEPOSIT']);
+
+const CreateQftContractTemplateRequestSchema = CreateContractTemplateRequestSchema.extend({
+  contractKind: ContractKindSchema.optional(),
+  applicableStoreIds: z.array(z.string().uuid()).max(50).optional(),
+  houseTypeCode: z.string().max(64).nullable().optional(),
+  trustType: z.number().int().nullable().optional(),
+  templateContentHtml: z.string().max(200_000).nullable().optional(),
+});
+
+const UpdateContractTemplateRequestSchema = z
+  .object({
+    templateName: z.string().min(1).max(160).optional(),
+    businessType: BusinessTypeSchema.optional(),
+    rentType: RentTypeSchema.optional(),
+    contractType: ContractTypeSchema.optional(),
+    contractKind: ContractKindSchema.optional(),
+    legalSubjectId: z.string().uuid().nullable().optional(),
+    applicableStoreIds: z.array(z.string().uuid()).max(50).optional(),
+    houseTypeCode: z.string().max(64).nullable().optional(),
+    trustType: z.number().int().nullable().optional(),
+    subjectCount: z.number().int().min(1).max(9).optional(),
+    templateContentHtml: z.string().max(200_000).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict();
+
+const SetTemplateStampRequestSchema = z
+  .object({
+    stampPersonOnly: z.boolean(),
+    personMemberIds: z.array(z.string().uuid()).max(50),
+  })
+  .strict();
+
+const MergeContractGatesRequestSchema = z
+  .object({
+    tenantsBefore: z.boolean().optional(),
+    housingBefore: z.boolean().optional(),
+    tenantsAfter: z.boolean().optional(),
+    housingAfter: z.boolean().optional(),
+    tenantCheckout: z.boolean().optional(),
+    landlordCheckout: z.boolean().optional(),
+  })
+  .strict();
+
+const emptyQueryToUndefined = (value: unknown) => (value === '' || value === undefined ? undefined : value);
+
+const TemplateListQuerySchema = z.object({
+  businessType: z.preprocess(emptyQueryToUndefined, BusinessTypeSchema.optional()),
+  rentType: z.preprocess(emptyQueryToUndefined, RentTypeSchema.optional()),
+  contractKind: z.preprocess(emptyQueryToUndefined, ContractKindSchema.optional()),
+  contractType: z.preprocess(emptyQueryToUndefined, ContractTypeSchema.optional()),
+  templateMedium: z.preprocess(emptyQueryToUndefined, TemplateMediumSchema.optional()),
+  includeInactive: z.preprocess(emptyQueryToUndefined, z.enum(['true', 'false']).optional()),
+});
+
 @Controller('api/v1')
 export class ContractController {
   constructor(private readonly contractService: ContractService) {}
@@ -44,6 +103,11 @@ export class ContractController {
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('keyword') keyword?: string,
+    @Query('isUploaded') isUploaded?: string,
+    @Query('isSigned') isSigned?: string,
+    @Query('expireSort') expireSort?: string,
+    @Query('contractKind') contractKind?: string,
+    @Query('contractCategory') contractCategory?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -51,7 +115,23 @@ export class ContractController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.contractService.listContracts(
       tenant,
-      { rentType, businessType, contractStatus, tabStatus, contractType, contractNature, storeId, startDate, endDate, keyword },
+      {
+        rentType,
+        businessType,
+        contractStatus,
+        tabStatus,
+        contractType,
+        contractNature,
+        storeId,
+        startDate,
+        endDate,
+        keyword,
+        isUploaded,
+        isSigned,
+        expireSort,
+        contractKind,
+        contractCategory,
+      },
       page,
       pageSize,
     );
@@ -74,6 +154,11 @@ export class ContractController {
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('keyword') keyword?: string,
+    @Query('isUploaded') isUploaded?: string,
+    @Query('isSigned') isSigned?: string,
+    @Query('expireSort') expireSort?: string,
+    @Query('contractKind') contractKind?: string,
+    @Query('contractCategory') contractCategory?: string,
   ) {
     const file = await this.contractService.exportContractsExcel(tenant, {
       rentType,
@@ -86,6 +171,11 @@ export class ContractController {
       startDate,
       endDate,
       keyword,
+      isUploaded,
+      isSigned,
+      expireSort,
+      contractKind,
+      contractCategory,
     });
     sendExcelReply(reply, file.filename, file.buffer);
   }
@@ -309,18 +399,87 @@ export class ContractController {
     @CurrentTenant() tenant: TenantContext,
     @Query('businessType') businessType?: string,
     @Query('rentType') rentType?: string,
+    @Query('contractKind') contractKind?: string,
+    @Query('contractType') contractType?: string,
+    @Query('templateMedium') templateMedium?: string,
+    @Query('includeInactive') includeInactive?: string,
   ) {
-    return this.contractService.listTemplates(tenant.companyId, { businessType, rentType });
+    const query = TemplateListQuerySchema.parse({
+      businessType,
+      rentType,
+      contractKind,
+      contractType,
+      templateMedium,
+      includeInactive,
+    });
+    return this.contractService.listTemplates(tenant, {
+      businessType: query.businessType,
+      rentType: query.rentType,
+      contractKind: query.contractKind,
+      contractType: query.contractType,
+      templateMedium: query.templateMedium,
+      includeInactive: query.includeInactive === 'true',
+    });
   }
 
   @Post('contract-templates')
-  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_CREATE)
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
   createTemplate(
     @CurrentTenant() tenant: TenantContext,
-    @Body(new ZodValidationPipe(CreateContractTemplateRequestSchema))
-    body: ReturnType<typeof CreateContractTemplateRequestSchema.parse>,
+    @Body(new ZodValidationPipe(CreateQftContractTemplateRequestSchema))
+    body: ReturnType<typeof CreateQftContractTemplateRequestSchema.parse>,
   ) {
-    return this.contractService.createTemplate(tenant.companyId, body);
+    return this.contractService.createTemplate(tenant, body);
+  }
+
+  @Get('contract-templates/:id')
+  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_VIEW)
+  getTemplate(@CurrentTenant() tenant: TenantContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.contractService.getTemplate(tenant, id);
+  }
+
+  @Patch('contract-templates/:id')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  updateTemplate(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodValidationPipe(UpdateContractTemplateRequestSchema))
+    body: ReturnType<typeof UpdateContractTemplateRequestSchema.parse>,
+  ) {
+    return this.contractService.updateTemplate(tenant, id, body);
+  }
+
+  @Put('contract-templates/:id/stamp')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  setTemplateStamp(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(new ZodValidationPipe(SetTemplateStampRequestSchema))
+    body: ReturnType<typeof SetTemplateStampRequestSchema.parse>,
+  ) {
+    return this.contractService.setTemplateStamp(tenant, id, body);
+  }
+
+  @Post('contract-templates/:id/stamp-mark')
+  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_SIGN)
+  markTemplateStamped(@CurrentTenant() tenant: TenantContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.contractService.markTemplateStamped(tenant, id);
+  }
+
+  @Get('contract-gates')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  getContractGates(@CurrentTenant() tenant: TenantContext) {
+    return this.contractService.getContractGates(tenant);
+  }
+
+  @Patch('contract-gates')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  mergeContractGates(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(MergeContractGatesRequestSchema))
+    body: ReturnType<typeof MergeContractGatesRequestSchema.parse>,
+  ) {
+    return this.contractService.mergeContractGates(tenant, body);
   }
 
   @Get('enterprise-contracts')

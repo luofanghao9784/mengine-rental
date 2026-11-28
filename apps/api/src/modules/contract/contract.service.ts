@@ -16,7 +16,13 @@ import {
   encryptPii,
   evaluateFieldPermissions,
   generateContractRentStages,
+  resolveBillAmountVisible,
+  resolveFieldVisible,
   hmacBlindIndex,
+  REDACTED_MONEY,
+  REDACTED_PHONE,
+  redactMoney,
+  resolveContractRowActions,
   maskBankAccount,
   maskPersonName,
   maskPhone,
@@ -24,6 +30,7 @@ import {
   shanghaiContractToday,
   summarizeContractStatuses,
   displayLandlordRentStageAmounts,
+  coerceStoredOtherFeeRows,
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
@@ -38,23 +45,6 @@ function maskIdCard(val: string): string {
     return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`;
   }
   return '****';
-}
-
-function coerceContractOtherFees(raw: unknown): LandlordPayableAdjustmentTerms['withdraw'] {
-  if (!Array.isArray(raw)) return undefined;
-  const fees: NonNullable<LandlordPayableAdjustmentTerms['withdraw']> = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const row = item as Record<string, unknown>;
-    const costMethod = typeof row.costMethod === 'number' ? row.costMethod : Number(row.costMethod);
-    if (!Number.isFinite(costMethod)) continue;
-    fees.push({
-      costName: typeof row.costName === 'string' ? row.costName : '',
-      costMethod,
-      costMoney: row.costMoney == null ? '0' : String(row.costMoney),
-    });
-  }
-  return fees;
 }
 
 function landlordAdjustmentTermsFromContract(contract: {
@@ -79,8 +69,8 @@ function landlordAdjustmentTermsFromContract(contract: {
     depositMoney: toMoneyStr(contract.depositMoney),
     extendType: contract.repairPlanType,
     extendRepairAmount: contract.repairPlanAmount != null ? toMoneyStr(contract.repairPlanAmount) : '0.00',
-    coverWithdraw: coerceContractOtherFees(contract.otherExpensesSnapshot),
-    withdraw: coerceContractOtherFees(contract.withdrawTermsSnapshot),
+    coverWithdraw: coerceStoredOtherFeeRows(contract.otherExpensesSnapshot),
+    withdraw: coerceStoredOtherFeeRows(contract.withdrawTermsSnapshot),
     freeRentType: contract.freeRentType,
     externalPreFreeRentDays:
       typeof preDays === 'number' && Number.isFinite(preDays)
@@ -179,12 +169,33 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { workStoreWhere } from '../../common/work-context';
+import { resolveAllowedStoreIds, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
-import { computeAccruedUnpaidBills, computeCheckoutDeposit, finalizeCheckoutInTx } from './checkout-finalizer';
+import {
+  computeAccruedUnpaidBills,
+  computeCheckoutDebtSum,
+  computeCheckoutDeposit,
+  finalizeCheckoutInTx,
+  redactCheckoutPreviewForActor,
+  resolveCheckoutSettlementDirection,
+} from './checkout-finalizer';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
+import {
+  canManageContractSettings,
+  contractTypesForMedium,
+  gateDialogBooleans,
+  mergeContractGatePayload,
+  parseJsonIdList,
+  projectContractTemplate,
+  readStampPersonIds,
+  STAMP_CHANNEL_NOT_CONNECTED,
+  templateVisibleToStores,
+  type ContractGateDialogKey,
+  type TemplateMedium,
+} from './contract-template-qft';
+import { sanitizeContractTemplateHtml } from './template-html';
 import {
   assertHasAnyContractPermission,
   assertMembersExistInCompany,
@@ -196,10 +207,216 @@ import {
   normalizeTenantCreateInput,
   parseOptionalBooleanFlag,
   previewQftTenantSchedule,
+  redactTenantReceivablePreview,
+  tenantPreviewHasDepositSignal,
   tenantUpdateAuthCodesForBiz,
   validateAndEnrichTenantPreSignInTx,
   type ContractCoreFieldContext,
 } from './tenant-registration.helper';
+
+interface ContractListQuery {
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
+  businessType?: string;
+  contractStatus?: string;
+  tabStatus?: ContractTabStatus;
+  contractType?: string;
+  contractNature?: string;
+  storeId?: string;
+  startDate?: string;
+  endDate?: string;
+  keyword?: string;
+  isUploaded?: string;
+  isSigned?: string;
+  expireSort?: string;
+  contractKind?: string;
+  contractCategory?: string;
+}
+
+/** 待与全房通核对：合同类别选项未采集，这个筛选不收窄结果。 */
+function contractCategoryWhere(_category: string | undefined): Prisma.ContractTreatyWhereInput {
+  return {};
+}
+
+/** 待与全房通核对：合同种类选项未采集。电子合同 / 纸质合同是合同类型，用 contractType。 */
+function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
+  return {};
+}
+
+/** 待与全房通核对：是否上传暂按纸质扫描件 paperFilesJson 是否为空数组。 */
+function contractUploadedWhere(flag: string | undefined): Prisma.ContractTreatyWhereInput {
+  if (flag === 'true') return { NOT: { paperFilesJson: { equals: [] } } };
+  if (flag === 'false') return { paperFilesJson: { equals: [] } };
+  return {};
+}
+
+function contractSignedWhere(flag: string | undefined): Prisma.ContractTreatyWhereInput {
+  if (flag === 'true') return { signStatus: 'SIGNED' };
+  if (flag === 'false') return { signStatus: { not: 'SIGNED' } };
+  return {};
+}
+
+const CONTRACT_BUSINESS_TYPES = ['WHOLE', 'JOINT', 'CENTRALIZED'] as const;
+
+type ContractFieldKey = 'name' | 'phone' | 'salesman' | 'start' | 'end';
+
+/**
+ * 行级可见才允许用这个字段匹配或排序。
+ * 全局 view* 关了：没有分支。
+ * 核心字段未保护，或职位核心权限开了：按业务类型整段匹配。
+ * 只有「录入人 / 业务员 / 管家本人」豁免时：再加成员 id 条件，和 evaluateCoreFieldEffectiveAccess 一致。
+ */
+function visibleFieldBranches(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
+  field: ContractFieldKey,
+  match: Prisma.ContractTreatyWhereInput,
+): Prisma.ContractTreatyWhereInput[] {
+  const perms = evaluateFieldPermissions(tenant);
+  const landlord = rentType === 'LANDLORD_PAYABLE';
+  const globalVisible = tenant.isSuperManager || (
+    field === 'name' ? (landlord ? perms.viewHouseName : perms.viewTenantsName)
+      : field === 'phone' ? (landlord ? perms.viewHousePhone : perms.viewTenantsPhone)
+        : field === 'salesman' ? perms.viewTenantsSalesmanName
+          : field === 'start' ? perms.viewLeaseStarttime
+            : perms.viewLeaseEndtime
+  );
+  if (!globalVisible) return [];
+  if (tenant.isSuperManager) return [match];
+  // 列表展示对房东的业务员和起止日期不走核心字段，搜索和排序保持同一口径。
+  if (landlord && (field === 'salesman' || field === 'start' || field === 'end')) return [match];
+
+  const party = landlord ? 'LANDLORD' : 'TENANT';
+  const fieldKey = field === 'name'
+    ? (landlord ? 'landlordName' : 'tenantName')
+    : field === 'phone'
+      ? (landlord ? 'landlordPhone' : 'tenantPhone')
+      : field === 'salesman'
+        ? 'salesmanName'
+        : field === 'start'
+          ? 'startDate'
+          : 'endDate';
+  const branches: Prisma.ContractTreatyWhereInput[] = [];
+  for (const businessType of CONTRACT_BUSINESS_TYPES) {
+    const openToOthers = canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, {
+      isCreator: false,
+      isSalesman: false,
+      isButler: false,
+    });
+    if (openToOthers) {
+      branches.push({ businessType, ...match });
+      continue;
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isCreator: true })) {
+      branches.push({ businessType, creatorMemberId: tenant.memberId, ...match });
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isSalesman: true })) {
+      branches.push({ businessType, salesmanMemberId: tenant.memberId, ...match });
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isButler: true })) {
+      branches.push({ businessType, housekeeperMemberId: tenant.memberId, ...match });
+    }
+  }
+  return branches;
+}
+
+function contractListOrder(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  filters: ContractListQuery,
+): Prisma.ContractTreatyOrderByWithRelationInput | Prisma.ContractTreatyOrderByWithRelationInput[] {
+  const stableTail: Prisma.ContractTreatyOrderByWithRelationInput = { id: 'desc' };
+  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') {
+    return [{ createdAt: 'desc' }, stableTail];
+  }
+  if (!tenant.isSuperManager) {
+    const perms = evaluateFieldPermissions(tenant);
+    const landlord = filters.rentType === 'LANDLORD_PAYABLE';
+    const types = filters.businessType
+      ? [filters.businessType as (typeof CONTRACT_BUSINESS_TYPES)[number]]
+      : [...CONTRACT_BUSINESS_TYPES];
+    const everyRowVisible = perms.viewLeaseEndtime && (landlord || types.every((businessType) =>
+      canAccessContractCoreField(tenant, coreCtx, businessType, 'TENANT', 'endDate', {
+        isCreator: false,
+        isSalesman: false,
+        isButler: false,
+      }),
+    ));
+    if (!everyRowVisible) return [{ createdAt: 'desc' }, stableTail];
+  }
+  return [{ contractEnd: filters.expireSort }, stableTail];
+}
+
+/**
+ * 综合查询不能当预言机：掩码后看不见的姓名、电话、业务员不参与匹配。
+ * 电话只在 11 位数字时按 hmacBlindIndex 精确匹配。合同号、房源编号、地址、房间号始终可搜。
+ */
+function contractKeywordWhere(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
+  keyword: string | undefined,
+): Prisma.ContractTreatyWhereInput {
+  const kw = keyword?.trim();
+  if (!kw) return {};
+  const or: Prisma.ContractTreatyWhereInput[] = [
+    { contractNo: { contains: kw, mode: 'insensitive' } },
+    { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
+    { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
+    { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
+    ...visibleFieldBranches(tenant, coreCtx, rentType, 'name', { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } }),
+    ...visibleFieldBranches(tenant, coreCtx, rentType, 'salesman', { salesman: { is: { displayName: { contains: kw, mode: 'insensitive' } } } }),
+  ];
+  if (/^\d{11}$/.test(kw)) {
+    or.push(...visibleFieldBranches(tenant, coreCtx, rentType, 'phone', { counterpartyPhoneHash: hmacBlindIndex(kw) }));
+  }
+  return { OR: or };
+}
+
+function contractStartWhere(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  filters: ContractListQuery,
+): Prisma.ContractTreatyWhereInput {
+  const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
+  const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
+  if (!start && !end) return {};
+  const range: Prisma.ContractTreatyWhereInput = {
+    contractStart: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) },
+  };
+  const branches = visibleFieldBranches(tenant, coreCtx, filters.rentType, 'start', range);
+  if (branches.length === 0) return { id: { in: [] } };
+  return { OR: branches };
+}
+
+function contractListWhere(
+  tenant: TenantContext,
+  filters: ContractListQuery,
+  coreCtx: ContractCoreFieldContext,
+): Prisma.ContractTreatyWhereInput {
+  const and: Prisma.ContractTreatyWhereInput[] = [];
+  if (filters.tabStatus) and.push(contractTabWhere(filters.tabStatus, filters.rentType));
+  const keywordWhere = contractKeywordWhere(tenant, coreCtx, filters.rentType, filters.keyword);
+  if (keywordWhere.OR) and.push(keywordWhere);
+  const kindWhere = contractKindWhere(filters.contractKind);
+  if (Object.keys(kindWhere).length > 0) and.push(kindWhere);
+  const categoryWhere = contractCategoryWhere(filters.contractCategory);
+  if (Object.keys(categoryWhere).length > 0) and.push(categoryWhere);
+  const uploadedWhere = contractUploadedWhere(filters.isUploaded);
+  if (Object.keys(uploadedWhere).length > 0) and.push(uploadedWhere);
+  const signedWhere = contractSignedWhere(filters.isSigned);
+  if (Object.keys(signedWhere).length > 0) and.push(signedWhere);
+  const startWhere = contractStartWhere(tenant, coreCtx, filters);
+  if (Object.keys(startWhere).length > 0) and.push(startWhere);
+  return {
+    ...contractReadWhere(tenant, filters.rentType, filters.storeId),
+    ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
+    ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
+    ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
+    ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
+    ...(and.length > 0 ? { AND: and } : {}),
+  };
+}
 
 function contractTabWhere(tab: ContractTabStatus, rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'): Prisma.ContractTreatyWhereInput {
   if (tab === '已被续约') return { isRenewed: true };
@@ -503,6 +720,7 @@ export class ContractService {
     tenant: TenantContext,
     coreCtx?: ContractCoreFieldContext,
     now = new Date(),
+    surface: 'list' | 'detail' = 'detail',
   ) {
     const access = this.computeContractFieldAccess(c, tenant, coreCtx);
     const {
@@ -518,6 +736,7 @@ export class ContractService {
       canSeeLeaseStart,
       canSeeLeaseEnd,
     } = access;
+    const display = deriveContractDisplay({ ...c, housingDeletedAt: c.housing.deletedAt }, shanghaiContractToday(now));
 
     return {
       id: c.id,
@@ -530,8 +749,21 @@ export class ContractService {
       contractNature: canSeeContractNature ? (c.contractNature ?? 'NEW_SIGN') : '***',
       contractStatus: c.contractStatus,
       lifecycleVersion: c.lifecycleVersion,
-      ...deriveContractDisplay({ ...c, housingDeletedAt: c.housing.deletedAt }, shanghaiContractToday(now)),
+      ...display,
       allowedActions: contractAllowedActions(c, now),
+      rowActions: resolveContractRowActions({
+        lifecycleVersion: c.lifecycleVersion,
+        rentType: c.rentType,
+        contractStatus: c.contractStatus,
+        displayStatus: display.displayStatus,
+        signStatus: c.signStatus,
+        isRenewed: c.isRenewed,
+        isFrozen: c.isFrozen,
+        signedAt: c.signedAt ?? null,
+        beforeAuditStatus: c.beforeAuditStatus,
+        afterAuditStatus: c.afterAuditStatus,
+        now,
+      }),
       signStatus: c.signStatus,
       beforeAuditStatus: c.beforeAuditStatus,
       afterAuditStatus: c.afterAuditStatus,
@@ -542,13 +774,14 @@ export class ContractService {
       roomNumberSnapshot: c.roomNumberSnapshot,
       tenantNature: c.counterpartyNature ?? 'PERSONAL',
       counterpartyNameSnapshot: canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot),
-      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : maskPhone(c.counterpartyPhoneMasked),
+      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE,
       otherPhoneMasked: canSeePhone ? (c.otherPhoneMasked ?? null) : null,
       idAddress: canSeeAddress ? (c.idAddress ?? null) : null,
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
       contractEnd: canSeeLeaseEnd ? c.contractEnd.toISOString().slice(0, 10) : '***',
-      rentPrice: canSeePrice ? toMoneyStr(c.rentPrice) : null,
-      depositMoney: canSeeDeposit ? toMoneyStr(c.depositMoney) : null,
+      rentPrice: surface === 'list' ? redactMoney(c.rentPrice, canSeePrice) : canSeePrice ? toMoneyStr(c.rentPrice) : null,
+      depositMoney:
+        surface === 'list' ? redactMoney(c.depositMoney, canSeeDeposit) : canSeeDeposit ? toMoneyStr(c.depositMoney) : null,
       salesmanMemberId: c.salesmanMemberId ?? null,
       salesmanName: c.salesman?.displayName
         ? canSeeSalesmanName
@@ -575,50 +808,13 @@ export class ContractService {
     };
   }
 
-  async listContracts(
-    tenant: TenantContext,
-    filters: {
-      rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
-      businessType?: string;
-      contractStatus?: string;
-      tabStatus?: ContractTabStatus;
-      contractType?: string;
-      contractNature?: string;
-      storeId?: string;
-      startDate?: string;
-      endDate?: string;
-      keyword?: string;
-    },
-    page = 1,
-    pageSize = 20,
-  ) {
+  async listContracts(tenant: TenantContext, filters: ContractListQuery, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where: Prisma.ContractTreatyWhereInput = {
-        ...contractReadWhere(tenant, filters.rentType, filters.storeId),
-        ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
-        ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
-        ...(filters.tabStatus ? { AND: [contractTabWhere(filters.tabStatus, filters.rentType)] } : {}),
-        ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
-        ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
-        ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
-        ...(filters.keyword?.trim()
-          ? (() => {
-              const kw = filters.keyword!.trim();
-              return {
-                OR: [
-                  { contractNo: { contains: kw, mode: 'insensitive' } },
-                  { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
-                ],
-              };
-            })()
-          : {}),
-      };
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const where = contractListWhere(tenant, filters, coreCtx);
+      const orderBy = contractListOrder(tenant, coreCtx, filters);
 
-      const [items, total, coreCtx] = await Promise.all([
+      const [items, total] = await Promise.all([
         tx.contractTreaty.findMany({
           where,
           include: {
@@ -627,17 +823,16 @@ export class ContractService {
             salesman: { select: { displayName: true } },
             helper: { select: { displayName: true } },
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy,
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),
         tx.contractTreaty.count({ where }),
-        loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
       ]);
 
       const now = new Date();
       return {
-        items: items.map((c) => this.serializeContractSummary(c, tenant, coreCtx, now)),
+        items: items.map((c) => this.serializeContractSummary(c, tenant, coreCtx, now, 'list')),
         total,
       };
     });
@@ -645,18 +840,7 @@ export class ContractService {
 
   async exportContractsExcel(
     tenant: TenantContext,
-    filters: {
-      rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
-      businessType?: string;
-      contractStatus?: string;
-      tabStatus?: ContractTabStatus;
-      contractType?: string;
-      contractNature?: string;
-      storeId?: string;
-      startDate?: string;
-      endDate?: string;
-      keyword?: string;
-    },
+    filters: ContractListQuery,
   ): Promise<{ filename: string; buffer: Buffer }> {
     const perms = evaluateFieldPermissions(tenant);
     const isTenant = filters.rentType === 'TENANT_RECEIVABLE';
@@ -710,40 +894,16 @@ export class ContractService {
       ROOM_EXCHANGE: '换房合同',
     };
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where: Prisma.ContractTreatyWhereInput = {
-        ...contractReadWhere(tenant, filters.rentType, filters.storeId),
-        ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
-        ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
-        ...(filters.tabStatus ? { AND: [contractTabWhere(filters.tabStatus, filters.rentType)] } : {}),
-        ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
-        ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
-        ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
-        ...(filters.keyword?.trim()
-          ? (() => {
-              const kw = filters.keyword!.trim();
-              return {
-                OR: [
-                  { contractNo: { contains: kw, mode: 'insensitive' } },
-                  { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
-                ],
-              };
-            })()
-          : {}),
-      };
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const where = contractListWhere(tenant, filters, coreCtx);
+      const orderBy = contractListOrder(tenant, coreCtx, filters);
 
-      const [rowsRaw, coreCtx] = await Promise.all([
-        tx.contractTreaty.findMany({
-          where,
-          include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
-          orderBy: { createdAt: 'desc' },
-          take: 3000,
-        }),
-        loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
-      ]);
+      const rowsRaw = await tx.contractTreaty.findMany({
+        where,
+        include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
+        orderBy,
+        take: 3000,
+      });
 
       const today = shanghaiContractToday(new Date());
       const rows = rowsRaw.map((c) => {
@@ -810,9 +970,9 @@ export class ContractService {
             canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'endDate', selfMatch));
 
         const personName = canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot);
-        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : '***********';
-        const rentPriceVal = canSeePrice ? Number(c.rentPrice) : '***';
-        const depositMoneyVal = canSeeDeposit ? Number(c.depositMoney) : '***';
+        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE;
+        const rentPriceVal = canSeePrice ? toMoneyStr(c.rentPrice) : REDACTED_MONEY;
+        const depositMoneyVal = canSeeDeposit ? toMoneyStr(c.depositMoney) : REDACTED_MONEY;
         const period =
           canSeeLeaseStart && canSeeLeaseEnd
             ? `${c.contractStart.toISOString().slice(0, 10)}至${c.contractEnd.toISOString().slice(0, 10)}`
@@ -830,8 +990,8 @@ export class ContractService {
           return [
             c.store.storeName,
             displayStatus,
-            '双方合同',
-            '租赁合同',
+            '待采集',
+            '待采集',
             typeMap[c.contractType] || '电子合同',
             natureCell,
             addr,
@@ -1218,6 +1378,30 @@ export class ContractService {
     return sum;
   }
 
+  private async redactTenantReceivablePreviewForActor<T extends Record<string, unknown>>(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT',
+    preview: T,
+  ): Promise<T> {
+    const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+    const actor = {
+      isSuperManager: tenant.isSuperManager,
+      fieldFlags: evaluateFieldPermissions(tenant),
+      companyCoreConfig: coreCtx.companyCoreConfig,
+      positionCorePerms: coreCtx.positionCorePerms,
+    };
+    const rentVisible = resolveFieldVisible(actor, { party: 'TENANT', businessType, field: 'rent' });
+    const depositVisible = resolveFieldVisible(actor, { party: 'TENANT', businessType, field: 'deposit' });
+    const receivableVisible = resolveBillAmountVisible(actor, {
+      tradeDirection: 'RECEIVABLE',
+      hasDepositSignal: tenantPreviewHasDepositSignal(preview),
+      isFirstHostingPayableCycle: false,
+      businessType,
+    });
+    return redactTenantReceivablePreview(preview, { rentVisible, depositVisible, receivableVisible });
+  }
+
   async previewContractBills(tenant: TenantContext, rawInput: Record<string, unknown>) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const housingId =
@@ -1229,6 +1413,10 @@ export class ContractService {
           ? assertOptionalUuid(rawInput.roomId, 'roomId') ?? null
           : null;
       const rentType = rawInput.rentType === 'LANDLORD_PAYABLE' ? 'LANDLORD_PAYABLE' : 'TENANT_RECEIVABLE';
+      let previewBusinessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT' =
+        rawInput.businessType === 'CENTRALIZED' || rawInput.businessType === 'WHOLE' || rawInput.businessType === 'JOINT'
+          ? rawInput.businessType
+          : 'WHOLE';
       const alignLandlordFlag = parseOptionalBooleanFlag(rawInput.alignLandlord);
 
       let insideAreaSqm: string | null = null;
@@ -1240,6 +1428,7 @@ export class ContractService {
             id: true,
             storeId: true,
             groupId: true,
+            businessType: true,
             salesmanMemberId: true,
             helperMemberId: true,
             butlerMemberId: true,
@@ -1248,6 +1437,13 @@ export class ContractService {
         });
         if (!housing) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Housing not found');
+        }
+        if (
+          housing.businessType === 'CENTRALIZED' ||
+          housing.businessType === 'WHOLE' ||
+          housing.businessType === 'JOINT'
+        ) {
+          previewBusinessType = housing.businessType;
         }
         await assertHousingInScope(tx as unknown as Parameters<typeof assertHousingInScope>[0], tenant, housing);
       }
@@ -1358,7 +1554,9 @@ export class ContractService {
         hasQftOtherFees;
 
       if (isQftPreview) {
-        return previewQftTenantSchedule(effectiveRawInput, earnestDeduction, insideAreaSqm);
+        const preview = previewQftTenantSchedule(effectiveRawInput, earnestDeduction, insideAreaSqm);
+        if (rentType !== 'TENANT_RECEIVABLE') return preview;
+        return this.redactTenantReceivablePreviewForActor(tx, tenant, previewBusinessType, preview);
       }
 
       const input = effectiveRawInput as {
@@ -1437,7 +1635,7 @@ export class ContractService {
         couponTotal = addMoney(couponTotal, p.appliedCoupon);
       }
 
-      return {
+      const legacyPreview = {
         totalStages: plan.length,
         billsToGenerateCount: plan.filter((p) => p.willGenerateBill).length,
         totalAmount,
@@ -1467,6 +1665,8 @@ export class ContractService {
           stageTotalAmount: p.stageBillTotal,
         })),
       };
+      if (rentType !== 'TENANT_RECEIVABLE') return legacyPreview;
+      return this.redactTenantReceivablePreviewForActor(tx, tenant, previewBusinessType, legacyPreview);
     });
   }
 
@@ -1947,6 +2147,14 @@ export class ContractService {
         tenantUpdateAuthCodesForBiz(existing.businessType),
         '缺少修改/完善租客合同的权限',
       );
+
+      if (existing.rentType !== 'TENANT_RECEIVABLE') {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '该接口仅用于租客合同，房东合同请通过房东登记修改',
+        );
+      }
 
       if (existing.contractStatus === 'SETTLED_CLOSED' || existing.contractStatus === 'TERMINATED') {
         throw new DomainHttpException(
@@ -3073,10 +3281,7 @@ export class ContractService {
       await this.assertContractInScope(tx, tenant, c);
 
       const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, actualCheckoutDate);
-      const debtSum = unpaidBills.reduce(
-        (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-        '0.00',
-      );
+      const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
       const preview = calculateCheckoutPreview({
         depositMoney: await computeCheckoutDeposit(tx, c),
@@ -3084,6 +3289,25 @@ export class ContractService {
         contractStart: c.contractStart.toISOString().slice(0, 10),
         actualCheckoutDate,
         unpaidBillDebtSum: debtSum,
+      });
+      const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
+      const coreCtx = await loadContractCoreFieldContext(tx, companyId, tenant.positionId);
+      const redacted = redactCheckoutPreviewForActor({
+        actor: {
+          isSuperManager: tenant.isSuperManager,
+          fieldFlags: evaluateFieldPermissions(tenant),
+          companyCoreConfig: coreCtx.companyCoreConfig,
+          positionCorePerms: coreCtx.positionCorePerms,
+        },
+        rentType: c.rentType,
+        businessType: c.businessType,
+        selfMatch: {
+          isCreator: c.creatorMemberId === tenant.memberId,
+          isSalesman: c.salesmanMemberId === tenant.memberId,
+          isButler: c.housekeeperMemberId === tenant.memberId,
+        },
+        preview,
+        unpaidBills,
       });
 
       const [latestWechat, gateConfig] = await Promise.all([
@@ -3109,15 +3333,9 @@ export class ContractService {
 
       return {
         contractId: c.id,
-        ...preview,
-        unpaidBills: unpaidBills.map((b) => ({
-          id: b.id,
-          billCode: b.billCode,
-          billTerm: b.billTerm,
-          tradeDirection: b.tradeDirection,
-          debtAmount: toMoneyStr(b.debtAmount),
-          tradeDate: b.tradeDate.toISOString().slice(0, 10),
-        })),
+        ...redacted.preview,
+        settlementDirection: settlement.settlementDirection,
+        unpaidBills: redacted.unpaidBills,
         latestWechatCheckout: latestWechat
           ? {
               id: latestWechat.id,
@@ -3190,10 +3408,7 @@ export class ContractService {
           throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '该合同已有待处理的退房审批');
         }
         const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate);
-        const debtSum = unpaidBills.reduce(
-          (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-          '0.00',
-        );
+        const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
         const preview = calculateCheckoutPreview({
           depositMoney: await computeCheckoutDeposit(tx, c),
           monthlyRent: toMoneyStr(c.rentPrice),
@@ -3261,41 +3476,437 @@ export class ContractService {
     return this.getContractDetail(tenant, contractId);
   }
 
-  async listTemplates(companyId: string, filters: { businessType?: string; rentType?: string }) {
-    return this.prisma.withTenant(companyId, async (tx) => {
-      return tx.contractTemplate.findMany({
+  async listTemplates(
+    tenant: TenantContext,
+    filters: {
+      businessType?: string;
+      rentType?: string;
+      contractKind?: string;
+      contractType?: string;
+      templateMedium?: TemplateMedium;
+      includeInactive?: boolean;
+    },
+  ) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const mediumTypes = filters.templateMedium ? contractTypesForMedium(filters.templateMedium) : null;
+      if (mediumTypes && mediumTypes.length === 0) return [];
+      if (filters.contractType && mediumTypes && !mediumTypes.includes(filters.contractType)) return [];
+      const showInactive = Boolean(filters.includeInactive) && canManageContractSettings(tenant);
+      const rows = await tx.contractTemplate.findMany({
         where: {
-          isActive: true,
+          ...(showInactive ? {} : { isActive: true }),
           ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
           ...(filters.rentType ? { rentType: filters.rentType as Prisma.EnumRentTypeFilter } : {}),
+          ...(filters.contractKind ? { contractKind: filters.contractKind } : {}),
+          ...(filters.contractType
+            ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter }
+            : mediumTypes
+              ? { contractType: { in: [...mediumTypes] as Prisma.EnumContractTypeFilter['in'] } }
+              : {}),
         },
+        include: { legalSubject: { select: { subjectName: true } } },
         orderBy: { createdAt: 'desc' },
       });
+      return this.projectTemplateRows(tx, tenant, rows);
+    });
+  }
+
+  async getTemplate(tenant: TenantContext, templateId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const row = await this.findVisibleTemplate(tx, tenant, templateId);
+      const [projected] = await this.projectTemplateRows(tx, tenant, [row]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
     });
   }
 
   async createTemplate(
-    companyId: string,
+    tenant: TenantContext,
     input: {
       templateName: string;
       businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
       rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
       contractType: 'STANDARD_ELECTRONIC' | 'PAPER_ARCHIVE' | 'ENTRUST_MANAGED' | 'SUBLEASE_AGREEMENT' | 'ENTERPRISE_BULK';
       legalSubjectId?: string | null;
+      contractKind?: 'STANDARD' | 'NON_STANDARD';
+      applicableStoreIds?: string[];
+      houseTypeCode?: string | null;
+      trustType?: number | null;
+      templateContentHtml?: string | null;
     },
   ) {
-    return this.prisma.withTenant(companyId, async (tx) => {
-      return tx.contractTemplate.create({
+    this.assertCanManageContractSettings(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const applicableStoreIds = await this.normalizeApplicableStores(tx, tenant, input.applicableStoreIds);
+      if (input.legalSubjectId) await this.assertLegalSubject(tx, input.legalSubjectId);
+      const created = await tx.contractTemplate.create({
         data: {
-          companyId,
+          companyId: tenant.companyId,
           templateName: input.templateName,
           businessType: input.businessType,
           rentType: input.rentType,
           contractType: input.contractType,
           legalSubjectId: input.legalSubjectId ?? null,
+          contractKind: input.contractKind ?? 'STANDARD',
+          applicableStoreIds,
+          houseTypeCode: input.houseTypeCode ?? null,
+          trustType: input.trustType ?? null,
+          templateContentHtml: input.templateContentHtml
+            ? sanitizeContractTemplateHtml(input.templateContentHtml)
+            : null,
+          stampPersonOnly: false,
+        },
+        include: { legalSubject: { select: { subjectName: true } } },
+      });
+      const [projected] = await this.projectTemplateRows(tx, tenant, [created]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
+    });
+  }
+
+  async updateTemplate(
+    tenant: TenantContext,
+    templateId: string,
+    input: {
+      templateName?: string;
+      businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
+      rentType?: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
+      contractType?: 'STANDARD_ELECTRONIC' | 'PAPER_ARCHIVE' | 'ENTRUST_MANAGED' | 'SUBLEASE_AGREEMENT' | 'ENTERPRISE_BULK';
+      legalSubjectId?: string | null;
+      contractKind?: 'STANDARD' | 'NON_STANDARD';
+      applicableStoreIds?: string[];
+      houseTypeCode?: string | null;
+      trustType?: number | null;
+      subjectCount?: number;
+      templateContentHtml?: string | null;
+      isActive?: boolean;
+    },
+  ) {
+    this.assertCanManageContractSettings(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      this.assertTemplateOwnedByWorkScope(tenant, existing.applicableStoreIds);
+      const data: Prisma.ContractTemplateUpdateInput = {};
+      if (input.templateName !== undefined) data.templateName = input.templateName;
+      if (input.businessType !== undefined) data.businessType = input.businessType;
+      if (input.rentType !== undefined) data.rentType = input.rentType;
+      if (input.contractType !== undefined) data.contractType = input.contractType;
+      if (input.contractKind !== undefined) data.contractKind = input.contractKind;
+      if (input.houseTypeCode !== undefined) data.houseTypeCode = input.houseTypeCode;
+      if (input.trustType !== undefined) data.trustType = input.trustType;
+      if (input.subjectCount !== undefined) data.subjectCount = input.subjectCount;
+      if (input.isActive !== undefined) data.isActive = input.isActive;
+      if (input.templateContentHtml !== undefined) {
+        data.templateContentHtml = input.templateContentHtml
+          ? sanitizeContractTemplateHtml(input.templateContentHtml)
+          : null;
+      }
+      if (input.legalSubjectId !== undefined) {
+        if (input.legalSubjectId) {
+          await this.assertLegalSubject(tx, input.legalSubjectId);
+          data.legalSubject = { connect: { id: input.legalSubjectId } };
+        } else if (existing.legalSubjectId) {
+          data.legalSubject = { disconnect: true };
+        }
+      }
+      if (input.applicableStoreIds !== undefined) {
+        data.applicableStoreIds = await this.normalizeApplicableStores(tx, tenant, input.applicableStoreIds);
+      }
+      const updated = await tx.contractTemplate.update({
+        where: { id: existing.id },
+        data,
+        include: { legalSubject: { select: { subjectName: true } } },
+      });
+      const [projected] = await this.projectTemplateRows(tx, tenant, [updated]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
+    });
+  }
+
+  async setTemplateStamp(
+    tenant: TenantContext,
+    templateId: string,
+    input: { stampPersonOnly: boolean; personMemberIds: string[] },
+  ) {
+    this.assertCanManageContractSettings(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      this.assertTemplateOwnedByWorkScope(tenant, existing.applicableStoreIds);
+      const personMemberIds = Array.from(new Set(input.personMemberIds));
+      if (personMemberIds.length > 0) {
+        const members = await tx.companyMember.findMany({
+          where: { id: { in: personMemberIds }, isDisabled: false },
+          select: { id: true },
+        });
+        if (members.length !== personMemberIds.length) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '盖章人不存在');
+        }
+      }
+      const beforeCount = readStampPersonIds(existing.stampConfig).length;
+      const stampConfig = {
+        personMemberIds,
+        channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
+      };
+      const updated = await tx.contractTemplate.update({
+        where: { id: existing.id },
+        data: { stampPersonOnly: input.stampPersonOnly, stampConfig },
+        include: { legalSubject: { select: { subjectName: true } } },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'ContractTemplate',
+        entityId: existing.id,
+        actionCode: 'CONTRACT_TEMPLATE_STAMP',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        beforeState: { stampPersonOnly: existing.stampPersonOnly, personCount: beforeCount },
+        afterState: {
+          stampPersonOnly: input.stampPersonOnly,
+          personCount: personMemberIds.length,
+          channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
         },
       });
+      const [projected] = await this.projectTemplateRows(tx, tenant, [updated]);
+      if (!projected) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+      }
+      return projected;
     });
+  }
+
+  async markTemplateStamped(tenant: TenantContext, templateId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      const personIds = readStampPersonIds(existing.stampConfig);
+      if (existing.stampPersonOnly && !personIds.includes(tenant.memberId)) {
+        throw new DomainHttpException(
+          HttpStatus.FORBIDDEN,
+          ERROR_CODES.FORBIDDEN,
+          '当前用户不在企业盖章人名单',
+        );
+      }
+      await tx.contractTemplate.update({
+        where: { id: existing.id },
+        data: {
+          stampConfig: {
+            personMemberIds: personIds,
+            markedStampedByMemberId: tenant.memberId,
+            markedStampedAt: new Date().toISOString(),
+            channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
+          },
+        },
+      });
+      return {
+        marked: true,
+        channelStatus: STAMP_CHANNEL_NOT_CONNECTED,
+        viewerIsStampPerson: !existing.stampPersonOnly || personIds.includes(tenant.memberId),
+      };
+    });
+  }
+
+  async getContractGates(tenant: TenantContext) {
+    this.assertCompanyGateWriter(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const config = await tx.businessRuleConfig.findUnique({
+        where: {
+          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+            companyId: tenant.companyId,
+            scopeType: 'COMPANY',
+            scopeId: tenant.companyId,
+            ruleDomain: 'AUDIT_GATE',
+            ruleKey: 'contract_gates',
+          },
+        },
+        select: { rulePayload: true },
+      });
+      const payload =
+        config?.rulePayload && typeof config.rulePayload === 'object' && !Array.isArray(config.rulePayload)
+          ? (config.rulePayload as Record<string, unknown>)
+          : {};
+      return gateDialogBooleans(payload);
+    });
+  }
+
+  async mergeContractGates(tenant: TenantContext, patch: Partial<Record<ContractGateDialogKey, boolean>>) {
+    this.assertCompanyGateWriter(tenant);
+    const touched = (Object.keys(patch) as ContractGateDialogKey[]).filter((key) => patch[key] !== undefined);
+    if (touched.length === 0) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '没有可保存的审批开关');
+    }
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const where = {
+        companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+          companyId: tenant.companyId,
+          scopeType: 'COMPANY' as const,
+          scopeId: tenant.companyId,
+          ruleDomain: 'AUDIT_GATE' as const,
+          ruleKey: 'contract_gates',
+        },
+      };
+      const existing = await tx.businessRuleConfig.findUnique({ where });
+      const before =
+        existing?.rulePayload && typeof existing.rulePayload === 'object' && !Array.isArray(existing.rulePayload)
+          ? (existing.rulePayload as Record<string, unknown>)
+          : {};
+      const after = mergeContractGatePayload(before, patch);
+      const saved = await tx.businessRuleConfig.upsert({
+        where,
+        create: {
+          companyId: tenant.companyId,
+          scopeType: 'COMPANY',
+          scopeId: tenant.companyId,
+          ruleDomain: 'AUDIT_GATE',
+          ruleKey: 'contract_gates',
+          rulePayload: after as Prisma.InputJsonValue,
+          updatedById: tenant.memberId,
+        },
+        update: {
+          rulePayload: after as Prisma.InputJsonValue,
+          updatedById: tenant.memberId,
+        },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'BusinessRuleConfig',
+        entityId: saved.id,
+        actionCode: 'CONTRACT_GATES_MERGED',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        beforeState: gateDialogBooleans(before),
+        afterState: gateDialogBooleans(after),
+      });
+      return gateDialogBooleans(after);
+    });
+  }
+
+  private assertTemplateOwnedByWorkScope(tenant: TenantContext, applicableStoreIds: unknown) {
+    const allowed = resolveAllowedStoreIds(tenant);
+    if (allowed === null) return;
+    const ids = parseJsonIdList(applicableStoreIds);
+    if (ids.length === 0 || ids.some((id) => !allowed.includes(id))) {
+      throw new DomainHttpException(
+        HttpStatus.FORBIDDEN,
+        ERROR_CODES.FORBIDDEN,
+        '模板适用范围超出当前工作范围，不能修改',
+      );
+    }
+  }
+
+  private assertCanManageContractSettings(tenant: TenantContext) {
+    if (!canManageContractSettings(tenant)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少合同设置权限');
+    }
+  }
+
+  private assertCompanyGateWriter(tenant: TenantContext) {
+    this.assertCanManageContractSettings(tenant);
+    if (!isUnrestrictedScope(tenant)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '仅公司级管理员可修改审批开关');
+    }
+  }
+
+  private async normalizeApplicableStores(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    raw: string[] | undefined,
+  ): Promise<string[]> {
+    const allowed = resolveAllowedStoreIds(tenant);
+    if (raw === undefined) {
+      if (isUnrestrictedScope(tenant)) return [];
+      return allowed ?? [];
+    }
+    const ids = Array.from(new Set(raw));
+    if (ids.length === 0) {
+      if (allowed !== null) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '适用店面为空表示全部店面，超出当前工作范围',
+        );
+      }
+      return [];
+    }
+    const stores = await tx.storeFront.findMany({
+      where: { id: { in: ids }, deletedAt: null },
+      select: { id: true },
+    });
+    if (stores.length !== ids.length) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '适用店面不存在');
+    }
+    if (allowed !== null && ids.some((id) => !allowed.includes(id))) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '适用店面超出当前工作范围',
+      );
+    }
+    return ids;
+  }
+
+  private async assertLegalSubject(tx: Prisma.TransactionClient, legalSubjectId: string) {
+    const subject = await tx.legalContractSubject.findFirst({
+      where: { id: legalSubjectId, isActive: true },
+      select: { id: true },
+    });
+    if (!subject) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同主体不存在');
+    }
+  }
+
+  private async findVisibleTemplate(tx: Prisma.TransactionClient, tenant: TenantContext, templateId: string) {
+    const row = await tx.contractTemplate.findFirst({
+      where: { id: templateId },
+      include: { legalSubject: { select: { subjectName: true } } },
+    });
+    if (!row || !templateVisibleToStores(row.applicableStoreIds, resolveAllowedStoreIds(tenant))) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '合同模板不存在');
+    }
+    return row;
+  }
+
+  private async projectTemplateRows(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    rows: Array<Prisma.ContractTemplateGetPayload<{ include: { legalSubject: { select: { subjectName: true } } } }>>,
+  ) {
+    const allowed = resolveAllowedStoreIds(tenant);
+    const stores = await tx.storeFront.findMany({
+      where: { deletedAt: null },
+      select: { id: true, storeName: true },
+    });
+    const storeNameById = new Map(stores.map((store) => [store.id, store.storeName]));
+    return rows
+      .filter((row) => templateVisibleToStores(row.applicableStoreIds, allowed))
+      .map((row) =>
+        projectContractTemplate(
+          {
+            id: row.id,
+            templateName: row.templateName,
+            businessType: row.businessType,
+            rentType: row.rentType,
+            contractType: row.contractType,
+            contractKind: row.contractKind,
+            houseTypeCode: row.houseTypeCode,
+            trustType: row.trustType,
+            subjectCount: row.subjectCount,
+            legalSubjectId: row.legalSubjectId,
+            legalSubjectName: row.legalSubject?.subjectName ?? null,
+            applicableStoreIds: row.applicableStoreIds,
+            stampPersonOnly: row.stampPersonOnly,
+            stampConfig: row.stampConfig,
+            templateContentHtml: row.templateContentHtml,
+            isActive: row.isActive,
+          },
+          tenant,
+          storeNameById,
+        ),
+      );
   }
 
   async listEnterpriseContracts(companyId: string, customerState?: string, page = 1, pageSize = 20) {
