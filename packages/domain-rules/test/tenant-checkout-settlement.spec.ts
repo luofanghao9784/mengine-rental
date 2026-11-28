@@ -153,4 +153,58 @@ describe('租客退房结算纯函数（batch3-tenant-checkout）', () => {
     expect(computeRemainingFromCollected('3000.00', 31, 10)).toBe('2032.26');
     expect(result.netRefundOrCollect).toBe('5032.26');
   });
+
+  it('RC-12c 自然到期 12-31 退房', () => {
+    const result = calculateTenantCheckoutSettlement({
+      depositHeld: '3000.00',
+      proratedRent: {
+        collectedAmount: '3000.00',
+        periodStart: '2026-12-01',
+        periodEnd: '2026-12-31',
+        checkoutDate: '2026-12-31',
+      },
+      unpaidDebt: '0.00',
+    });
+    expect(result.netRefundOrCollect).toBe('3000.00');
+    expect(result.settlementDisplayTotal).toBe('-3000.00');
+  });
+
+  it('RC-12d 中途 01-16 退房', () => {
+    const result = calculateTenantCheckoutSettlement({
+      depositHeld: '3000.00',
+      proratedRent: {
+        collectedAmount: '3000.00',
+        periodStart: '2026-01-01',
+        periodEnd: '2026-01-31',
+        checkoutDate: '2026-01-16',
+      },
+      unpaidDebt: '0.00',
+    });
+    expect(computeRemainingFromCollected('3000.00', 31, 16)).toBe('1548.39');
+    expect(result.netRefundOrCollect).toBe('4451.61');
+    expect(result.settlementDisplayTotal).toBe('-4451.61');
+  });
+
+  it('RC-12b 不变量：押金3000与未结6000均出现在应退/应扣行', () => {
+    const result = calculateTenantCheckoutSettlement({
+      depositHeld: '3000.00',
+      unpaidDebt: '6000.00',
+      penaltyAmount: '0.00',
+    });
+    expect(result.refundLines.some((l) => l.feeName === '押金' && l.amount === '3000.00')).toBe(true);
+    expect(result.deductLines.some((l) => l.feeName === '欠款' && l.amount === '6000.00')).toBe(true);
+  });
+
+  it('RC-12b2 违约金1500独立扣项', () => {
+    const result = calculateTenantCheckoutSettlement({
+      depositHeld: '3000.00',
+      penaltyAmount: '1500.00',
+      unpaidDebt: '0.00',
+    });
+    expect(result.deductLines).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ feeName: '违约金', amount: '1500.00', level2Code: 'late_fee' }),
+      ]),
+    );
+  });
 });

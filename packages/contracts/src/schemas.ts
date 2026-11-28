@@ -404,7 +404,7 @@ export const RenewContractRequestSchema = z.object({
 export const TenantCheckoutSettlementLineSchema = z.object({
   key: z.string().max(64).optional(),
   feeName: z.string().min(1).max(120),
-  amount: decimalMoneySchema,
+  amount: nonNegativeMoneySchema,
   periodLabel: z.string().max(120).nullable().optional(),
   comment: z.string().max(255).optional(),
   manuallyEdited: z.boolean().optional(),
@@ -415,10 +415,10 @@ export const TenantCheckoutSettlementLineSchema = z.object({
 export const CheckoutPreviewQuerySchema = z.object({
   actualCheckoutDate: dateStringSchema.optional(),
   checkoutNature: z.enum(['NORMAL', 'BREACH', 'NO_DEAL']).optional(),
-  penaltyAmount: decimalMoneySchema.optional(),
-  prepaidElectricityQuantity: decimalMoneySchema.optional(),
-  prepaidElectricityUnitPrice: decimalMoneySchema.optional(),
-  energyDeductTotal: decimalMoneySchema.optional(),
+  penaltyAmount: nonNegativeMoneySchema.optional(),
+  prepaidElectricityQuantity: nonNegativeMoneySchema.optional(),
+  prepaidElectricityUnitPrice: nonNegativeMoneySchema.optional(),
+  energyDeductTotal: nonNegativeMoneySchema.optional(),
 });
 
 export const ExecuteCheckoutRequestSchema = z.object({
@@ -432,7 +432,7 @@ export const ExecuteCheckoutRequestSchema = z.object({
       z.object({
         label: z.string().min(1).max(120),
         direction: z.enum(['DEDUCT', 'REFUND']),
-        amount: decimalMoneySchema,
+        amount: nonNegativeMoneySchema,
         feeSubjectId: uuidSchema.optional(),
       }),
     )
@@ -440,15 +440,15 @@ export const ExecuteCheckoutRequestSchema = z.object({
   bypassApprovalGate: z.boolean().default(false),
   version: z.number().int().min(1),
   checkoutNature: z.enum(['NORMAL', 'BREACH', 'NO_DEAL']).optional(),
-  penaltyAmount: decimalMoneySchema.optional(),
+  penaltyAmount: nonNegativeMoneySchema.optional(),
   prepaidElectricity: z
     .object({
-      quantity: decimalMoneySchema,
-      unitPrice: decimalMoneySchema,
+      quantity: nonNegativeMoneySchema,
+      unitPrice: nonNegativeMoneySchema,
     })
     .nullable()
     .optional(),
-  energyDeductTotal: decimalMoneySchema.optional(),
+  energyDeductTotal: nonNegativeMoneySchema.optional(),
   settlementRefundLines: z.array(TenantCheckoutSettlementLineSchema).optional(),
   settlementDeductLines: z.array(TenantCheckoutSettlementLineSchema).optional(),
   checkoutRemark: z.string().max(500).optional(),

@@ -1,3 +1,4 @@
+import { REDACTED_MONEY } from './redacted-money';
 import { addMoney, subMoney, toDecimal, toMoneyStr } from './money';
 
 /**
@@ -321,7 +322,7 @@ export function calculateTenantCheckoutSettlement(input: TenantCheckoutSettlemen
   };
 }
 
-/** 注释中的金额数字替换为 ***，避免无金额权限者从注释反推 */
+/** 注释中的金额数字替换为 REDACTED_MONEY，避免无金额权限者从注释反推 */
 export function redactSettlementCommentNumbers(comment: string): string {
-  return comment.replace(/\d+(?:\.\d+)?/g, '***');
+  return comment.replace(/\d+(?:\.\d+)?/g, REDACTED_MONEY);
 }

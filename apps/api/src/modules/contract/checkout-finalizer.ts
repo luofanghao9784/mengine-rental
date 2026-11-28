@@ -55,6 +55,8 @@ export interface FinalizeCheckoutParams {
   settlementRefundLines?: TenantCheckoutSettlementLineInput[];
   settlementDeductLines?: TenantCheckoutSettlementLineInput[];
   checkoutRemark?: string | null;
+  /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
+  frozenTenantV2Settlement?: import('@mengine/domain-rules').TenantCheckoutSettlementResult;
 }
 
 /**
@@ -379,18 +381,32 @@ export async function finalizeCheckoutInTx(
 
   const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
   const runtimeParams = params as TenantCheckoutRuntimeParams;
-  const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams) : null;
-  const preview = tenantV2Resolved
-    ? tenantV2Resolved.preview
-    : calculateCheckoutPreview({
-        depositMoney: await computeCheckoutDeposit(tx, c),
-        monthlyRent: toMoneyStr(c.rentPrice),
-        contractStart: c.contractStart.toISOString().slice(0, 10),
-        actualCheckoutDate: params.actualCheckoutDate,
-        unpaidBillDebtSum: debtSum,
-        extraAdjustments: params.adjustments,
-      });
-  const tenantV2Settlement = tenantV2Resolved?.settlement ?? null;
+  let tenantV2Settlement = params.frozenTenantV2Settlement ?? null;
+  let preview: ReturnType<typeof calculateCheckoutPreview>;
+  if (isTenantV2 && tenantV2Settlement) {
+    const depositHeld = await computeCheckoutDeposit(tx, c);
+    preview = {
+      depositHeld,
+      proratedRentAmount: tenantV2Settlement.occupiedRentAmount,
+      unpaidBillsTotal: debtSum,
+      extraDeductTotal: tenantV2Settlement.deductTotal,
+      extraRefundTotal: tenantV2Settlement.refundTotal,
+      netRefundOrCollect: tenantV2Settlement.netRefundOrCollect,
+    };
+  } else if (isTenantV2) {
+    const tenantV2Resolved = await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams);
+    preview = tenantV2Resolved.preview;
+    tenantV2Settlement = tenantV2Resolved.settlement;
+  } else {
+    preview = calculateCheckoutPreview({
+      depositMoney: await computeCheckoutDeposit(tx, c),
+      monthlyRent: toMoneyStr(c.rentPrice),
+      contractStart: c.contractStart.toISOString().slice(0, 10),
+      actualCheckoutDate: params.actualCheckoutDate,
+      unpaidBillDebtSum: debtSum,
+      extraAdjustments: params.adjustments,
+    });
+  }
 
   // Cancel un-due future cycle bills whose period has not yet begun after checkout date
   await tx.financeBill.updateMany({

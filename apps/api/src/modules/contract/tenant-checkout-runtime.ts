@@ -243,8 +243,12 @@ export function redactTenantCheckoutSettlementForActor(input: {
   const refundLines = input.settlement.refundLines.map(mapLine);
   const deductLines = input.settlement.deductLines.map(mapLine);
 
-  const refundTotal = redactAggregate(refundLines.map((l) => ({ amount: l.amount, visible: moneyVisible && l.amount !== REDACTED_MONEY })));
-  const deductTotal = redactAggregate(deductLines.map((l) => ({ amount: l.amount, visible: moneyVisible && l.amount !== REDACTED_MONEY })));
+  const refundTotal = moneyVisible
+    ? redactAggregate(refundLines.map((l) => ({ amount: l.amount, visible: l.amount !== REDACTED_MONEY })))
+    : REDACTED_MONEY;
+  const deductTotal = moneyVisible
+    ? redactAggregate(deductLines.map((l) => ({ amount: l.amount, visible: l.amount !== REDACTED_MONEY })))
+    : REDACTED_MONEY;
 
   const netVisible = moneyVisible;
   const netRefundOrCollect = netVisible ? input.settlement.netRefundOrCollect : REDACTED_MONEY;

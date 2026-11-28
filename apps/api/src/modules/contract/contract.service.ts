@@ -594,9 +594,10 @@ export class ContractService {
           selfMatch,
         ));
     const canSeeAddress =
-      !coreCtx ||
-      party === 'LANDLORD' ||
-      canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'tenantAddress', selfMatch);
+      perms.viewIdAddress &&
+      (!coreCtx ||
+        party === 'LANDLORD' ||
+        canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'tenantAddress', selfMatch));
     const canSeeHelperName =
       perms.viewTenantsHelperName &&
       (!coreCtx ||
@@ -775,7 +776,7 @@ export class ContractService {
       roomNumberSnapshot: c.roomNumberSnapshot,
       tenantNature: c.counterpartyNature ?? 'PERSONAL',
       counterpartyNameSnapshot: canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot),
-      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : maskPhone(c.counterpartyPhoneMasked),
+      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : '***********',
       otherPhoneMasked: canSeePhone ? (c.otherPhoneMasked ?? null) : null,
       idAddress: canSeeAddress ? (c.idAddress ?? null) : null,
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
@@ -3536,8 +3537,9 @@ export class ContractService {
           settlementDeductLines: input.settlementDeductLines,
           checkoutRemark: input.checkoutRemark,
         };
-        const preview = isTenantV2
-          ? (await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams)).preview
+        const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams) : null;
+        const preview = tenantV2Resolved
+          ? tenantV2Resolved.preview
           : calculateCheckoutPreview({
               depositMoney: await computeCheckoutDeposit(tx, c),
               monthlyRent: toMoneyStr(c.rentPrice),
@@ -3558,7 +3560,36 @@ export class ContractService {
           });
         }
 
+        const checkoutVersionAfterSubmit = c.version + 1;
         const approvalNo = `SP-TF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
+        const payloadSnapshot: Record<string, unknown> = {
+          contractNo: c.contractNo,
+          address: `${c.propertyAddressSnapshot}${c.roomNumberSnapshot ? ` ${c.roomNumberSnapshot}` : ''}`,
+          counterpartyName: c.counterpartyNameSnapshot,
+          previousContractStatus: c.contractStatus,
+          actualCheckoutDate: input.actualCheckoutDate,
+          checkoutTypeCode: input.checkoutTypeCode,
+          adjustments: input.adjustments || [],
+          refundAccountName: input.refundAccountName ?? c.counterpartyNameSnapshot,
+          refundBankName: input.refundBankName ?? '',
+          refundAccountEncrypted: input.refundAccountNo ? encryptPii(input.refundAccountNo) : null,
+          refundAccountMasked: input.refundAccountNo ? maskBankAccount(input.refundAccountNo) : null,
+          netRefundOrCollect: preview.netRefundOrCollect,
+          preview,
+          expectedVersion: checkoutVersionAfterSubmit,
+        };
+        if (isTenantV2) {
+          payloadSnapshot.checkoutNature = input.checkoutNature ?? 'NORMAL';
+          payloadSnapshot.penaltyAmount = input.penaltyAmount ?? '0.00';
+          payloadSnapshot.prepaidElectricity = input.prepaidElectricity ?? null;
+          payloadSnapshot.energyDeductTotal = input.energyDeductTotal ?? '0.00';
+          payloadSnapshot.settlementRefundLines = input.settlementRefundLines ?? null;
+          payloadSnapshot.settlementDeductLines = input.settlementDeductLines ?? null;
+          payloadSnapshot.checkoutRemark = input.checkoutRemark ?? null;
+          if (tenantV2Resolved) {
+            payloadSnapshot.tenantV2Settlement = tenantV2Resolved.settlement;
+          }
+        }
         await tx.approvalInstance.create({
           data: {
             companyId: tenant.companyId,
@@ -3570,21 +3601,7 @@ export class ContractService {
             storeId: c.storeId,
             applicantMemberId: tenant.memberId,
             auditStatus: 'PENDING',
-            payloadSnapshot: {
-              contractNo: c.contractNo,
-              address: `${c.propertyAddressSnapshot}${c.roomNumberSnapshot ? ` ${c.roomNumberSnapshot}` : ''}`,
-              counterpartyName: c.counterpartyNameSnapshot,
-              previousContractStatus: c.contractStatus,
-              actualCheckoutDate: input.actualCheckoutDate,
-              checkoutTypeCode: input.checkoutTypeCode,
-              adjustments: input.adjustments || [],
-              refundAccountName: input.refundAccountName ?? c.counterpartyNameSnapshot,
-              refundBankName: input.refundBankName ?? '',
-              refundAccountEncrypted: input.refundAccountNo ? encryptPii(input.refundAccountNo) : null,
-              refundAccountMasked: input.refundAccountNo ? maskBankAccount(input.refundAccountNo) : null,
-              netRefundOrCollect: preview.netRefundOrCollect,
-              preview,
-            } as unknown as Prisma.InputJsonValue,
+            payloadSnapshot: payloadSnapshot as unknown as Prisma.InputJsonValue,
           },
         });
         return;

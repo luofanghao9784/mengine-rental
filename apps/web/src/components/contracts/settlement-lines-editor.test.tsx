@@ -70,6 +70,69 @@ describe('SettlementLinesEditor', () => {
     expect(onAdd).toHaveBeenCalledTimes(1);
   });
 
+  it('列头原文精确匹配', () => {
+    act(() => {
+      root!.render(
+        <SettlementLinesEditor
+          side="DEDUCT"
+          title="收 应扣除租客：¥0.00"
+          lines={[]}
+          total="0.00"
+          moneyVisible
+          onChangeLine={() => undefined}
+          onRemoveLine={() => undefined}
+          onAddLine={() => undefined}
+        />,
+      );
+    });
+    const headerRow = container!.querySelector('.grid');
+    expect(headerRow?.textContent).toBe(
+      '费用名合计账期金额（元）费用注释',
+    );
+  });
+
+  it('父级传入新合计时标题与行金额同步展示', () => {
+    const line = {
+      key: 'rent',
+      feeName: '剩余房租',
+      side: 'REFUND' as const,
+      amount: '100.00',
+      periodLabel: null,
+      comment: '测试',
+    };
+    act(() => {
+      root!.render(
+        <SettlementLinesEditor
+          side="REFUND"
+          title="收 应退还租客：¥100.00"
+          lines={[line]}
+          total="100.00"
+          moneyVisible
+          onChangeLine={() => undefined}
+          onRemoveLine={() => undefined}
+          onAddLine={() => undefined}
+        />,
+      );
+    });
+    expect(container!.textContent).toMatch(/收 应退还租客：¥100\.00/);
+    act(() => {
+      root!.render(
+        <SettlementLinesEditor
+          side="REFUND"
+          title="收 应退还租客：¥200.00"
+          lines={[{ ...line, amount: '200.00' }]}
+          total="200.00"
+          moneyVisible
+          onChangeLine={() => undefined}
+          onRemoveLine={() => undefined}
+          onAddLine={() => undefined}
+        />,
+      );
+    });
+    expect(container!.textContent).toMatch(/收 应退还租客：¥200\.00/);
+    expect(container!.textContent).toMatch(/200\.00/);
+  });
+
   it('无金额权限时金额与注释遮蔽且不使用 Number 解析', () => {
     act(() => {
       root!.render(
@@ -95,7 +158,9 @@ describe('SettlementLinesEditor', () => {
       );
     });
     expect(formatSettlementTotalLabel(REDACTED_MONEY).text).toBe(`${REDACTED_MONEY}元`);
-    expect(container!.textContent?.includes(REDACTED_MONEY)).toBe(true);
+    const rowSpans = container!.querySelectorAll('.mb-1 span.font-mono');
+    expect([...rowSpans].map((el) => el.textContent)).toEqual([REDACTED_MONEY]);
+    expect(container!.querySelector('button')?.textContent).toContain(`¥${REDACTED_MONEY}`);
     expect(container!.textContent).not.toMatch(/1483\.70/);
     expect(container!.textContent).not.toMatch(/1500\.00/);
     const input = container!.querySelector('input');

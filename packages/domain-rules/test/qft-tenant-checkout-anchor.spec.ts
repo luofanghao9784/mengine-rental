@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { calculateTenantCheckoutSettlement } from '../../../packages/domain-rules/src/tenant-checkout-settlement';
+import { calculateTenantCheckoutSettlement } from '../src/tenant-checkout-settlement';
 
-/**
- * 端到端金额断言在 CI Postgres 用例中覆盖；此处锁定手算合计，防止回归。
- */
-describe('租客退房 E2E 手算锚点', () => {
+/** 手算合计锚点；真合同 Postgres 流程见 apps/api/test/tenant-checkout-settlement.spec.ts */
+describe('租客退房结算手算锚点（非浏览器 E2E）', () => {
   it('正常退房合计 -2289.96', () => {
     const settlement = calculateTenantCheckoutSettlement({
       depositHeld: '600.00',
