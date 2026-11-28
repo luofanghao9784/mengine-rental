@@ -9,6 +9,7 @@ import { useAuth } from '@/components/auth-provider';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { EXTENDED_AUDIT_ACTION_LABELS } from '@/components/property/property-labels';
 import { apiRequest } from '@/lib/api';
+import { formatMoneyCell } from '@/lib/format';
 import {
   BILL_STATUS_BADGES,
   BUSINESS_TYPE_LABELS,
@@ -961,7 +962,7 @@ export function LandlordDetailModal({
                           <td className="font-mono font-semibold text-[#245ce5]">{w.orderNo}</td>
                           <td>{w.roomNumber}</td>
                           <td>{w.description}</td>
-                          <td className="text-right font-mono">¥{w.collectCost}</td>
+                          <td className="text-right font-mono">{formatMoneyCell(w.collectCost)}</td>
                           <td>
                             <span className={wb?.className || ''}>{wb?.label || w.orderStatus}</span>
                           </td>

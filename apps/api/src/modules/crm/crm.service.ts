@@ -1,8 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import {
+  ERROR_CODES,
+  RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
+  RESERVE_CUSTOMER_EXPORT_HEADERS,
+  asReserveCustomerLayoutRooms,
+  formatReserveCustomerLayoutLabel,
+  formatReserveCustomerPurposeLabel,
+  formatReserveCustomerRentTypeLabel,
+  formatReserveCustomerSourceLabel,
+  reserveCustomerCreateHasForbiddenStorage,
+  reserveCustomerUpdateForbidsCentralizedTransition,
+  reserveCustomerUpdateHasForbiddenStorage,
+  type CreateReserveCustomerRequest,
+  type ReserveHousingQftFields,
+  type UpdateReserveCustomerRequest,
+} from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { encryptPii, hmacBlindIndex, maskPhone, toMoneyStr } from '@mengine/domain-rules';
+import {
+  encryptPii,
+  evaluateFieldPermissions,
+  hmacBlindIndex,
+  isMaskedPlaceholder,
+  maskPhone,
+  redactMoney,
+  toMoneyStr,
+} from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
   isUnrestrictedScope,
@@ -13,7 +36,81 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { assertFocusAddHousingPermission } from '../property/property-registration.service';
+import { buildQftExcelBuffer } from '../../common/excel.util';
+import {
+  assertFocusAddHousingPermission,
+  canAccessCoreField,
+  loadCoreFieldAccessContext,
+} from '../property/property-registration.service';
+
+/** 近 N 个月（含本月）的 YYYY-MM 键，按时间升序。 */
+function recentMonthKeys(count: number, now = new Date()): string[] {
+  const keys: string[] = [];
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    keys.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  return keys;
+}
+
+function toMonthKey(date: Date): string {
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/** 户型列：N室N厅N卫N厨；四项全空时返回空串，导出里显示为空单元格。 */
+function formatLayout(row: {
+  layoutRooms: number | null;
+  layoutHalls: number | null;
+  layoutBaths: number | null;
+  layoutKitchens: number | null;
+}): string {
+  const parts: string[] = [];
+  if (row.layoutRooms != null) parts.push(`${row.layoutRooms}室`);
+  if (row.layoutHalls != null) parts.push(`${row.layoutHalls}厅`);
+  if (row.layoutBaths != null) parts.push(`${row.layoutBaths}卫`);
+  if (row.layoutKitchens != null) parts.push(`${row.layoutKitchens}厨`);
+  return parts.join('');
+}
+
+/** 储备房源业主底价属于房东侧价格，复用「房东租金」开关与核心字段 purchasePrice。 */
+const RESERVE_HOUSING_PRICE_FLAG = 'viewHouseJoePrice';
+const RESERVE_HOUSING_PRICE_CORE_KEY = 'purchasePrice';
+
+/** 储备房源 Excel 导出的列头，与列表列序一致（spec:240）。 */
+export const RESERVE_HOUSING_EXPORT_HEADERS = [
+  '店面',
+  '区域',
+  '物业地址',
+  '商圈',
+  '门牌号',
+  '户型',
+  '建筑面积',
+  '装饰情况',
+  '业主姓氏',
+  '业主底价',
+  '来源渠道',
+  '业务员',
+  '录入日期',
+  '录入人员',
+  '钥匙',
+  '跟进人',
+  '房源状态',
+] as const;
+
+export interface ReserveCustomerListFilters {
+  demandKind?: string;
+  purposeCode?: string;
+  groupId?: string;
+  clientSurname?: string;
+  phone?: string;
+  onlyMine?: boolean;
+  publicOrPrivate?: number;
+  clientState?: string;
+  urgencyLevel?: string;
+  demandTypeCode?: string;
+  salesmanMemberId?: string;
+  storeId?: string;
+}
 
 @Injectable()
 export class CrmService {
@@ -138,9 +235,178 @@ export class CrmService {
     ];
   }
 
+  /**
+   * 业主底价可见性里与行无关的那部分：字段开关 + 公司 / 职位核心字段配置。
+   * 列表与导出会一次查询处理多行，所以先取一次，行级只比较业务员 / 跟进人。
+   *
+   * `isCreator` 固定为 false：创建人绕过对本字段是否生效需要老板确认口径，
+   * 在确认之前不放开，避免和现有「房东价格」判断不一致。
+   */
+  private async loadReserveHousingPriceContext(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+  ): Promise<{ enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> }> {
+    const perms = evaluateFieldPermissions(tenant);
+    if (perms[RESERVE_HOUSING_PRICE_FLAG] !== true) {
+      return { enabled: false, coreCtx: { companyCoreConfig: {} as never, positionCorePerms: {} as never } };
+    }
+    const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+    return { enabled: true, coreCtx };
+  }
+
+  /** 行级判定：用已加载的上下文，只比较业务员 / 跟进人，不再查库。 */
+  private isReserveHousingPriceVisibleForRow(
+    tenant: TenantContext,
+    ctx: { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> },
+    row: { businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT'; salesmanMemberId: string | null; followerMemberId: string | null },
+  ): boolean {
+    if (tenant.isSuperManager) return true;
+    if (!ctx.enabled) return false;
+    return canAccessCoreField(tenant, ctx.coreCtx, row.businessType, 'LANDLORD', RESERVE_HOUSING_PRICE_CORE_KEY, {
+      isCreator: false,
+      isSalesman: row.salesmanMemberId === tenant.memberId,
+      isButler: row.followerMemberId === tenant.memberId,
+    });
+  }
+
+  /** 业主底价可见性：房东价格开关 + 核心字段 purchasePrice，超管直接可见。 */
+  private async resolveReserveHousingPriceVisible(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    row: { businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT'; salesmanMemberId: string | null; followerMemberId: string | null },
+  ): Promise<boolean> {
+    const ctx = await this.loadReserveHousingPriceContext(tx, tenant);
+    return this.isReserveHousingPriceVisibleForRow(tenant, ctx, row);
+  }
+
+  /**
+   * B1 兜底：看不到业主底价的人不能改这个字段（带 null 也算改）。
+   * 前端在占位回显时已经不传该键；这里再拦一次，防止直接调接口把真值清掉或改掉。
+   */
+  private assertCanWriteReserveHousingPrice(
+    tenant: TenantContext,
+    priceVisible: boolean,
+    input: { expectedPrice?: string | null },
+  ): void {
+    if (tenant.isSuperManager) return;
+    if (input.expectedPrice === undefined) return;
+    if (priceVisible) return;
+    throw new DomainHttpException(
+      HttpStatus.FORBIDDEN,
+      ERROR_CODES.FORBIDDEN,
+      '无权修改业主底价：当前角色看不到该字段，请留空以沿用原值',
+    );
+  }
+
+  /** 行级脱敏后的业主底价。不可见时返回 '***'，可见且为空时返回 null。 */
+  private redactReserveHousingPrice(price: Prisma.Decimal | null, visible: boolean): string | null {
+    return redactMoney(price, visible);
+  }
+
+  private serializeReserveHousingRow(
+    r: Prisma.ReserveHousingGetPayload<{ include: { store: { select: { storeName: true } } } }>,
+    priceVisible: boolean,
+  ) {
+    return {
+      id: r.id,
+      storeId: r.storeId,
+      storeName: r.store.storeName,
+      businessType: r.businessType,
+      plateType: r.plateType,
+      auditStatus: r.auditStatus,
+      groupId: r.groupId ?? null,
+      propertyAddress: r.propertyAddress,
+      areaName: r.areaName ?? null,
+      businessAreaName: r.businessAreaName ?? null,
+      doorNumber: r.doorNumber ?? null,
+      layoutRooms: r.layoutRooms ?? null,
+      layoutHalls: r.layoutHalls ?? null,
+      layoutBaths: r.layoutBaths ?? null,
+      layoutKitchens: r.layoutKitchens ?? null,
+      buildingArea: r.buildingArea ? toMoneyStr(r.buildingArea) : null,
+      innerArea: r.innerArea ? toMoneyStr(r.innerArea) : null,
+      buildingNo: r.buildingNo ?? null,
+      floorNo: r.floorNo ?? null,
+      unitNo: r.unitNo ?? null,
+      suitableTypes: Array.isArray(r.suitableTypes) ? (r.suitableTypes as string[]) : null,
+      expectedPayment: r.expectedPayment ?? null,
+      entrustType: r.entrustType ?? null,
+      keyNote: r.keyNote ?? null,
+      detailInfo: r.detailInfo && typeof r.detailInfo === 'object' ? r.detailInfo : null,
+      ownerSurname: r.ownerSurname,
+      // 只出掩码，响应里永远不出现 ownerPhoneEncrypted。
+      ownerPhoneMasked: r.ownerPhoneMasked,
+      sourceChannelCode: r.sourceChannelCode,
+      renovationState: r.renovationState,
+      expectedPrice: this.redactReserveHousingPrice(r.expectedPrice, priceVisible),
+      salesmanMemberId: r.salesmanMemberId ?? null,
+      followerMemberId: r.followerMemberId ?? null,
+      creatorMemberId: r.creatorMemberId ?? null,
+      followUpAt: r.followUpAt?.toISOString() ?? null,
+      followUpLogs: Array.isArray(r.followUpLogs) ? r.followUpLogs : [],
+      createdAt: r.createdAt.toISOString(),
+    };
+  }
+
+  /** 把入参里的新列折成 Prisma 写入片段；未传的键完全不出现在结果里，避免把旧值写成 null。 */
+  private buildReserveHousingQftData(input: ReserveHousingQftFields): Prisma.ReserveHousingUpdateInput {
+    const data: Prisma.ReserveHousingUpdateInput = {};
+    if (input.areaName !== undefined) data.areaName = input.areaName;
+    if (input.businessAreaName !== undefined) data.businessAreaName = input.businessAreaName;
+    if (input.doorNumber !== undefined) data.doorNumber = input.doorNumber;
+    if (input.layoutRooms !== undefined) data.layoutRooms = input.layoutRooms;
+    if (input.layoutHalls !== undefined) data.layoutHalls = input.layoutHalls;
+    if (input.layoutBaths !== undefined) data.layoutBaths = input.layoutBaths;
+    if (input.layoutKitchens !== undefined) data.layoutKitchens = input.layoutKitchens;
+    if (input.buildingArea !== undefined) data.buildingArea = input.buildingArea;
+    if (input.innerArea !== undefined) data.innerArea = input.innerArea;
+    if (input.buildingNo !== undefined) data.buildingNo = input.buildingNo;
+    if (input.floorNo !== undefined) data.floorNo = input.floorNo;
+    if (input.unitNo !== undefined) data.unitNo = input.unitNo;
+    if (input.suitableTypes !== undefined) {
+      data.suitableTypes = input.suitableTypes === null ? Prisma.DbNull : (input.suitableTypes as Prisma.InputJsonValue);
+    }
+    if (input.expectedPayment !== undefined) data.expectedPayment = input.expectedPayment;
+    if (input.entrustType !== undefined) data.entrustType = input.entrustType;
+    if (input.keyNote !== undefined) data.keyNote = input.keyNote;
+    if (input.detailInfo !== undefined) {
+      data.detailInfo = input.detailInfo === null ? Prisma.DbNull : (input.detailInfo as Prisma.InputJsonValue);
+    }
+    return data;
+  }
+
+  /**
+   * 拒绝把掩码写回真值字段：底价 '***'、电话掩码（如 138****0000）都返回 400。
+   * 空串是「没填」，不是掩码，交给后续校验。
+   */
+  private assertNoMaskedWriteBack(input: { expectedPrice?: string | null; ownerPhone?: string | null }): void {
+    if (input.expectedPrice != null && isMaskedPlaceholder(input.expectedPrice)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '业主底价为脱敏占位，不能写回；如需修改请联系有权限的人员',
+      );
+    }
+    if (input.ownerPhone != null && isMaskedPlaceholder(input.ownerPhone)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '联系电话为脱敏占位，不能写回；请填写完整号码',
+      );
+    }
+  }
+
   async listReserveHousings(
     tenant: TenantContext,
-    filters: { plateType?: string; auditStatus?: string; businessType?: string; storeId?: string },
+    filters: {
+      plateType?: string;
+      auditStatus?: string;
+      businessType?: string;
+      storeId?: string;
+      groupId?: string;
+      doorNumber?: string;
+      onlyMine?: boolean;
+    },
     page = 1,
     pageSize = 20,
   ) {
@@ -152,6 +418,13 @@ export class CrmService {
           ...(filters.plateType ? [{ plateType: filters.plateType }] : []),
           ...(filters.auditStatus ? [{ auditStatus: filters.auditStatus as Prisma.EnumAuditGateStatusFilter }] : []),
           ...(filters.businessType ? [{ businessType: filters.businessType as Prisma.EnumBusinessTypeFilter }] : []),
+          ...(filters.groupId ? [{ groupId: filters.groupId }] : []),
+          ...(filters.doorNumber
+            ? [{ doorNumber: { contains: filters.doorNumber, mode: Prisma.QueryMode.insensitive } }]
+            : []),
+          ...(filters.onlyMine
+            ? [{ OR: [{ salesmanMemberId: tenant.memberId }, { followerMemberId: tenant.memberId }] }]
+            : []),
           workStoreWhere(tenant, filters.storeId),
         ],
       };
@@ -167,25 +440,133 @@ export class CrmService {
         tx.reserveHousing.count({ where }),
       ]);
 
+      // 权限上下文与行无关，整页只查一次，行级只比较业务员 / 跟进人。
+      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      const rows = items.map((r) =>
+        this.serializeReserveHousingRow(r, this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, r)),
+      );
+
+      return { items: rows, total };
+    });
+  }
+
+  async getReserveHousingDetail(tenant: TenantContext, id: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const row = await tx.reserveHousing.findFirst({
+        where: { id, deletedAt: null },
+        include: { store: { select: { storeName: true } } },
+      });
+      if (!row) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve housing not found');
+      }
+      await this.assertReserveHousingInScope(tx, tenant, row.id);
+      return this.serializeReserveHousingRow(row, await this.resolveReserveHousingPriceVisible(tx, tenant, row));
+    });
+  }
+
+  /** 导出与列表同口径、同遮蔽：行集与列表用同一套作用域和筛选，金额走同一个脱敏判定。 */
+  async exportReserveHousingsXlsx(
+    tenant: TenantContext,
+    filters: { plateType?: string; auditStatus?: string; businessType?: string; storeId?: string; groupId?: string; doorNumber?: string; onlyMine?: boolean },
+  ): Promise<Buffer> {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
+      const where: Prisma.ReserveHousingWhereInput = {
+        AND: [
+          scopeWhere,
+          ...(filters.plateType ? [{ plateType: filters.plateType }] : []),
+          ...(filters.auditStatus ? [{ auditStatus: filters.auditStatus as Prisma.EnumAuditGateStatusFilter }] : []),
+          ...(filters.businessType ? [{ businessType: filters.businessType as Prisma.EnumBusinessTypeFilter }] : []),
+          ...(filters.groupId ? [{ groupId: filters.groupId }] : []),
+          ...(filters.doorNumber
+            ? [{ doorNumber: { contains: filters.doorNumber, mode: Prisma.QueryMode.insensitive } }]
+            : []),
+          ...(filters.onlyMine
+            ? [{ OR: [{ salesmanMemberId: tenant.memberId }, { followerMemberId: tenant.memberId }] }]
+            : []),
+          workStoreWhere(tenant, filters.storeId),
+        ],
+      };
+
+      const rows = await tx.reserveHousing.findMany({
+        where,
+        include: { store: { select: { storeName: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 5000,
+      });
+
+      const memberIds = Array.from(
+        new Set(
+          rows
+            .flatMap((r) => [r.creatorMemberId, r.salesmanMemberId, r.followerMemberId])
+            .filter((v): v is string => Boolean(v)),
+        ),
+      );
+      const members = memberIds.length
+        ? await tx.companyMember.findMany({ where: { id: { in: memberIds } }, select: { id: true, displayName: true } })
+        : [];
+      const memberName = new Map(members.map((m) => [m.id, m.displayName]));
+
+      // 同列表：整份导出的权限上下文只查一次。
+      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      const matrix: Array<Array<string | number>> = [];
+      for (const r of rows) {
+        const priceVisible = this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, r);
+        matrix.push([
+          r.store.storeName,
+          r.areaName ?? '',
+          r.propertyAddress,
+          r.businessAreaName ?? '',
+          r.doorNumber ?? '',
+          formatLayout(r),
+          r.buildingArea ? toMoneyStr(r.buildingArea) : '',
+          r.renovationState ?? '',
+          r.ownerSurname ?? '',
+          this.redactReserveHousingPrice(r.expectedPrice, priceVisible) ?? '',
+          r.sourceChannelCode ?? '',
+          r.salesmanMemberId ? memberName.get(r.salesmanMemberId) ?? '' : '',
+          r.createdAt.toISOString().slice(0, 10),
+          r.creatorMemberId ? memberName.get(r.creatorMemberId) ?? '' : '',
+          r.keyNote ?? '',
+          r.followerMemberId ? memberName.get(r.followerMemberId) ?? '' : '',
+          r.auditStatus,
+        ]);
+      }
+
+      return buildQftExcelBuffer([...RESERVE_HOUSING_EXPORT_HEADERS], matrix);
+    });
+  }
+
+  /** 储备房源操作日志：只读本模块实体的审计流水，供列表工具「操作日志」使用。 */
+  async listReserveHousingOperationLogs(tenant: TenantContext, page = 1, pageSize = 20) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const where: Prisma.FinancialAuditLogWhereInput = {
+        entityType: { in: ['ReserveHousing', 'Housing'] },
+        actionCode: { startsWith: 'CRM_RESERVE_HOUSING' },
+      };
+      const [rows, total] = await Promise.all([
+        tx.financialAuditLog.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          skip: (page - 1) * pageSize,
+          take: pageSize,
+        }),
+        tx.financialAuditLog.count({ where }),
+      ]);
+      const memberIds = Array.from(new Set(rows.map((r) => r.actorMemberId).filter((v): v is string => Boolean(v))));
+      const members = memberIds.length
+        ? await tx.companyMember.findMany({ where: { id: { in: memberIds } }, select: { id: true, displayName: true } })
+        : [];
+      const nameMap = new Map(members.map((m) => [m.id, m.displayName]));
       return {
-        items: items.map((r) => ({
+        items: rows.map((r) => ({
           id: r.id,
-          storeId: r.storeId,
-          storeName: r.store.storeName,
-          businessType: r.businessType,
-          plateType: r.plateType,
-          auditStatus: r.auditStatus,
-          propertyAddress: r.propertyAddress,
-          ownerSurname: r.ownerSurname,
-          ownerPhoneMasked: r.ownerPhoneMasked,
-          sourceChannelCode: r.sourceChannelCode,
-          renovationState: r.renovationState,
-          expectedPrice: r.expectedPrice ? toMoneyStr(r.expectedPrice) : null,
-          salesmanMemberId: r.salesmanMemberId ?? null,
-          followerMemberId: r.followerMemberId ?? null,
-          followUpAt: r.followUpAt?.toISOString() ?? null,
-          followUpLogs: Array.isArray(r.followUpLogs) ? r.followUpLogs : [],
-          createdAt: r.createdAt.toISOString(),
+          actionCode: r.actionCode,
+          entityType: r.entityType,
+          entityId: r.entityId,
+          operatorName: r.actorMemberId ? nameMap.get(r.actorMemberId) ?? '系统' : '系统',
+          operatedAt: r.createdAt.toISOString(),
+          summary: (r.afterState as { summary?: string } | null)?.summary ?? null,
         })),
         total,
       };
@@ -205,8 +586,9 @@ export class CrmService {
       sourceChannelCode?: string | null;
       renovationState?: string | null;
       expectedPrice?: string | null;
-    },
+    } & ReserveHousingQftFields,
   ) {
+    this.assertNoMaskedWriteBack(input);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
       assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
@@ -219,6 +601,7 @@ export class CrmService {
       }))) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联分组不存在');
       }
+      const qftData = this.buildReserveHousingQftData(input);
       const created = await tx.reserveHousing.create({
         data: {
           companyId: tenant.companyId,
@@ -236,12 +619,14 @@ export class CrmService {
           expectedPrice: input.expectedPrice ?? null,
           salesmanMemberId: tenant.memberId,
           followerMemberId: tenant.memberId,
+          creatorMemberId: tenant.memberId,
           followUpAt: new Date(),
-        },
+          ...qftData,
+        } as Prisma.ReserveHousingUncheckedCreateInput,
         include: { store: { select: { storeName: true } } },
       });
 
-      return {
+      const createdRow = {
         id: created.id,
         storeId: created.storeId,
         storeName: created.store.storeName,
@@ -251,8 +636,12 @@ export class CrmService {
         propertyAddress: created.propertyAddress,
         ownerSurname: created.ownerSurname,
         ownerPhoneMasked: created.ownerPhoneMasked,
-        expectedPrice: created.expectedPrice ? toMoneyStr(created.expectedPrice) : null,
+        expectedPrice: this.redactReserveHousingPrice(
+          created.expectedPrice,
+          await this.resolveReserveHousingPriceVisible(tx, tenant, created),
+        ),
       };
+      return createdRow;
     });
   }
 
@@ -270,15 +659,22 @@ export class CrmService {
       plateType?: 'PRIVATE' | 'PUBLIC';
       followUpNow?: boolean;
       followUpNote?: string;
-    },
+    } & ReserveHousingQftFields,
   ) {
+    this.assertNoMaskedWriteBack(input);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.reserveHousing.findFirst({ where: { id, deletedAt: null } });
       if (!existing) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve housing not found');
       }
       await this.assertReserveHousingInScope(tx, tenant, existing.id);
+      this.assertCanWriteReserveHousingPrice(
+        tenant,
+        await this.resolveReserveHousingPriceVisible(tx, tenant, existing),
+        input,
+      );
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
+      const qftData = this.buildReserveHousingQftData(input);
 
       const updated = await tx.reserveHousing.update({
         where: { id },
@@ -295,6 +691,7 @@ export class CrmService {
           ...(input.sourceChannelCode !== undefined ? { sourceChannelCode: input.sourceChannelCode } : {}),
           ...(input.renovationState !== undefined ? { renovationState: input.renovationState } : {}),
           ...(input.expectedPrice !== undefined ? { expectedPrice: input.expectedPrice } : {}),
+          ...qftData,
           ...(nextLogs ? { followUpLogs: nextLogs as Prisma.InputJsonValue, followUpAt: new Date() } : {}),
           ...(!nextLogs && input.followUpNow ? { followUpAt: new Date() } : {}),
         },
@@ -306,12 +703,16 @@ export class CrmService {
         plateType: updated.plateType,
         auditStatus: updated.auditStatus,
         renovationState: updated.renovationState,
-        expectedPrice: updated.expectedPrice ? toMoneyStr(updated.expectedPrice) : null,
+        expectedPrice: this.redactReserveHousingPrice(
+          updated.expectedPrice,
+          await this.resolveReserveHousingPriceVisible(tx, tenant, updated),
+        ),
         followUpAt: updated.followUpAt?.toISOString() ?? null,
         followUpLogs: Array.isArray(updated.followUpLogs) ? updated.followUpLogs : [],
       };
     });
   }
+
 
   async deleteReserveHousing(tenant: TenantContext, id: string): Promise<void> {
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
@@ -381,6 +782,13 @@ export class CrmService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve housing not found');
       }
       await this.assertReserveHousingInScope(tx, tenant, reserve.id);
+      // 转房会写正式房源的房东底价：看不到底价的人不能自带一个值覆盖真值。
+      // 转房的 null 表示「沿用储备房源原值」，不是写空，所以只有非空自带值才拦。
+      this.assertCanWriteReserveHousingPrice(
+        tenant,
+        await this.resolveReserveHousingPriceVisible(tx, tenant, reserve),
+        { expectedPrice: input.ownerFloorPrice ?? undefined },
+      );
       if (reserve.auditStatus !== 'APPROVED') {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
@@ -469,32 +877,123 @@ export class CrmService {
     });
   }
 
-  async listReserveCustomers(
+  private static readonly RESERVE_CUSTOMER_URGENCY_LABEL: Record<string, string> = {
+    HIGH: '着急',
+    MEDIUM: '一般',
+    LOW: '不着急',
+  };
+
+  private static readonly RESERVE_CUSTOMER_STATE_LABEL: Record<string, string> = {
+    FOLLOWING: '跟进中',
+    BOOKED: '已预约',
+    SIGNED: '已签约',
+    LOST: '已流失',
+  };
+
+  private static rentScopeOf(businessType: string | null): 'WHOLE' | 'JOINT' | 'ANY' | 'CENTRALIZED' {
+    if (businessType === 'WHOLE') return 'WHOLE';
+    if (businessType === 'JOINT') return 'JOINT';
+    if (businessType === 'CENTRALIZED') return 'CENTRALIZED';
+    return 'ANY';
+  }
+
+  private static formatRange(min: Prisma.Decimal | null, max: Prisma.Decimal | null): string {
+    if (!min && !max) return '';
+    return `${min ? toMoneyStr(min) : ''}-${max ? toMoneyStr(max) : ''}`;
+  }
+
+  /** 电话搜索只对能看到完整电话的角色开放；其余角色一律不命中，避免按电话探测库里有没有这个客户。 */
+  private buildReserveCustomerFilterConditions(
     tenant: TenantContext,
-    filters: {
-      publicOrPrivate?: number;
-      clientState?: string;
-      urgencyLevel?: string;
-      demandTypeCode?: string;
-      salesmanMemberId?: string;
-      storeId?: string;
-    },
-    page = 1,
-    pageSize = 20,
+    filters: ReserveCustomerListFilters,
+  ): Prisma.ReserveCustomerWhereInput[] {
+    const phone = filters.phone?.trim();
+    return [
+      workStoreWhere(tenant, filters.storeId),
+      ...(filters.demandKind ? [{ demandKind: filters.demandKind }] : []),
+      ...(filters.purposeCode ? [{ purposeCode: filters.purposeCode }] : []),
+      ...(filters.groupId ? [{ groupId: filters.groupId }] : []),
+      ...(filters.clientSurname?.trim()
+        ? [{ clientSurname: { contains: filters.clientSurname.trim(), mode: Prisma.QueryMode.insensitive } }]
+        : []),
+      ...(phone
+        ? [tenant.isSuperManager ? { phoneHash: hmacBlindIndex(phone) } : { id: { in: [] as string[] } }]
+        : []),
+      ...(filters.publicOrPrivate ? [{ publicOrPrivate: filters.publicOrPrivate }] : []),
+      ...(filters.clientState ? [{ clientState: filters.clientState }] : []),
+      ...(filters.urgencyLevel ? [{ urgencyLevel: filters.urgencyLevel }] : []),
+      ...(filters.demandTypeCode ? [{ demandTypeCode: filters.demandTypeCode }] : []),
+      ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
+      ...(filters.onlyMine
+        ? [{ OR: [{ salesmanMemberId: tenant.memberId }, { followerMemberId: tenant.memberId }] }]
+        : []),
+    ];
+  }
+
+  private async loadMemberNames(tx: Prisma.TransactionClient, ids: Array<string | null | undefined>) {
+    const unique = Array.from(new Set(ids.filter((v): v is string => Boolean(v))));
+    const members = unique.length
+      ? await tx.companyMember.findMany({ where: { id: { in: unique } }, select: { id: true, displayName: true } })
+      : [];
+    return new Map(members.map((m) => [m.id, m.displayName]));
+  }
+
+  private serializeReserveCustomerRow(
+    c: Prisma.ReserveCustomerGetPayload<{ include: { store: { select: { storeName: true } } } }>,
+    memberName: Map<string, string>,
   ) {
+    const logs = Array.isArray(c.followUpLogs) ? c.followUpLogs : [];
+    const layoutRooms = asReserveCustomerLayoutRooms(c.demandTypeCode);
+    return {
+      id: c.id,
+      storeId: c.storeId,
+      storeName: c.store.storeName,
+      groupId: c.groupId ?? null,
+      demandKind: c.demandKind,
+      contactType: c.contactType ?? null,
+      dataSource: c.dataSource ?? RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
+      createdByMemberId: c.createdByMemberId ?? null,
+      createdByName: c.createdByMemberId ? memberName.get(c.createdByMemberId) ?? null : null,
+      clientSurname: c.clientSurname,
+      salutation: c.salutation,
+      phoneMasked: c.phoneMasked,
+      seekRentAddress: c.seekRentAddress,
+      businessType: c.businessType,
+      rentScope: CrmService.rentScopeOf(c.businessType),
+      rentTypeLabel: formatReserveCustomerRentTypeLabel(c.businessType),
+      demandTypeCode: c.demandTypeCode,
+      layoutRooms,
+      layoutLabel: formatReserveCustomerLayoutLabel(c.demandTypeCode, layoutRooms),
+      purposeCode: c.purposeCode,
+      purposeLabel: formatReserveCustomerPurposeLabel(c.purposeCode),
+      sourceChannelCode: c.sourceChannelCode,
+      sourceChannelLabel: formatReserveCustomerSourceLabel(c.sourceChannelCode),
+      minArea: c.minArea ? toMoneyStr(c.minArea) : null,
+      maxArea: c.maxArea ? toMoneyStr(c.maxArea) : null,
+      minMoney: c.minMoney ? toMoneyStr(c.minMoney) : null,
+      maxMoney: c.maxMoney ? toMoneyStr(c.maxMoney) : null,
+      urgencyLevel: c.urgencyLevel,
+      clientState: c.clientState,
+      publicOrPrivate: c.publicOrPrivate,
+      salesmanMemberId: c.salesmanMemberId ?? null,
+      salesmanName: c.salesmanMemberId ? memberName.get(c.salesmanMemberId) ?? null : null,
+      followerMemberId: c.followerMemberId ?? null,
+      followUpAt: c.followUpAt?.toISOString() ?? null,
+      followUpCount: logs.length,
+      followUpLogs: logs,
+      createdAt: c.createdAt.toISOString(),
+    };
+  }
+
+  private buildReserveCustomerWhere(tenant: TenantContext, filters: ReserveCustomerListFilters) {
+    return {
+      AND: [this.buildReserveCustomerScopeWhere(tenant), ...this.buildReserveCustomerFilterConditions(tenant, filters)],
+    } satisfies Prisma.ReserveCustomerWhereInput;
+  }
+
+  async listReserveCustomers(tenant: TenantContext, filters: ReserveCustomerListFilters, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveCustomerScopeWhere(tenant);
-      const where: Prisma.ReserveCustomerWhereInput = {
-        AND: [
-          scopeWhere,
-          workStoreWhere(tenant, filters.storeId),
-          ...(filters.publicOrPrivate ? [{ publicOrPrivate: filters.publicOrPrivate }] : []),
-          ...(filters.clientState ? [{ clientState: filters.clientState }] : []),
-          ...(filters.urgencyLevel ? [{ urgencyLevel: filters.urgencyLevel }] : []),
-          ...(filters.demandTypeCode ? [{ demandTypeCode: filters.demandTypeCode }] : []),
-          ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
-        ],
-      };
+      const where = this.buildReserveCustomerWhere(tenant, filters);
 
       const [items, total] = await Promise.all([
         tx.reserveCustomer.findMany({
@@ -507,32 +1006,50 @@ export class CrmService {
         tx.reserveCustomer.count({ where }),
       ]);
 
-      return {
-        items: items.map((c) => ({
-          id: c.id,
-          storeId: c.storeId,
-          storeName: c.store.storeName,
-          clientSurname: c.clientSurname,
-          salutation: c.salutation,
-          phoneMasked: c.phoneMasked,
-          seekRentAddress: c.seekRentAddress,
-          businessType: c.businessType,
-          demandTypeCode: c.demandTypeCode,
-          purposeCode: c.purposeCode,
-          sourceChannelCode: c.sourceChannelCode,
-          minMoney: c.minMoney ? toMoneyStr(c.minMoney) : null,
-          maxMoney: c.maxMoney ? toMoneyStr(c.maxMoney) : null,
-          urgencyLevel: c.urgencyLevel,
-          clientState: c.clientState,
-          publicOrPrivate: c.publicOrPrivate,
-          salesmanMemberId: c.salesmanMemberId ?? null,
-          followerMemberId: c.followerMemberId ?? null,
-          followUpAt: c.followUpAt?.toISOString() ?? null,
-          followUpLogs: Array.isArray(c.followUpLogs) ? c.followUpLogs : [],
-          createdAt: c.createdAt.toISOString(),
-        })),
-        total,
-      };
+      const memberName = await this.loadMemberNames(
+        tx,
+        items.flatMap((c) => [c.createdByMemberId, c.salesmanMemberId]),
+      );
+      return { items: items.map((c) => this.serializeReserveCustomerRow(c, memberName)), total };
+    });
+  }
+
+  /** 导出与列表同口径：同一套作用域、同一套筛选、不含电话（含掩码）。 */
+  async exportReserveCustomersXlsx(tenant: TenantContext, filters: ReserveCustomerListFilters): Promise<Buffer> {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const rows = await tx.reserveCustomer.findMany({
+        where: this.buildReserveCustomerWhere(tenant, filters),
+        include: { store: { select: { storeName: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 5000,
+      });
+      const memberName = await this.loadMemberNames(
+        tx,
+        rows.flatMap((c) => [c.createdByMemberId, c.salesmanMemberId]),
+      );
+
+      const matrix: Array<Array<string | number>> = rows.map((c) => {
+        const row = this.serializeReserveCustomerRow(c, memberName);
+        return [
+          row.storeName,
+          row.clientSurname,
+          row.seekRentAddress ?? '',
+          row.rentTypeLabel,
+          row.layoutLabel,
+          CrmService.formatRange(c.minArea, c.maxArea),
+          CrmService.formatRange(c.minMoney, c.maxMoney),
+          row.sourceChannelLabel,
+          row.purposeLabel,
+          row.salesmanName ?? '',
+          row.urgencyLevel ? CrmService.RESERVE_CUSTOMER_URGENCY_LABEL[row.urgencyLevel] ?? row.urgencyLevel : '',
+          row.followUpCount,
+          CrmService.RESERVE_CUSTOMER_STATE_LABEL[row.clientState] ?? row.clientState,
+          row.dataSource,
+          row.createdByName ?? '',
+          row.createdAt.slice(0, 10),
+        ];
+      });
+      return buildQftExcelBuffer([...RESERVE_CUSTOMER_EXPORT_HEADERS], matrix);
     });
   }
 
@@ -564,25 +1081,62 @@ export class CrmService {
     };
   }
 
-  async createReserveCustomer(
-    tenant: TenantContext,
-    input: {
-      storeId?: string;
-      groupId?: string | null;
-      clientSurname: string;
-      salutation?: string | null;
-      phone: string;
-      seekRentAddress?: string | null;
-      businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT' | null;
-      demandTypeCode?: string | null;
-      purposeCode?: string | null;
-      sourceChannelCode?: string | null;
-      minMoney?: string | null;
-      maxMoney?: string | null;
-      urgencyLevel?: string | null;
-      publicOrPrivate: 1 | 2;
-    },
-  ) {
+  /** 电话掩码（138****0000）不能当真值写回，创建与编辑都拒绝。 */
+  private assertNoReserveCustomerMaskedWriteBack(input: { phone?: string | null }): void {
+    if (input.phone != null && isMaskedPlaceholder(input.phone)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '联系电话为脱敏占位，不能写回；请填写完整号码',
+      );
+    }
+  }
+
+  private assertReserveCustomerCreateStorage(input: CreateReserveCustomerRequest): void {
+    if (reserveCustomerCreateHasForbiddenStorage(input)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '不得写入展示占位文案',
+      );
+    }
+  }
+
+  private assertReserveCustomerUpdateStorage(
+    input: UpdateReserveCustomerRequest,
+    existingBusinessType: string | null,
+  ): void {
+    if (reserveCustomerUpdateHasForbiddenStorage(input)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '不得写入展示占位文案',
+      );
+    }
+    if (reserveCustomerUpdateForbidsCentralizedTransition(input, existingBusinessType)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '新编辑不得将求租类型设为集中（旧口径）',
+      );
+    }
+  }
+
+  async createReserveCustomer(tenant: TenantContext, input: CreateReserveCustomerRequest) {
+    this.assertNoReserveCustomerMaskedWriteBack(input);
+    const qft = 'rentScope' in input ? input : null;
+    const legacy = 'rentScope' in input ? null : input;
+    if (qft && qft.demandKind !== 'RENT') {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '求购录入表单待采集，暂不接受求购',
+      );
+    }
+    const businessType = qft ? (qft.rentScope === 'ANY' ? null : qft.rentScope) : legacy?.businessType ?? null;
+    const demandTypeCode = qft ? qft.layoutRooms : legacy?.demandTypeCode ?? null;
+    this.assertReserveCustomerCreateStorage(input);
+
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
       assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
@@ -595,6 +1149,28 @@ export class CrmService {
       }))) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联分组不存在');
       }
+
+      let salesmanMemberId = tenant.memberId;
+      if (qft?.salesmanMemberId && qft.salesmanMemberId !== tenant.memberId) {
+        if (tenant.dataRange === 'SELF') {
+          throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '无权指定其他业务员');
+        }
+        const salesman = await tx.companyMember.findFirst({
+          where: {
+            id: qft.salesmanMemberId,
+            companyId: tenant.companyId,
+            storeId,
+            employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
+            isDisabled: false,
+          },
+          select: { id: true },
+        });
+        if (!salesman) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选业务员不存在或不在该门店');
+        }
+        salesmanMemberId = salesman.id;
+      }
+
       const policy = await this.loadProtectPolicyInTx(tx, tenant.companyId);
       const pHash = hmacBlindIndex(input.phone);
 
@@ -617,7 +1193,7 @@ export class CrmService {
           where: {
             companyId: tenant.companyId,
             deletedAt: null,
-            salesmanMemberId: tenant.memberId,
+            salesmanMemberId,
             publicOrPrivate: input.publicOrPrivate,
           },
         });
@@ -635,23 +1211,29 @@ export class CrmService {
           companyId: tenant.companyId,
           storeId,
           groupId: input.groupId ?? (storeId === tenant.storeId ? tenant.groupId : null),
+          demandKind: 'RENT',
+          contactType: qft?.contactType ?? null,
+          dataSource: (qft?.dataSource ?? '').trim() || RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
+          createdByMemberId: tenant.memberId,
           clientSurname: input.clientSurname,
           salutation: input.salutation ?? null,
           phoneEncrypted: encryptPii(input.phone),
           phoneHash: pHash,
           phoneMasked: maskPhone(input.phone),
           seekRentAddress: input.seekRentAddress ?? null,
-          businessType: input.businessType ?? null,
-          demandTypeCode: input.demandTypeCode ?? null,
-          purposeCode: input.purposeCode ?? null,
+          businessType,
+          demandTypeCode,
+          purposeCode: input.purposeCode?.trim() || null,
           sourceChannelCode: input.sourceChannelCode ?? null,
+          minArea: qft?.minArea ?? null,
+          maxArea: qft?.maxArea ?? null,
           minMoney: input.minMoney ?? null,
           maxMoney: input.maxMoney ?? null,
           urgencyLevel: input.urgencyLevel ?? 'MEDIUM',
           clientState: 'FOLLOWING',
           publicOrPrivate: input.publicOrPrivate,
-          salesmanMemberId: tenant.memberId,
-          followerMemberId: tenant.memberId,
+          salesmanMemberId,
+          followerMemberId: salesmanMemberId,
           followUpAt: new Date(),
         },
         include: { store: { select: { storeName: true } } },
@@ -659,6 +1241,7 @@ export class CrmService {
 
       return {
         id: created.id,
+        demandKind: created.demandKind,
         clientSurname: created.clientSurname,
         salutation: created.salutation,
         phoneMasked: created.phoneMasked,
@@ -666,35 +1249,28 @@ export class CrmService {
         publicOrPrivate: created.publicOrPrivate,
         salesmanMemberId: created.salesmanMemberId,
         followerMemberId: created.followerMemberId,
+        createdByMemberId: created.createdByMemberId,
+        dataSource: created.dataSource,
         storeName: created.store.storeName,
       };
     });
   }
 
-  async updateReserveCustomer(
-    tenant: TenantContext,
-    id: string,
-    input: {
-      clientSurname?: string;
-      salutation?: string | null;
-      phone?: string;
-      seekRentAddress?: string | null;
-      businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT' | null;
-      minMoney?: string | null;
-      maxMoney?: string | null;
-      urgencyLevel?: string | null;
-      clientState?: 'FOLLOWING' | 'BOOKED' | 'SIGNED' | 'LOST';
-      publicOrPrivate?: 1 | 2;
-      followUpNow?: boolean;
-      followUpNote?: string;
-    },
-  ) {
+  async updateReserveCustomer(tenant: TenantContext, id: string, input: UpdateReserveCustomerRequest) {
+    this.assertNoReserveCustomerMaskedWriteBack(input);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.reserveCustomer.findFirst({ where: { id, deletedAt: null } });
       if (!existing) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve customer not found');
       }
       await this.assertReserveCustomerInScope(tx, tenant, existing.id);
+      this.assertReserveCustomerUpdateStorage(input, existing.businessType);
+
+      const nextMinArea = input.minArea !== undefined ? input.minArea : existing.minArea?.toString() ?? null;
+      const nextMaxArea = input.maxArea !== undefined ? input.maxArea : existing.maxArea?.toString() ?? null;
+      if (nextMinArea && nextMaxArea && Number(nextMinArea) > Number(nextMaxArea)) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '面积下限不能大于上限');
+      }
 
       const policy = await this.loadProtectPolicyInTx(tx, tenant.companyId);
       if (input.phone !== undefined && policy.preventDuplicatePhone) {
@@ -738,6 +1314,20 @@ export class CrmService {
 
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
 
+      let businessTypePatch: 'WHOLE' | 'JOINT' | 'CENTRALIZED' | null | undefined;
+      if (input.rentScope !== undefined) {
+        if (input.rentScope === 'ANY') businessTypePatch = null;
+        else businessTypePatch = input.rentScope;
+      } else if (input.businessType !== undefined) {
+        businessTypePatch = input.businessType;
+      }
+
+      let demandTypeCodePatch: string | null | undefined;
+      if (input.layoutRooms !== undefined) {
+        demandTypeCodePatch =
+          input.layoutRooms === null || input.layoutRooms === '' ? null : input.layoutRooms;
+      }
+
       const updated = await tx.reserveCustomer.update({
         where: { id },
         data: {
@@ -751,7 +1341,14 @@ export class CrmService {
               }
             : {}),
           ...(input.seekRentAddress !== undefined ? { seekRentAddress: input.seekRentAddress } : {}),
-          ...(input.businessType !== undefined ? { businessType: input.businessType } : {}),
+          ...(businessTypePatch !== undefined ? { businessType: businessTypePatch } : {}),
+          ...(input.contactType !== undefined ? { contactType: input.contactType } : {}),
+          ...(input.dataSource !== undefined ? { dataSource: input.dataSource } : {}),
+          ...(demandTypeCodePatch !== undefined ? { demandTypeCode: demandTypeCodePatch } : {}),
+          ...(input.purposeCode !== undefined ? { purposeCode: input.purposeCode } : {}),
+          ...(input.sourceChannelCode !== undefined ? { sourceChannelCode: input.sourceChannelCode } : {}),
+          ...(input.minArea !== undefined ? { minArea: input.minArea } : {}),
+          ...(input.maxArea !== undefined ? { maxArea: input.maxArea } : {}),
           ...(input.minMoney !== undefined ? { minMoney: input.minMoney } : {}),
           ...(input.maxMoney !== undefined ? { maxMoney: input.maxMoney } : {}),
           ...(input.clientState !== undefined ? { clientState: input.clientState } : {}),
@@ -808,7 +1405,7 @@ export class CrmService {
         }),
         tx.reserveHousing.findMany({
           where: { AND: [contextWhere, storeWhere] },
-          select: { salesmanMemberId: true, deletedAt: true, renovationState: true },
+          select: { salesmanMemberId: true, deletedAt: true, renovationState: true, createdAt: true },
         }),
         tx.reserveCustomer.findMany({
           where: { deletedAt: null, AND: [contextWhere, storeWhere] },
@@ -824,12 +1421,20 @@ export class CrmService {
         }),
       ]);
 
+      // 软删的储备房源不进排行（验收清单第 12 条）。转正式房源的转化数单独统计。
+      const liveHousings = reserveHousings.filter((r) => r.deletedAt === null);
+      const monthKeys = recentMonthKeys(6);
+      const currentMonth = monthKeys[monthKeys.length - 1];
+
       const rankings = members.map((m) => {
-        const rhList = reserveHousings.filter((r) => r.salesmanMemberId === m.id);
+        const rhList = liveHousings.filter((r) => r.salesmanMemberId === m.id);
+        const convertedList = reserveHousings.filter(
+          (r) => r.salesmanMemberId === m.id && r.deletedAt !== null && r.renovationState === '已转正式房源',
+        );
         const rcList = reserveCustomers.filter((c) => c.salesmanMemberId === m.id);
         const hCount = housings.filter((h) => h.salesmanMemberId === m.id).length;
         const leasedRoomCount = rooms.filter((r) => r.salesmanMemberId === m.id && r.leaseState === 'LEASED').length;
-        const convertedCount = rhList.filter((r) => r.deletedAt !== null && r.renovationState === '已转正式房源').length;
+        const convertedCount = convertedList.length;
         const signedCustomerCount = rcList.filter((c) => c.clientState === 'SIGNED').length;
         const score = rhList.length * 10 + convertedCount * 20 + rcList.length * 5 + signedCustomerCount * 25 + hCount * 15;
         return {
@@ -837,6 +1442,7 @@ export class CrmService {
           displayName: m.displayName,
           storeName: m.store.storeName,
           reserveHousingCount: rhList.length,
+          reserveHousingThisMonthCount: rhList.filter((r) => toMonthKey(r.createdAt) === currentMonth).length,
           convertedHousingCount: convertedCount,
           reserveCustomerCount: rcList.length,
           privateCustomerCount: rcList.filter((c) => c.publicOrPrivate === 1).length,
@@ -848,13 +1454,27 @@ export class CrmService {
       });
 
       rankings.sort((a, b) => b.score - a.score);
+      const liveMonthly = monthKeys.map((month) => ({
+        month,
+        count: liveHousings.filter((r) => toMonthKey(r.createdAt) === month).length,
+      }));
       return {
         summary: {
-          totalReserveHousings: reserveHousings.filter((r) => r.deletedAt === null).length,
+          totalReserveHousings: liveHousings.length,
           totalReserveCustomers: reserveCustomers.length,
           privateCustomers: reserveCustomers.filter((c) => c.publicOrPrivate === 1).length,
           publicCustomers: reserveCustomers.filter((c) => c.publicOrPrivate === 2).length,
           signedCustomers: reserveCustomers.filter((c) => c.clientState === 'SIGNED').length,
+        },
+        /** 右侧栏「房源增量分析」用：近 6 个月（含本月）录入套数。 */
+        reserveHousingMonthly: liveMonthly,
+        /** 右侧栏「当前员工录入分析」用：当前用户在本工作范围、本月与累计录入套数。 */
+        reserveHousingForCurrentMember: {
+          memberId: tenant.memberId,
+          thisMonthCount: liveHousings.filter(
+            (r) => r.salesmanMemberId === tenant.memberId && toMonthKey(r.createdAt) === currentMonth,
+          ).length,
+          totalCount: liveHousings.filter((r) => r.salesmanMemberId === tenant.memberId).length,
         },
         rankings,
       };

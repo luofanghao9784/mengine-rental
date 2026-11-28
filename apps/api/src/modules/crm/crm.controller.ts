@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import {
   AUTH_CODES,
   BatchTransferCrmSalesmanSchema,
@@ -12,6 +13,7 @@ import {
   uuidSchema,
 } from '@mengine/contracts';
 import { DomainHttpException, paginated } from '../../common/http-envelope';
+import { sendExcelReply } from '../../common/excel.util';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { CrmService } from './crm.service';
@@ -19,6 +21,59 @@ import { CrmService } from './crm.service';
 const BatchCrmSalesmanBodySchema = BatchTransferCrmSalesmanSchema.extend({
   oldSalesmanMemberId: uuidSchema.optional(),
 });
+
+interface ReserveCustomerQuery {
+  demandKind?: string;
+  purposeCode?: string;
+  clientSurname?: string;
+  phone?: string;
+  onlyMine?: string;
+  publicOrPrivate?: string;
+  clientState?: string;
+  urgencyLevel?: string;
+  demandTypeCode?: string;
+}
+
+function requireScalarQueryString(field: string, value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (Array.isArray(value)) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      `${field} 不能重复出现`,
+    );
+  }
+  if (typeof value !== 'string') {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${field} 格式不正确`);
+  }
+  return value;
+}
+
+function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: string, storeId?: string) {
+  const demandKind = requireScalarQueryString('demandKind', query.demandKind)?.trim().toUpperCase();
+  if (demandKind && demandKind !== 'RENT' && demandKind !== 'BUY') {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      'demandKind 只能是 RENT 或 BUY',
+    );
+  }
+  const publicOrPrivateRaw = requireScalarQueryString('publicOrPrivate', query.publicOrPrivate);
+  const publicOrPrivate = publicOrPrivateRaw ? Number(publicOrPrivateRaw) : undefined;
+  return {
+    demandKind,
+    purposeCode: requireScalarQueryString('purposeCode', query.purposeCode) || undefined,
+    groupId,
+    storeId,
+    clientSurname: requireScalarQueryString('clientSurname', query.clientSurname) || undefined,
+    phone: requireScalarQueryString('phone', query.phone) || undefined,
+    onlyMine: requireScalarQueryString('onlyMine', query.onlyMine) === 'true',
+    publicOrPrivate,
+    clientState: requireScalarQueryString('clientState', query.clientState) || undefined,
+    urgencyLevel: requireScalarQueryString('urgencyLevel', query.urgencyLevel) || undefined,
+    demandTypeCode: requireScalarQueryString('demandTypeCode', query.demandTypeCode) || undefined,
+  };
+}
 
 @Controller('api/v1/crm')
 export class CrmController {
@@ -31,6 +86,9 @@ export class CrmController {
     @Query('plateType') plateType?: string,
     @Query('auditStatus') auditStatus?: string,
     @Query('businessType') businessType?: string,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('onlyMine') onlyMine?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
@@ -39,12 +97,59 @@ export class CrmController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.crmService.listReserveHousings(
       tenant,
-      { plateType, auditStatus, businessType, storeId },
+      { plateType, auditStatus, businessType, storeId, groupId, doorNumber, onlyMine: onlyMine === 'true' },
       page,
       pageSize,
     );
     return paginated(items, page, pageSize, total);
   }
+
+  /** 导出房源：与列表同口径、同遮蔽，Excel 走 Fastify 直接回二进制。 */
+  @Get('reserve-housings/export')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  async exportReserveHousings(
+    @CurrentTenant() tenant: TenantContext,
+    @Res() reply: FastifyReply,
+    @Query('plateType') plateType?: string,
+    @Query('auditStatus') auditStatus?: string,
+    @Query('businessType') businessType?: string,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('doorNumber') doorNumber?: string,
+    @Query('onlyMine') onlyMine?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    const buffer = await this.crmService.exportReserveHousingsXlsx(tenant, {
+      plateType,
+      auditStatus,
+      businessType,
+      storeId,
+      groupId,
+      doorNumber,
+      onlyMine: onlyMine === 'true',
+    });
+    sendExcelReply(reply, `储备房源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
+  }
+
+  /** 操作日志：只读本模块实体的审计流水。 */
+  @Get('reserve-housings/operation-logs')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  async listReserveHousingOperationLogs(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('page') pageStr?: string,
+    @Query('pageSize') pageSizeStr?: string,
+  ) {
+    const page = Math.max(1, Number(pageStr || 1));
+    const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
+    const { items, total } = await this.crmService.listReserveHousingOperationLogs(tenant, page, pageSize);
+    return paginated(items, page, pageSize, total);
+  }
+
+  @Get('reserve-housings/:id')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  getReserveHousing(@CurrentTenant() tenant: TenantContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.crmService.getReserveHousingDetail(tenant, id);
+  }
+
 
   @Post('reserve-housings/batch-salesman')
   @HttpCode(HttpStatus.OK)
@@ -121,32 +226,38 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   async listReserveCustomers(
     @CurrentTenant() tenant: TenantContext,
-    @Query('publicOrPrivate') publicOrPrivateStr?: string,
-    @Query('clientState') clientState?: string,
-    @Query('urgencyLevel') urgencyLevel?: string,
-    @Query('demandTypeCode') demandTypeCode?: string,
-    @Query('onlyMine') onlyMine?: string,
+    @Query() query: ReserveCustomerQuery,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
     const page = Math.max(1, Number(pageStr || 1));
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
-    const publicOrPrivate = publicOrPrivateStr ? Number(publicOrPrivateStr) : undefined;
     const { items, total } = await this.crmService.listReserveCustomers(
       tenant,
-      {
-        publicOrPrivate,
-        clientState,
-        urgencyLevel,
-        demandTypeCode,
-        storeId,
-        salesmanMemberId: onlyMine === 'true' ? tenant.memberId : undefined,
-      },
+      parseReserveCustomerFilters(query, groupId, storeId),
       page,
       pageSize,
     );
     return paginated(items, page, pageSize, total);
+  }
+
+  /** 导出客源：与列表同口径、同范围，不含电话。 */
+  @Get('reserve-customers/export')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  async exportReserveCustomers(
+    @CurrentTenant() tenant: TenantContext,
+    @Res() reply: FastifyReply,
+    @Query() query: ReserveCustomerQuery,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    const buffer = await this.crmService.exportReserveCustomersXlsx(
+      tenant,
+      parseReserveCustomerFilters(query, groupId, storeId),
+    );
+    sendExcelReply(reply, `储备客源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
   }
 
   @Get('rankings')
