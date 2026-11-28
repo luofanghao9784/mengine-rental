@@ -180,7 +180,7 @@ describe('租客退房结算纯函数（batch3-tenant-checkout）', () => {
       },
       unpaidDebt: '0.00',
     });
-    expect(computeRemainingFromCollected('3000.00', 31, 16)).toBe('1548.39');
+    expect(computeRemainingFromCollected('3000.00', 31, 16)).toBe('1451.61');
     expect(result.netRefundOrCollect).toBe('4451.61');
     expect(result.settlementDisplayTotal).toBe('-4451.61');
   });
