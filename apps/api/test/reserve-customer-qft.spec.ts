@@ -221,10 +221,33 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     return { id, body: res.json.data as Record<string, unknown>, sent };
   }
 
-  async function listCustomers(token: string, query = ''): Promise<Array<Record<string, any>>> {
+  interface CustomerRow {
+    id: string;
+    demandKind: string;
+    contactType: string | null;
+    dataSource: string;
+    rentScope: string;
+    businessType: string | null;
+    layoutRooms: string | null;
+    purposeCode: string | null;
+    minArea: string | null;
+    maxArea: string | null;
+    minMoney: string | null;
+    maxMoney: string | null;
+    urgencyLevel: string | null;
+    createdByMemberId: string | null;
+    createdByName: string | null;
+    salesmanMemberId: string | null;
+    salesmanName: string | null;
+    followUpCount: number;
+    storeName: string;
+    phoneMasked: string | null;
+  }
+
+  async function listCustomers(token: string, query = ''): Promise<CustomerRow[]> {
     const res = await req('GET', `/api/v1/crm/reserve-customers?pageSize=100${query ? `&${query}` : ''}`, { token });
     expect(res.status).toBe(200);
-    return res.json.data as Array<Record<string, any>>;
+    return res.json.data as CustomerRow[];
   }
 
   function sheetRows(raw: Buffer): Array<Array<string | number>> {
@@ -534,11 +557,11 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(JSON.stringify(created.body)).not.toContain(phone);
 
     const listRes = await req('GET', '/api/v1/crm/reserve-customers?pageSize=100', { token: adminToken });
-    const serialized = listRes.body ?? JSON.stringify(listRes.json);
+    const serialized = listRes.raw.toString('utf8');
     expect(serialized).not.toContain('phoneEncrypted');
     expect(serialized).not.toContain('phoneHash');
     expect(serialized).not.toContain(phone);
-    const row = (listRes.json.data as Array<Record<string, any>>).find((r) => r.id === created.id)!;
+    const row = (listRes.json.data as CustomerRow[]).find((r) => r.id === created.id)!;
     expect(row.phoneMasked).toBe(`${phone.slice(0, 3)}****${phone.slice(-4)}`);
     expect('phoneEncrypted' in row).toBe(false);
 
