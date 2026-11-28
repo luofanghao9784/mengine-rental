@@ -110,8 +110,9 @@ describe('录入房源弹窗：必填星号与字段', () => {
   it('弹窗含基本信息、详细信息、委托信息三节与两个按钮', () => {
     const html = renderForm();
     for (const text of ['基本信息', '详细信息', '委托信息', '保存并结束', '保存并下一步', '录入房源']) {
-      expect(html).toContain(text);
+      expect(html.includes(text), `弹窗缺少「${text}」`).toBe(true);
     }
+    const missing: string[] = [];
     for (const aria of [
       '录入房源所属店面',
       '录入房源渠道来源',
@@ -142,28 +143,30 @@ describe('录入房源弹窗：必填星号与字段', () => {
       '地铁站点',
       '委托类型',
     ]) {
-      expect(html, `缺少字段 ${aria}`).toContain(`aria-label="${aria}"`);
+      if (!html.includes(`aria-label="${aria}"`)) missing.push(aria);
     }
+    expect(missing).toEqual([]);
   });
 
   it('必填控件带 required 属性，必填星号渲染为 *', () => {
     const html = renderForm();
-    expect(html).toContain('aria-label="业主姓氏"');
-    expect(html.match(/required=""/g)?.length).toBeGreaterThanOrEqual(6);
-    expect(html).toContain('<span class="text-[#d4380d]">*</span>');
+    // 9 个原生必填控件 + 业主底价（同一行里 required 的 MwSelect 也带 required=""）。
+    expect(html.match(/required=""/g)?.length).toBe(9);
+    expect(html.match(/<span class="text-\[#d4380d\]">\*<\/span>/g)?.length).toBe(10);
   });
 
   it('委托信息下半截只写待采集，不编造字段', () => {
     const html = renderForm();
-    expect(html).toContain('其余委托信息待采集');
-    expect(html).not.toContain('托管年限');
-    expect(html).not.toContain('预估利润');
+    expect(html.includes('其余委托信息待采集')).toBe(true);
+    for (const fabricated of ['托管年限', '预估利润', '装修改造', '家具添置']) {
+      expect(html.includes(fabricated), `不应编造字段「${fabricated}」`).toBe(false);
+    }
   });
 
   it('保存并下一步标注待采集，并写明内部约定', () => {
     const html = renderForm();
-    expect(html).toContain('保存并下一步');
-    expect(html).toContain('保存后清空表单，继续录入下一套');
+    expect(html.includes('保存并下一步')).toBe(true);
+    expect(html.includes('保存后清空表单，继续录入下一套')).toBe(true);
   });
 });
 
@@ -230,8 +233,12 @@ describe('录入房源请求体：新列与空值', () => {
       ownerPhone: '',
     };
     const body = buildReserveHousingFormBody({ form, businessType: 'JOINT', plateType: 'PUBLIC', mode: 'edit' });
-    expect(Object.keys(body)).not.toContain('storeId');
-    expect(Object.keys(body)).not.toContain('ownerPhone');
+    expect(Object.keys(body)).toEqual(
+      expect.not.arrayContaining(['storeId']),
+    );
+    expect(Object.keys(body)).toEqual(
+      expect.not.arrayContaining(['ownerPhone']),
+    );
   });
 });
 
@@ -262,6 +269,6 @@ describe('储备房源金额脱敏展示口径', () => {
   });
 
   it('图表形态待采集的说明文案存在', () => {
-    expect(RESERVE_HOUSING_CHART_FORM_PENDING).toContain('待采集');
+    expect(RESERVE_HOUSING_CHART_FORM_PENDING).toBe('图表形态待采集，当前用表格 + 数字');
   });
 });

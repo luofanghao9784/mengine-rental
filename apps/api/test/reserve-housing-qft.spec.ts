@@ -375,8 +375,8 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const list = await req('GET', `/api/v1/crm/reserve-housings?pageSize=100`, { token: adminToken });
     expect(list.status).toBe(200);
     const row = (list.json.data as Array<Record<string, unknown>>).find((r) => r.id === created.id);
-    expect(row).toBeTruthy();
-    expect(row!.expectedPrice).toBe('1800.00');
+    expect(row?.id).toBe(created.id);
+    expect(row?.expectedPrice).toBe('1800.00');
     expect(row!.areaName).toBe('测试-勿用 区域A');
     expect(row!.businessAreaName).toBe('测试-勿用 商圈A');
     expect(row!.doorNumber).toBe(`门牌-${tag}`);
@@ -527,8 +527,8 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const list = await req('GET', '/api/v1/crm/reserve-housings?pageSize=100', { token: r6NoAmountToken });
     expect(list.status).toBe(200);
     const row = (list.json.data as Array<Record<string, unknown>>).find((r) => r.id === created.id);
-    expect(row).toBeTruthy();
-    expect(row!.expectedPrice).toBe('***');
+    expect(row?.id).toBe(created.id);
+    expect(row?.expectedPrice).toBe('***');
     expect(row!.propertyAddress).toBe(`测试-勿用 小区H 遮蔽 ${tag}`);
     expect(row!.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
 
@@ -545,8 +545,8 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const sheet = wb.Sheets[wb.SheetNames[0]];
     const rows = XLSX.utils.sheet_to_json<Array<string | number>>(sheet, { header: 1, defval: '' });
     const target = rows.slice(1).find((r) => r[2] === `测试-勿用 小区H 遮蔽 ${tag}`);
-    expect(target).toBeTruthy();
-    expect(target![9]).toBe('***');
+    expect(target?.[2]).toBe(`测试-勿用 小区H 遮蔽 ${tag}`);
+    expect(target?.[9]).toBe('***');
   });
 
   it('清单6 列表、详情、导出响应序列化后没有明文电话与 ownerPhoneEncrypted', async () => {

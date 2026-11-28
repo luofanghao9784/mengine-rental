@@ -129,18 +129,22 @@ describe('储备房源搬家等价性：储备客源视图仍从 page.tsx 渲染
   const pageSource = readFileSync(path.join(__dirname, '../../app/crm/page.tsx'), 'utf8');
 
   it('page.tsx 保留储备客源视图与两个页签', () => {
-    expect(pageSource).toContain("tab === 'customers'");
-    expect(pageSource).toContain('储备客源');
-    expect(pageSource).toContain('录入求租');
+    expect(pageSource.includes("tab === 'customers'")).toBe(true);
+    expect(pageSource.includes('储备客源')).toBe(true);
+    expect(pageSource.includes('录入求租')).toBe(true);
+    expect(pageSource.includes("switchTab('housings')")).toBe(true);
+    expect(pageSource.includes("switchTab('customers')")).toBe(true);
   });
 
   it('page.tsx 不再内联储备房源的表格与录入弹窗', () => {
-    expect(pageSource).not.toContain('录入收房储备线索');
-    expect(pageSource).not.toContain('/api/v1/crm/reserve-housings');
+    expect(pageSource.includes('录入收房储备线索')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings')).toBe(false);
+    expect(pageSource.includes('RESERVE_HOUSING_COLUMN_LABELS')).toBe(false);
   });
 
   it('page.tsx 用抽出的储备房源组件接线', () => {
-    expect(pageSource).toContain('<ReserveHousingTab');
-    expect(pageSource).toContain('tabButtons={tabButtons}');
+    expect(pageSource.includes('<ReserveHousingTab')).toBe(true);
+    expect(pageSource.includes('tabButtons={tabButtons}')).toBe(true);
+    expect(pageSource.includes("from '@/components/crm/reserve-housing-tab'")).toBe(true);
   });
 });
