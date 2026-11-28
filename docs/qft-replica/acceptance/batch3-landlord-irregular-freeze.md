@@ -66,7 +66,7 @@
 
 #13 之前的旧形状也要冻结：`irregularPayConfig` 每行存毛租 `stageAmount`（`9000.00`），分期表存净额 `11500.00`，没有 `GROSS`。仅保存把维修改成 `800.00` 后，详情当期租金仍是 `9000.00`，账单仍是 `11500.00`，并打上 `GROSS`；再重算，期 1 账单 `11200.00`。
 
-其他费用和退租扣款写入快照前按登记 schema 校验：`costName` 为字符串，`costMethod` 为整数，`costMoney` 为非负金额。非法金额返回 400，快照不变，详情仍能打开。比较回推基础和写入快照用同一份规范化结果。
+其他费用和退租扣款写入快照前按登记 schema 校验：`costName` 为字符串，`costMethod` 为整数，`costMoney` 为非负金额。非法金额返回 400，快照不变，详情仍能打开。写入快照用解析后的整行，保留 `dicId`、`feeSubjectId`、`remark`。比较回推基础只看 `costName`、`costMethod`、`costMoney`。`coverWithdraw` / `withdraw` 传 `null` 或非数组返回 400，不再忽略。某一行转换失败时配置原样保留，但维修、押金和已通过校验的费用快照仍写成新值。
 
 ## 5. 待采集
 

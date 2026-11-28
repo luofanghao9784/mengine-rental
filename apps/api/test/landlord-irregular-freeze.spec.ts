@@ -669,6 +669,17 @@ describe('房东合同不规则付款旧净额冻结', () => {
     });
     const saved = await loadContract(housingId);
     expect(JSON.stringify(saved.otherExpensesSnapshot), '快照必须保持原样').toBe(beforeSnapshot);
+    const nullFee = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: {
+        version: before.json.data?.version,
+        needRemakeBill: false,
+        coverWithdraw: null,
+      },
+    });
+    expect(nullFee.status, 'coverWithdraw 为 null 必须返回 400，不再当成未传').toBe(400);
+    const afterNull = await loadContract(housingId);
+    expect(JSON.stringify(afterNull.otherExpensesSnapshot), '拒绝 null 后快照仍不变').toBe(beforeSnapshot);
   });
 
   it('expendBillList 提交新分期时坏期号不阻断重算', async () => {
@@ -710,7 +721,16 @@ describe('房东合同不规则付款旧净额冻结', () => {
       body: {
         version: before.json.data?.version,
         needRemakeBill: false,
-        withdraw: [{ costName: '测试-勿用 扣款', costMethod: 1, costMoney: '200.00' }],
+        withdraw: [
+          {
+            costName: '测试-勿用 扣款',
+            costMethod: 1,
+            costMoney: '200.00',
+            dicId: '测试-勿用-dic',
+            feeSubjectId: '00000000-0000-4000-8000-0000000000aa',
+            remark: '测试-勿用 备注',
+          },
+        ],
       },
     });
     expect(saveOnly.status, '只改退租扣款应能仅保存').toBe(200);
@@ -721,9 +741,18 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(rows.find((row) => row.payCount === 1)?.stageAmount, '回推必须用改费用前的旧条款，毛租仍是 9000').toBe(
       GROSS_RENT,
     );
-    const snapshot = saved.withdrawTermsSnapshot as Array<{ costName?: string; costMoney?: string }>;
+    const snapshot = saved.withdrawTermsSnapshot as Array<{
+      costName?: string;
+      costMoney?: string;
+      dicId?: string;
+      feeSubjectId?: string;
+      remark?: string;
+    }>;
     expect(snapshot?.[0]?.costName, '退租条款快照应随合同写入').toBe('测试-勿用 扣款');
     expect(String(snapshot?.[0]?.costMoney), '快照金额为本次提交的 200').toBe('200.00');
+    expect(snapshot?.[0]?.dicId, '快照保留 dicId').toBe('测试-勿用-dic');
+    expect(snapshot?.[0]?.feeSubjectId, '快照保留 feeSubjectId').toBe('00000000-0000-4000-8000-0000000000aa');
+    expect(snapshot?.[0]?.remark, '快照保留 remark').toBe('测试-勿用 备注');
     const bills = await activeBills(housingId);
     expect(toMoneyStr(bills.find((bill) => bill.billTerm === '第1期')!.receivableAmount), '仅保存不改账单').toBe(
       NET_BEFORE,

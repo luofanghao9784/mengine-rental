@@ -684,13 +684,12 @@ function tryConvertEveryStoredIrregularRow(
 }
 
 /**
- * 与登记接口的 PayOtherFeeRowSchema 同一口径：costName 为字符串，costMethod 为整数，costMoney 为非负金额。
- * 比较回推基础和写入快照都用这份规范化结果。
+ * 与登记接口的 PayOtherFeeRowSchema 同一口径。
+ * 写入快照用解析后的整行，保留 dicId、feeSubjectId、remark。
+ * 比较回推基础只看 costName、costMethod、costMoney，备注不改变应付。
+ * null 或非数组直接 400，不再当成「未传」忽略。
  */
-function requireLandlordFeeSnapshot(
-  raw: unknown,
-  fieldName: string,
-): Array<{ costName: string; costMethod: number; costMoney: string }> {
+function requireLandlordFeeSnapshot(raw: unknown, fieldName: string) {
   if (!Array.isArray(raw)) {
     throw new DomainHttpException(
       HttpStatus.BAD_REQUEST,
@@ -707,11 +706,7 @@ function requireLandlordFeeSnapshot(
         `${fieldName}[${index}] 不合法：costName 须为字符串，costMethod 须为整数，costMoney 须为非负金额`,
       );
     }
-    return {
-      costName: parsed.data.costName,
-      costMethod: parsed.data.costMethod,
-      costMoney: parsed.data.costMoney,
-    };
+    return parsed.data;
   });
 }
 
