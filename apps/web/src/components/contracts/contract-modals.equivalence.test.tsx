@@ -115,10 +115,10 @@ describe('合同弹窗搬家后的请求等价', () => {
   let host: HTMLDivElement;
   let root: Root;
 
-beforeEach(() => {
-  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value: vi.fn() });
-  Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value: vi.fn() });
-  calls.length = 0;
+  beforeEach(() => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value: vi.fn() });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value: vi.fn() });
+    calls.length = 0;
     apiRequest.mockReset();
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
       calls.push({
@@ -397,6 +397,9 @@ beforeEach(() => {
     });
     expect(inputByLabel(host, '出房价格（元/月）*').value).toBe('***');
     expect(inputByLabel(host, '房屋押金（元）*').value).toBe('***');
+    expect(inputByLabel(host, '出房价格（元/月）*').disabled).toBe(true);
+    expect(inputByLabel(host, '房屋押金（元）*').disabled).toBe(true);
+    expect(inputByLabel(host, '结束日期 *').value).toBe('');
 
     await act(async () => {
       root.render(

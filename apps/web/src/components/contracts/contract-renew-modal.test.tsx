@@ -59,8 +59,15 @@ describe('租客续约弹窗 QFT', () => {
         </QueryClientProvider>,
       );
     });
-    expect(host.textContent).toContain(EARLY_RENEW_CONFIRM_PREFIX);
-    expect(host.textContent).toContain(`${nextRenewStartDate(BASE.contractEnd)} 开始!`);
+    const confirmParagraph = Array.from(host.querySelectorAll('p')).find((p) =>
+      p.textContent?.startsWith(EARLY_RENEW_CONFIRM_PREFIX),
+    );
+    expect(confirmParagraph?.textContent).toBe(
+      `${EARLY_RENEW_CONFIRM_PREFIX}${nextRenewStartDate(BASE.contractEnd)} 开始!`,
+    );
+    expect(confirmParagraph?.textContent?.slice(EARLY_RENEW_CONFIRM_PREFIX.length)).toBe(
+      `${nextRenewStartDate(BASE.contractEnd)} 开始!`,
+    );
   });
 
   it('先确认：距到期不足两月时不弹', async () => {
@@ -77,7 +84,9 @@ describe('租客续约弹窗 QFT', () => {
       );
     });
     expect(shouldShowEarlyRenewConfirm('2025-03-01', '2025-01-01')).toBe(false);
-    expect(host.textContent).not.toContain(EARLY_RENEW_CONFIRM_PREFIX);
+    expect(
+      Array.from(host.querySelectorAll('p')).filter((p) => p.textContent?.includes(EARLY_RENEW_CONFIRM_PREFIX)),
+    ).toHaveLength(0);
   });
 
   it('标题与区块文案为「租客续约」「租客信息」', async () => {
@@ -93,10 +102,11 @@ describe('租客续约弹窗 QFT', () => {
         </QueryClientProvider>,
       );
     });
-    expect(host.textContent).toContain('租客续约');
-    expect(host.textContent).toContain('租客信息');
-    expect(host.querySelector('input[value="续约合同"]')).toBeTruthy();
-    expect(host.textContent).toContain('核对账单');
+    expect(host.querySelector('h2')?.textContent).toBe('租客续约');
+    expect(host.querySelector('h4')?.textContent).toBe('租客信息');
+    expect(host.querySelector<HTMLInputElement>('input[value="续约合同"]')?.value).toBe('续约合同');
+    const previewButton = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '核对账单');
+    expect(previewButton?.textContent?.trim()).toBe('核对账单');
   });
 
   it('无金额权限时字段为 *** 且核对账单禁用', async () => {

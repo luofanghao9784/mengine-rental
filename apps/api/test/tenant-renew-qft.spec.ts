@@ -66,6 +66,14 @@ describe('全房通租客续约 QFT（PR15）', () => {
   let betaToken = '';
   let r6Token = '';
   let r7Token = '';
+  let r3Token = '';
+  let r4Token = '';
+  let r8Token = '';
+  let r4MemberId = '';
+  let originalAdminWork:
+    | { mode: 'STORE'; storeId: string }
+    | { mode: 'CITY'; cityId: string }
+    | { mode: 'COMPANY' } = { mode: 'STORE', storeId: DEMO_IDS.storePudong };
   const storeId = DEMO_IDS.storePudong;
   let communityId: string = DEMO_IDS.communityAlpha1;
 
@@ -97,6 +105,13 @@ describe('全房通租客续约 QFT（PR15）', () => {
 
   function expectOk(res: { status: number; json: unknown }, status: number) {
     expect({ status: res.status, body: res.json }).toMatchObject({ status });
+  }
+
+  async function setAdminWorkContext(
+    body: { mode: 'STORE'; storeId: string } | { mode: 'CITY'; cityId: string } | { mode: 'COMPANY' },
+  ) {
+    const res = await req('PUT', '/api/v1/auth/work-context', { token: adminToken, body });
+    expectOk(res, 200);
   }
 
   async function mint(input: {
@@ -190,13 +205,13 @@ describe('全房通租客续约 QFT（PR15）', () => {
     return { token: login.json.data.tokens.accessToken as string, memberId };
   }
 
-  async function createHousing(tag: string) {
+  async function createHousing(tag: string, targetStoreId: string = storeId) {
     const houseCode = `测试-勿用-${tag}`;
     const doorNumber = `测试-勿用-${tag}`;
     const created = await req('POST', '/api/v1/housings', {
       token: adminToken,
       body: {
-        storeId,
+        storeId: targetStoreId,
         communityId,
         businessType: 'WHOLE',
         houseCode,
@@ -252,8 +267,8 @@ describe('全房通租客续约 QFT（PR15）', () => {
     };
   }
 
-  async function registerBaseTenant(tag: string) {
-    const housing = await createHousing(tag);
+  async function registerBaseTenant(tag: string, options: { storeId?: string } = {}) {
+    const housing = await createHousing(tag, options.storeId);
     const created = await req('POST', '/api/v1/contracts/register-tenant', {
       token: adminToken,
       body: {
@@ -273,6 +288,17 @@ describe('全房通租客续约 QFT（PR15）', () => {
     return { id, version: detail.json.data.version as number, housing };
   }
 
+  /** 管理员默认工作范围是浦东；造他店（徐汇）合同时临时切换，用完恢复。 */
+  async function registerInStore(tag: string, targetStoreId: string) {
+    if (targetStoreId === storeId) return registerBaseTenant(tag);
+    await setAdminWorkContext({ mode: 'STORE', storeId: targetStoreId });
+    try {
+      return await registerBaseTenant(tag, { storeId: targetStoreId });
+    } finally {
+      await setAdminWorkContext(originalAdminWork);
+    }
+  }
+
   async function renewParent(
     parentId: string,
     version: number,
@@ -282,12 +308,13 @@ describe('全房通租客续约 QFT（PR15）', () => {
       freeRentDays?: number;
       paymentMethodCode?: string;
       omitOptional?: boolean;
+      newContractEnd?: string;
     } = {},
   ) {
     const body = extra.omitOptional
-      ? { newContractEnd: RENEW_END, newRentPrice: extra.newRentPrice ?? '520.00', version }
+      ? { newContractEnd: extra.newContractEnd ?? RENEW_END, newRentPrice: extra.newRentPrice ?? '520.00', version }
       : {
-          newContractEnd: RENEW_END,
+          newContractEnd: extra.newContractEnd ?? RENEW_END,
           newRentPrice: extra.newRentPrice ?? '520.00',
           newDepositMoney: extra.newDepositMoney ?? BASE_DEPOSIT,
           paymentMethodCode: extra.paymentMethodCode ?? 'quarterly',
@@ -317,7 +344,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
         },
         select: { amount: true },
       });
-      return items.map((row) => String(row.amount));
+      return items.map((row) => row.amount.toFixed(2));
     });
   }
 
@@ -334,6 +361,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
   async function settleBill(
     bill: { id: string; version: number; tradeDate: Date },
     lateDays = 0,
+    expectedDebtAmount = '1500.00',
   ) {
     const due = bill.tradeDate.toISOString().slice(0, 10);
     const dueMs = new Date(`${due}T00:00:00Z`).getTime();
@@ -341,7 +369,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
     const detail = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.financeBill.findFirst({ where: { id: bill.id }, select: { debtAmount: true, version: true } }),
     );
-    expect(detail).toBeTruthy();
+    expect(detail?.debtAmount.toFixed(2)).toBe(expectedDebtAmount);
     const res = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, {
       token: adminToken,
       headers: { 'idempotency-key': `trq-settle-${randomUUID()}` },
@@ -371,6 +399,19 @@ describe('全房通租客续约 QFT（PR15）', () => {
     });
     expectOk(adminLogin, 200);
     adminToken = adminLogin.json.data.tokens.accessToken;
+    const adminWork = await req('GET', '/api/v1/auth/work-context', { token: adminToken });
+    expectOk(adminWork, 200);
+    const workCtx = adminWork.json.data.context as {
+      workScopeMode: 'STORE' | 'CITY' | 'COMPANY';
+      currentWorkStoreId: string | null;
+      currentWorkCityId: string | null;
+    };
+    originalAdminWork =
+      workCtx.workScopeMode === 'COMPANY'
+        ? { mode: 'COMPANY' }
+        : workCtx.workScopeMode === 'CITY' && workCtx.currentWorkCityId
+          ? { mode: 'CITY', cityId: workCtx.currentWorkCityId }
+          : { mode: 'STORE', storeId: workCtx.currentWorkStoreId ?? storeId };
 
     const community = await req('POST', '/api/v1/properties/communities', {
       token: adminToken,
@@ -410,6 +451,38 @@ describe('全房通租客续约 QFT（PR15）', () => {
       displayName: '测试-勿用 续约无金额',
     });
     r6Token = r6.token;
+
+    const renewAuthCodes = ['contract:treaty:view', 'contract:treaty:create'];
+    const r3 = await mint({
+      suffix: 'R3',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storeXuhui,
+      authCodes: renewAuthCodes,
+      flags: viewFlags,
+      displayName: '测试-勿用 续约店长',
+    });
+    r3Token = r3.token;
+
+    const r4 = await mint({
+      suffix: 'R4',
+      dataRange: 'SELF',
+      storeId,
+      authCodes: renewAuthCodes,
+      flags: viewFlags,
+      displayName: '测试-勿用 续约业务员',
+    });
+    r4Token = r4.token;
+    r4MemberId = r4.memberId;
+
+    const r8 = await mint({
+      suffix: 'R8',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storeXuhui,
+      authCodes: renewAuthCodes,
+      flags: viewFlags,
+      displayName: '测试-勿用 续约他店',
+    });
+    r8Token = r8.token;
 
     const r7 = await mint({
       suffix: 'R7',
@@ -497,7 +570,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expectOk(detail, 200);
     expect(stageAmounts(detail)[0]).toBe('1560.00');
     const depositLines = await depositTopUpOnContract(childId);
-    expect(depositLines).toContain('200.00');
+    expect(depositLines).toEqual(['200.00']);
   });
 
   it('金额场景3：押金降至 400，无补押金账单', async () => {
@@ -555,7 +628,13 @@ describe('全房通租客续约 QFT（PR15）', () => {
       rentPrice: '520.00',
       isRenewed: false,
     });
-    expect(data.renewedFromContractId).toBe(parent.id);
+    const link = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.contractTreaty.findFirst({
+        where: { id: data.id as string },
+        select: { renewedFromContractId: true },
+      }),
+    );
+    expect(link?.renewedFromContractId).toBe(parent.id);
     const parentAfter = await req('GET', `/api/v1/contracts/${parent.id}`, { token: adminToken });
     expectOk(parentAfter, 200);
     expect(parentAfter.json.data.isRenewed).toBe(true);
@@ -571,9 +650,9 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expectOk(signed, 200);
 
     const bills = await cycleBills(contractA.id);
-    expect(bills.length).toBeGreaterThanOrEqual(2);
-    await settleBill(bills[0]!, 0);
-    await settleBill(bills[1]!, 3);
+    expect(bills).toHaveLength(4);
+    await settleBill(bills[0]!, 0, '2100.00');
+    await settleBill(bills[1]!, 3, '1500.00');
 
     const detailA = await req('GET', `/api/v1/contracts/${contractA.id}`, { token: adminToken });
     expectOk(detailA, 200);
@@ -597,6 +676,107 @@ describe('全房通租客续约 QFT（PR15）', () => {
       });
       expect(Object.prototype.hasOwnProperty.call(hint.json.data, 'rentPrice')).toBe(false);
     }
+  });
+
+  it('R3 店长：本店合同可续约，他店合同续约与续租提示均 404', async () => {
+    const own = await registerInStore('R3OWN', DEMO_IDS.storeXuhui);
+    const ownRenew = await req('POST', `/api/v1/contracts/${own.id}/renew`, {
+      token: r3Token,
+      body: {
+        newContractEnd: RENEW_END,
+        newRentPrice: '520.00',
+        newDepositMoney: BASE_DEPOSIT,
+        paymentMethodCode: 'quarterly',
+        freeRentDays: 0,
+        version: own.version,
+      },
+    });
+    expectOk(ownRenew, 201);
+    createdContractIds.push(ownRenew.json.data.id as string);
+
+    const other = await registerBaseTenant('R3OTHER');
+    const otherRenew = await req('POST', `/api/v1/contracts/${other.id}/renew`, {
+      token: r3Token,
+      body: {
+        newContractEnd: RENEW_END,
+        newRentPrice: '520.00',
+        newDepositMoney: BASE_DEPOSIT,
+        paymentMethodCode: 'quarterly',
+        freeRentDays: 0,
+        version: other.version,
+      },
+    });
+    expect(otherRenew.status).toBe(404);
+    const hint = await req('GET', `/api/v1/contracts/${other.id}/renewal-hint`, { token: r3Token });
+    expect(hint.status).toBe(404);
+    const unchanged = await req('GET', `/api/v1/contracts/${other.id}`, { token: adminToken });
+    expectOk(unchanged, 200);
+    expect(unchanged.json.data.isRenewed).toBe(false);
+  });
+
+  it('R4 业务员 SELF：本人名下合同可续约，他人名下合同 404', async () => {
+    const own = await registerBaseTenant('R4OWN');
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.contractTreaty.update({
+        where: { id: own.id },
+        data: { salesmanMemberId: r4MemberId },
+      });
+      await tx.room.update({
+        where: { id: own.housing.roomId },
+        data: { salesmanMemberId: r4MemberId },
+      });
+    });
+    const ownRenew = await req('POST', `/api/v1/contracts/${own.id}/renew`, {
+      token: r4Token,
+      body: {
+        newContractEnd: RENEW_END,
+        newRentPrice: '520.00',
+        newDepositMoney: BASE_DEPOSIT,
+        paymentMethodCode: 'quarterly',
+        freeRentDays: 0,
+        version: own.version,
+      },
+    });
+    expectOk(ownRenew, 201);
+    createdContractIds.push(ownRenew.json.data.id as string);
+
+    const other = await registerBaseTenant('R4OTHER');
+    const otherRenew = await req('POST', `/api/v1/contracts/${other.id}/renew`, {
+      token: r4Token,
+      body: {
+        newContractEnd: RENEW_END,
+        newRentPrice: '520.00',
+        newDepositMoney: BASE_DEPOSIT,
+        paymentMethodCode: 'quarterly',
+        freeRentDays: 0,
+        version: other.version,
+      },
+    });
+    expect(otherRenew.status).toBe(404);
+    const unchanged = await req('GET', `/api/v1/contracts/${other.id}`, { token: adminToken });
+    expectOk(unchanged, 200);
+    expect(unchanged.json.data.isRenewed).toBe(false);
+  });
+
+  it('R8 同公司他店用户：续约本店合同 404', async () => {
+    const other = await registerBaseTenant('R8OTHER');
+    const renew = await req('POST', `/api/v1/contracts/${other.id}/renew`, {
+      token: r8Token,
+      body: {
+        newContractEnd: RENEW_END,
+        newRentPrice: '520.00',
+        newDepositMoney: BASE_DEPOSIT,
+        paymentMethodCode: 'quarterly',
+        freeRentDays: 0,
+        version: other.version,
+      },
+    });
+    expect(renew.status).toBe(404);
+    const hint = await req('GET', `/api/v1/contracts/${other.id}/renewal-hint`, { token: r8Token });
+    expect(hint.status).toBe(404);
+    const unchanged = await req('GET', `/api/v1/contracts/${other.id}`, { token: adminToken });
+    expectOk(unchanged, 200);
+    expect(unchanged.json.data.isRenewed).toBe(false);
   });
 
   it('R9 他公司：续租提示与续约均 404', async () => {
@@ -725,7 +905,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
     let currentId = parent.id;
     let version = detail0.json.data.version as number;
     for (let i = 0; i < 3; i += 1) {
-      const renewed = await renewParent(currentId, version);
+      const renewed = await renewParent(currentId, version, { newContractEnd: `${2028 + i}-11-26` });
       expectOk(renewed, 201);
       currentId = renewed.json.data.id as string;
       version = renewed.json.data.version as number;
