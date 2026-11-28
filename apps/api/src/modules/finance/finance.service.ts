@@ -296,7 +296,7 @@ export class FinanceService {
       AND: [
         scopeWhere,
         quickWhere,
-        { deletedAt: null, billStatus: { not: 'CANCELLED' } },
+        { deletedAt: null },
         ...(tradeDirection ? [{ tradeDirection: tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
         ...(billStatus ? [{ billStatus: billStatus as Prisma.EnumBillStatusFilter }] : []),
         workStoreWhere(tenant, filters.storeId),
@@ -1117,7 +1117,9 @@ export class FinanceService {
 
   async getBillsBalanceSummary(tenant: TenantContext, filters: FinanceBillListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where = this.buildFinanceBillListWhere(tenant, filters);
+      const where: Prisma.FinanceBillWhereInput = {
+        AND: [this.buildFinanceBillListWhere(tenant, filters), { billStatus: { not: 'CANCELLED' } }],
+      };
       const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
       const actor: FieldRedactionActor = {
         isSuperManager: tenant.isSuperManager,

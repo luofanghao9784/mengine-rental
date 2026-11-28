@@ -368,30 +368,38 @@ describe('财务页拆标签后的共享状态', () => {
     expect(textIncludes(host, 'TEST-H-21')).toBe(true);
     expect(textIncludes(host, 'TEST-H-01')).toBe(false);
 
+    const paginationLabels = () =>
+      Array.from(host.querySelectorAll('span'), (span) => span.textContent).filter((label) =>
+        label?.startsWith('第 ') && label.endsWith(' 条'),
+      );
+    const billHouseCodes = () =>
+      Array.from(host.querySelectorAll('tbody tr button.font-mono'), (button) => button.textContent);
+    const expectedHouseCodes = billItems().map((bill) => bill.houseCode);
+    const latestListPath = (list: 'bills' | 'flows') =>
+      paths().filter((path) => path.startsWith(`/api/v1/finance/${list}?`)).at(-1);
+
     await goto('bills');
     await clickText(host, '20条/页');
     await clickText(document.body, '30条/页');
     await settle();
-    expect(host.textContent).toContain('第 1 页/共 35 条');
-    expect(host.textContent).toContain('H-01');
-    expect(host.textContent).not.toContain('H-31');
-    expect(paths()).toContain('/api/v1/finance/bills?page=1&pageSize=30');
+    expect(paginationLabels()).toEqual(['第 1 页/共 35 条']);
+    expect(billHouseCodes()).toEqual(expectedHouseCodes.slice(0, 30));
+    expect(latestListPath('bills')).toBe('/api/v1/finance/bills?page=1&pageSize=30');
 
     await clickLabel(host, '下一页');
     await settle();
-    expect(host.textContent).toContain('第 2 页/共 35 条');
-    expect(host.textContent).toContain('H-31');
-    expect(host.textContent).not.toContain('H-01');
-    expect(paths()).toContain('/api/v1/finance/bills?page=2&pageSize=30');
+    expect(paginationLabels()).toEqual(['第 2 页/共 35 条']);
+    expect(billHouseCodes()).toEqual(['H-31', 'H-32', 'H-33', 'H-34', 'H-35']);
+    expect(latestListPath('bills')).toBe('/api/v1/finance/bills?page=2&pageSize=30');
 
     await clickText(host, '流水账');
     await settle();
-    expect(host.textContent).toContain('第 1 页/共 40 条');
-    expect(host.textContent).not.toContain('H-21');
-    expect(host.textContent).not.toContain('H-31');
+    expect(paginationLabels()).toEqual(['第 1 页/共 40 条']);
+    expect(host.textContent).not.toMatch(/H-21|H-31/);
+    expect(billHouseCodes()).toEqual([]);
     expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]')).not.toBeNull();
     expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]')).toBeNull();
-    expect(paths()).toContain('/api/v1/finance/flows?page=1&pageSize=30');
+    expect(latestListPath('flows')).toBe('/api/v1/finance/flows?page=1&pageSize=30');
 
     await clickText(host, '账单');
     const billSearch = inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人');
@@ -400,14 +408,14 @@ describe('财务页拆标签后的共享状态', () => {
     });
     expect(billSearch.value).toBe('测试-勿用 小区B');
     await settle();
-    expect(host.textContent).toContain('当前筛选条件下暂无账单记录');
-    expect(host.textContent).not.toContain('H-01');
+    expect(host.querySelector('tbody td[colspan]')?.textContent?.trim()).toBe('当前筛选条件下暂无账单记录');
+    expect(billHouseCodes()).toEqual([]);
 
     await clickText(host, '流水账');
     await settle();
     expect(inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人').value).toBe('测试-勿用 小区B');
-    expect(host.textContent).toContain('第 1 页/共 0 条');
-    expect(host.textContent).toContain('暂无匹配的实收付流水记录');
+    expect(paginationLabels()).toEqual(['第 1 页/共 0 条']);
+    expect(host.querySelector('tbody td[colspan]')?.textContent?.trim()).toBe('暂无匹配的实收付流水记录');
 
     await goto('arrears');
     expect(inputByPlaceholder(host, '搜索').value).toBe('测试-勿用 小区B');
@@ -418,34 +426,78 @@ describe('财务页拆标签后的共享状态', () => {
     await clickText(host, '重置');
     await settle();
     expect(inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人').value).toBe('');
-    expect(host.textContent).toContain('H-01');
+    expect(billHouseCodes()).toEqual(expectedHouseCodes.slice(0, 30));
 
     await clickText(host, '30条/页');
     await clickText(document.body, '50条/页');
     await settle();
-    expect(host.textContent).toContain('第 1 页/共 35 条');
-    expect(host.textContent).toContain('H-01');
-    expect(host.textContent).toContain('H-21');
-    expect(host.textContent).toContain('H-31');
-    expect(host.textContent).toContain('H-35');
-    expect(paths()).toContain('/api/v1/finance/bills?page=1&pageSize=50');
+    expect(paginationLabels()).toEqual(['第 1 页/共 35 条']);
+    expect(billHouseCodes()).toEqual(expectedHouseCodes);
+    expect(latestListPath('bills')).toBe('/api/v1/finance/bills?page=1&pageSize=50');
 
     await clickText(host, '流水账');
     await settle();
     expect(buttonByText(host, '50条/页')).toBeInstanceOf(HTMLButtonElement);
-    expect(host.textContent).toContain('第 1 页/共 40 条');
-    expect(paths()).toContain('/api/v1/finance/flows?page=1&pageSize=50');
+    expect(paginationLabels()).toEqual(['第 1 页/共 40 条']);
+    expect(latestListPath('flows')).toBe('/api/v1/finance/flows?page=1&pageSize=50');
+  });
+
+  it('欠款、计划和代付的子筛选在切走后保留，页面重置仍清掉代付筛选', async () => {
+    await mount();
+    await clickText(host, '公司欠他人');
+    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
+
+    await goto('plan');
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan'))).toEqual([
+      '/api/v1/finance/plan?hasHousing=true',
+    ]);
+    expect(host.textContent).toContain('暂无收支计划数据');
+    await clickText(host, '与房源无关收支计划');
+    await settle();
+    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan')).at(-1)).toBe(
+      '/api/v1/finance/plan?hasHousing=false',
+    );
+
+    await goto('payouts');
+    expect(buttonByText(host, '账单批量代付').className).toContain('font-semibold');
+    expect(host.textContent).not.toContain('导入文件批次');
+    await clickText(host, '文件批量代付');
+    const payee = inputByPlaceholder(host, '收款人姓名');
+    await act(async () => {
+      setInputValue(payee, '测试-勿用 李四');
+    });
+    expect(payee.value).toBe('测试-勿用 李四');
+    expect(host.textContent).toContain('导入文件批次');
+
+    await goto('arrears');
+    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
+    expect(host.textContent).not.toContain('收款人姓名');
+    await clickText(host, '重置');
+    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
+    expect(inputByPlaceholder(host, '搜索').value).toBe('');
+
+    await goto('plan');
+    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan')).at(-1)).toBe(
+      '/api/v1/finance/plan?hasHousing=false',
+    );
+
+    await goto('payouts');
+    expect(inputByPlaceholder(host, '收款人姓名').value).toBe('');
+    expect(buttonByText(host, '文件批量代付').className).toContain('font-semibold');
+    expect(host.textContent).toContain('导入文件批次');
   });
 
   it('流水翻页取服务端 total，展开汇总时请求 flows/summary 并展示合计', async () => {
     await mount();
     await goto('flows');
     await settle();
-    expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=30')).toBe(true);
+    expect(paths()).toContain('/api/v1/finance/flows?page=1&pageSize=30');
     expect(host.textContent).toContain('第 1 页/共 40 条');
     await clickLabel(host, '下一页');
     await settle();
-    expect(paths().some((path) => path === '/api/v1/finance/flows?page=2&pageSize=30')).toBe(true);
+    expect(paths()).toContain('/api/v1/finance/flows?page=2&pageSize=30');
     expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-31"]')).not.toBeNull();
     expect(host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]')).toBeNull();
     const search = inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人');
@@ -529,51 +581,65 @@ describe('财务页拆标签后的共享状态', () => {
     expect(host.textContent).toContain('¥350.00');
   });
 
-  it('欠款、计划和代付的子筛选在切走后保留，页面重置仍清掉代付筛选', async () => {
-    await mount();
-    await clickText(host, '公司欠他人');
-    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
-
-    await goto('plan');
-    expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan'))).toEqual([
-      '/api/v1/finance/plan?hasHousing=true',
-    ]);
-    expect(host.textContent).toContain('暂无收支计划数据');
-    await clickText(host, '与房源无关收支计划');
-    await settle();
-    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
-    expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan')).at(-1)).toBe(
-      '/api/v1/finance/plan?hasHousing=false',
-    );
-
-    await goto('payouts');
-    expect(buttonByText(host, '账单批量代付').className).toContain('font-semibold');
-    expect(host.textContent).not.toContain('导入文件批次');
-    await clickText(host, '文件批量代付');
-    const payee = inputByPlaceholder(host, '收款人姓名');
-    await act(async () => {
-      setInputValue(payee, '测试-勿用 李四');
+  it('未删除的作废账单显示已作废并禁用核销', async () => {
+    nav.tab = 'bills';
+    const defaultRequest = apiRequest.getMockImplementation()!;
+    apiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/finance/bills?page=1&pageSize=30') {
+        return {
+          data: [{ ...billItems()[0]!, billStatus: 'CANCELLED', debtAmount: '10.00' }],
+          meta: { pagination: { page: 1, pageSize: 30, total: 1 } },
+        };
+      }
+      return defaultRequest(path);
     });
-    expect(payee.value).toBe('测试-勿用 李四');
-    expect(host.textContent).toContain('导入文件批次');
 
-    await goto('arrears');
-    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
-    expect(host.textContent).not.toContain('收款人姓名');
-    await clickText(host, '重置');
-    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
-    expect(inputByPlaceholder(host, '搜索').value).toBe('');
+    await mount();
+    const row = host.querySelector('tbody tr')!;
+    expect(row.textContent).toContain('H-01');
+    expect(row.textContent).toContain('已作废');
+    expect(row.textContent).not.toContain('核销');
+    expect(row.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(true);
+  });
 
-    await goto('plan');
-    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
-    expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan')).at(-1)).toBe(
-      '/api/v1/finance/plan?hasHousing=false',
-    );
+  it('流水第 2 页从选中行发起代付时提交该行流水与门店', async () => {
+    nav.tab = 'flows';
+    const defaultRequest = apiRequest.getMockImplementation()!;
+    const flow = {
+      ...flowItems()[39]!,
+      tradeDirection: 'PAYABLE',
+      storeId: 'store-a',
+      counterpartyName: '测试-勿用 代付收款人',
+    };
+    apiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/finance/flows?page=2&pageSize=30') {
+        return {
+          data: [...flowItems().slice(30, 39), flow],
+          meta: { pagination: { page: 2, pageSize: 30, total: 40 } },
+        };
+      }
+      if (path === '/api/v1/finance/wallets') return { data: [{ id: '测试-勿用-WALLET' }] };
+      return defaultRequest(path);
+    });
 
-    await goto('payouts');
-    expect(inputByPlaceholder(host, '收款人姓名').value).toBe('');
-    expect(buttonByText(host, '文件批量代付').className).toContain('font-semibold');
-    expect(host.textContent).toContain('导入文件批次');
+    await mount();
+    await clickLabel(host, '下一页');
+    await settle();
+    await clickText(host, '代付');
+    await settle();
+    expect(host.textContent).toContain('提交四段净额守恒代付单');
+    await clickText(host, '确认代付排队');
+    await settle();
+
+    expect(apiRequest).toHaveBeenCalledWith('/api/v1/finance/payouts', expect.objectContaining({
+      method: 'POST',
+      body: expect.objectContaining({
+        financeFlowId: flow.id,
+        storeId: 'store-a',
+        payeeName: '测试-勿用 代付收款人',
+        shouldAmount: '10.00',
+      }),
+    }));
   });
 });
 

@@ -22,7 +22,11 @@ function requireE2ESeedPassword(): string {
 }
 
 const SEED_PASSWORD = requireE2ESeedPassword();
-const BATCH_TAG = `测试-勿用-PR28-${randomUUID().slice(0, 8)}`;
+const stamp = randomUUID().slice(0, 8);
+const BATCH_TAG = `测试-勿用-PR28-${stamp}`;
+const EXTRA_TAG = `测试-勿用-PR28-EXTRA-${stamp}`;
+const FILTER_TAG = `${EXTRA_TAG}-FILTER`;
+const CANCEL_TAG = `${EXTRA_TAG}-CANCEL`;
 
 describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
   let app: NestFastifyApplication;
@@ -34,6 +38,8 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
   let r3FlowPartialToken = '';
   let storeXuhuiToken = '';
   let storePudongScopeToken = '';
+  let r4Token = '';
+  const r4MemberId = randomUUID();
   let feeSubjectRecvId = '';
   let _feeSubjectPayId = '';
   let storePudong = '';
@@ -66,7 +72,8 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
 
   async function createFinanceTestUser(opts: {
     tag: string;
-    dataRange: 'COMPANY' | 'STORE';
+    dataRange: 'COMPANY' | 'STORE' | 'SELF';
+    memberId?: string;
     memberStoreId: string;
     fieldMaskingConfig: {
       viewLeasePrice: boolean;
@@ -79,7 +86,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const pos = await req('POST', '/api/v1/rbac/positions', {
       token: adminToken,
       body: {
-        roleCode: `PR28-${opts.tag}-${stamp}`,
+        roleCode: `测试-勿用-PR28-${opts.tag}-${stamp}`,
         roleName: `测试-勿用 ${opts.tag} ${stamp}`,
         dataRange: opts.dataRange,
         viewHousingDataMode: 1,
@@ -114,13 +121,13 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(pos.status).toBe(201);
     createdPositionIds.push(pos.json.data.id as string);
     const userId = randomUUID();
-    const memberId = randomUUID();
+    const memberId = opts.memberId ?? randomUUID();
     createdUserIds.push(userId);
     createdMemberIds.push(memberId);
     await prisma.runtime.userAccount.create({
       data: {
         id: userId,
-        username: `pr28-${opts.tag}-${stamp}@demo.local`,
+        username: `测试-勿用-pr28-${opts.tag}-${stamp}@demo.local`,
         realName: `测试-勿用 ${opts.tag}`,
         phoneEncrypted: `enc-${userId}`,
         phoneHash: `ph-${userId}`,
@@ -139,7 +146,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
           companyId: DEMO_IDS.companyAlpha,
           userId,
           displayName: `测试-勿用 ${opts.tag}`,
-          userNumber: `PR28-${opts.tag}-${stamp}`,
+          userNumber: `测试-勿用-PR28-${opts.tag}-${stamp}`,
           departmentId: dept.id,
           storeId: opts.memberStoreId,
           positionId: pos.json.data.id as string,
@@ -149,7 +156,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     });
     const login = await req('POST', '/api/v1/auth/login', {
       body: {
-        account: `pr28-${opts.tag}-${stamp}@demo.local`,
+        account: `测试-勿用-pr28-${opts.tag}-${stamp}@demo.local`,
         password: SEED_PASSWORD,
         companyId: DEMO_IDS.companyAlpha,
       },
@@ -226,11 +233,6 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
         });
       }
       await tx.financeBill.createMany({ data: bills });
-      const inserted = await tx.financeBill.findMany({
-        where: { billCode: { startsWith: BATCH_TAG } },
-        select: { id: true },
-      });
-      createdBillIds.push(...inserted.map((b) => b.id));
 
       for (let i = 0; i < 60; i += 1) {
         const payable = i >= 30;
@@ -242,6 +244,9 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
             tradeDirection: payable ? 'PAYABLE' : 'RECEIVABLE',
             paymentMethodCode: 'cash',
             tradeAmount: payable ? '300.00' : '500.00',
+            companyServiceFee: '7.00',
+            tenantServiceFee: '8.00',
+            payeeServiceFee: '9.00',
             transactionAt: new Date('2035-07-01T10:00:00Z'),
             auditStatus: 'APPROVED',
             reviewStatus: 'APPROVED',
@@ -273,7 +278,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       await tx.financeBill.create({
         data: {
           companyId: DEMO_IDS.companyAlpha,
-          billCode: `${BATCH_TAG}-MIX-RENT`,
+          billCode: `${EXTRA_TAG}-MIX-RENT`,
           storeId: storePudong,
           sourceType: 'MANUAL_ENTRY',
           tradeDirection: 'RECEIVABLE',
@@ -291,7 +296,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       await tx.financeBill.create({
         data: {
           companyId: DEMO_IDS.companyAlpha,
-          billCode: `${BATCH_TAG}-MIX-DEP`,
+          billCode: `${EXTRA_TAG}-MIX-DEP`,
           storeId: storePudong,
           sourceType: 'MANUAL_ENTRY',
           tradeDirection: 'RECEIVABLE',
@@ -310,7 +315,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       await tx.financeBill.create({
         data: {
           companyId: DEMO_IDS.companyAlpha,
-          billCode: `${BATCH_TAG}-OFF-1`,
+          billCode: `${EXTRA_TAG}-OFF-1`,
           storeId: storePudong,
           sourceType: 'MANUAL_ENTRY',
           tradeDirection: 'RECEIVABLE',
@@ -326,7 +331,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
           items: {
             create: {
               companyId: DEMO_IDS.companyAlpha,
-              billItemCode: `${BATCH_TAG}-OFF-I1`,
+              billItemCode: `${EXTRA_TAG}-OFF-I1`,
               feeSubjectId: recv.id,
               level1Code: 'income',
               level2Code: 'rent',
@@ -344,7 +349,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       const flowRecv = await tx.financeFlowRecord.create({
         data: {
           companyId: DEMO_IDS.companyAlpha,
-          serialNumber: `${BATCH_TAG}-FLOW-PARTIAL-R`,
+          serialNumber: `${EXTRA_TAG}-FLOW-PARTIAL-R`,
           storeId: storePudong,
           tradeDirection: 'RECEIVABLE',
           paymentMethodCode: 'cash',
@@ -360,7 +365,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       const flowPay = await tx.financeFlowRecord.create({
         data: {
           companyId: DEMO_IDS.companyAlpha,
-          serialNumber: `${BATCH_TAG}-FLOW-PARTIAL-P`,
+          serialNumber: `${EXTRA_TAG}-FLOW-PARTIAL-P`,
           storeId: storePudong,
           tradeDirection: 'PAYABLE',
           paymentMethodCode: 'cash',
@@ -376,92 +381,17 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       createdFlowIds.push(flowRecv.id, flowPay.id);
     });
 
-    const stamp = Date.now();
-    const pos = await req('POST', '/api/v1/rbac/positions', {
-      token: adminToken,
-      body: {
-        roleCode: `PR28-R6-${stamp}`,
-        roleName: `测试-勿用 只读无金额${stamp}`,
-        dataRange: 'COMPANY',
-        viewHousingDataMode: 1,
-        authCodes: ['finance:bill:view', 'finance:flow:view'],
-        fieldMaskingConfig: {
-          viewLeasePrice: false,
-          viewTenantsDepositMoney: false,
-          viewHouseJoePrice: false,
-          viewHouseDepositMoney: false,
-        },
-        corePermissions: {
-          WHOLE: {},
-          JOINT: {},
-          CENTRALIZED: {},
-        },
-        visibleRangePolicy: {
-          viewRefineDataMode: 1,
-          primaryScopeMode: 'ALL',
-          canSeeCityIds: [],
-          canSeeStoreIds: [],
-          canSeeStoreGroupIds: [],
-          canSeeOtherDepositStatus: false,
-          canSeeOtherTreatCheckOut: false,
-          canSeeOtherTreatBarter: false,
-          canSeeOtherTreatSublease: false,
-          canSeeRoomIsFreeze: false,
-          otherStoreCityIds: [],
-          otherStoreIds: [],
-          otherStoreGroupIds: [],
-          otherStoreNotRented: false,
-          otherStoreOneselfDepositStatus: false,
-          otherStoreOneselfAlreadyRented: false,
-          otherStoreOneselfAlreadyRecv: false,
-          otherStoreOtherTreatCheckOut: false,
-          otherStoreOtherTreatBarter: false,
-          otherStoreOtherTreatSublease: false,
-          otherStoreRoomIsFreeze: false,
-        },
+    r6Token = await createFinanceTestUser({
+      tag: 'R6',
+      dataRange: 'COMPANY',
+      memberStoreId: storePudong,
+      fieldMaskingConfig: {
+        viewLeasePrice: false,
+        viewTenantsDepositMoney: false,
+        viewHouseJoePrice: false,
+        viewHouseDepositMoney: false,
       },
     });
-    expect(pos.status).toBe(201);
-    createdPositionIds.push(pos.json.data.id as string);
-    const userId = randomUUID();
-    const memberId = randomUUID();
-    createdUserIds.push(userId);
-    createdMemberIds.push(memberId);
-    await prisma.runtime.userAccount.create({
-      data: {
-        id: userId,
-        username: `pr28-r6-${stamp}@demo.local`,
-        realName: '测试-勿用 只读无金额',
-        phoneEncrypted: `enc-${userId}`,
-        phoneHash: `ph-${userId}`,
-        phoneMasked: '138****0000',
-        passwordHash: hashPassword(SEED_PASSWORD),
-        status: 'ACTIVE',
-      },
-    });
-    const dept = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
-      tx.orgDepartment.findFirstOrThrow({ where: { companyId: DEMO_IDS.companyAlpha } }),
-    );
-    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
-      await tx.companyMember.create({
-        data: {
-          id: memberId,
-          companyId: DEMO_IDS.companyAlpha,
-          userId,
-          displayName: '测试-勿用 只读无金额',
-          userNumber: `PR28-R6-${stamp}`,
-          departmentId: dept.id,
-          storeId: storePudong,
-          positionId: pos.json.data.id as string,
-          employmentStatus: 'ACTIVE',
-        },
-      });
-    });
-    const r6Login = await req('POST', '/api/v1/auth/login', {
-      body: { account: `pr28-r6-${stamp}@demo.local`, password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
-    });
-    expect(r6Login.status).toBe(200);
-    r6Token = r6Login.json.data.tokens.accessToken;
 
     r3PartialToken = await createFinanceTestUser({
       tag: 'R3-PARTIAL',
@@ -507,6 +437,80 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
         viewHouseDepositMoney: true,
       },
     });
+
+    r4Token = await createFinanceTestUser({
+      tag: 'R4-SELF',
+      dataRange: 'SELF',
+      memberId: r4MemberId,
+      memberStoreId: storePudong,
+      fieldMaskingConfig: {
+        viewLeasePrice: true,
+        viewTenantsDepositMoney: true,
+        viewHouseJoePrice: true,
+        viewHouseDepositMoney: true,
+      },
+    });
+
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const base = {
+        companyId: DEMO_IDS.companyAlpha,
+        storeId: storePudong,
+        sourceType: 'MANUAL_ENTRY',
+        tradeDirection: 'RECEIVABLE',
+        counterpartyType: 'OTHER',
+        counterpartyName: '测试-勿用 筛选与作废',
+        tradeDate: new Date('2035-06-15'),
+        billStatus: 'PENDING',
+      } as const;
+
+      await tx.financeBill.createMany({
+        data: [
+          {
+            ...base,
+            billCode: `${FILTER_TAG}-SELF`,
+            salesmanMemberId: r4MemberId,
+            housingId: DEMO_IDS.housingAlphaWhole,
+            receivableAmount: '11.00',
+            debtAmount: '11.00',
+          },
+          {
+            ...base,
+            billCode: `${FILTER_TAG}-SETTLED`,
+            sourceType: 'WORK_ORDER',
+            billStatus: 'SETTLED',
+            receivableAmount: '23.00',
+            realAmount: '23.00',
+          },
+          {
+            ...base,
+            billCode: `${FILTER_TAG}-PAYABLE`,
+            tradeDirection: 'PAYABLE',
+            receivableAmount: '31.00',
+            debtAmount: '31.00',
+          },
+          {
+            ...base,
+            billCode: `${CANCEL_TAG}-ACTIVE`,
+            receivableAmount: '13.00',
+            debtAmount: '13.00',
+          },
+          {
+            ...base,
+            billCode: `${CANCEL_TAG}-VISIBLE`,
+            billStatus: 'CANCELLED',
+            receivableAmount: '79.00',
+            debtAmount: '79.00',
+          },
+          {
+            ...base,
+            billCode: `${CANCEL_TAG}-DELETED`,
+            billStatus: 'CANCELLED',
+            deletedAt: new Date('2035-06-16'),
+            receivableAmount: '97.00',
+          },
+        ],
+      });
+    });
   });
 
   afterAll(async () => {
@@ -515,7 +519,13 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
         await tx.financeFlowRecord.deleteMany({ where: { id: { in: createdFlowIds } } });
       }
       await tx.financeBill.deleteMany({
-        where: { OR: [{ billCode: { startsWith: BATCH_TAG } }, { id: { in: createdBillIds } }] },
+        where: {
+          OR: [
+            { billCode: { startsWith: BATCH_TAG } },
+            { billCode: { startsWith: EXTRA_TAG } },
+            { id: { in: createdBillIds } },
+          ],
+        },
       });
       if (createdMemberIds.length) {
         await tx.companyMember.deleteMany({ where: { id: { in: createdMemberIds } } });
@@ -535,7 +545,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const storeQs = `storeId=${storePudong}&keyword=${keyword}`;
     const page1 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=1&pageSize=30`, { token: adminToken });
     expect(page1.status).toBe(200);
-    expect(page1.json.meta.pagination.total).toBe(158);
+    expect(page1.json.meta.pagination.total).toBe(155);
     expect(page1.json.data).toHaveLength(30);
 
     const page4 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=4&pageSize=30`, { token: adminToken });
@@ -544,7 +554,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
 
     const page6 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=6&pageSize=30`, { token: adminToken });
     expect(page6.status).toBe(200);
-    expect(page6.json.data).toHaveLength(8);
+    expect(page6.json.data).toHaveLength(5);
   });
 
   it('清单1b 应收付日筛选后总数与汇总只统计筛选子集', async () => {
@@ -568,16 +578,16 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       { token: adminToken },
     );
     expect(summary.status).toBe(200);
-    expect(summary.json.data.income.receivable).toBe('130700.00');
+    expect(summary.json.data.income.receivable).toBe('130000.00');
     expect(summary.json.data.income.received).toBe('40000.00');
-    expect(summary.json.data.income.pendingRecv).toBe('90700.00');
+    expect(summary.json.data.income.pendingRecv).toBe('90000.00');
     expect(summary.json.data.expense.payable).toBe('20000.00');
     expect(summary.json.data.expense.paid).toBe('8000.00');
     expect(summary.json.data.expense.pendingPay).toBe('12000.00');
   });
 
   it('清单1d 抵与技术服务费汇总与手算一致', async () => {
-    const qs = `keyword=${encodeURIComponent(`${BATCH_TAG}-OFF`)}`;
+    const qs = `keyword=${encodeURIComponent(`${EXTRA_TAG}-OFF`)}`;
     const summary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}`, { token: adminToken });
     expect(summary.status).toBe(200);
     expect(summary.json.data.income.receivable).toBe('100.00');
@@ -609,9 +619,112 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(xuhuiFlowSummary.json.data.totalCount).toBe(0);
 
     const pudongList = await req('GET', `/api/v1/finance/bills?keyword=${keyword}`, { token: storePudongScopeToken });
-    expect(pudongList.json.meta.pagination.total).toBe(158);
+    expect(pudongList.json.meta.pagination.total).toBe(155);
     const codes = pudongList.json.data.map((b: { billCode: string }) => b.billCode);
     expect(codes.every((c: string) => !c.includes('XUHUI'))).toBe(true);
+  });
+
+  it('清单1f R4仅本人范围看不到未归属本人的账单列表、总数与汇总', async () => {
+    const qs = `keyword=${encodeURIComponent(BATCH_TAG)}`;
+    const list = await req('GET', `/api/v1/finance/bills?${qs}`, { token: r4Token });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(0);
+    expect(list.json.data).toEqual([]);
+
+    const summary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}`, { token: r4Token });
+    expect(summary.status).toBe(200);
+    expect(summary.json.data.income.receivable).toBe('0.00');
+    expect(summary.json.data.expense.payable).toBe('0.00');
+  });
+
+  it('清单1g R4仅本人范围看不到未归属本人的流水列表、总数与汇总', async () => {
+    const qs = `keyword=${encodeURIComponent(BATCH_TAG)}`;
+    const list = await req('GET', `/api/v1/finance/flows?${qs}`, { token: r4Token });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(0);
+    expect(list.json.data).toEqual([]);
+
+    const summary = await req('GET', `/api/v1/finance/flows/summary?${qs}`, { token: r4Token });
+    expect(summary.status).toBe(200);
+    expect(summary.json.data).toEqual({
+      totalCount: 0,
+      incomeTotal: '0.00',
+      expenseTotal: '0.00',
+      balance: '0.00',
+    });
+  });
+
+  it('清单1h R4仅本人范围能看到归到自己名下的账单', async () => {
+    const qs = `keyword=${encodeURIComponent(FILTER_TAG)}`;
+    const list = await req('GET', `/api/v1/finance/bills?${qs}`, { token: r4Token });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(1);
+    const codes = list.json.data.map((bill: { billCode: string }) => bill.billCode);
+    expect(codes).toEqual([`${FILTER_TAG}-SELF`]);
+
+    const summary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}`, { token: r4Token });
+    expect(summary.status).toBe(200);
+    expect(summary.json.data.income.receivable).toBe('11.00');
+    expect(summary.json.data.expense.payable).toBe('0.00');
+  });
+
+  it('清单1i 列表显示未删除的作废账单，汇总只计入有效账单', async () => {
+    const qs = `keyword=${encodeURIComponent(CANCEL_TAG)}`;
+    const list = await req('GET', `/api/v1/finance/bills?${qs}`, { token: adminToken });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(2);
+    const bills = list.json.data.map(
+      ({ billCode, billStatus }: { billCode: string; billStatus: string }) => `${billCode}:${billStatus}`,
+    );
+    expect(bills.sort()).toEqual([`${CANCEL_TAG}-ACTIVE:PENDING`, `${CANCEL_TAG}-VISIBLE:CANCELLED`]);
+
+    const summary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}`, { token: adminToken });
+    expect(summary.status).toBe(200);
+    expect(summary.json.data.income.receivable).toBe('13.00');
+    expect(summary.json.data.income.pendingRecv).toBe('13.00');
+
+    const cancelledList = await req('GET', `/api/v1/finance/bills?${qs}&billStatus=CANCELLED`, { token: adminToken });
+    expect(cancelledList.status).toBe(200);
+    expect(cancelledList.json.meta.pagination.total).toBe(1);
+    expect(cancelledList.json.data[0]?.billCode).toBe(`${CANCEL_TAG}-VISIBLE`);
+
+    const cancelledSummary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}&billStatus=CANCELLED`, {
+      token: adminToken,
+    });
+    expect(cancelledSummary.status).toBe(200);
+    expect(cancelledSummary.json.data.income.receivable).toBe('0.00');
+  });
+
+  it.each([
+    { filter: 'salesmanMemberId', value: r4MemberId, total: 1, receivable: '11.00', payable: '0.00' },
+    { filter: 'sourceType', value: 'WORK_ORDER', total: 1, receivable: '23.00', payable: '0.00' },
+    { filter: 'businessType', value: 'WHOLE', total: 1, receivable: '11.00', payable: '0.00' },
+    { filter: 'quickFilter', value: 'PENDING_RECV', total: 1, receivable: '11.00', payable: '0.00' },
+    { filter: 'billStatus', value: 'PENDING', total: 2, receivable: '11.00', payable: '31.00' },
+    { filter: 'tradeDirection', value: 'PAYABLE', total: 1, receivable: '0.00', payable: '31.00' },
+  ])('清单1j 筛选 $filter 后账单列表总数与汇总同步变化', async ({
+    filter, value, total, receivable, payable,
+  }) => {
+    const qs = `keyword=${encodeURIComponent(FILTER_TAG)}`;
+    const unfilteredList = await req('GET', `/api/v1/finance/bills?${qs}`, { token: adminToken });
+    expect(unfilteredList.status).toBe(200);
+    expect(unfilteredList.json.meta.pagination.total).toBe(3);
+
+    const unfilteredSummary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}`, { token: adminToken });
+    expect(unfilteredSummary.status).toBe(200);
+    expect(unfilteredSummary.json.data.income.receivable).toBe('34.00');
+    expect(unfilteredSummary.json.data.expense.payable).toBe('31.00');
+
+    const filteredQs = `${qs}&${filter}=${value}`;
+    const list = await req('GET', `/api/v1/finance/bills?${filteredQs}`, { token: adminToken });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(total);
+    expect(list.json.data).toHaveLength(total);
+
+    const summary = await req('GET', `/api/v1/finance/bills/balance-summary?${filteredQs}`, { token: adminToken });
+    expect(summary.status).toBe(200);
+    expect(summary.json.data.income.receivable).toBe(receivable);
+    expect(summary.json.data.expense.payable).toBe(payable);
   });
 
   it('清单2 R6无金额权限时列表行金额与汇总均为遮蔽值', async () => {
@@ -640,16 +753,20 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       { token: r6Token },
     );
     expect(list.status).toBe(200);
+    expect(list.json.data).toHaveLength(5);
     expect(list.json.data[0]?.tradeAmount).toBe(REDACTED_MONEY);
+    expect(list.json.data[0]?.companyServiceFee).toBe(REDACTED_MONEY);
+    expect(list.json.data[0]?.tenantServiceFee).toBe(REDACTED_MONEY);
+    expect(list.json.data[0]?.payeeServiceFee).toBe(REDACTED_MONEY);
     const summary = await req('GET', `/api/v1/finance/flows/summary?keyword=${keyword}`, { token: r6Token });
     expect(summary.json.data.incomeTotal).toBe(REDACTED_MONEY);
     expect(summary.json.data.expenseTotal).toBe(REDACTED_MONEY);
     expect(summary.json.data.balance).toBe(REDACTED_MONEY);
-    expect(summary.json.data.totalCount).toBe(62);
+    expect(summary.json.data.totalCount).toBe(60);
   });
 
   it('清单3 存在不可见行时账单汇总各字段为星号占位', async () => {
-    const qs = `keyword=${encodeURIComponent(`${BATCH_TAG}-MIX`)}`;
+    const qs = `keyword=${encodeURIComponent(`${EXTRA_TAG}-MIX`)}`;
     const list = await req('GET', `/api/v1/finance/bills?${qs}&pageSize=10`, { token: r3PartialToken });
     expect(list.status).toBe(200);
     expect(list.json.data).toHaveLength(2);
@@ -664,7 +781,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
   });
 
   it('清单3b 流水一侧可见一侧不可见时汇总按侧遮蔽', async () => {
-    const qs = `keyword=${encodeURIComponent(`${BATCH_TAG}-FLOW-PARTIAL`)}`;
+    const qs = `keyword=${encodeURIComponent(`${EXTRA_TAG}-FLOW-PARTIAL`)}`;
     const summary = await req('GET', `/api/v1/finance/flows/summary?${qs}`, { token: r3FlowPartialToken });
     expect(summary.status).toBe(200);
     expect(summary.json.data.incomeTotal).toBe('1000.00');
@@ -688,7 +805,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       { token: adminToken },
     );
     expect(res.status).toBe(200);
-    expect(res.json.meta.pagination.total).toBe(158);
+    expect(res.json.meta.pagination.total).toBe(155);
     expect(res.json.data).toHaveLength(0);
   });
 
@@ -697,7 +814,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       token: adminToken,
     });
     expect(res.status).toBe(200);
-    expect(res.json.meta.pagination.total).toBe(158);
+    expect(res.json.meta.pagination.total).toBe(155);
     const codes = res.json.data.map((b: { billCode: string }) => b.billCode);
     expect(codes.every((c: string) => !c.includes('XUHUI'))).toBe(true);
   });
@@ -715,19 +832,19 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const keyword = encodeURIComponent(BATCH_TAG);
     const list = await req('GET', `/api/v1/finance/flows?keyword=${keyword}&page=1&pageSize=30`, { token: adminToken });
     expect(list.status).toBe(200);
-    expect(list.json.meta.pagination.total).toBe(62);
+    expect(list.json.meta.pagination.total).toBe(60);
     expect(list.json.data).toHaveLength(30);
 
     const summary = await req('GET', `/api/v1/finance/flows/summary?keyword=${keyword}`, { token: adminToken });
     expect(summary.status).toBe(200);
-    expect(summary.json.data.incomeTotal).toBe('16000.00');
-    expect(summary.json.data.expenseTotal).toBe('9500.00');
-    expect(summary.json.data.balance).toBe('6500.00');
-    expect(summary.json.data.totalCount).toBe(62);
+    expect(summary.json.data.incomeTotal).toBe('15000.00');
+    expect(summary.json.data.expenseTotal).toBe('9000.00');
+    expect(summary.json.data.balance).toBe('6000.00');
+    expect(summary.json.data.totalCount).toBe(60);
   });
 
   it('清单8 完整业务流程：登记账单、部分收款后汇总与流水一致', async () => {
-    const tag = `${BATCH_TAG}-FLOW`;
+    const tag = `${EXTRA_TAG}-SETTLE`;
     const create = await req('POST', '/api/v1/finance/bills', {
       token: adminToken,
       body: {
@@ -744,6 +861,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     });
     expect(create.status).toBe(201);
     const billId = create.json.data.id as string;
+    createdBillIds.push(billId);
 
     const partial = await req('POST', `/api/v1/finance/bills/${billId}/settle`, {
       token: adminToken,
@@ -756,6 +874,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       },
     });
     expect(partial.status).toBe(200);
+    createdFlowIds.push(partial.json.data.id as string);
 
     const detail = await req('GET', `/api/v1/finance/bills/${billId}`, { token: adminToken });
     expect(detail.json.data.realAmount).toBe('800.00');
