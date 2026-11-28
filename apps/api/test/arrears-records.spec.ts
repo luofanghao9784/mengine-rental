@@ -22,7 +22,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   let adminToken = '';
   let betaToken = '';
   let feeSubjectId = '';
-  const storeId = DEMO_IDS.storePudong;
+  let storeId = '';
   const stamp = Date.now().toString().slice(-6);
   const arrearsScopeTag = `ARR-E2E-${stamp}`;
   const billIds: string[] = [];
@@ -93,7 +93,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   }
 
   async function req(
-    method: 'GET' | 'POST' | 'PATCH',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH',
     url: string,
     opts?: { token?: string; body?: unknown; headers?: Record<string, string> },
   ) {
@@ -135,7 +135,22 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const subject = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'RECEIVABLE' } });
       feeSubjectId = subject.id;
+      const store = await tx.storeFront.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          cityId: DEMO_IDS.cityShanghai,
+          storeCode: arrearsScopeTag,
+          storeName: `测试-勿用 欠款门店 ${stamp}`,
+        },
+      });
+      storeId = store.id;
     });
+
+    const companyScope = await req('PUT', '/api/v1/auth/work-context', {
+      token: adminToken,
+      body: { mode: 'COMPANY' },
+    });
+    expect(companyScope.status).toBe(200);
 
     const createPos = await req('POST', '/api/v1/rbac/positions', {
       token: adminToken,
@@ -211,6 +226,10 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       }
       if (memberIds.length) await tx.companyMember.deleteMany({ where: { id: { in: memberIds } } });
       if (positionIds.length) await tx.positionRole.deleteMany({ where: { id: { in: positionIds } } });
+      if (storeId) {
+        await tx.financeFlowRecord.deleteMany({ where: { storeId } });
+        await tx.storeFront.deleteMany({ where: { id: storeId } });
+      }
     });
     if (userIds.length) await prisma.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
     await app.close();
@@ -568,7 +587,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   });
 
   it('R9 他公司列表不含本公司账单；带本公司 storeId 返回 404', async () => {
-    const alphaBillId = billIds[0]!;
+    const { id: alphaBillId } = await createReceivableBill('3000.00', '2026-08-01', '测试-勿用 R9');
     expect(billIds.includes(alphaBillId)).toBe(true);
     const cross = await req('GET', '/api/v1/finance/arrears-records', { token: betaToken });
     expect(cross.status).toBe(200);
