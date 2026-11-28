@@ -49,13 +49,18 @@ interface Counts {
   settledCount: number;
 }
 
-function kindLabel(): string {
+/** raw1:67 合同种类 = 电子 / 纸质（contractType） */
+function kindLabel(contractType: string | undefined): string {
+  if (contractType === 'STANDARD_ELECTRONIC') return '电子合同';
+  if (contractType === 'PAPER_ARCHIVE') return '纸质合同';
   return '待采集';
 }
 
-function typeLabel(contractType: string | undefined): string {
-  if (contractType === 'STANDARD_ELECTRONIC') return '电子合同';
-  if (contractType === 'PAPER_ARCHIVE') return '纸质合同';
+/** raw1:67 合同类型 = 新签 / 续签（contractNature） */
+function natureLabel(contractNature: string | undefined): string {
+  if (contractNature === '***') return '待采集';
+  if (contractNature === 'NEW_SIGN') return '新签';
+  if (contractNature === 'RENEWAL') return '续签';
   return '待采集';
 }
 
@@ -307,8 +312,8 @@ export function LandlordContractList({
                 <tr key={row.id}>
                   <td>{row.storeName || '—'}</td>
                   <td>{row.displayBadge ? `${row.displayStatus} ${row.displayBadge}` : row.displayStatus}</td>
-                  <td>{kindLabel()}</td>
-                  <td>{typeLabel(row.contractType)}</td>
+                  <td>{kindLabel(row.contractType)}</td>
+                  <td>{natureLabel(row.contractNature)}</td>
                   <td>{row.propertyAddressSnapshot}</td>
                   <td>{row.counterpartyNameSnapshot}</td>
                   <td>{row.counterpartyPhoneMasked}</td>
@@ -330,7 +335,7 @@ export function LandlordContractList({
                       onView={() => setPreviewRow(row)}
                       onUpload={() => onNotice('上传接口未接入')}
                       onCheckout={() => onCheckout(row)}
-                      onExchange={() => onNotice('转租行操作待采集')}
+                      onExchange={() => undefined}
                       onRenew={() => onRenew(row)}
                       onRemove={() => setRemoveRow(row)}
                     />

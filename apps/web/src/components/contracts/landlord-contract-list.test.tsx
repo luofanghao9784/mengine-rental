@@ -32,6 +32,7 @@ function row(partial: Partial<LandlordContractRow> & Pick<LandlordContractRow, '
     afterAuditStatus: 'NOT_REQUIRED',
     storeName: '测试-勿用 门店A',
     contractType: 'STANDARD_ELECTRONIC',
+    contractNature: 'NEW_SIGN',
     propertyAddressSnapshot: '测试-勿用 小区A',
     roomNumberSnapshot: null,
     counterpartyNameSnapshot: '测试-勿用 房东A',
@@ -78,7 +79,20 @@ const ROWS: LandlordContractRow[] = [
     depositMoney: '***',
     rowActions: { ...closed, view: true },
   }),
+  row({
+    id: 'landlord-settled',
+    displayStatus: '已退房',
+    contractType: 'PAPER_ARCHIVE',
+    rentPrice: '***',
+    depositMoney: '***',
+    rowActions: { ...closed, upload: true, remove: true },
+  }),
 ];
+
+function lastListCall(): string {
+  const hits = calls.filter((path) => path.startsWith('/api/v1/contracts?') && !path.includes('summary-counts'));
+  return hits[hits.length - 1] ?? '';
+}
 
 function Harness({ children }: { children: React.ReactNode }) {
   const [client] = useState(
@@ -113,13 +127,13 @@ describe('房东合同列表对齐', () => {
       calls.push(path);
       if (path.includes('summary-counts')) {
         return {
-          data: { allCount: 3, toBeSignCount: 1, activeCount: 2, renewedCount: 0, settledCount: 0 },
+          data: { allCount: 4, toBeSignCount: 1, activeCount: 2, renewedCount: 0, settledCount: 1 },
           meta: { requestId: 't', timestamp: 't', pagination: null },
         };
       }
       return {
         data: ROWS,
-        meta: { requestId: 't', timestamp: 't', pagination: { page: 1, pageSize: 20, total: 3 } },
+        meta: { requestId: 't', timestamp: 't', pagination: { page: 1, pageSize: 20, total: 4 } },
       };
     });
     host = document.createElement('div');
@@ -163,11 +177,11 @@ describe('房东合同列表对齐', () => {
     await mount();
     const labels = Array.from(host.querySelectorAll('button')).map((el) => el.textContent?.replace(/\s+/g, '') ?? '');
     expect(labels.filter((label) => /^(全部|待签字|合约中|已被续约|已退房)\(/.test(label))).toEqual([
-      '全部(3)',
+      '全部(4)',
       '待签字(1)',
       '合约中(2)',
       '已被续约(0)',
-      '已退房(0)',
+      '已退房(1)',
     ]);
     expect(labels.some((label) => label.includes('在租中'))).toBe(false);
     expect(host.textContent?.includes('将搬入')).toBe(false);
@@ -198,6 +212,8 @@ describe('房东合同列表对齐', () => {
     const cells = Array.from(host.querySelectorAll('tbody tr')).map((tr) =>
       Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim()),
     );
+    expect(cells[0]?.[2]).toBe('电子合同');
+    expect(cells[0]?.[3]).toBe('新签');
     expect(cells[0]?.[11]).toBe('2026-11-26');
     expect(cells[0]?.[12]).toBe('2026-11-27');
     expect(cells[0]?.[13]).toBe('整租');
@@ -212,5 +228,138 @@ describe('房东合同列表对齐', () => {
     });
     await settle();
     expect(calls.some((path) => decodeURIComponent(path).includes('tabStatus=合约中'))).toBe(true);
+  });
+
+  it('筛选与分页会发送对应 query 参数，重置后清空', async () => {
+    await mount();
+    const pick = async (label: string, text: string) => {
+      const control = host.querySelector(`[aria-label="${label}"]`);
+      if (!(control instanceof HTMLElement)) throw new Error(`找不到${label}`);
+      await act(async () => {
+        control.click();
+      });
+      const opt = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.trim() === text);
+      if (!(opt instanceof HTMLElement)) throw new Error(`找不到选项 ${text}`);
+      await act(async () => {
+        opt.click();
+      });
+    };
+    await pick('业务类型', '整租');
+    await pick('合同类型', '新签');
+    await pick('合同种类', '电子');
+    await pick('店面', '测试-勿用 门店A');
+    await pick('合同到期排序', '升');
+    await act(async () => {
+      const search = host.querySelector('input[aria-label="综合查询"]');
+      if (!(search instanceof HTMLInputElement)) throw new Error('无综合查询输入');
+      const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      nativeInputValueSetter?.call(search, '门牌甲');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      search.dispatchEvent(new Event('change', { bubbles: true }));
+      buttonByText(host, '搜索').click();
+    });
+    await settle();
+    const q = decodeURIComponent(lastListCall());
+    expect(q).toContain('businessType=WHOLE');
+    expect(q).toContain('contractNature=NEW_SIGN');
+    expect(q).toContain('contractType=STANDARD_ELECTRONIC');
+    expect(q).toContain('storeId=store-a');
+    expect(q).toContain('expireSort=asc');
+    expect(q).toContain('keyword');
+    expect(q).toContain('page=1');
+    expect(q).toContain('pageSize=20');
+    await act(async () => {
+      buttonByText(host, '重置').click();
+    });
+    await settle();
+    const cleared = decodeURIComponent(lastListCall());
+    expect(cleared).not.toContain('businessType=');
+    expect(cleared).not.toContain('contractNature=');
+    expect(cleared).not.toContain('contractType=');
+    expect(cleared).not.toContain('storeId=');
+    expect(cleared).not.toContain('keyword=');
+  });
+
+  it('导出请求去掉 page/pageSize 且保留筛选', async () => {
+    await mount();
+    await act(async () => {
+      buttonByText(host, '合约中(2)').click();
+    });
+    await settle();
+    await act(async () => {
+      buttonByText(host, '导出').click();
+    });
+    await settle();
+    const exportPath = apiDownloadFile.mock.calls[0]?.[0] as string;
+    expect(exportPath).toContain('/api/v1/contracts/export?');
+    expect(exportPath).not.toContain('page=');
+    expect(exportPath).not.toContain('pageSize=');
+    expect(decodeURIComponent(exportPath)).toContain('tabStatus=合约中');
+  });
+
+  it('没有登记与签字权限时不显示对应按钮', async () => {
+    await act(async () => {
+      root.render(
+        <Harness>
+          <LandlordContractList
+            stores={[{ id: 'store-a', storeName: '测试-勿用 门店A' }]}
+            canCreate={false}
+            canSign={false}
+            canCheckout={false}
+            canRenew={false}
+            canEdit={false}
+            onRegister={() => undefined}
+            onSign={() => undefined}
+            onCheckout={() => undefined}
+            onRenew={() => undefined}
+            onNotice={() => undefined}
+            onError={() => undefined}
+          />
+        </Harness>,
+      );
+    });
+    await settle();
+    expect(host.textContent?.includes('登记房东')).toBe(false);
+    const signRow = Array.from(host.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes('待签字'));
+    expect(signRow?.querySelectorAll('button').length ?? 0).toBe(0);
+  });
+
+  it('行操作按显示态区分，遮蔽金额不出现 NaN', async () => {
+    await mount();
+    const tr = (...parts: string[]) => {
+      const found = Array.from(host.querySelectorAll('tbody tr')).find((el) => parts.every((p) => el.textContent?.includes(p)));
+      if (!found) throw new Error(`找不到行 ${parts.join('/')}`);
+      return found;
+    };
+    const signRow = tr('待签字');
+    expect(Array.from(signRow.querySelectorAll('button')).map((el) => el.textContent?.trim())).toEqual(['签字', '更多']);
+    const active = tr('合约中', '测试-勿用 房东A');
+    expect(Array.from(active.querySelectorAll('button')).map((el) => el.textContent?.trim())).toEqual(['查看', '更多']);
+    const settled = tr('已退房');
+    const settledButtons = Array.from(settled.querySelectorAll('button')).map((el) => el.textContent?.trim());
+    expect(settledButtons[0]).toContain('上传');
+    const cells = Array.from(settled.querySelectorAll('td')).map((td) => td.textContent?.trim());
+    expect(cells[8]).toBe('***');
+    expect(cells.some((c) => c?.includes('NaN'))).toBe(false);
+  });
+
+  it('合同种类是电子/纸质，合同类型是新签/续签（raw1:67）', async () => {
+    await mount();
+    const open = async (label: string) => {
+      const control = host.querySelector(`[aria-label="${label}"]`);
+      if (!(control instanceof HTMLElement)) throw new Error(`找不到${label}`);
+      await act(async () => {
+        control.click();
+      });
+      const labels = Array.from(document.querySelectorAll('[role="option"]')).map((el) => el.textContent?.trim());
+      await act(async () => {
+        control.click();
+      });
+      return labels;
+    };
+    expect(await open('合同种类')).toEqual(['全部', '电子', '纸质']);
+    expect(await open('合同类型')).toEqual(['全部', '新签', '续签']);
+    const kinds = Array.from(host.querySelectorAll('tbody tr')).map((tr) => Array.from(tr.querySelectorAll('td'))[2]?.textContent?.trim());
+    expect(kinds).toContain('电子合同');
   });
 });
