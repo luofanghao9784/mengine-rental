@@ -4,6 +4,8 @@ import React, { useState } from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 
+const DEFAULT_PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+
 export function QftPagination({
   page,
   pageSize,
@@ -12,6 +14,7 @@ export function QftPagination({
   onPageSizeChange,
   leftSummary,
   rightMeta,
+  pageSizeOptions,
 }: {
   page: number;
   pageSize: number;
@@ -20,10 +23,18 @@ export function QftPagination({
   onPageSizeChange: (nextSize: number) => void;
   leftSummary?: React.ReactNode;
   rightMeta?: React.ReactNode;
+  /**
+   * 每页条数下拉的选项。默认沿用旧的四档；租赁列表要 30 条/页（内部约定），
+   * 由调用方传入，避免把所有页面的可选条数一起改掉。
+   */
+  pageSizeOptions?: readonly number[];
 }) {
   const totalPages = Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
   const safePage = Math.min(Math.max(1, page), totalPages);
   const [jumpInput, setJumpInput] = useState('');
+  const sizeOptions = Array.from(new Set([...(pageSizeOptions ?? DEFAULT_PAGE_SIZE_OPTIONS), pageSize])).sort(
+    (left, right) => left - right,
+  );
 
   const pageNumbers: Array<number | 'ellipsis'> = [];
   if (totalPages <= 7) {
@@ -68,10 +79,11 @@ export function QftPagination({
           }}
           className="w-[88px]"
         >
-          <option value="10">10条/页</option>
-          <option value="20">20条/页</option>
-          <option value="50">50条/页</option>
-          <option value="100">100条/页</option>
+          {sizeOptions.map((size) => (
+            <option key={size} value={size}>
+              {size}条/页
+            </option>
+          ))}
         </MwSelect>
 
         <div className="flex items-center gap-1">
