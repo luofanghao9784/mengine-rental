@@ -212,8 +212,16 @@ function serializeArrearsRecord(
   };
 }
 
+type LegacyArrearsRedactItem = {
+  id?: string;
+  receivableAmount: string;
+  realAmount: string;
+  debtAmount: string;
+  counterpartyName: string;
+};
+
 /** 旧欠款接口脱敏：保持响应字段名不变。 */
-export async function redactLegacyArrearsPayload(
+export async function redactLegacyArrearsPayload<T extends LegacyArrearsRedactItem>(
   tx: Prisma.TransactionClient,
   tenant: TenantContext,
   payload: {
@@ -224,14 +232,7 @@ export async function redactLegacyArrearsPayload(
       restTotalMoney: string;
       overdueBuckets: { d1_3: number; d4_7: number; d8_15: number; d15plus: number };
     };
-    items: Array<{
-      receivableAmount: string;
-      realAmount: string;
-      debtAmount: string;
-      counterpartyName: string;
-      counterpartyType?: string;
-      tradeDirection?: string;
-    }>;
+    items: T[];
   },
   bills: ArrearsBillDb[],
 ): Promise<typeof payload> {
@@ -306,10 +307,7 @@ export class ArrearsService {
       assertStoreIdInTenantScope(tenant, query.storeId);
     }
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const identity =
-        query.counterpartyIdentity && query.counterpartyIdentity !== ''
-          ? query.counterpartyIdentity
-          : undefined;
+      const identity = query.counterpartyIdentity || undefined;
       const bills = await tx.financeBill.findMany({
         where: {
           AND: [
