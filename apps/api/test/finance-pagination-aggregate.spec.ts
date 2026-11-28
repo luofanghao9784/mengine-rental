@@ -420,7 +420,13 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
 
     const partial = await req('POST', `/api/v1/finance/bills/${billId}/settle`, {
       token: adminToken,
-      body: { amount: '800.00', paymentMethodCode: 'cash', transactionAt: '2035-08-02T10:00:00Z' },
+      body: {
+        paymentMethodCode: 'cash',
+        tradeAmount: '800.00',
+        transactionAt: '2035-08-02T10:00:00.000Z',
+        evidencePictureUrls: [],
+        version: create.json.data.version as number,
+      },
     });
     expect(partial.status).toBe(200);
 
