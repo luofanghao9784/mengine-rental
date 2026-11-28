@@ -919,7 +919,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
     // 4) /reports/dashboard 可正常返回空置分桶（含本批数据，且 d30plus >= 3）
     const dashRes = await req('GET', '/api/v1/reports/dashboard', { token: adminToken });
     expect(dashRes.status).toBe(200);
-    expect(dashRes.json.data.vacancyBuckets.d30plus).toBeGreaterThanOrEqual(3);
+    expect(dashRes.json.data.roomOverview.vacancyBuckets.d30plus).toBeGreaterThanOrEqual(3);
   });
 
   it('清单2 空置时间 6 档预设与自定义起止筛选与显示 100% 一致（8天绝不被筛进 0-7）', async () => {
@@ -990,7 +990,19 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
       await req('PUT', '/api/v1/auth/work-context', { token: adminToken, body: { mode: 'COMPANY' } });
     }
 
-    // R2 公司财务：列表、房态图、统计均可见全公司 11 间
+    // R2 公司财务：新登录默认工作范围为本人所属浦东单店（10 间），切到全公司后列表、房态图、统计同步展开为 11 间
+    const r2DefaultStore = await req('GET', `/api/v1/rooms?${allFixtureQuery()}&page=1&pageSize=30`, {
+      token: financeToken,
+    });
+    expect(r2DefaultStore.status).toBe(200);
+    expect(r2DefaultStore.json.meta.pagination.total).toBe(10);
+
+    const r2SwitchCompany = await req('PUT', '/api/v1/auth/work-context', {
+      token: financeToken,
+      body: { mode: 'COMPANY' },
+    });
+    expect(r2SwitchCompany.status).toBe(200);
+
     const r2List = await req('GET', `/api/v1/rooms?${allFixtureQuery()}&page=1&pageSize=30`, { token: financeToken });
     expect(r2List.status).toBe(200);
     expect(r2List.json.meta.pagination.total).toBe(11);
