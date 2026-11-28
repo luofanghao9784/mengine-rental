@@ -7,13 +7,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ContractRenewModal,
-  EARLY_RENEW_CONFIRM_PREFIX,
   nextRenewStartDate,
   shouldShowEarlyRenewConfirm,
 } from '@/components/contracts/contract-renew-modal';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// 全房通原文（spec:531），不引用被测常量，改文案会让用例变红。
+const EARLY_RENEW_CONFIRM_LITERAL =
+  '当前时间距离原签合同到期时间超过 2 个月,是否继续续约? 续约后的合同开始时间将是 ';
 
 const apiRequest = vi.hoisted(() => vi.fn().mockResolvedValue({ data: [] }));
 
@@ -60,13 +63,10 @@ describe('租客续约弹窗 QFT', () => {
       );
     });
     const confirmParagraph = Array.from(host.querySelectorAll('p')).find((p) =>
-      p.textContent?.startsWith(EARLY_RENEW_CONFIRM_PREFIX),
+      p.textContent?.includes('是否继续续约'),
     );
     expect(confirmParagraph?.textContent).toBe(
-      `${EARLY_RENEW_CONFIRM_PREFIX}${nextRenewStartDate(BASE.contractEnd)} 开始!`,
-    );
-    expect(confirmParagraph?.textContent?.slice(EARLY_RENEW_CONFIRM_PREFIX.length)).toBe(
-      `${nextRenewStartDate(BASE.contractEnd)} 开始!`,
+      `${EARLY_RENEW_CONFIRM_LITERAL}${nextRenewStartDate(BASE.contractEnd)} 开始!`,
     );
   });
 
@@ -85,7 +85,7 @@ describe('租客续约弹窗 QFT', () => {
     });
     expect(shouldShowEarlyRenewConfirm('2025-03-01', '2025-01-01')).toBe(false);
     expect(
-      Array.from(host.querySelectorAll('p')).filter((p) => p.textContent?.includes(EARLY_RENEW_CONFIRM_PREFIX)),
+      Array.from(host.querySelectorAll('p')).filter((p) => p.textContent?.includes('是否继续续约')),
     ).toHaveLength(0);
   });
 
