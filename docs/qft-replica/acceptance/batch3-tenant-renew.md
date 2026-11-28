@@ -44,7 +44,7 @@
 | 8 | v1 / v2 | v2 待签字可续约 | v1 续约 409；已续约父合同再续 409 | 已覆盖：`apps/api/test/tenant-renew-qft.spec.ts`「v1 生命周期合同续约返回 409」「已续约父合同再次续约返回 409」 |
 | 9 | 重复提交 | — | 同 version 二次 409 | 已覆盖：`apps/api/test/tenant-renew-qft.spec.ts`「重复 version 续约返回 409」 |
 | 10 | R7 无续约权限 | — | 403 | 已覆盖：`apps/api/test/tenant-renew-qft.spec.ts`「R7 无 contract:treaty:create：续租提示与续约 403」 |
-| 11 | R8 他店 / R9 他公司 | — | 404 | 已覆盖：`apps/api/test/tenant-renew-qft.spec.ts`「R8 同公司他店用户：续约本店合同 404」「R9 他公司：续租提示与续约均 404」 |
+| 11 | R8 他店 / R9 他公司 | — | 404 | 已覆盖：`apps/api/test/tenant-renew-qft.spec.ts`「R8 同公司他店用户：在自己所属门店可读提示并续约」「R8 同公司他店用户：续约本店合同 404」「R9 他公司：续租提示与续约均 404」 |
 
 ## 3. 金额核对（手算期望值）
 

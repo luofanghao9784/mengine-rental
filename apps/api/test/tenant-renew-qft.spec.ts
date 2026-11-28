@@ -1041,4 +1041,19 @@ describe('全房通租客续约 QFT（PR15）', () => {
       await traced.$disconnect();
     }
   });
+
+  it('R8 同公司他店用户：在自己所属门店可读提示并续约', async () => {
+    const parent = await registerInStore('R8OWN', DEMO_IDS.storeXuhui);
+    const hint = await req('GET', `/api/v1/contracts/${parent.id}/renewal-hint`, { token: r8Token });
+    expectOk(hint, 200);
+    expect(hint.json.data.moveInDate).toBe(LEASE_START);
+
+    const renewed = await req('POST', `/api/v1/contracts/${parent.id}/renew`, {
+      token: r8Token,
+      body: { newContractEnd: RENEW_END, newRentPrice: '520.00', version: parent.version },
+    });
+    expectOk(renewed, 201);
+    createdContractIds.push(renewed.json.data.id as string);
+    expect(renewed.json.data.contractNature).toBe('RENEWAL');
+  });
 });
