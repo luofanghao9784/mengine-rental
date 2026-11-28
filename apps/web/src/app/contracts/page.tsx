@@ -1,37 +1,17 @@
 'use client';
 
-import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  ArrowLeftRight,
-  Ban,
-  CalendarPlus,
-  ChevronDown,
-  Download,
-  Edit3,
-  FileSignature,
-  FileUp,
-  Lock,
-  LogOut,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Unlock,
-} from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
-import {
-  COUNTERPARTY_NATURE_LABELS,
-} from '@/components/property/property-labels';
 import { RegisterLandlordModal } from '@/components/property/register-landlord-modal';
 import { RegisterTenantModal } from '@/components/property/register-tenant-modal';
-import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
 import { ContractCheckoutModal } from '@/components/contracts/contract-checkout-modal';
 import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
@@ -39,36 +19,9 @@ import { ContractListShell } from '@/components/contracts/contract-list-shell';
 import { ContractRenewModal } from '@/components/contracts/contract-renew-modal';
 import { LandlordContractList } from '@/components/contracts/landlord-contract-list';
 import { TenantContractList } from '@/components/contracts/tenant-contract-list';
-import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
-import { AUDIT_GATE_LABELS, BUSINESS_TYPE_LABELS, CONTRACT_STATUS_BADGES } from '@/lib/labels';
-
-const CONTRACT_TYPE_LABELS: Record<string, string> = {
-  STANDARD_ELECTRONIC: '电子合同',
-  PAPER_ARCHIVE: '纸质合同',
-  ENTRUST_MANAGED: '托管代办',
-};
-
-const CONTRACT_NATURE_LABELS: Record<string, string> = {
-  NEW_SIGN: '新签合同',
-  RENEWAL: '续签合同',
-  SUBLEASE: '转租合同',
-  ROOM_EXCHANGE: '换房合同',
-};
-
-const SIGN_STATUS_LABELS: Record<string, string> = {
-  PENDING_SIGN: '待签署',
-  SIGNED: '已签署',
-  REJECTED: '已拒签',
-  VOIDED: '已作废',
-};
-
-const DECLARED_STATUS_LABELS: Record<string, string> = {
-  UNDECLARED: '未申报',
-  DECLARED: '已申报',
-  FAILED: '申报失败',
-  EXEMPT: '免申报',
-};
+import { BUSINESS_TYPE_LABELS } from '@/lib/labels';
 
 const ENTERPRISE_STATE_LABELS: Record<string, string> = {
   IN_CONTRACT: '履约中',
@@ -156,28 +109,6 @@ function ContractsContent() {
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
 
-  const canEditTenantForBiz = (biz: 'CENTRALIZED' | 'WHOLE' | 'JOINT') =>
-    biz === 'WHOLE'
-      ? hasPermission(AUTH_CODES.WHOLE_HOUSING_TENANT_UPDATE) || hasPermission(AUTH_CODES.WHOLE_TENANT_UPDATE)
-      : biz === 'CENTRALIZED'
-        ? hasPermission(AUTH_CODES.FOCUS_HOUSING_TENANT_UPDATE) || hasPermission(AUTH_CODES.FOCUS_TENANT_UPDATE)
-        : hasPermission(AUTH_CODES.JOINT_HOUSING_TENANT_UPDATE) || hasPermission(AUTH_CODES.JOINT_TENANT_UPDATE);
-
-  const canLookContractInfo = (c: { rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'; businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT' }) => {
-    if (c.rentType === 'LANDLORD_PAYABLE') {
-      return c.businessType === 'WHOLE'
-        ? hasPermission(AUTH_CODES.WHOLE_LOOK_HOUSING_INFO)
-        : c.businessType === 'CENTRALIZED'
-          ? hasPermission(AUTH_CODES.FOCUS_LOOK_HOUSING_INFO)
-          : hasPermission(AUTH_CODES.JOINT_LOOK_HOUSING_INFO);
-    }
-    return c.businessType === 'WHOLE'
-      ? hasPermission(AUTH_CODES.WHOLE_LOOK_TENANT_INFO)
-      : c.businessType === 'CENTRALIZED'
-        ? hasPermission(AUTH_CODES.FOCUS_LOOK_TENANT_INFO)
-        : hasPermission(AUTH_CODES.JOINT_LOOK_TENANT_INFO);
-  };
-
   const urlTab = (searchParams.get('tab') || 'tenant') as 'tenant' | 'landlord' | 'enterprise' | 'templates';
   const checkoutContractIdParam = searchParams.get('checkoutContractId');
   const [tab, setTab] = useState<'tenant' | 'landlord' | 'enterprise' | 'templates'>(urlTab);
@@ -189,8 +120,6 @@ function ContractsContent() {
   const [pageSize, setPageSize] = useState(20);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const [detailId, setDetailId] = useState<string | null>(null);
-  const [contractDetailTab, setContractDetailTab] = useState<'clauses' | 'stages' | 'cohabitants' | 'attachments'>('clauses');
   const [landlordModalState, setLandlordModalState] = useState<{
     open: boolean;
     mode: 'create' | 'edit' | 'perfect';
@@ -255,12 +184,6 @@ function ContractsContent() {
       setCheckoutTarget(res.data);
     });
   }, [profile, checkoutContractIdParam]);
-
-  const { data: contractDetail } = useQuery({
-    queryKey: ['contract-detail', detailId],
-    enabled: Boolean(detailId),
-    queryFn: async () => (await apiRequest<ContractDetail>(`/api/v1/contracts/${detailId}`)).data,
-  });
 
   const { data: enterpriseList } = useQuery({
     queryKey: ['enterprise-contracts', profile?.companyId],
@@ -339,23 +262,12 @@ function ContractsContent() {
 
   const completeContractModal = (notice: string) => {
     setStatusNotice(notice);
-    setDetailId(null);
     void refresh();
   };
 
   const clearContractModalBanner = () => {
     setErrorMsg(null);
     setStatusNotice(null);
-  };
-
-  const openExtendModal = (c: ContractRow) => {
-    setModalError(null);
-    setExtendForm({
-      newContractEnd: addOneYear(c.contractEnd),
-      extendRentPrice: c.rentPrice ?? '0.00',
-      remark: '到期后延长租期',
-    });
-    setExtendTarget(c);
   };
 
   const handleConfirmExtend = async (e: React.FormEvent) => {
@@ -382,20 +294,6 @@ function ContractsContent() {
     }
   };
 
-  const handleToggleFreeze = async (c: ContractRow) => {
-    setErrorMsg(null);
-    setStatusNotice(null);
-    try {
-      const res = await apiRequest<ContractDetail>(`/api/v1/contracts/${c.id}/toggle-freeze`, {
-        method: 'POST',
-      });
-      setStatusNotice(res.data.isFrozen ? `合同 ${c.contractNo} 已冻结（关联房间同步锁定）` : `合同 ${c.contractNo} 已解冻恢复`);
-      await refresh();
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    }
-  };
-
   const handleTerminate = async (c: ContractRow) => {
     setErrorMsg(null);
     setStatusNotice(null);
@@ -406,7 +304,6 @@ function ContractsContent() {
       });
       setStatusNotice(`合同 ${c.contractNo} 已作废终止，未收/付挂起账单已自动作废并释放房源`);
       setConfirmTerminateTarget(null);
-      setDetailId(null);
       await refresh();
     } catch (err) {
       setErrorMsg((err as Error).message);
