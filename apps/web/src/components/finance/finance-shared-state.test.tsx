@@ -340,19 +340,21 @@ describe('财务页拆标签后的共享状态', () => {
     expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
 
     await goto('plan');
-    expect(paths().some((path) => path.startsWith('/api/v1/finance/income-plans'))).toBe(true);
-    expect(host.textContent).toContain('列表中无数据存在！');
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans'))).toEqual([
+      '/api/v1/finance/income-plans?page=1&pageSize=20',
+    ]);
+    expect((host.textContent ?? '').includes('列表中无数据存在！')).toBe(true);
     await clickText(host, '与房源有关收支计划');
     await settle();
-    expect(buttonByText(host, '与房源有关收支计划').className).toContain('font-semibold');
+    expect(buttonByText(host, '与房源有关收支计划').className.includes('font-semibold')).toBe(true);
     expect(paths().filter((path) => path.startsWith('/api/v1/finance/plan')).at(-1)).toBe(
       '/api/v1/finance/plan?hasHousing=true',
     );
-    expect(host.textContent).toContain('暂无收支计划数据');
+    expect((host.textContent ?? '').includes('暂无收支计划数据')).toBe(true);
     await clickText(host, '与房源无关收支计划');
     await settle();
-    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
-    expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans')).length).toBeGreaterThan(1);
+    expect(buttonByText(host, '与房源无关收支计划').className.includes('font-semibold')).toBe(true);
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans')).length).toBe(2);
 
     await goto('payouts');
     expect(buttonByText(host, '账单批量代付').className).toContain('font-semibold');
@@ -373,8 +375,8 @@ describe('财务页拆标签后的共享状态', () => {
     expect(inputByPlaceholder(host, '账单号 / 物业地址 / 欠款人').value).toBe('');
 
     await goto('plan');
-    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
-    expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans')).length).toBeGreaterThan(1);
+    expect(buttonByText(host, '与房源无关收支计划').className.includes('font-semibold')).toBe(true);
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans')).length).toBe(3);
 
     await goto('payouts');
     expect(inputByPlaceholder(host, '收款人姓名').value).toBe('');

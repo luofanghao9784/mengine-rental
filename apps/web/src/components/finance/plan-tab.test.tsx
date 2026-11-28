@@ -44,6 +44,9 @@ interface PlanMonth {
   billCount: number;
 }
 
+const INCOME_PLAN_LIST = '/api/v1/finance/income-plans?page=1&pageSize=20';
+const INCOME_PLAN_EXPORT = '/api/v1/finance/income-plans/export?';
+
 let housingRows: PlanMonth[] = [];
 let unrelatedItems: unknown[] = [];
 
@@ -56,7 +59,18 @@ function housingPlanPaths(): string[] {
 function incomePlanPaths(): string[] {
   return apiRequest.mock.calls
     .map((call) => String(call[0]))
-    .filter((path) => path.startsWith('/api/v1/finance/income-plans'));
+    .filter((path) => path.startsWith('/api/v1/finance/income-plans') && !path.includes('/export'));
+}
+
+function expectSubTabSelected(scope: ParentNode, label: string) {
+  const className = buttonByText(scope, label).className;
+  expect(className.includes('font-semibold')).toBe(true);
+  expect(className.includes('text-[#245ce5]')).toBe(true);
+}
+
+function expectSubTabIdle(scope: ParentNode, label: string) {
+  const className = buttonByText(scope, label).className;
+  expect(className.includes('font-semibold')).toBe(false);
 }
 
 async function settle() {
@@ -174,11 +188,12 @@ describe('收支计划标签（PR6 与房源无关）', () => {
 
   it('默认在「与房源无关」子标签并拉取 income-plans', async () => {
     await mount(<Harness />);
-    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
-    expect(buttonByText(host, '与房源有关收支计划').className).not.toContain('font-semibold');
-    expect(host.textContent).toContain('添加计划');
-    expect(host.textContent).toContain('功能说明');
-    expect(host.textContent).toContain('导出计划');
+    expectSubTabSelected(host, '与房源无关收支计划');
+    expectSubTabIdle(host, '与房源有关收支计划');
+    const text = host.textContent ?? '';
+    expect(text.includes('添加计划')).toBe(true);
+    expect(text.includes('功能说明')).toBe(true);
+    expect(text.includes('导出计划')).toBe(true);
     expect(Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim())).toEqual([
       '店面',
       '计划类型',
@@ -194,37 +209,38 @@ describe('收支计划标签（PR6 与房源无关）', () => {
       '备注',
       '其他操作',
     ]);
-    expect(host.textContent).toContain('列表中无数据存在！');
-    expect(incomePlanPaths().length).toBeGreaterThan(0);
+    expect(text.includes('列表中无数据存在！')).toBe(true);
+    expect(incomePlanPaths()).toEqual([INCOME_PLAN_LIST]);
     expect(housingPlanPaths()).toEqual([]);
   });
 
   it('无制单权限时不显示添加计划，无关列表仍请求', async () => {
     await mount(<Harness canCreateBill={false} />);
-    expect(host.textContent).not.toContain('添加计划');
-    expect(host.textContent).toContain('导出计划');
-    expect(incomePlanPaths().length).toBeGreaterThan(0);
+    const text = host.textContent ?? '';
+    expect(text.includes('添加计划')).toBe(false);
+    expect(text.includes('导出计划')).toBe(true);
+    expect(incomePlanPaths()).toEqual([INCOME_PLAN_LIST]);
   });
 
   it('子标签切换分别请求 plan 与 income-plans，离开再回来仍默认无关', async () => {
     await mount(<Harness />);
     await clickText(host, '与房源有关收支计划');
     await settle();
-    expect(housingPlanPaths()).toContain('/api/v1/finance/plan?hasHousing=true');
-    expect(buttonByText(host, '与房源有关收支计划').className).toContain('font-semibold');
-    expect(host.textContent).toContain('暂无收支计划数据');
+    expect(housingPlanPaths()).toEqual(['/api/v1/finance/plan?hasHousing=true']);
+    expectSubTabSelected(host, '与房源有关收支计划');
+    expect((host.textContent ?? '').includes('暂无收支计划数据')).toBe(true);
 
     await clickText(host, '与房源无关收支计划');
     await settle();
-    expect(incomePlanPaths().length).toBeGreaterThan(1);
+    expect(incomePlanPaths().length).toBe(2);
 
     await mount(<Harness active={false} />);
     expect(host.querySelector('thead')).toBeNull();
     await mount(<Harness active />);
-    expect(buttonByText(host, '与房源无关收支计划').className).toContain('font-semibold');
+    expectSubTabSelected(host, '与房源无关收支计划');
   });
 
-  it('有关子标签金额按接口字符串原样加人民币符号', async () => {
+  it('有关子标签金额按接口字符串原样加人民币符号，正负净额颜色与改前一致', async () => {
     housingRows = [
       {
         month: '2026-11',
@@ -236,6 +252,17 @@ describe('收支计划标签（PR6 与房源无关）', () => {
         openPayable: '50.00',
         netPlanned: '40.25',
         billCount: 2,
+      },
+      {
+        month: '2026-12',
+        receivableTotal: '***',
+        payableTotal: '***',
+        settledReceivable: '***',
+        settledPayable: '***',
+        openReceivable: '***',
+        openPayable: '***',
+        netPlanned: '***',
+        billCount: 1,
       },
       {
         month: '2027-01',
@@ -253,15 +280,38 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     await clickText(host, '与房源有关收支计划');
     await settle();
     const text = host.textContent ?? '';
-    expect(text).toContain('¥120.50');
-    expect(text).toContain('¥-15.00');
-    const january = Array.from(host.querySelectorAll('td')).find((td) => td.textContent?.trim() === '2027-01')?.parentElement;
-    const netCell = january ? Array.from(january.querySelectorAll('td'))[8] : null;
-    expect(netCell?.textContent?.trim()).toBe('¥-15.00');
-    expect(netCell?.className).toContain('text-[#a43e42]');
+    expect(text.includes('2026-11')).toBe(true);
+    expect(text.includes('2 笔')).toBe(true);
+    expect(text.includes('¥120.50')).toBe(true);
+    expect(text.includes('¥20.50')).toBe(true);
+    expect(text.includes('¥100.00')).toBe(true);
+    expect(text.includes('¥80.25')).toBe(true);
+    expect(text.includes('¥30.25')).toBe(true);
+    expect(text.includes('¥50.00')).toBe(true);
+    expect(text.includes('¥40.25')).toBe(true);
+    expect(text.includes('¥***')).toBe(true);
+    expect(text.split('¥***').length - 1).toBe(7);
+    expect(text.includes('¥-15.00')).toBe(true);
+
+    const cellsOf = (month: string) => {
+      const monthCell = Array.from(host.querySelectorAll('td')).find((td) => td.textContent?.trim() === month);
+      const row = monthCell?.parentElement;
+      if (!row) throw new Error(`找不到月份行：${month}`);
+      return Array.from(row.querySelectorAll('td'));
+    };
+    const november = cellsOf('2026-11');
+    const december = cellsOf('2026-12');
+    const january = cellsOf('2027-01');
+    expect(november[8]?.textContent?.trim()).toBe('¥40.25');
+    expect(november[8]?.className.includes('text-[#245ce5]')).toBe(true);
+    expect(december[2]?.textContent?.trim()).toBe('¥***');
+    expect(december[8]?.textContent?.trim()).toBe('¥***');
+    expect(december[8]?.className.includes('text-[#a43e42]')).toBe(true);
+    expect(january[8]?.textContent?.trim()).toBe('¥-15.00');
+    expect(january[8]?.className.includes('text-[#a43e42]')).toBe(true);
   });
 
-  it('不在计划标签或没有档案时不请求', async () => {
+  it('不在计划标签或没有档案时不请求，公司变化会重发', async () => {
     await mount(<Harness active={false} />);
     expect(incomePlanPaths()).toEqual([]);
     expect(housingPlanPaths()).toEqual([]);
@@ -269,7 +319,7 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     expect(incomePlanPaths()).toEqual([]);
     await mount(<Harness companyId="company-a" />);
     await mount(<Harness companyId="company-b" />);
-    expect(incomePlanPaths().length).toBeGreaterThan(1);
+    expect(incomePlanPaths()).toEqual([INCOME_PLAN_LIST, INCOME_PLAN_LIST]);
   });
 
   it('导出与添加：有关走 onAddPlan 与 plan/export，无关走 income-plans/export', async () => {
@@ -280,12 +330,16 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     await clickText(host, '添加计划');
     expect(added).toHaveBeenCalledTimes(1);
 
+    apiDownloadFile.mockResolvedValueOnce('收支计划汇总_2026-11-28.xlsx');
     const planSpy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-11-28T00:00:00.000Z');
     await clickText(host, '导出计划');
     await settle();
     expect(apiDownloadFile).toHaveBeenCalledWith(
       '/api/v1/finance/plan/export?hasHousing=true',
       '收支计划汇总_2026-11-28.xlsx',
+    );
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe(
+      '已导出收支计划 Excel：收支计划汇总_2026-11-28.xlsx',
     );
     planSpy.mockRestore();
 
@@ -295,11 +349,8 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     const unrelatedSpy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-11-28T00:00:00.000Z');
     await clickText(host, '导出计划');
     await settle();
-    expect(apiDownloadFile).toHaveBeenCalledWith(
-      expect.stringMatching(/^\/api\/v1\/finance\/income-plans\/export\?/),
-      '与房源无关收支计划_2026-11-28.xlsx',
-    );
-    expect(host.querySelector('[data-probe="notice"]')?.textContent).toContain('已导出');
+    expect(apiDownloadFile).toHaveBeenCalledWith(INCOME_PLAN_EXPORT, '与房源无关收支计划_2026-11-28.xlsx');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('已导出：与房源无关收支计划_2026-11-28.xlsx');
     unrelatedSpy.mockRestore();
 
     apiDownloadFile.mockRejectedValueOnce(new Error(''));
