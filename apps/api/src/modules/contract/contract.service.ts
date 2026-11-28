@@ -19,6 +19,9 @@ import {
   resolveBillAmountVisible,
   resolveFieldVisible,
   hmacBlindIndex,
+  REDACTED_MONEY,
+  redactMoney,
+  resolveContractRowActions,
   maskBankAccount,
   maskPersonName,
   maskPhone,
@@ -185,7 +188,14 @@ import { resolveAllowedStoreIds, workStoreWhere } from '../../common/work-contex
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
-import { computeAccruedUnpaidBills, computeCheckoutDeposit, finalizeCheckoutInTx } from './checkout-finalizer';
+import {
+  computeAccruedUnpaidBills,
+  computeCheckoutDebtSum,
+  computeCheckoutDeposit,
+  finalizeCheckoutInTx,
+  redactCheckoutPreviewForActor,
+  resolveCheckoutSettlementDirection,
+} from './checkout-finalizer';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
 import {
   canManageContractSettings,
@@ -218,6 +228,207 @@ import {
   validateAndEnrichTenantPreSignInTx,
   type ContractCoreFieldContext,
 } from './tenant-registration.helper';
+
+interface ContractListQuery {
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
+  businessType?: string;
+  contractStatus?: string;
+  tabStatus?: ContractTabStatus;
+  contractType?: string;
+  contractNature?: string;
+  storeId?: string;
+  startDate?: string;
+  endDate?: string;
+  keyword?: string;
+  isUploaded?: string;
+  isSigned?: string;
+  expireSort?: string;
+  contractKind?: string;
+  contractCategory?: string;
+}
+
+/** 待与全房通核对：合同类别选项未采集，这个筛选不收窄结果。 */
+function contractCategoryWhere(_category: string | undefined): Prisma.ContractTreatyWhereInput {
+  return {};
+}
+
+/** 待与全房通核对：合同种类选项未采集。电子合同 / 纸质合同是合同类型，用 contractType。 */
+function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
+  return {};
+}
+
+/** 待与全房通核对：是否上传暂按纸质扫描件 paperFilesJson 是否为空数组。 */
+function contractUploadedWhere(flag: string | undefined): Prisma.ContractTreatyWhereInput {
+  if (flag === 'true') return { NOT: { paperFilesJson: { equals: [] } } };
+  if (flag === 'false') return { paperFilesJson: { equals: [] } };
+  return {};
+}
+
+function contractSignedWhere(flag: string | undefined): Prisma.ContractTreatyWhereInput {
+  if (flag === 'true') return { signStatus: 'SIGNED' };
+  if (flag === 'false') return { signStatus: { not: 'SIGNED' } };
+  return {};
+}
+
+const CONTRACT_BUSINESS_TYPES = ['WHOLE', 'JOINT', 'CENTRALIZED'] as const;
+
+type ContractFieldKey = 'name' | 'phone' | 'salesman' | 'start' | 'end';
+
+/**
+ * 行级可见才允许用这个字段匹配或排序。
+ * 全局 view* 关了：没有分支。
+ * 核心字段未保护，或职位核心权限开了：按业务类型整段匹配。
+ * 只有「录入人 / 业务员 / 管家本人」豁免时：再加成员 id 条件，和 evaluateCoreFieldEffectiveAccess 一致。
+ */
+function visibleFieldBranches(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
+  field: ContractFieldKey,
+  match: Prisma.ContractTreatyWhereInput,
+): Prisma.ContractTreatyWhereInput[] {
+  const perms = evaluateFieldPermissions(tenant);
+  const landlord = rentType === 'LANDLORD_PAYABLE';
+  const globalVisible = tenant.isSuperManager || (
+    field === 'name' ? (landlord ? perms.viewHouseName : perms.viewTenantsName)
+      : field === 'phone' ? (landlord ? perms.viewHousePhone : perms.viewTenantsPhone)
+        : field === 'salesman' ? perms.viewTenantsSalesmanName
+          : field === 'start' ? perms.viewLeaseStarttime
+            : perms.viewLeaseEndtime
+  );
+  if (!globalVisible) return [];
+  if (tenant.isSuperManager) return [match];
+  // 列表展示对房东的业务员和起止日期不走核心字段，搜索和排序保持同一口径。
+  if (landlord && (field === 'salesman' || field === 'start' || field === 'end')) return [match];
+
+  const party = landlord ? 'LANDLORD' : 'TENANT';
+  const fieldKey = field === 'name'
+    ? (landlord ? 'landlordName' : 'tenantName')
+    : field === 'phone'
+      ? (landlord ? 'landlordPhone' : 'tenantPhone')
+      : field === 'salesman'
+        ? 'salesmanName'
+        : field === 'start'
+          ? 'startDate'
+          : 'endDate';
+  const branches: Prisma.ContractTreatyWhereInput[] = [];
+  for (const businessType of CONTRACT_BUSINESS_TYPES) {
+    const openToOthers = canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, {
+      isCreator: false,
+      isSalesman: false,
+      isButler: false,
+    });
+    if (openToOthers) {
+      branches.push({ businessType, ...match });
+      continue;
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isCreator: true })) {
+      branches.push({ businessType, creatorMemberId: tenant.memberId, ...match });
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isSalesman: true })) {
+      branches.push({ businessType, salesmanMemberId: tenant.memberId, ...match });
+    }
+    if (canAccessContractCoreField(tenant, coreCtx, businessType, party, fieldKey, { isButler: true })) {
+      branches.push({ businessType, housekeeperMemberId: tenant.memberId, ...match });
+    }
+  }
+  return branches;
+}
+
+function contractListOrder(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  filters: ContractListQuery,
+): Prisma.ContractTreatyOrderByWithRelationInput {
+  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') return { createdAt: 'desc' };
+  if (!tenant.isSuperManager) {
+    const perms = evaluateFieldPermissions(tenant);
+    const landlord = filters.rentType === 'LANDLORD_PAYABLE';
+    const types = filters.businessType
+      ? [filters.businessType as (typeof CONTRACT_BUSINESS_TYPES)[number]]
+      : [...CONTRACT_BUSINESS_TYPES];
+    const everyRowVisible = perms.viewLeaseEndtime && (landlord || types.every((businessType) =>
+      canAccessContractCoreField(tenant, coreCtx, businessType, 'TENANT', 'endDate', {
+        isCreator: false,
+        isSalesman: false,
+        isButler: false,
+      }),
+    ));
+    if (!everyRowVisible) return { createdAt: 'desc' };
+  }
+  return { contractEnd: filters.expireSort };
+}
+
+/**
+ * 综合查询不能当预言机：掩码后看不见的姓名、电话、业务员不参与匹配。
+ * 电话只在 11 位数字时按 hmacBlindIndex 精确匹配。合同号、房源编号、地址、房间号始终可搜。
+ */
+function contractKeywordWhere(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE',
+  keyword: string | undefined,
+): Prisma.ContractTreatyWhereInput {
+  const kw = keyword?.trim();
+  if (!kw) return {};
+  const or: Prisma.ContractTreatyWhereInput[] = [
+    { contractNo: { contains: kw, mode: 'insensitive' } },
+    { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
+    { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
+    { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
+    ...visibleFieldBranches(tenant, coreCtx, rentType, 'name', { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } }),
+    ...visibleFieldBranches(tenant, coreCtx, rentType, 'salesman', { salesman: { is: { displayName: { contains: kw, mode: 'insensitive' } } } }),
+  ];
+  if (/^\d{11}$/.test(kw)) {
+    or.push(...visibleFieldBranches(tenant, coreCtx, rentType, 'phone', { counterpartyPhoneHash: hmacBlindIndex(kw) }));
+  }
+  return { OR: or };
+}
+
+function contractStartWhere(
+  tenant: TenantContext,
+  coreCtx: ContractCoreFieldContext,
+  filters: ContractListQuery,
+): Prisma.ContractTreatyWhereInput {
+  const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
+  const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
+  if (!start && !end) return {};
+  const range: Prisma.ContractTreatyWhereInput = {
+    contractStart: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) },
+  };
+  const branches = visibleFieldBranches(tenant, coreCtx, filters.rentType, 'start', range);
+  if (branches.length === 0) return { id: { in: [] } };
+  return { OR: branches };
+}
+
+function contractListWhere(
+  tenant: TenantContext,
+  filters: ContractListQuery,
+  coreCtx: ContractCoreFieldContext,
+): Prisma.ContractTreatyWhereInput {
+  const and: Prisma.ContractTreatyWhereInput[] = [];
+  if (filters.tabStatus) and.push(contractTabWhere(filters.tabStatus, filters.rentType));
+  const keywordWhere = contractKeywordWhere(tenant, coreCtx, filters.rentType, filters.keyword);
+  if (keywordWhere.OR) and.push(keywordWhere);
+  const kindWhere = contractKindWhere(filters.contractKind);
+  if (Object.keys(kindWhere).length > 0) and.push(kindWhere);
+  const categoryWhere = contractCategoryWhere(filters.contractCategory);
+  if (Object.keys(categoryWhere).length > 0) and.push(categoryWhere);
+  const uploadedWhere = contractUploadedWhere(filters.isUploaded);
+  if (Object.keys(uploadedWhere).length > 0) and.push(uploadedWhere);
+  const signedWhere = contractSignedWhere(filters.isSigned);
+  if (Object.keys(signedWhere).length > 0) and.push(signedWhere);
+  const startWhere = contractStartWhere(tenant, coreCtx, filters);
+  if (Object.keys(startWhere).length > 0) and.push(startWhere);
+  return {
+    ...contractReadWhere(tenant, filters.rentType, filters.storeId),
+    ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
+    ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
+    ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
+    ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
+    ...(and.length > 0 ? { AND: and } : {}),
+  };
+}
 
 function contractTabWhere(tab: ContractTabStatus, rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE'): Prisma.ContractTreatyWhereInput {
   if (tab === '已被续约') return { isRenewed: true };
@@ -521,6 +732,7 @@ export class ContractService {
     tenant: TenantContext,
     coreCtx?: ContractCoreFieldContext,
     now = new Date(),
+    surface: 'list' | 'detail' = 'detail',
   ) {
     const access = this.computeContractFieldAccess(c, tenant, coreCtx);
     const {
@@ -536,6 +748,7 @@ export class ContractService {
       canSeeLeaseStart,
       canSeeLeaseEnd,
     } = access;
+    const display = deriveContractDisplay({ ...c, housingDeletedAt: c.housing.deletedAt }, shanghaiContractToday(now));
 
     return {
       id: c.id,
@@ -548,8 +761,21 @@ export class ContractService {
       contractNature: canSeeContractNature ? (c.contractNature ?? 'NEW_SIGN') : '***',
       contractStatus: c.contractStatus,
       lifecycleVersion: c.lifecycleVersion,
-      ...deriveContractDisplay({ ...c, housingDeletedAt: c.housing.deletedAt }, shanghaiContractToday(now)),
+      ...display,
       allowedActions: contractAllowedActions(c, now),
+      rowActions: resolveContractRowActions({
+        lifecycleVersion: c.lifecycleVersion,
+        rentType: c.rentType,
+        contractStatus: c.contractStatus,
+        displayStatus: display.displayStatus,
+        signStatus: c.signStatus,
+        isRenewed: c.isRenewed,
+        isFrozen: c.isFrozen,
+        signedAt: c.signedAt ?? null,
+        beforeAuditStatus: c.beforeAuditStatus,
+        afterAuditStatus: c.afterAuditStatus,
+        now,
+      }),
       signStatus: c.signStatus,
       beforeAuditStatus: c.beforeAuditStatus,
       afterAuditStatus: c.afterAuditStatus,
@@ -565,8 +791,9 @@ export class ContractService {
       idAddress: canSeeAddress ? (c.idAddress ?? null) : null,
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
       contractEnd: canSeeLeaseEnd ? c.contractEnd.toISOString().slice(0, 10) : '***',
-      rentPrice: canSeePrice ? toMoneyStr(c.rentPrice) : null,
-      depositMoney: canSeeDeposit ? toMoneyStr(c.depositMoney) : null,
+      rentPrice: surface === 'list' ? redactMoney(c.rentPrice, canSeePrice) : canSeePrice ? toMoneyStr(c.rentPrice) : null,
+      depositMoney:
+        surface === 'list' ? redactMoney(c.depositMoney, canSeeDeposit) : canSeeDeposit ? toMoneyStr(c.depositMoney) : null,
       salesmanMemberId: c.salesmanMemberId ?? null,
       salesmanName: c.salesman?.displayName
         ? canSeeSalesmanName
@@ -593,50 +820,13 @@ export class ContractService {
     };
   }
 
-  async listContracts(
-    tenant: TenantContext,
-    filters: {
-      rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
-      businessType?: string;
-      contractStatus?: string;
-      tabStatus?: ContractTabStatus;
-      contractType?: string;
-      contractNature?: string;
-      storeId?: string;
-      startDate?: string;
-      endDate?: string;
-      keyword?: string;
-    },
-    page = 1,
-    pageSize = 20,
-  ) {
+  async listContracts(tenant: TenantContext, filters: ContractListQuery, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where: Prisma.ContractTreatyWhereInput = {
-        ...contractReadWhere(tenant, filters.rentType, filters.storeId),
-        ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
-        ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
-        ...(filters.tabStatus ? { AND: [contractTabWhere(filters.tabStatus, filters.rentType)] } : {}),
-        ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
-        ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
-        ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
-        ...(filters.keyword?.trim()
-          ? (() => {
-              const kw = filters.keyword!.trim();
-              return {
-                OR: [
-                  { contractNo: { contains: kw, mode: 'insensitive' } },
-                  { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
-                ],
-              };
-            })()
-          : {}),
-      };
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const where = contractListWhere(tenant, filters, coreCtx);
+      const orderBy = contractListOrder(tenant, coreCtx, filters);
 
-      const [items, total, coreCtx] = await Promise.all([
+      const [items, total] = await Promise.all([
         tx.contractTreaty.findMany({
           where,
           include: {
@@ -645,17 +835,16 @@ export class ContractService {
             salesman: { select: { displayName: true } },
             helper: { select: { displayName: true } },
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy,
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),
         tx.contractTreaty.count({ where }),
-        loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
       ]);
 
       const now = new Date();
       return {
-        items: items.map((c) => this.serializeContractSummary(c, tenant, coreCtx, now)),
+        items: items.map((c) => this.serializeContractSummary(c, tenant, coreCtx, now, 'list')),
         total,
       };
     });
@@ -663,18 +852,7 @@ export class ContractService {
 
   async exportContractsExcel(
     tenant: TenantContext,
-    filters: {
-      rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
-      businessType?: string;
-      contractStatus?: string;
-      tabStatus?: ContractTabStatus;
-      contractType?: string;
-      contractNature?: string;
-      storeId?: string;
-      startDate?: string;
-      endDate?: string;
-      keyword?: string;
-    },
+    filters: ContractListQuery,
   ): Promise<{ filename: string; buffer: Buffer }> {
     const perms = evaluateFieldPermissions(tenant);
     const isTenant = filters.rentType === 'TENANT_RECEIVABLE';
@@ -728,40 +906,16 @@ export class ContractService {
       ROOM_EXCHANGE: '换房合同',
     };
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where: Prisma.ContractTreatyWhereInput = {
-        ...contractReadWhere(tenant, filters.rentType, filters.storeId),
-        ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
-        ...(filters.contractStatus ? { contractStatus: filters.contractStatus as Prisma.EnumContractStatusFilter } : {}),
-        ...(filters.tabStatus ? { AND: [contractTabWhere(filters.tabStatus, filters.rentType)] } : {}),
-        ...(filters.contractType ? { contractType: filters.contractType as Prisma.EnumContractTypeFilter } : {}),
-        ...(filters.contractNature ? { contractNature: filters.contractNature as Prisma.EnumContractNatureFilter } : {}),
-        ...(filters.startDate ? { contractEnd: { gte: new Date(`${filters.startDate}T00:00:00Z`) } } : {}),
-        ...(filters.endDate ? { contractStart: { lte: new Date(`${filters.endDate}T23:59:59Z`) } } : {}),
-        ...(filters.keyword?.trim()
-          ? (() => {
-              const kw = filters.keyword!.trim();
-              return {
-                OR: [
-                  { contractNo: { contains: kw, mode: 'insensitive' } },
-                  { houseCodeSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { counterpartyNameSnapshot: { contains: kw, mode: 'insensitive' } },
-                  { roomNumberSnapshot: { contains: kw, mode: 'insensitive' } },
-                ],
-              };
-            })()
-          : {}),
-      };
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const where = contractListWhere(tenant, filters, coreCtx);
+      const orderBy = contractListOrder(tenant, coreCtx, filters);
 
-      const [rowsRaw, coreCtx] = await Promise.all([
-        tx.contractTreaty.findMany({
-          where,
-          include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
-          orderBy: { createdAt: 'desc' },
-          take: 3000,
-        }),
-        loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId),
-      ]);
+      const rowsRaw = await tx.contractTreaty.findMany({
+        where,
+        include: { store: true, salesman: true, housing: { select: { deletedAt: true } } },
+        orderBy,
+        take: 3000,
+      });
 
       const today = shanghaiContractToday(new Date());
       const rows = rowsRaw.map((c) => {
@@ -829,8 +983,8 @@ export class ContractService {
 
         const personName = canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot);
         const personPhone = canSeePhone ? c.counterpartyPhoneMasked : '***********';
-        const rentPriceVal = canSeePrice ? Number(c.rentPrice) : '***';
-        const depositMoneyVal = canSeeDeposit ? Number(c.depositMoney) : '***';
+        const rentPriceVal = canSeePrice ? toMoneyStr(c.rentPrice) : REDACTED_MONEY;
+        const depositMoneyVal = canSeeDeposit ? toMoneyStr(c.depositMoney) : REDACTED_MONEY;
         const period =
           canSeeLeaseStart && canSeeLeaseEnd
             ? `${c.contractStart.toISOString().slice(0, 10)}至${c.contractEnd.toISOString().slice(0, 10)}`
@@ -848,8 +1002,8 @@ export class ContractService {
           return [
             c.store.storeName,
             displayStatus,
-            '双方合同',
-            '租赁合同',
+            '待采集',
+            '待采集',
             typeMap[c.contractType] || '电子合同',
             natureCell,
             addr,
@@ -3131,10 +3285,7 @@ export class ContractService {
       await this.assertContractInScope(tx, tenant, c);
 
       const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, actualCheckoutDate);
-      const debtSum = unpaidBills.reduce(
-        (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-        '0.00',
-      );
+      const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
       const preview = calculateCheckoutPreview({
         depositMoney: await computeCheckoutDeposit(tx, c),
@@ -3142,6 +3293,25 @@ export class ContractService {
         contractStart: c.contractStart.toISOString().slice(0, 10),
         actualCheckoutDate,
         unpaidBillDebtSum: debtSum,
+      });
+      const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
+      const coreCtx = await loadContractCoreFieldContext(tx, companyId, tenant.positionId);
+      const redacted = redactCheckoutPreviewForActor({
+        actor: {
+          isSuperManager: tenant.isSuperManager,
+          fieldFlags: evaluateFieldPermissions(tenant),
+          companyCoreConfig: coreCtx.companyCoreConfig,
+          positionCorePerms: coreCtx.positionCorePerms,
+        },
+        rentType: c.rentType,
+        businessType: c.businessType,
+        selfMatch: {
+          isCreator: c.creatorMemberId === tenant.memberId,
+          isSalesman: c.salesmanMemberId === tenant.memberId,
+          isButler: c.housekeeperMemberId === tenant.memberId,
+        },
+        preview,
+        unpaidBills,
       });
 
       const [latestWechat, gateConfig] = await Promise.all([
@@ -3167,15 +3337,9 @@ export class ContractService {
 
       return {
         contractId: c.id,
-        ...preview,
-        unpaidBills: unpaidBills.map((b) => ({
-          id: b.id,
-          billCode: b.billCode,
-          billTerm: b.billTerm,
-          tradeDirection: b.tradeDirection,
-          debtAmount: toMoneyStr(b.debtAmount),
-          tradeDate: b.tradeDate.toISOString().slice(0, 10),
-        })),
+        ...redacted.preview,
+        settlementDirection: settlement.settlementDirection,
+        unpaidBills: redacted.unpaidBills,
         latestWechatCheckout: latestWechat
           ? {
               id: latestWechat.id,
@@ -3248,10 +3412,7 @@ export class ContractService {
           throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '该合同已有待处理的退房审批');
         }
         const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate);
-        const debtSum = unpaidBills.reduce(
-          (acc, b) => (b.tradeDirection === 'RECEIVABLE' ? addMoney(acc, b.debtAmount) : acc),
-          '0.00',
-        );
+        const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
         const preview = calculateCheckoutPreview({
           depositMoney: await computeCheckoutDeposit(tx, c),
           monthlyRent: toMoneyStr(c.rentPrice),

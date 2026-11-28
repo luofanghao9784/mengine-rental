@@ -1,10 +1,10 @@
 import type { CoreBizType, CoreField3BizMatrix } from '@mengine/contracts';
 import { maskBankAccount, maskPersonName, maskPhone } from './crypto';
 import { evaluateCoreFieldEffectiveAccess } from './data-scope';
-import { toDecimal, toMoneyStr, type DecimalInput } from './money';
-import { REDACTED_MONEY } from './redaction-constants';
+import { toMoneyStr, type DecimalInput } from './money';
+import { REDACTED_MONEY } from './redacted-money';
 
-export { REDACTED_MONEY };
+export { REDACTED_MONEY, redactAggregate } from './redacted-money';
 
 export type RedactionParty = 'TENANT' | 'LANDLORD';
 
@@ -248,23 +248,6 @@ export function redactNullable<T>(
   if (!visible) return REDACTED_MONEY;
   if (value == null) return null;
   return value;
-}
-
-/**
- * 汇总的唯一入口。只要有一项不是明确可见，整笔返回 REDACTED_MONEY，不能先把可见行加出来。
- * 全部可见时用 decimal.js 求和，再按 money.ts 的 toMoneyStr 保留两位。
- */
-export function redactAggregate(
-  items: ReadonlyArray<{ amount: DecimalInput; visible: boolean }>,
-): string {
-  for (const item of items) {
-    if (item.visible !== true) return REDACTED_MONEY;
-  }
-  let sum = toDecimal(0);
-  for (const item of items) {
-    sum = sum.plus(toDecimal(item.amount));
-  }
-  return toMoneyStr(sum);
 }
 
 function maskIdCard(val: string): string {
