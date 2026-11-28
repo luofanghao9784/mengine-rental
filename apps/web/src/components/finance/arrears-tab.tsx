@@ -497,9 +497,11 @@ export function ArrearsTabPanel() {
                           收款
                         </button>
                       ) : null}
-                      <button type="button" onClick={() => onMarkBadDebt(b)} className="mw-qft-btn-more">
-                        坏账
-                      </button>
+                      {b.repaymentStatus === 'UNPAID' ? (
+                        <button type="button" onClick={() => onMarkBadDebt(b)} className="mw-qft-btn-more">
+                          坏账
+                        </button>
+                      ) : null}
                     </div>
                   </td>
                 </tr>

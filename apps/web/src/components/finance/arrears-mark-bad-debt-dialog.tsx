@@ -27,7 +27,7 @@ export function ArrearsMarkBadDebtDialog({
   const [submitting, setSubmitting] = useState(false);
   if (!open) return null;
 
-  const submit = async (isBadDebt: boolean) => {
+  const submit = async () => {
     setSubmitting(true);
     onError('');
     try {
@@ -35,8 +35,8 @@ export function ArrearsMarkBadDebtDialog({
         method: 'PATCH',
         body: {
           version,
-          isBadDebt,
-          badDebtRemark: remark || (isBadDebt ? `测试-勿用 欠款坏账标记` : null),
+          isBadDebt: true,
+          badDebtRemark: remark.trim() ? remark.trim() : null,
         },
       });
       onSuccess();
@@ -52,7 +52,9 @@ export function ArrearsMarkBadDebtDialog({
     <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/35 p-4">
       <div className="w-full max-w-md rounded-[10px] border border-[#e5eaf2] bg-white p-4 shadow-xl">
         <h3 className="text-[14px] font-semibold text-[#191b2e]">坏账标记 · {billCode}</h3>
-        <p className="mt-1 text-[12px] text-[#647189]">将账单标记为坏账后仍可在「坏账」筛选中查看。</p>
+        <p className="mt-1 text-[12px] text-[#647189]">
+          将账单标记为坏账后仍可在「坏账」筛选中查看。说明不填则不会写入欠款说明（全房通空说明行为待采集）。
+        </p>
         <textarea
           value={remark}
           onChange={(e) => setRemark(e.target.value)}
@@ -63,15 +65,7 @@ export function ArrearsMarkBadDebtDialog({
           <button type="button" className="mw-btn-secondary h-[32px] px-3 text-[12px]" onClick={onClose} disabled={submitting}>
             取消
           </button>
-          <button
-            type="button"
-            className="mw-btn-secondary h-[32px] px-3 text-[12px]"
-            onClick={() => void submit(false)}
-            disabled={submitting}
-          >
-            撤销坏账
-          </button>
-          <button type="button" className="mw-btn-primary h-[32px] px-3 text-[12px]" onClick={() => void submit(true)} disabled={submitting}>
+          <button type="button" className="mw-btn-primary h-[32px] px-3 text-[12px]" onClick={() => void submit()} disabled={submitting}>
             确认标记坏账
           </button>
         </div>

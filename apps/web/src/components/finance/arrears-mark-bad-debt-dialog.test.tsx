@@ -50,7 +50,12 @@ describe('ArrearsMarkBadDebtDialog', () => {
     });
     expect(apiRequest).toHaveBeenCalledWith(
       '/api/v1/finance/bills/bill-1',
-      expect.objectContaining({ method: 'PATCH', body: expect.objectContaining({ isBadDebt: true, version: 2 }) }),
+      expect.objectContaining({
+        method: 'PATCH',
+        body: expect.objectContaining({ isBadDebt: true, version: 2, badDebtRemark: null }),
+      }),
     );
+    const labels = Array.from(host.querySelectorAll('button')).map((b) => b.textContent?.trim());
+    expect(labels.some((t) => t === '撤销坏账')).toBe(false);
   });
 });

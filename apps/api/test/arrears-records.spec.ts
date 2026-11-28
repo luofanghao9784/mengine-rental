@@ -190,6 +190,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   });
 
   function arrearsRecordsUrl(query: string) {
+    if (query.includes('keyword=')) return query;
     const joiner = query.includes('?') ? '&' : '?';
     return `${query}${joiner}keyword=${encodeURIComponent(arrearsScopeTag)}`;
   }
@@ -270,6 +271,11 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       token: adminToken,
     });
     expect(listAfterBad.json.data.summary.unpaidDebtTotal).toBe('2000.00');
+    const allFilter = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=ALL'), {
+      token: adminToken,
+    });
+    expect(allFilter.status).toBe(200);
+    expect(allFilter.json.data.summary.unpaidDebtTotal).toBe('2000.00');
     const badFilter = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=BAD_DEBT'), {
       token: adminToken,
     });
@@ -312,9 +318,58 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     );
   });
 
-  it('R6 金额与汇总遮蔽；旧接口形状不变', async () => {
+  it('统计月份：按 UTC 日历边界含 3/1–3/31 不含相邻日', async () => {
+    const feb = await createReceivableBill('100.00', '2026-02-28', '测试-勿用 二月');
+    const marStart = await createReceivableBill('200.00', '2026-03-01', '测试-勿用 三月头');
+    const marEnd = await createReceivableBill('400.00', '2026-03-31', '测试-勿用 三月尾');
+    const apr = await createReceivableBill('800.00', '2026-04-01', '测试-勿用 四月');
+    const mar = await req(
+      'GET',
+      arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=ALL&statMonth=2026-03'),
+      { token: adminToken },
+    );
+    expect(mar.status).toBe(200);
+    const marIds = new Set(mar.json.data.items.map((r: { id: string }) => r.id));
+    expect(marIds.has(feb.id)).toBe(false);
+    expect(marIds.has(marStart.id)).toBe(true);
+    expect(marIds.has(marEnd.id)).toBe(true);
+    expect(marIds.has(apr.id)).toBe(false);
+    expect(mar.json.data.summary.unpaidDebtTotal).toBe('600.00');
+    const febOnly = await req(
+      'GET',
+      arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=ALL&statMonth=2026-02'),
+      { token: adminToken },
+    );
+    const febIds = new Set(febOnly.json.data.items.map((r: { id: string }) => r.id));
+    expect(febIds.has(feb.id)).toBe(true);
+    expect(febIds.has(marStart.id)).toBe(false);
+  });
+
+  it('R6 姓名关键字搜索不匹配脱敏侧；金额与汇总遮蔽', async () => {
+    const probe = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+      token: adminToken,
+    });
+    expect(probe.json.data.items.length).toBeGreaterThan(0);
+    const sampleName = probe.json.data.items[0].counterpartyName as string;
+    const adminHit = await req(
+      'GET',
+      arrearsRecordsUrl(
+        `/api/v1/finance/arrears-records?category=OTHER_TO_US&keyword=${encodeURIComponent(sampleName)}`,
+      ),
+      { token: adminToken },
+    );
+    expect(adminHit.json.data.items.length).toBeGreaterThan(0);
+    const r6Hit = await req(
+      'GET',
+      arrearsRecordsUrl(
+        `/api/v1/finance/arrears-records?category=OTHER_TO_US&keyword=${encodeURIComponent(sampleName)}`,
+      ),
+      { token: r6Token },
+    );
+    expect(r6Hit.json.data.items.length).toBe(0);
     const masked = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US'), { token: r6Token });
     expect(masked.status).toBe(200);
+    expect(masked.json.data.items.length).toBeGreaterThan(0);
     for (const row of masked.json.data.items) {
       if (row.tradeDirection === 'RECEIVABLE') {
         expect(row.receivableAmount).toBe(REDACTED_MONEY);
@@ -334,10 +389,16 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     }
   });
 
-  it('R9 他公司不可读', async () => {
+  it('R9 他公司列表不含本公司账单；带本公司 storeId 返回 404', async () => {
+    expect(billIds.length).toBeGreaterThan(0);
+    const alphaBillId = billIds[0];
     const cross = await req('GET', '/api/v1/finance/arrears-records', { token: betaToken });
     expect(cross.status).toBe(200);
-    expect(cross.json.data.items.every((r: { storeId: string }) => r.storeId !== storeId)).toBe(true);
+    expect(cross.json.data.items.some((r: { id: string }) => r.id === alphaBillId)).toBe(false);
+    const betaStoreProbe = await req('GET', `/api/v1/finance/arrears-records?storeId=${encodeURIComponent(storeId)}`, {
+      token: betaToken,
+    });
+    expect(betaStoreProbe.status).toBe(404);
   });
 
   it('R7 无 FINANCE_BILL_VIEW 返回 403', async () => {

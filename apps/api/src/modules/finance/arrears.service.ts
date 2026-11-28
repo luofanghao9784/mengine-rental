@@ -59,6 +59,15 @@ function coreBizType(value: string | null | undefined): CoreBizType {
   return 'WHOLE';
 }
 
+function calendarDayInShanghai(value: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(value);
+}
+
 function settledAfterOverdue(bill: ArrearsBillDb): boolean {
   if (bill.billStatus !== 'SETTLED') return false;
   if (bill.flowAllocations.length === 0) return bill.isOverdue || bill.overdueDays > 0;
@@ -69,7 +78,7 @@ function settledAfterOverdue(bill: ArrearsBillDb): boolean {
   }
   if (!lastAt) return bill.isOverdue || bill.overdueDays > 0;
   const tradeDay = bill.tradeDate.toISOString().slice(0, 10);
-  const lastDay = lastAt.toISOString().slice(0, 10);
+  const lastDay = calendarDayInShanghai(lastAt);
   return lastDay > tradeDay;
 }
 
@@ -140,9 +149,12 @@ function resolveCounterpartyPhoneVisible(actor: FieldRedactionActor, tenant: Ten
 function statMonthRange(statMonth: string): { gte: Date; lt: Date } {
   const year = Number(statMonth.slice(0, 4));
   const monthIndex = Number(statMonth.slice(5, 7));
-  const start = new Date(`${statMonth}-01T00:00:00+08:00`);
-  const nextMonth = monthIndex === 12 ? `${year + 1}-01` : `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
-  return { gte: start, lt: new Date(`${nextMonth}-01T00:00:00+08:00`) };
+  const start = new Date(`${statMonth}-01T00:00:00.000Z`);
+  const nextMonth =
+    monthIndex === 12
+      ? `${year + 1}-01-01`
+      : `${year}-${String(monthIndex + 1).padStart(2, '0')}-01`;
+  return { gte: start, lt: new Date(`${nextMonth}T00:00:00.000Z`) };
 }
 
 function isBillEligibleForArrears(bill: ArrearsBillDb): boolean {
@@ -337,10 +349,14 @@ export class ArrearsService {
         if (!matchesArrearsRepaymentFilter(query.repaymentFilter, statusInput)) return false;
         if (!matchesArrearsOverdueTerm(query.overdueTerm, bill)) return false;
         if (keyword) {
+          const nameVisible = resolveCounterpartyNameVisible(actor, tenant, bill);
+          const phoneVisible = resolveCounterpartyPhoneVisible(actor, tenant, bill);
           const hit =
             bill.billCode.toLowerCase().includes(keyword) ||
-            bill.counterpartyName.toLowerCase().includes(keyword) ||
-            (bill.propertyAddressSnapshot || '').toLowerCase().includes(keyword);
+            (nameVisible && bill.counterpartyName.toLowerCase().includes(keyword)) ||
+            (bill.propertyAddressSnapshot || '').toLowerCase().includes(keyword) ||
+            (phoneVisible &&
+              (bill.contract?.counterpartyPhoneMasked || '').toLowerCase().includes(keyword));
           if (!hit) return false;
         }
         return true;

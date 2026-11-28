@@ -91,8 +91,13 @@ export type ArrearsSummaryRow = { debtAmount: DecimalInput; repaymentStatus: Arr
 export function sumUnpaidArrearsDebt(rows: readonly ArrearsSummaryRow[]): string {
   let total = toDecimal('0.00');
   for (const row of rows) {
-    if (row.repaymentStatus !== 'UNPAID') continue;
-    total = total.plus(toDecimal(row.debtAmount));
+    if (row.repaymentStatus === 'UNPAID') {
+      total = total.plus(toDecimal(row.debtAmount));
+      continue;
+    }
+    if (row.repaymentStatus === 'BAD_DEBT' && ARREARS_BAD_DEBT_COUNTS_IN_UNPAID_TOTAL) {
+      total = total.plus(toDecimal(row.debtAmount));
+    }
   }
   return toMoneyStr(total);
 }
