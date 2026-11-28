@@ -50,8 +50,8 @@ import {
   formatReserveHousingLayout,
   formatReserveHousingSuitableTypes,
 } from './reserve-housing-columns';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
-  RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER,
   ReserveHousingFormModal,
   buildReserveHousingFormBody,
   createEmptyReserveHousingForm,
@@ -307,7 +307,7 @@ export function ReserveHousingTab({
     setFormBusinessType(row.businessType);
     setFormPlateType(row.plateType);
     // 接口在底价不可见时返回占位符；此时表单显示空，保存时也不带该键，避免清掉真值。
-    const priceHidden = row.expectedPrice === RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER;
+    const priceHidden = row.expectedPrice === REDACTED_MONEY;
     setExpectedPriceUnchanged(priceHidden);
     setFormState({
       storeId: row.storeId,
@@ -573,8 +573,7 @@ export function ReserveHousingTab({
   const activeRowForMenu = openRowMenu ? filteredHousings.find((r) => r.id === openRowMenu.id) || null : null;
 
   /** 转房弹窗里是否处在「底价被遮蔽」状态：此时房东底价不可填，留空由服务端沿用真值。 */
-  const convertPriceHidden =
-    convertTarget?.expectedPrice === RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER;
+  const convertPriceHidden = convertTarget?.expectedPrice === REDACTED_MONEY;
 
   return (
     <>
@@ -950,7 +949,7 @@ export function ReserveHousingTab({
                                   // 挂牌月租留空交必填校验，避免把 5000 / 4000 写成正式房源的价格。
                                   const priceKnown =
                                     rh.expectedPrice != null &&
-                                    rh.expectedPrice !== RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER;
+                                    rh.expectedPrice !== REDACTED_MONEY;
                                   setConvertForm({
                                     communityId: '',
                                     doorNumber: rh.doorNumber || '',
@@ -1182,6 +1181,7 @@ export function ReserveHousingTab({
         }}
         onSubmitAndNext={() => void submitForm('next')}
         onClose={() => setFormOpen(false)}
+        expectedPriceHidden={formMode === 'edit' && expectedPriceUnchanged}
       />
 
       {followTarget && (
@@ -1259,6 +1259,7 @@ export function ReserveHousingTab({
               />
               <input
                 aria-label="转正收房底价"
+                required={!convertPriceHidden}
                 placeholder={convertPriceHidden ? '无权查看，留空沿用原底价' : '收房底价'}
                 value={convertForm.ownerFloorPrice}
                 onChange={(e) => setConvertForm({ ...convertForm, ownerFloorPrice: e.target.value })}

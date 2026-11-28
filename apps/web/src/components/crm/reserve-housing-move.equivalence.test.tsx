@@ -69,7 +69,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     ).toBe('pageSize=100&onlyMine=true');
   });
 
-  it('录入请求体与搬家前逐字相同（金额不归一、首尾空格去掉）', () => {
+  it('录入请求体与搬家前一致（金额提交不经 normalizeMoneyInput，首尾空格去掉，由服务端校验两位小数）', () => {
     expect(
       buildReserveHousingFormBody({ form: form(), businessType: 'JOINT', plateType: 'PRIVATE', mode: 'create' }),
     ).toEqual({
@@ -177,7 +177,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     }
   });
 
-  it('转房请求体与搬家前逐字相同（社区回退到列表第一个）', () => {
+  it('转房请求体：挂牌金额归一、收房底价留空为 null（社区回退到列表第一个）', () => {
     expect(
       buildReserveHousingConvertBody(
         { communityId: '', doorNumber: '608室', roomNumber: '整套', pricingAmount: '1800', ownerFloorPrice: '' },

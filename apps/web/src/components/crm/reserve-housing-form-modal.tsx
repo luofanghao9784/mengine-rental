@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo } from 'react';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Plus, X } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import { CRM_SOURCE_CHANNEL_LABELS } from '@/lib/labels';
@@ -121,8 +122,8 @@ export interface ReserveHousingFormBodyOptions {
   expectedPriceUnchanged?: boolean;
 }
 
-/** 业主底价在列表 / 详情里不可见时接口返回的占位，与 `REDACTED_MONEY` 同值。 */
-export const RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER = '***';
+/** 储备房源页复用金额遮蔽占位，与列表接口口径一致。 */
+export { REDACTED_MONEY };
 
 /**
  * 录入 / 编辑弹窗的请求体。空串折成 null，金额与面积原样交给服务端校验。
@@ -202,6 +203,8 @@ export interface ReserveHousingFormModalProps {
   /** 「保存并下一步」：保存后清空表单继续录入下一套。 */
   onSubmitAndNext: () => void;
   onClose: () => void;
+  /** 编辑模式下底价被遮蔽：禁用输入、不参与必填校验，提交不带 expectedPrice（B1）。 */
+  expectedPriceHidden?: boolean;
 }
 
 const FIELD_CLASS =
@@ -246,10 +249,13 @@ export function ReserveHousingFormModal({
   onSubmit,
   onSubmitAndNext,
   onClose,
+  expectedPriceHidden = false,
 }: ReserveHousingFormModalProps) {
   const detailOptions = useMemo(() => [...RESERVE_HOUSING_DETAIL_OPTIONS_PENDING], []);
 
   if (!open) return null;
+
+  const priceFieldLocked = mode === 'edit' && expectedPriceHidden;
 
   const patch = (partial: Partial<ReserveHousingFormState>) => onFormChange({ ...form, ...partial });
   const patchDetail = (key: keyof ReserveHousingDetailInfoValues, value: string) =>
@@ -481,14 +487,17 @@ export function ReserveHousingFormModal({
               </MwSelect>
             </label>
             <label>
-              <FieldLabel required>业主底价（元/月）</FieldLabel>
+              <FieldLabel required={!priceFieldLocked}>业主底价（元/月）</FieldLabel>
               <input
                 aria-label="业主底价"
-                required
+                required={!priceFieldLocked}
+                disabled={priceFieldLocked}
+                readOnly={priceFieldLocked}
                 inputMode="decimal"
                 value={form.expectedPrice}
                 onChange={(e) => patch({ expectedPrice: e.target.value })}
-                className={`${FIELD_CLASS} font-mono`}
+                placeholder={priceFieldLocked ? '无权查看，保持原底价' : undefined}
+                className={`${FIELD_CLASS} font-mono${priceFieldLocked ? ' cursor-not-allowed bg-[#f3f6fa] text-[#8b8fa3]' : ''}`}
               />
             </label>
             <label>

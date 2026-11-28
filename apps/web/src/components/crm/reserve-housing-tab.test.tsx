@@ -20,9 +20,9 @@ import {
   formatReserveHousingSuitableTypes,
 } from './reserve-housing-columns';
 import { ReserveHousingTab } from './reserve-housing-tab';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
   EMPTY_DETAIL_INFO,
-  RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER,
   RESERVE_HOUSING_REQUIRED_FIELDS,
   ReserveHousingFormModal,
   buildReserveHousingFormBody,
@@ -57,7 +57,10 @@ function renderTab() {
   );
 }
 
-function renderForm(overrides: Partial<ReserveHousingFormState> = {}) {
+function renderForm(
+  overrides: Partial<ReserveHousingFormState> = {},
+  modalProps: Partial<React.ComponentProps<typeof ReserveHousingFormModal>> = {},
+) {
   return renderToStaticMarkup(
     <ReserveHousingFormModal
       open
@@ -73,6 +76,7 @@ function renderForm(overrides: Partial<ReserveHousingFormState> = {}) {
       onSubmit={vi.fn()}
       onSubmitAndNext={vi.fn()}
       onClose={vi.fn()}
+      {...modalProps}
     />,
   );
 }
@@ -203,6 +207,17 @@ describe('录入房源弹窗：必填星号与字段', () => {
     expect(html.includes('保存并下一步')).toBe(true);
     expect(html.includes('保存后清空表单，继续录入下一套')).toBe(true);
   });
+
+  it('编辑且底价遮蔽时，业主底价禁用、非必填并显示占位提示（B1）', () => {
+    const html = renderForm(
+      { expectedPrice: '' },
+      { mode: 'edit', expectedPriceHidden: true },
+    );
+    expect(html.includes('无权查看，保持原底价')).toBe(true);
+    expect(html.includes('disabled=""')).toBe(true);
+    const priceBlock = html.slice(html.indexOf('aria-label="业主底价"') - 80, html.indexOf('aria-label="业主底价"') + 120);
+    expect(priceBlock.includes('required=""')).toBe(false);
+  });
 });
 
 describe('录入房源请求体：新列与空值', () => {
@@ -297,7 +312,7 @@ describe('储备房源金额脱敏展示口径', () => {
   });
 
   it('编辑回显遇到星号占位时，请求体不带 expectedPrice（B1）', () => {
-    expect(shielded.expectedPrice).toBe(RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER);
+    expect(shielded.expectedPrice).toBe(REDACTED_MONEY);
 
     const form: ReserveHousingFormState = {
       ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
@@ -402,8 +417,7 @@ describe('B3 转正式房源：底价被遮蔽时不预填金额', () => {
       tabSource.indexOf('确认转正式房源'),
     );
     expect(convertBlock.includes('无权查看，留空沿用原底价')).toBe(true);
-    // 房东底价不再是 required：留空由服务端回退到储备房源真值
-    const floorInput = convertBlock.slice(convertBlock.indexOf('aria-label="转正收房底价"') - 120, convertBlock.indexOf('aria-label="转正收房底价"'));
-    expect(floorInput.includes('required')).toBe(false);
+    // 有权看价时收房底价必填；遮蔽时 required={!convertPriceHidden}
+    expect(convertBlock.includes('required={!convertPriceHidden}')).toBe(true);
   });
 });
