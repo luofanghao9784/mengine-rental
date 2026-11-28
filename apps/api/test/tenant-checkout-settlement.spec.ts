@@ -814,10 +814,11 @@ describe('租客退房 v2 权限清单与金额核对', () => {
         orderBy: { submittedAt: 'desc' },
       });
     });
-    expect(approval?.id).toBeTruthy();
-    const detail = await req('GET', `/api/v1/approvals/${approval?.id}`, { token: adminToken });
+    expect(approval).toMatchObject({ auditStatus: 'PENDING', bizScene: 'TENANT_CHECKOUT' });
+    const approvalId = approval!.id;
+    const detail = await req('GET', `/api/v1/approvals/${approvalId}`, { token: adminToken });
     expect(detail.status).toBe(200);
-    const decision = await req('POST', `/api/v1/approvals/${approval?.id}/decision`, {
+    const decision = await req('POST', `/api/v1/approvals/${approvalId}/decision`, {
       token: adminToken,
       body: { decision: 'APPROVE', version: (detail.json as { data: { version: number } }).data.version },
     });

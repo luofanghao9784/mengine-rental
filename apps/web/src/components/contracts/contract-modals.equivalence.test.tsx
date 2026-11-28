@@ -428,9 +428,8 @@ describe('合同弹窗搬家后的请求等价', () => {
       );
     });
     await settle();
-    const confirm = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('确定'));
-    expect(confirm).toBeTruthy();
-    expect((confirm as HTMLButtonElement).disabled).toBe(true);
+    const confirm = buttonByText(host, '确定');
+    expect(confirm.disabled).toBe(true);
   });
 
   it('v2 修改违约金后重新请求预览并展示新合计', async () => {
@@ -476,7 +475,7 @@ describe('合同弹窗搬家后的请求等价', () => {
       );
     });
     await settle();
-    expect(host.textContent).toMatch(/2289\.96/);
+    expect(host.textContent).toContain('-2289.96');
     const breachBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '违约退房');
     if (!breachBtn) throw new Error('找不到违约退房');
     await act(async () => {
@@ -489,7 +488,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     expect(recordedCalls().some((c) => c.path.includes('penaltyAmount=600.00') || c.path.includes('penaltyAmount=600'))).toBe(
       true,
     );
-    expect(host.textContent).toMatch(/1689\.96/);
+    expect(host.textContent).toContain('-1689.96');
   });
 
   it('列表壳按收付方向标记，房东本批不包进壳', () => {

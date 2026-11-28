@@ -160,7 +160,9 @@ describe('SettlementLinesEditor', () => {
     expect(formatSettlementTotalLabel(REDACTED_MONEY).text).toBe(`${REDACTED_MONEY}元`);
     const rowSpans = container!.querySelectorAll('.mb-1 span.font-mono');
     expect([...rowSpans].map((el) => el.textContent)).toEqual([REDACTED_MONEY]);
-    expect(container!.querySelector('button')?.textContent).toContain(`¥${REDACTED_MONEY}`);
+    const foldButton = container!.querySelector('button');
+    if (!foldButton) throw new Error('missing settlement fold button');
+    expect(foldButton.textContent).toStrictEqual(`收 应退还租客：¥${REDACTED_MONEY}`);
     expect(container!.textContent).not.toMatch(/1483\.70/);
     expect(container!.textContent).not.toMatch(/1500\.00/);
     const input = container!.querySelector('input');
