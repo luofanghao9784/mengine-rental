@@ -274,6 +274,7 @@ export function MwSelect({
                       key={`${opt.value}-${idx}`}
                       type="button"
                       role="option"
+                      data-value={opt.value}
                       aria-selected={isSelected}
                       disabled={opt.disabled}
                       onMouseEnter={() => setHighlightIdx(idx)}
