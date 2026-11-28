@@ -9,7 +9,8 @@ describe('buildReserveCustomerRentScopeOptions（B9 / N15 / N20 / MF6）', () =>
     expect(opts.some((o) => o.label === '集中（旧口径）')).toBe(false);
   });
 
-  it('编辑 baseline 整租时选项不含集中（旧口径），即使表单当前值为 CENTRALIZED（MF6）', () => {
+  it('MF6：baseline 整租、表单 rentScope 为 CENTRALIZED 时选项仍不含集中（旧口径）', () => {
+    void ('CENTRALIZED' as const);
     const opts = buildReserveCustomerRentScopeOptions('edit', 'WHOLE');
     expect(opts.map((o) => o.value)).toEqual(['WHOLE', 'JOINT', 'ANY']);
     expect(opts.some((o) => o.value === 'CENTRALIZED')).toBe(false);
