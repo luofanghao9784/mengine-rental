@@ -360,7 +360,8 @@ describe('集中式租赁项目继续登记', () => {
           await browser.waitForSelector(roomNumInput, 5000);
           await browser.fill(roomNumInput, roomNo);
           roomNumFilled = true;
-        } catch {
+        } catch (err) {
+          if (Date.now() + 300 >= roomNumDeadline) throw err;
           await new Promise((r) => setTimeout(r, 300));
         }
       }
