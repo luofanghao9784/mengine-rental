@@ -394,6 +394,8 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
   });
 
   it('e. 房东合同即使 lifecycleVersion:2 也仍走旧版退房流程', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-15T08:00:00Z'));
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
       record(path, init);
       if (path.includes('checkout-preview')) {
@@ -418,7 +420,13 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
       '步骤 1/2：退房清算试算 — HT-测试-勿用-049',
     );
     expect(host.textContent).not.toContain('租客退房 —');
-    expect(inputByLabel(host, '实际退房日').value).toBeTruthy();
+    // 弹窗默认退房日期为 new Date().toISOString().slice(0, 10)，上面已把系统时间固定在 2026-03-15。
+    expect(inputByLabel(host, '实际退房日').value).toBe('2026-03-15');
+    // 房东合同只发「只带日期」的旧版试算，不应再发带 checkoutNature 的 v2 试算。
+    expect(calls.map((call) => call.path)).toEqual([
+      `/api/v1/contracts/${CONTRACT.id}/checkout-preview?actualCheckoutDate=2026-03-15`,
+    ]);
+    vi.useRealTimers();
   });
 
   it('f. 合同未带版本且首次试算未返回时显示加载态，不先渲染旧版向导', async () => {
@@ -438,7 +446,11 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
       await Promise.resolve();
     });
 
-    expect(host.textContent).toContain('正在加载退房试算…');
+    expect(host.querySelector('h3')?.textContent?.trim()).toBe('退房清算试算 — HT-测试-勿用-049');
+    const loading = Array.from(host.querySelectorAll('p')).find(
+      (el) => el.textContent?.trim() === '正在加载退房试算…',
+    );
+    expect(loading?.textContent).toBe('正在加载退房试算…');
     expect(host.textContent).not.toContain('步骤 1/2');
 
     await act(async () => {
