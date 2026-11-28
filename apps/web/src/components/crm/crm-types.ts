@@ -46,3 +46,25 @@ export interface ReserveHousingRow {
   followUpLogs?: FollowUpLogEntry[];
   createdAt?: string;
 }
+
+export interface ReserveCustomerRow {
+  id: string;
+  storeId: string;
+  storeName: string;
+  clientSurname: string;
+  salutation: string | null;
+  phoneMasked: string | null;
+  seekRentAddress: string | null;
+  businessType: string | null;
+  demandTypeCode?: string | null;
+  sourceChannelCode?: string | null;
+  minMoney: string | null;
+  maxMoney: string | null;
+  urgencyLevel: string | null;
+  clientState: string;
+  publicOrPrivate: number;
+  salesmanMemberId?: string | null;
+  followerMemberId?: string | null;
+  followUpAt: string | null;
+  followUpLogs?: FollowUpLogEntry[];
+}
