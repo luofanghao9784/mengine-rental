@@ -8,6 +8,7 @@ import {
   RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS,
   RESERVE_CUSTOMER_PURPOSE_OPTIONS,
   RESERVE_CUSTOMER_SALUTATION_OPTIONS,
+  RESERVE_CUSTOMER_SOURCE_ALL_LABEL,
   RESERVE_CUSTOMER_SOURCE_OPTIONS,
 } from '@mengine/contracts';
 import type { ReserveCustomerRow } from './crm-types';
@@ -129,6 +130,21 @@ const SAMPLE_ROW: ReserveCustomerRow = {
   followUpCount: 2,
   followUpLogs: [],
   createdAt: '2026-11-28T08:00:00.000Z',
+};
+
+const LEGACY_ROW: ReserveCustomerRow = {
+  ...SAMPLE_ROW,
+  id: '33333333-0000-4000-8000-000000000099',
+  businessType: 'CENTRALIZED',
+  demandTypeCode: 'join_demand',
+  rentScope: 'CENTRALIZED',
+  layoutRooms: null,
+  rentTypeLabel: '集中（旧口径）',
+  layoutLabel: '合租求租（旧口径）',
+  sourceChannelCode: 'mini_program',
+  sourceChannelLabel: '微信小程序',
+  purposeCode: 'lease_self_occupation',
+  purposeLabel: '自住',
 };
 
 describe('储备客源列：列头与顺序', () => {
@@ -354,15 +370,44 @@ describe('储备客源请求', () => {
     expect(form.minArea).toBe('30.00');
     expect(form.maxMoney).toBe('2000.00');
     expect(form.layoutRooms).toBe('2室');
-    const body = buildReserveCustomerQftEditBody(form);
+    const body = buildReserveCustomerQftEditBody(form, SAMPLE_ROW);
     expect(Object.keys(body)).not.toContain('phone');
     expect(JSON.stringify(body)).not.toContain('138****0000');
     expect(body).toMatchObject({ rentScope: 'WHOLE', layoutRooms: '2室', minMoney: '1000.00', maxMoney: '2000.00' });
-    expect(buildReserveCustomerQftEditBody({ ...form, phone: '13900000009' })).toMatchObject({ phone: '13900000009' });
+    expect(buildReserveCustomerQftEditBody({ ...form, phone: '13900000009' }, SAMPLE_ROW)).toMatchObject({
+      phone: '13900000009',
+    });
+  });
+
+  it('B1 旧口径集中+join_demand 只改着急程度时不提交 rentScope/layoutRooms，避免清空库字段', () => {
+    const form = reserveCustomerRowToQftEditForm(LEGACY_ROW);
+    expect(form.rentScope).toBe('CENTRALIZED');
+    expect(form.layoutRooms).toBe('');
+    const body = buildReserveCustomerQftEditBody({ ...form, urgencyLevel: 'LOW' }, LEGACY_ROW);
+    expect(body).toMatchObject({ urgencyLevel: 'LOW' });
+    expect(body).not.toHaveProperty('rentScope');
+    expect(body).not.toHaveProperty('layoutRooms');
+  });
+
+  it('B1 列表展示集中旧口径与旧户型文案，不折成「不限」', () => {
+    mockState.customers = [LEGACY_ROW];
+    const html = renderTab();
+    expect(html).toContain('集中（旧口径）');
+    expect(html).toContain('合租求租（旧口径）');
+    expect(html).not.toContain('>不限<');
   });
 });
 
 describe('录入求租弹窗', () => {
+  it('B2 客户来源默认「全部」、租赁用途默认「自住」', () => {
+    const empty = createEmptyReserveCustomerQftForm({ storeId: STORE_ID, salesmanMemberId: MEMBER_ID });
+    expect(empty.sourceChannelCode).toBe(RESERVE_CUSTOMER_SOURCE_ALL_LABEL);
+    expect(empty.purposeCode).toBe('自住');
+    const html = renderForm('create');
+    expect(html).toContain('>全部<');
+    expect(html).toContain('>自住<');
+  });
+
   it('包含 raw2 的字段与保存 / 关闭按钮', () => {
     const html = renderForm('create');
     for (const label of [

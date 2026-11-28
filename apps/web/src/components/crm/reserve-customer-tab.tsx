@@ -258,7 +258,7 @@ export function ReserveCustomerTab({
       } else if (editingCustomer) {
         await apiRequest(`/api/v1/crm/reserve-customers/${editingCustomer.id}`, {
           method: 'PATCH',
-          body: buildReserveCustomerQftEditBody(formState),
+          body: buildReserveCustomerQftEditBody(formState, editingCustomer),
         });
         onNotice('已保存储备客源信息');
       }
@@ -699,9 +699,9 @@ export function ReserveCustomerTab({
                         {rc.seekRentAddress || '—'}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                        {reserveCustomerRentScopeLabel(rc.rentScope)}
+                        {rc.rentTypeLabel ?? reserveCustomerRentScopeLabel(rc.rentScope)}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.layoutRooms || '—'}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.layoutLabel || rc.layoutRooms || '—'}</td>
                       <td className="whitespace-nowrap px-3 py-2 font-mono text-[#191b2e] tabular-nums">
                         {formatReserveCustomerRange(rc.minArea, rc.maxArea) ?? '—'}
                       </td>
@@ -709,11 +709,12 @@ export function ReserveCustomerTab({
                         {formatReserveCustomerRange(rc.minMoney, rc.maxMoney) ?? '—'}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                        {rc.sourceChannelCode
-                          ? CRM_SOURCE_CHANNEL_LABELS[rc.sourceChannelCode] || rc.sourceChannelCode
-                          : '—'}
+                        {rc.sourceChannelLabel ??
+                          (rc.sourceChannelCode
+                            ? CRM_SOURCE_CHANNEL_LABELS[rc.sourceChannelCode] || rc.sourceChannelCode
+                            : '全部')}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.purposeCode || '—'}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.purposeLabel || rc.purposeCode || '—'}</td>
                       <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">
                         {salesmanName || '未分配'}
                       </td>

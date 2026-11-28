@@ -15,28 +15,10 @@ import {
   RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
   RESERVE_CUSTOMER_URGENCY_OPTIONS,
 } from './reserve-customer-columns';
-import type {
-  ReserveCustomerCreateFormValues,
-  ReserveCustomerQftFormValues,
+import {
+  RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT,
+  type ReserveCustomerQftFormValues,
 } from './reserve-customer-requests';
-
-/** 搬家前的旧录入表单初值；`reserve-customer-move.equivalence.test.tsx` 用它锁住旧请求体形状。 */
-export function createEmptyReserveCustomerForm(): ReserveCustomerCreateFormValues {
-  return {
-    storeId: '',
-    clientSurname: '',
-    salutation: '先生',
-    phone: '',
-    seekRentAddress: '',
-    businessType: 'JOINT',
-    demandTypeCode: 'join_demand',
-    sourceChannelCode: 'mini_program',
-    minMoney: '',
-    maxMoney: '',
-    urgencyLevel: 'HIGH',
-    publicOrPrivate: 1,
-  };
-}
 
 const FIELD_CLASS =
   'h-[32px] w-full rounded-[7px] border border-[#dce4ec] bg-white px-2 text-[12.5px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none';
@@ -174,7 +156,7 @@ export function ReserveCustomerFormModal({
                   onChange={(e) => patch({ sourceChannelCode: e.target.value })}
                   className="w-full"
                 >
-                  <option value="">请选择</option>
+                  <option value={RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT}>{RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT}</option>
                   {RESERVE_CUSTOMER_SOURCE_OPTIONS.map((o) => (
                     <option key={o} value={o}>
                       {o}
@@ -271,7 +253,13 @@ export function ReserveCustomerFormModal({
                 onChange={(e) => patch({ rentScope: e.target.value as ReserveCustomerQftFormValues['rentScope'] })}
                 className="w-full"
               >
-                {RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS.map((o) => (
+                {(create
+                  ? RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS
+                  : [
+                      ...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
+                      { value: 'CENTRALIZED' as const, label: '集中（旧口径）' },
+                    ]
+                ).map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
                   </option>
@@ -288,7 +276,7 @@ export function ReserveCustomerFormModal({
                 onChange={(e) => patch({ layoutRooms: e.target.value })}
                 className="w-full"
               >
-                <option value="">请选择</option>
+                {create ? <option value="">请选择</option> : null}
                 {RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS.map((o) => (
                   <option key={o} value={o}>
                     {o}

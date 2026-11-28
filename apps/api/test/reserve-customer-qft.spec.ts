@@ -242,6 +242,10 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     followUpCount: number;
     storeName: string;
     phoneMasked: string | null;
+    rentTypeLabel?: string;
+    layoutLabel?: string;
+    sourceChannelLabel?: string;
+    purposeLabel?: string;
   }
 
   async function listCustomers(token: string, query = ''): Promise<CustomerRow[]> {
@@ -660,6 +664,100 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
       body: { minArea: '100' },
     });
     expect(badArea.status).toBe(400);
+  });
+
+  it('B1 旧口径 CENTRALIZED+join_demand 仅改着急程度不丢 businessType 与 demandTypeCode', async () => {
+    const phone = newPhone();
+    const created = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        clientSurname: `测试-勿用 B1-${tag}`,
+        phone,
+        businessType: 'CENTRALIZED',
+        demandTypeCode: 'join_demand',
+        sourceChannelCode: 'mini_program',
+        purposeCode: 'lease_self_occupation',
+        minMoney: '1000.00',
+        maxMoney: '2000.00',
+        urgencyLevel: 'HIGH',
+        publicOrPrivate: 1,
+      },
+    });
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    createdCustomerIds.push(created.json.data.id);
+    const listed = (await listCustomers(adminToken)).find((r) => r.id === created.json.data.id)!;
+    expect(listed.rentTypeLabel).toBe('集中（旧口径）');
+    expect(listed.layoutLabel).toBe('合租求租（旧口径）');
+
+    const patchOnly = await req('PATCH', `/api/v1/crm/reserve-customers/${created.json.data.id}`, {
+      token: adminToken,
+      body: { urgencyLevel: 'LOW' },
+    });
+    expect(patchOnly.status).toBe(200);
+    let raw = await rawRow(created.json.data.id);
+    expect(raw.businessType).toBe('CENTRALIZED');
+    expect(raw.demandTypeCode).toBe('join_demand');
+
+    const patchBugShape = await req('PATCH', `/api/v1/crm/reserve-customers/${created.json.data.id}`, {
+      token: adminToken,
+      body: { urgencyLevel: 'MEDIUM', rentScope: 'ANY', layoutRooms: null },
+    });
+    expect(patchBugShape.status).toBe(200);
+    raw = await rawRow(created.json.data.id);
+    expect(raw.businessType).toBe('CENTRALIZED');
+    expect(raw.demandTypeCode).toBe('join_demand');
+  });
+
+  it('B3 导出客户来源与用途中文与列表一致（旧英文码）', async () => {
+    const phone = newPhone();
+    const created = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        clientSurname: `测试-勿用 B3-${tag}`,
+        phone,
+        businessType: 'WHOLE',
+        demandTypeCode: 'whole_demand',
+        sourceChannelCode: 'walk_in',
+        purposeCode: 'lease_work',
+        minMoney: '1200.00',
+        maxMoney: '2200.00',
+        urgencyLevel: 'MEDIUM',
+        publicOrPrivate: 1,
+      },
+    });
+    expect(created.status).toBe(201);
+    createdCustomerIds.push(created.json.data.id);
+    const surname = `测试-勿用 B3-${tag}`;
+    const listed = (await listCustomers(adminToken, `clientSurname=${encodeURIComponent(surname)}`)).find(
+      (r) => r.id === created.json.data.id,
+    )!;
+    expect(listed.sourceChannelLabel).toBe('上门咨询');
+    expect(listed.purposeLabel).toBe('办公');
+    expect(listed.layoutLabel).toBe('整租求租（旧口径）');
+
+    const exportRes = await req('GET', `/api/v1/crm/reserve-customers/export?clientSurname=${encodeURIComponent(surname)}`, {
+      token: adminToken,
+    });
+    expect(exportRes.status).toBe(200);
+    const rows = sheetRows(exportRes.raw);
+    const header = rows[0].map((c) => String(c));
+    const srcCol = header.indexOf('客户来源');
+    const purCol = header.indexOf('用途');
+    expect(srcCol).toBeGreaterThanOrEqual(0);
+    expect(purCol).toBeGreaterThanOrEqual(0);
+    const dataRow = rows.find((r) => String(r[1]) === surname);
+    expect(dataRow).toBeTruthy();
+    expect(String(dataRow![srcCol])).toBe('上门咨询');
+    expect(String(dataRow![purCol])).toBe('办公');
+  });
+
+  it('N3 重复 query 参数返回 400 而非 500', async () => {
+    expect((await req('GET', '/api/v1/crm/reserve-customers?demandKind=RENT&demandKind=BUY', { token: adminToken })).status).toBe(
+      400,
+    );
+    expect((await req('GET', '/api/v1/crm/reserve-customers?phone=1&phone=2', { token: adminToken })).status).toBe(400);
   });
 
   it('清单8 求租 / 求购按 tab 过滤；录入 BUY 返回 400；旧请求体仍可录入', async () => {

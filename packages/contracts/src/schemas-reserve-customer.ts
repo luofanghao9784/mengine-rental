@@ -36,8 +36,8 @@ export const RESERVE_CUSTOMER_SALUTATION_OPTIONS = [
   '奶奶',
 ] as const;
 
-/** 求租类型：整租 / 合租 / 不限 */
-export const RESERVE_CUSTOMER_RENT_SCOPE_VALUES = ['WHOLE', 'JOINT', 'ANY'] as const;
+/** 求租类型：整租 / 合租 / 不限；CENTRALIZED 仅用于旧数据回显与 PATCH，不用于新录入。 */
+export const RESERVE_CUSTOMER_RENT_SCOPE_VALUES = ['WHOLE', 'JOINT', 'ANY', 'CENTRALIZED'] as const;
 export const ReserveCustomerRentScopeSchema = z.enum(RESERVE_CUSTOMER_RENT_SCOPE_VALUES);
 
 /** 需求户型 1室…6室、7室以上 */
@@ -108,7 +108,7 @@ const qftCreateReserveCustomerSchema = z
     salutation: z.string().max(24).nullable().optional(),
     phone: z.string().min(1).max(64),
     seekRentAddress: z.string().min(1).max(255),
-    rentScope: ReserveCustomerRentScopeSchema,
+    rentScope: z.enum(['WHOLE', 'JOINT', 'ANY']),
     layoutRooms: z.string().min(1).max(24),
     purposeCode: z.string().max(64),
     minArea: positiveAreaSchema,

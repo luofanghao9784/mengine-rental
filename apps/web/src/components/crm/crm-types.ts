@@ -62,11 +62,15 @@ export interface ReserveCustomerRow {
   phoneMasked: string | null;
   seekRentAddress: string | null;
   businessType: string | null;
-  rentScope?: 'WHOLE' | 'JOINT' | 'ANY' | string;
+  rentScope?: 'WHOLE' | 'JOINT' | 'ANY' | 'CENTRALIZED' | string;
+  rentTypeLabel?: string | null;
   demandTypeCode?: string | null;
   layoutRooms?: string | null;
+  layoutLabel?: string | null;
   purposeCode?: string | null;
+  purposeLabel?: string | null;
   sourceChannelCode?: string | null;
+  sourceChannelLabel?: string | null;
   minArea?: string | null;
   maxArea?: string | null;
   minMoney: string | null;

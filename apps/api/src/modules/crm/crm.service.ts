@@ -5,6 +5,11 @@ import {
   RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
   RESERVE_CUSTOMER_EXPORT_HEADERS,
   asReserveCustomerLayoutRooms,
+  formatReserveCustomerLayoutLabel,
+  formatReserveCustomerPurposeLabel,
+  formatReserveCustomerRentTypeLabel,
+  formatReserveCustomerSourceLabel,
+  isLegacyDemandTypeCode,
   type CreateReserveCustomerRequest,
   type ReserveHousingQftFields,
   type UpdateReserveCustomerRequest,
@@ -883,14 +888,11 @@ export class CrmService {
     LOST: '已流失',
   };
 
-  private static rentScopeOf(businessType: string | null): 'WHOLE' | 'JOINT' | 'ANY' {
+  private static rentScopeOf(businessType: string | null): 'WHOLE' | 'JOINT' | 'ANY' | 'CENTRALIZED' {
     if (businessType === 'WHOLE') return 'WHOLE';
     if (businessType === 'JOINT') return 'JOINT';
+    if (businessType === 'CENTRALIZED') return 'CENTRALIZED';
     return 'ANY';
-  }
-
-  private static rentScopeLabel(scope: 'WHOLE' | 'JOINT' | 'ANY'): string {
-    return scope === 'WHOLE' ? '整租' : scope === 'JOINT' ? '合租' : '不限';
   }
 
   private static formatRange(min: Prisma.Decimal | null, max: Prisma.Decimal | null): string {
@@ -939,6 +941,7 @@ export class CrmService {
     memberName: Map<string, string>,
   ) {
     const logs = Array.isArray(c.followUpLogs) ? c.followUpLogs : [];
+    const layoutRooms = asReserveCustomerLayoutRooms(c.demandTypeCode);
     return {
       id: c.id,
       storeId: c.storeId,
@@ -955,10 +958,14 @@ export class CrmService {
       seekRentAddress: c.seekRentAddress,
       businessType: c.businessType,
       rentScope: CrmService.rentScopeOf(c.businessType),
+      rentTypeLabel: formatReserveCustomerRentTypeLabel(c.businessType),
       demandTypeCode: c.demandTypeCode,
-      layoutRooms: asReserveCustomerLayoutRooms(c.demandTypeCode),
+      layoutRooms,
+      layoutLabel: formatReserveCustomerLayoutLabel(c.demandTypeCode, layoutRooms),
       purposeCode: c.purposeCode,
+      purposeLabel: formatReserveCustomerPurposeLabel(c.purposeCode),
       sourceChannelCode: c.sourceChannelCode,
+      sourceChannelLabel: formatReserveCustomerSourceLabel(c.sourceChannelCode),
       minArea: c.minArea ? toMoneyStr(c.minArea) : null,
       maxArea: c.maxArea ? toMoneyStr(c.maxArea) : null,
       minMoney: c.minMoney ? toMoneyStr(c.minMoney) : null,
@@ -1025,12 +1032,12 @@ export class CrmService {
           row.storeName,
           row.clientSurname,
           row.seekRentAddress ?? '',
-          CrmService.rentScopeLabel(row.rentScope),
-          row.layoutRooms ?? '',
+          row.rentTypeLabel,
+          row.layoutLabel,
           CrmService.formatRange(c.minArea, c.maxArea),
           CrmService.formatRange(c.minMoney, c.maxMoney),
-          row.sourceChannelCode ?? '',
-          row.purposeCode ?? '',
+          row.sourceChannelLabel,
+          row.purposeLabel,
           row.salesmanName ?? '',
           row.urgencyLevel ? CrmService.RESERVE_CUSTOMER_URGENCY_LABEL[row.urgencyLevel] ?? row.urgencyLevel : '',
           row.followUpCount,
@@ -1272,10 +1279,28 @@ export class CrmService {
       }
 
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
-      const nextBusinessType =
-        input.rentScope !== undefined
-          ? input.rentScope === 'ANY' ? null : input.rentScope
-          : input.businessType;
+
+      let businessTypePatch: 'WHOLE' | 'JOINT' | 'CENTRALIZED' | null | undefined;
+      if (input.rentScope !== undefined) {
+        if (input.rentScope === 'CENTRALIZED') businessTypePatch = 'CENTRALIZED';
+        else if (input.rentScope === 'ANY') {
+          // 序列化把「集中」折成 ANY 时不能把库里 CENTRALIZED 清空。
+          businessTypePatch = existing.businessType === 'CENTRALIZED' ? 'CENTRALIZED' : null;
+        } else businessTypePatch = input.rentScope;
+      } else if (input.businessType !== undefined) {
+        businessTypePatch = input.businessType;
+      }
+
+      let demandTypeCodePatch: string | null | undefined;
+      if (input.layoutRooms !== undefined) {
+        if (input.layoutRooms === null || input.layoutRooms === '') {
+          if (!isLegacyDemandTypeCode(existing.demandTypeCode)) {
+            demandTypeCodePatch = null;
+          }
+        } else {
+          demandTypeCodePatch = input.layoutRooms;
+        }
+      }
 
       const updated = await tx.reserveCustomer.update({
         where: { id },
@@ -1290,10 +1315,10 @@ export class CrmService {
               }
             : {}),
           ...(input.seekRentAddress !== undefined ? { seekRentAddress: input.seekRentAddress } : {}),
-          ...(nextBusinessType !== undefined ? { businessType: nextBusinessType } : {}),
+          ...(businessTypePatch !== undefined ? { businessType: businessTypePatch } : {}),
           ...(input.contactType !== undefined ? { contactType: input.contactType } : {}),
           ...(input.dataSource !== undefined ? { dataSource: input.dataSource } : {}),
-          ...(input.layoutRooms !== undefined ? { demandTypeCode: input.layoutRooms } : {}),
+          ...(demandTypeCodePatch !== undefined ? { demandTypeCode: demandTypeCodePatch } : {}),
           ...(input.purposeCode !== undefined ? { purposeCode: input.purposeCode } : {}),
           ...(input.minArea !== undefined ? { minArea: input.minArea } : {}),
           ...(input.maxArea !== undefined ? { maxArea: input.maxArea } : {}),

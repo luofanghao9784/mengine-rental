@@ -34,8 +34,23 @@ interface ReserveCustomerQuery {
   demandTypeCode?: string;
 }
 
+function requireScalarQueryString(field: string, value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (Array.isArray(value)) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      `${field} 不能重复出现`,
+    );
+  }
+  if (typeof value !== 'string') {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${field} 格式不正确`);
+  }
+  return value;
+}
+
 function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: string, storeId?: string) {
-  const demandKind = query.demandKind?.trim().toUpperCase();
+  const demandKind = requireScalarQueryString('demandKind', query.demandKind)?.trim().toUpperCase();
   if (demandKind && demandKind !== 'RENT' && demandKind !== 'BUY') {
     throw new DomainHttpException(
       HttpStatus.BAD_REQUEST,
@@ -43,19 +58,20 @@ function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: stri
       'demandKind 只能是 RENT 或 BUY',
     );
   }
-  const publicOrPrivate = query.publicOrPrivate ? Number(query.publicOrPrivate) : undefined;
+  const publicOrPrivateRaw = requireScalarQueryString('publicOrPrivate', query.publicOrPrivate);
+  const publicOrPrivate = publicOrPrivateRaw ? Number(publicOrPrivateRaw) : undefined;
   return {
     demandKind,
-    purposeCode: query.purposeCode || undefined,
+    purposeCode: requireScalarQueryString('purposeCode', query.purposeCode) || undefined,
     groupId,
     storeId,
-    clientSurname: query.clientSurname || undefined,
-    phone: query.phone || undefined,
-    onlyMine: query.onlyMine === 'true',
+    clientSurname: requireScalarQueryString('clientSurname', query.clientSurname) || undefined,
+    phone: requireScalarQueryString('phone', query.phone) || undefined,
+    onlyMine: requireScalarQueryString('onlyMine', query.onlyMine) === 'true',
     publicOrPrivate,
-    clientState: query.clientState || undefined,
-    urgencyLevel: query.urgencyLevel || undefined,
-    demandTypeCode: query.demandTypeCode || undefined,
+    clientState: requireScalarQueryString('clientState', query.clientState) || undefined,
+    urgencyLevel: requireScalarQueryString('urgencyLevel', query.urgencyLevel) || undefined,
+    demandTypeCode: requireScalarQueryString('demandTypeCode', query.demandTypeCode) || undefined,
   };
 }
 

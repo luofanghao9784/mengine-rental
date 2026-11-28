@@ -10,6 +10,9 @@ ALTER TABLE "reserve_customers"
   DROP COLUMN IF EXISTS "contact_type",
   DROP COLUMN IF EXISTS "data_source",
   DROP COLUMN IF EXISTS "created_by_member_id";
+
+DELETE FROM "_prisma_migrations"
+WHERE migration_name = '20261129040000_reserve_customer_qft_fields';
 ```
 
 ## 风险
