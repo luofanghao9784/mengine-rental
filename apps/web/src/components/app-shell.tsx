@@ -37,6 +37,7 @@ import { MwSelect } from '@/components/mw-select';
 import { StoreCitySwitcher } from './store-city-switcher';
 import { WorkspaceFooter } from './workspace/workspace-footer';
 import { WorkspaceNavigation, type WorkspaceModule } from './workspace/workspace-navigation';
+import { canShowLeaseModule, patrolMenuSubItems } from './patrol/patrol-nav';
 
 interface AuditAlertItem {
   id: string;
@@ -128,7 +129,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
       shortLabel: '租赁',
       icon: Home,
       defaultHref: '/renting/shared-house',
-      show: hasPermission(AUTH_CODES.LEASE_HOUSING_VIEW),
+      show: canShowLeaseModule(hasPermission),
       matchPath: (p) =>
         p.startsWith('/renting') ||
         p.startsWith('/property') ||
@@ -167,11 +168,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           href: '/crm?tab=customers',
           match: (p, sp) => p.startsWith('/crm') && sp.get('tab') === 'customers',
         },
-        {
-          label: '巡房管理',
-          href: '/patrol',
-          match: (p) => p.startsWith('/patrol'),
-        },
+        ...patrolMenuSubItems(hasPermission),
         {
           label: '维修保洁',
           href: '/work-orders',

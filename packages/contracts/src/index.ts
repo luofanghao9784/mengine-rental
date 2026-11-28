@@ -4,3 +4,4 @@ export * from './envelope';
 export * from './rbac-catalog';
 export * from './schemas';
 export * from './schemas-arrears';
+export * from './schemas-patrol-plan';

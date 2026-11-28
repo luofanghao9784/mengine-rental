@@ -2949,6 +2949,18 @@ model PatrolRule {
   assigneeName   String   @map("assignee_name") @db.VarChar(80)
   butlerMemberId String?  @map("butler_member_id") @db.Uuid
   isActive       Boolean  @default(true) @map("is_active")
+  // 空表示旧规则。旧的「按规则生成任务」不读取下面这些列。
+  planMode       String?  @map("plan_mode") @db.VarChar(24)
+  includeFrozen  Boolean  @default(false) @map("include_frozen")
+  skipHolidays   Boolean  @default(false) @map("skip_holidays")
+  planTimeStart  String?  @map("plan_time_start") @db.VarChar(8)
+  planTimeEnd    String?  @map("plan_time_end") @db.VarChar(8)
+  overdueRemind  String?  @map("overdue_remind") @db.VarChar(24)
+  abnormalRemind String?  @map("abnormal_remind") @db.VarChar(24)
+  itemConfig     Json?    @map("item_config")
+  // 计划起止日期。旧规则没有这一段，为空。
+  planStartDate  DateTime? @map("plan_start_date") @db.Date
+  planEndDate    DateTime? @map("plan_end_date") @db.Date
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 

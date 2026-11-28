@@ -103,6 +103,11 @@ export class ContractController {
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('keyword') keyword?: string,
+    @Query('isUploaded') isUploaded?: string,
+    @Query('isSigned') isSigned?: string,
+    @Query('expireSort') expireSort?: string,
+    @Query('contractKind') contractKind?: string,
+    @Query('contractCategory') contractCategory?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -110,7 +115,23 @@ export class ContractController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.contractService.listContracts(
       tenant,
-      { rentType, businessType, contractStatus, tabStatus, contractType, contractNature, storeId, startDate, endDate, keyword },
+      {
+        rentType,
+        businessType,
+        contractStatus,
+        tabStatus,
+        contractType,
+        contractNature,
+        storeId,
+        startDate,
+        endDate,
+        keyword,
+        isUploaded,
+        isSigned,
+        expireSort,
+        contractKind,
+        contractCategory,
+      },
       page,
       pageSize,
     );
@@ -133,6 +154,11 @@ export class ContractController {
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('keyword') keyword?: string,
+    @Query('isUploaded') isUploaded?: string,
+    @Query('isSigned') isSigned?: string,
+    @Query('expireSort') expireSort?: string,
+    @Query('contractKind') contractKind?: string,
+    @Query('contractCategory') contractCategory?: string,
   ) {
     const file = await this.contractService.exportContractsExcel(tenant, {
       rentType,
@@ -145,6 +171,11 @@ export class ContractController {
       startDate,
       endDate,
       keyword,
+      isUploaded,
+      isSigned,
+      expireSort,
+      contractKind,
+      contractCategory,
     });
     sendExcelReply(reply, file.filename, file.buffer);
   }
