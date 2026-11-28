@@ -3,7 +3,7 @@
   "files": {
     "apps/api/src/modules/contract/contract.service.ts": 20,
     "apps/api/src/modules/property/property-registration.service.ts": 3,
-    "apps/api/src/modules/property/property.service.ts": 51,
+    "apps/api/src/modules/property/property.service.ts": 52,
     "apps/api/src/modules/property/qft-room-detail.helpers.ts": 5
   }
 }
