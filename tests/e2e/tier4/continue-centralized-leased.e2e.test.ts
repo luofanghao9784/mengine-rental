@@ -354,6 +354,11 @@ describe('集中式租赁项目继续登记', () => {
 
       const roomNumInput = 'dialog[open] input[placeholder*="201"]';
       await browser.waitForSelector(roomNumInput, 15000);
+      const roomNumReady = await browser.evaluate(
+        (sel) => !!document.querySelector(sel),
+        roomNumInput,
+      );
+      expect(roomNumReady, '房型配置步应出现门牌输入框').toBe(true);
       await browser.fill(roomNumInput, roomNo);
 
       await clickDialogButtonByText(browser, '下一步：分配房间');
