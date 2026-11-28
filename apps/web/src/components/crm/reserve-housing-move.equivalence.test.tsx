@@ -207,7 +207,26 @@ describe('B2 批量修改业务员：房源与客源各打各的接口', () => {
     });
   });
 
+  it('客源请求体固定 RESERVE_CUSTOMER', () => {
+    expect(
+      buildBatchSalesmanBody({
+        targetType: 'RESERVE_CUSTOMER',
+        ids: ['customer-1'],
+        newSalesmanMemberId: MEMBER_ID,
+        oldSalesmanMemberId: 'old-member',
+        newFollowerMemberId: 'new-follower',
+      }),
+    ).toEqual({
+      targetType: 'RESERVE_CUSTOMER',
+      ids: ['customer-1'],
+      oldSalesmanMemberId: 'old-member',
+      newSalesmanMemberId: MEMBER_ID,
+      newFollowerMemberId: 'new-follower',
+    });
+  });
+
   const tabSource = readFileSync(path.join(__dirname, 'reserve-housing-tab.tsx'), 'utf8');
+  const customerTabSource = readFileSync(path.join(__dirname, 'reserve-customer-tab.tsx'), 'utf8');
 
   it('房源 tab 只提交房源接口，且不看当前页签变量', () => {
     expect(tabSource.includes('/api/v1/crm/reserve-housings/batch-salesman')).toBe(true);
@@ -219,6 +238,17 @@ describe('B2 批量修改业务员：房源与客源各打各的接口', () => {
     );
     expect(submitFn.includes("tab === 'housings'")).toBe(false);
     expect(submitFn.includes('reserve-customers')).toBe(false);
+  });
+
+  it('批量改业务员：客源逻辑在 reserve-customer-tab，不在 page 内联', () => {
+    expect(customerTabSource.includes('RESERVE_CUSTOMER_BATCH_SALESMAN_ENDPOINT')).toBe(true);
+    expect(customerTabSource.includes('reserve-housings/batch-salesman')).toBe(false);
+    const pageSource = readFileSync(path.join(__dirname, '../../app/crm/page.tsx'), 'utf8');
+    expect(pageSource.includes('reserve-customers/batch-salesman')).toBe(false);
+    expect(pageSource.includes('批量修改储备客源业务员')).toBe(false);
+    expect(customerTabSource.includes('批量修改储备客源业务员')).toBe(true);
+    expect(customerTabSource.includes("targetType: 'RESERVE_CUSTOMER'")).toBe(true);
+    expect(pageSource.includes('<ReserveCustomerTab')).toBe(true);
   });
 
 });

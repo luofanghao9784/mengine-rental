@@ -748,7 +748,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(srcCol).toBeGreaterThanOrEqual(0);
     expect(purCol).toBeGreaterThanOrEqual(0);
     const dataRow = rows.find((r) => String(r[1]) === surname);
-    expect(dataRow).toBeTruthy();
+    expect(dataRow, `export rows: ${rows.map((r) => r[1]).join(',')}`).toBeDefined();
     expect(String(dataRow![srcCol])).toBe('上门咨询');
     expect(String(dataRow![purCol])).toBe('办公');
   });
