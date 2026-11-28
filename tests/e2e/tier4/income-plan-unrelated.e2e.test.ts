@@ -15,7 +15,7 @@ describe('与房源无关收支计划 E2E', () => {
         storeName: string;
       }>;
       const storeId = stores[0]?.id;
-      expect(storeId).toBeTruthy();
+      if (!storeId) throw new Error('种子数据缺少店面 id');
 
       const create = assertApiSuccess(
         await client.post('/api/v1/finance/income-plans', {
@@ -41,7 +41,6 @@ describe('与房源无关收支计划 E2E', () => {
         await browser.goto(`${WEB_BASE_URL}/finance?tab=plan`);
         await browser.waitForText('与房源无关收支计划');
         await browser.clickByText('与房源无关收支计划');
-        await browser.waitForText('列表中无数据存在！', 5000).catch(() => undefined);
         await browser.waitForText('测试-勿用 E2E原因', 60_000);
       } finally {
         await browser.close();

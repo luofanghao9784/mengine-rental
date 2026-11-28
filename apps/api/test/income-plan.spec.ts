@@ -80,16 +80,12 @@ describe('收支计划 与房源无关', () => {
     const snapshot = snapRes.json.data as unknown[];
     expect(Array.isArray(snapshot)).toBe(true);
     if (snapshot.length > 0) {
-      const row = snapshot[0];
-      expect(row).toEqual(
-        expect.objectContaining({
-          month: expect.any(String),
-          receivableTotal: expect.any(String),
-          payableTotal: expect.any(String),
-          netPlanned: expect.any(String),
-          billCount: expect.any(Number),
-        }),
-      );
+      const row = snapshot[0] as Record<string, unknown>;
+      expect(typeof row.month).toBe('string');
+      expect(typeof row.receivableTotal).toBe('string');
+      expect(typeof row.payableTotal).toBe('string');
+      expect(typeof row.netPlanned).toBe('string');
+      expect(typeof row.billCount).toBe('number');
     }
   });
 
@@ -139,7 +135,7 @@ describe('收支计划 与房源无关', () => {
       },
     });
     expect(res.status).toBe(400);
-    expect(res.json?.error?.message).toContain('掩码');
+    expect(res.json?.error?.message).toBe('计划总金额不能写回掩码');
   });
 
   it('清单9 R9 他公司管理员 404', async () => {
