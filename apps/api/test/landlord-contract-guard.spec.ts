@@ -28,6 +28,8 @@ const LANDLORD_SEED_DEPOSIT = '5200.00';
 const PERIOD1_NET_WITHOUT_FEE = '11500.00';
 const PERIOD1_NET_WITH_FEE = '11300.00';
 const GROSS_STAGE = '9000.00';
+const GROSS_STAGE_WITH_WITHDRAW_FEE = '9200.00';
+const LEGACY_STAGE1_NET_STORED = '11500.00';
 const PERIOD_DEPOSIT = '3000.00';
 const REPAIR = '500.00';
 const WITHDRAW_FEE_ROW = { costName: '测试-勿用 扣除', costMoney: '200.00' } as const;
@@ -322,6 +324,176 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       });
       await tx.financeBill.deleteMany({ where: { housingId, tradeDirection: 'PAYABLE' } });
       await tx.contractRentStage.deleteMany({ where: { contractId: lc.id } });
+    });
+    return { housingId, contractId };
+  }
+
+  /** 旧净额合同：未打 GROSS、库内分期存净额、有第 1 期应付账单；不走重算。 */
+  async function seedLegacyLandlordUnremarkedNetDisplay(
+    withdrawCostMethod: number | string,
+    period1BillAmount: string,
+  ): Promise<{ housingId: string; contractId: string }> {
+    const stamp = Date.now().toString().slice(-6);
+    const reg = await req('POST', '/api/v1/housings/register', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        communityId: DEMO_IDS.communityAlpha1,
+        businessType: 'WHOLE',
+        trustType: 'LEASED_FROM_LANDLORD',
+        houseCode: `QFT-LCG-OLD-${stamp}`,
+        doorNumber: `LCG-OLD-${stamp}`,
+        roomCount: 1,
+        defaultPricingAmount: '3000.00',
+        landlordNature: 'PERSONAL',
+        landlordName: '测试-勿用 旧净额展示',
+        landlordPhone: nextPhone(),
+        hostingStartTime: '2027-01-01',
+        hostingEndTime: '2027-12-31',
+        joePrice: '3000.00',
+        depositMoney: PERIOD_DEPOSIT,
+        paymentMethod: -1,
+        extendType: 3,
+        extendRepairAmount: REPAIR,
+        irregularPayList: [
+          {
+            payCount: 1,
+            startDate: '2027-01-01',
+            endDate: '2027-06-30',
+            dueDate: '2027-01-01',
+            stageAmount: GROSS_STAGE,
+          },
+          {
+            payCount: 2,
+            startDate: '2027-07-01',
+            endDate: '2027-12-31',
+            dueDate: '2027-07-01',
+            stageAmount: GROSS_STAGE,
+          },
+        ],
+      },
+    });
+    expect(reg.status).toBe(201);
+    const housingId = reg.json.data?.id as string;
+    const roomId = reg.json.data?.rooms?.[0]?.id as string;
+    createdHousingIds.push(housingId);
+
+    let contractId = '';
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const lc = await tx.contractTreaty.findFirst({
+        where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
+        select: { id: true, contractExtrasJson: true },
+      });
+      if (!lc) {
+        throw new Error('登记后未找到房东合同');
+      }
+      contractId = lc.id;
+      const extras =
+        lc.contractExtrasJson && typeof lc.contractExtrasJson === 'object' && !Array.isArray(lc.contractExtrasJson)
+          ? { ...(lc.contractExtrasJson as Record<string, unknown>) }
+          : {};
+      delete extras.rentStageAmountKind;
+
+      await tx.contractTreaty.update({
+        where: { id: lc.id },
+        data: {
+          contractExtrasJson: extras as Prisma.InputJsonValue,
+          depositMoney: new Prisma.Decimal(PERIOD_DEPOSIT),
+          repairPlanType: 3,
+          repairPlanAmount: new Prisma.Decimal(REPAIR),
+          withdrawTermsSnapshot: [
+            { ...WITHDRAW_FEE_ROW, costMethod: withdrawCostMethod },
+          ] as Prisma.InputJsonValue,
+          irregularPayConfig: [
+            {
+              payCount: 1,
+              startDate: '2027-01-01',
+              endDate: '2027-06-30',
+              dueDate: '2027-01-01',
+              netPayableOrReceivable: LEGACY_STAGE1_NET_STORED,
+            },
+            {
+              payCount: 2,
+              startDate: '2027-07-01',
+              endDate: '2027-12-31',
+              dueDate: '2027-07-01',
+              netPayableOrReceivable: GROSS_STAGE,
+            },
+          ] as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.contractRentStage.deleteMany({ where: { contractId: lc.id } });
+      await tx.contractRentStage.createMany({
+        data: [
+          {
+            companyId: DEMO_IDS.companyAlpha,
+            contractId: lc.id,
+            payCount: 1,
+            startDate: new Date('2027-01-01T00:00:00Z'),
+            endDate: new Date('2027-06-30T00:00:00Z'),
+            dueDate: new Date('2027-01-01T00:00:00Z'),
+            freeRentDays: 0,
+            stageAmount: LEGACY_STAGE1_NET_STORED,
+          },
+          {
+            companyId: DEMO_IDS.companyAlpha,
+            contractId: lc.id,
+            payCount: 2,
+            startDate: new Date('2027-07-01T00:00:00Z'),
+            endDate: new Date('2027-12-31T00:00:00Z'),
+            dueDate: new Date('2027-07-01T00:00:00Z'),
+            freeRentDays: 0,
+            stageAmount: GROSS_STAGE,
+          },
+        ],
+      });
+
+      await tx.financeBill.deleteMany({ where: { housingId, tradeDirection: 'PAYABLE' } });
+      const feeSubject = await tx.feeSubject.findFirst({ where: { isActive: true }, select: { id: true } });
+      if (!feeSubject) {
+        throw new Error('缺少 feeSubject');
+      }
+      await tx.financeBill.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `QFT-LCG-BILL-${stamp}`,
+          storeId: DEMO_IDS.storePudong,
+          housingId,
+          roomId,
+          contractId: lc.id,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: 'PAYABLE',
+          counterpartyType: 'LANDLORD',
+          counterpartyName: '测试-勿用 旧净额展示',
+          propertyAddressSnapshot: '测试-勿用 地址',
+          houseCodeSnapshot: `QFT-LCG-OLD-${stamp}`,
+          billTerm: '第1期',
+          billPeriodStart: new Date('2027-01-01T00:00:00Z'),
+          billPeriodEnd: new Date('2027-06-30T00:00:00Z'),
+          tradeDate: new Date('2027-01-01T00:00:00Z'),
+          receivableAmount: period1BillAmount,
+          realAmount: '0.00',
+          debtAmount: period1BillAmount,
+          billStatus: 'PENDING',
+          salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+          items: {
+            create: {
+              companyId: DEMO_IDS.companyAlpha,
+              billItemCode: `QFT-LCG-ITEM-${stamp}`,
+              feeSubjectId: feeSubject.id,
+              level1Code: 'expend',
+              level2Code: 'rent',
+              tradeDirection: 'PAYABLE',
+              itemTradeDate: new Date('2027-01-01T00:00:00Z'),
+              periodStart: new Date('2027-01-01T00:00:00Z'),
+              periodEnd: new Date('2027-06-30T00:00:00Z'),
+              amount: period1BillAmount,
+              costBearingParty: 'LANDLORD',
+            },
+          },
+        },
+      });
     });
     return { housingId, contractId };
   }
@@ -648,48 +820,72 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
   });
 
   it.each([
-  {
-    label: '整数 costMethod 1',
-    costMethod: 1,
-    period1Net: PERIOD1_NET_WITH_FEE,
-    period1Bill: PERIOD1_NET_WITH_FEE,
-    apiWithdraw: [{ ...WITHDRAW_FEE_ROW, costMethod: 1 }],
-  },
-  {
-    label: '库内字符串 "1"',
-    costMethod: '1',
-    period1Net: PERIOD1_NET_WITH_FEE,
-    period1Bill: PERIOD1_NET_WITH_FEE,
-    apiWithdraw: undefined,
-  },
-] as const)(
-  '金额：withdraw $label 重算期1账单 $period1Bill 且合同毛租分期 9000',
-  async ({ costMethod, period1Net, period1Bill, apiWithdraw }) => {
-    const { housingId, contractId } = await seedLegacyLandlordWithWithdrawSnapshot(costMethod, period1Net);
-    await redoLandlordBills(housingId, apiWithdraw ? { withdraw: [...apiWithdraw] } : undefined);
-    const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
-    const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
-    expect(bill1?.receivableAmount).toBe(period1Bill);
-    const stage1 = after.json.data?.landlordContract?.rentStages?.find((s) => s.payCount === 1);
-    expect(stage1?.stageAmount).toBe(GROSS_STAGE);
-    const contract = await req('GET', `/api/v1/contracts/${contractId}`, { token: adminToken });
-    expect(contract.status).toBe(200);
-    const contractStage = contract.json.data?.rentStages?.find((s) => s.payCount === 1);
-    expect(contractStage?.stageAmount).toBe(GROSS_STAGE);
-  },
-);
+    {
+      label: '整数 costMethod 1',
+      costMethod: 1,
+      period1Net: PERIOD1_NET_WITH_FEE,
+      period1Bill: PERIOD1_NET_WITH_FEE,
+      apiWithdraw: [{ ...WITHDRAW_FEE_ROW, costMethod: 1 }],
+    },
+    {
+      label: '库内字符串 "1"',
+      costMethod: '1',
+      period1Net: PERIOD1_NET_WITH_FEE,
+      period1Bill: PERIOD1_NET_WITH_FEE,
+      apiWithdraw: undefined,
+    },
+  ] as const)(
+    '金额（重算后 GROSS）：withdraw $label 期1账单 $period1Bill 且展示毛租 9000',
+    async ({ costMethod, period1Net, period1Bill, apiWithdraw }) => {
+      const { housingId } = await seedLegacyLandlordWithWithdrawSnapshot(costMethod, period1Net);
+      await redoLandlordBills(housingId, apiWithdraw ? { withdraw: [...apiWithdraw] } : undefined);
+      const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+      const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
+      expect(bill1?.receivableAmount).toBe(period1Bill);
+      const stage1 = after.json.data?.landlordContract?.rentStages?.find((s) => s.payCount === 1);
+      expect(stage1?.stageAmount).toBe(GROSS_STAGE);
+    },
+  );
 
-  it('金额：库内 costMethod "1.0" 重算期1为 11500 且 GET 合同毛租 9000', async () => {
-    const { housingId, contractId } = await seedLegacyLandlordWithWithdrawSnapshot('1.0', PERIOD1_NET_WITHOUT_FEE);
+  it('金额（重算后 GROSS）：库内 costMethod "1.0" 重算期1为 11500', async () => {
+    const { housingId } = await seedLegacyLandlordWithWithdrawSnapshot('1.0', PERIOD1_NET_WITHOUT_FEE);
     await redoLandlordBills(housingId);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
     expect(bill1?.receivableAmount).toBe(PERIOD1_NET_WITHOUT_FEE);
-    const contract = await req('GET', `/api/v1/contracts/${contractId}`, { token: adminToken });
-    expect(contract.status).toBe(200);
-    const contractStage = contract.json.data?.rentStages?.find((s) => s.payCount === 1);
-    expect(contractStage?.stageAmount).toBe(GROSS_STAGE);
+    const stage1 = after.json.data?.landlordContract?.rentStages?.find((s) => s.payCount === 1);
+    expect(stage1?.stageAmount).toBe(GROSS_STAGE);
   });
+
+  it.each([
+    {
+      label: '快照 "1.0"',
+      costMethod: '1.0' as const,
+      period1Bill: PERIOD1_NET_WITHOUT_FEE,
+      expectedGross: GROSS_STAGE,
+    },
+    {
+      label: '快照整数 1',
+      costMethod: 1 as const,
+      period1Bill: PERIOD1_NET_WITHOUT_FEE,
+      expectedGross: GROSS_STAGE_WITH_WITHDRAW_FEE,
+    },
+    {
+      label: '快照字符串 "1"',
+      costMethod: '1' as const,
+      period1Bill: PERIOD1_NET_WITHOUT_FEE,
+      expectedGross: GROSS_STAGE_WITH_WITHDRAW_FEE,
+    },
+  ])(
+    '旧净额未重算：GET /contracts/:id withdraw $label 第1期展示毛租 $expectedGross',
+    async ({ costMethod, period1Bill, expectedGross }) => {
+      const { contractId } = await seedLegacyLandlordUnremarkedNetDisplay(costMethod, period1Bill);
+      const contract = await req('GET', `/api/v1/contracts/${contractId}`, { token: adminToken });
+      expect(contract.status).toBe(200);
+      const stage = contract.json.data?.rentStages?.find((s) => s.payCount === 1);
+      expect(stage?.stageAmount).toBe(expectedGross);
+    },
+  );
 
   it('写入拒绝：房东更新 withdraw costMethod 为 1.0 时返回 400', async () => {
     const { housingId } = await seedLegacyLandlordNetOnly();
