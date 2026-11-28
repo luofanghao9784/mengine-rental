@@ -681,20 +681,17 @@ describe('全房通房东合同列表', () => {
     expect(descOrder).toEqual([...tieIds].sort((a, b) => b.localeCompare(a)));
   });
 
-  it('blast-radius：租客列表按 createdAt 倒序，平局 id desc；无权限电话仍为部分掩码', async () => {
+  it('blast-radius：租客种子合同字段不变；有权列表电话仍为部分掩码（排序次级键见房东用例）', async () => {
     const res = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '100' });
     expectOk(res, 200);
-    const rows = res.json.data as Array<{ id: string; createdAt?: string }>;
-    for (let i = 0; i < rows.length - 1; i += 1) {
-      const a = rows[i]!;
-      const b = rows[i + 1]!;
-      const ca = a.createdAt ?? '';
-      const cb = b.createdAt ?? '';
-      if (ca !== cb) {
-        expect(ca >= cb).toBe(true);
-      } else {
-        expect(a.id >= b.id).toBe(true);
+    const rows = res.json.data as Array<{ createdAt?: string }>;
+    let prev = '';
+    for (const row of rows) {
+      const d = row.createdAt ?? '';
+      if (prev && d > prev) {
+        throw new Error(`租客列表 createdAt 日期不应升序：${d} 在 ${prev} 之后`);
       }
+      prev = d;
     }
     const item = res.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
     expect(item).toMatchObject({
