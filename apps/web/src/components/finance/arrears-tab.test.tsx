@@ -112,6 +112,10 @@ function arrearsPaths(): string[] {
     .filter((path) => path.startsWith('/api/v1/finance/arrears-records'));
 }
 
+function textIncludes(scope: ParentNode, fragment: string): boolean {
+  return (scope.textContent ?? '').includes(fragment);
+}
+
 async function settle() {
   for (let i = 0; i < 6; i += 1) {
     await act(async () => {
@@ -233,18 +237,19 @@ describe('欠款统计标签（arrears-records）', () => {
   it('空列表时子标签、筛选占位、导出按钮、汇总和表头与全房通列一致', async () => {
     await mount(createElement(Harness));
 
-    expect(buttonByText(host, '他人欠公司').className).toContain('font-semibold');
-    expect(buttonByText(host, '他人欠公司').className).toContain('text-[#245ce5]');
-    expect(buttonByText(host, '公司欠他人').className).not.toContain('font-semibold');
-    expect(buttonByText(host, '分公司之间借款').className).not.toContain('font-semibold');
+    expect(buttonByText(host, '他人欠公司').className.includes('font-semibold')).toBe(true);
+    expect(buttonByText(host, '他人欠公司').className.includes('text-[#245ce5]')).toBe(true);
+    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(false);
+    expect(buttonByText(host, '分公司之间借款').className.includes('font-semibold')).toBe(false);
     expect(host.querySelector('input[placeholder="搜索"]')).not.toBeNull();
     expect(buttonByText(document.body, '全部')).toBeInstanceOf(HTMLButtonElement);
     expect(buttonByText(document.body, '全部状态')).toBeInstanceOf(HTMLButtonElement);
-    expect(host.textContent).toContain('重置');
-    expect(host.textContent).toContain('导出欠款');
-    expect(host.textContent).toContain('未还欠款总金额');
-    expect(host.textContent).toContain('0.00');
-    expect(host.textContent).toContain('共 0 条');
+    expect(textIncludes(host, '重置')).toBe(true);
+    expect(textIncludes(host, '导出欠款')).toBe(true);
+    expect(textIncludes(host, '未还欠款总金额')).toBe(true);
+    expect(host.querySelector('strong.font-mono')?.textContent).toBe('¥0.00');
+    expect(textIncludes(host, '共 0 条')).toBe(true);
+    expect(host.querySelectorAll('thead th')).toHaveLength(17);
     expect(Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim())).toEqual([
       '房源编号',
       '店面',
@@ -264,9 +269,14 @@ describe('欠款统计标签（arrears-records）', () => {
       '还款状态',
       '操作',
     ]);
-    expect(host.textContent).toContain('列表中无数据存在！');
-    expect(arrearsPaths()[0]).toContain('/api/v1/finance/arrears-records?');
-    expect(arrearsPaths()[0]).toContain('category=OTHER_TO_US');
+    expect(textIncludes(host, '列表中无数据存在！')).toBe(true);
+    expect(arrearsPaths()).toHaveLength(1);
+    const firstArrearsUrl = new URL(arrearsPaths()[0]!, 'http://localhost');
+    expect(firstArrearsUrl.pathname).toBe('/api/v1/finance/arrears-records');
+    expect(firstArrearsUrl.searchParams.get('category')).toBe('OTHER_TO_US');
+    expect(firstArrearsUrl.searchParams.get('page')).toBe('1');
+    expect(firstArrearsUrl.searchParams.get('pageSize')).toBe('20');
+    expect(host.querySelector('input[aria-label="统计月份"]')).toBeInstanceOf(HTMLInputElement);
   });
 
   it('子标签、身份和坏账筛选发服务端请求，且切走再回来仍记住子标签', async () => {
@@ -286,33 +296,35 @@ describe('欠款统计标签（arrears-records）', () => {
     summary = { totalCount: 3, unpaidDebtTotal: '130.00' };
     await mount(createElement(Harness));
 
-    expect(host.textContent).toContain('测试-勿用 张三');
-    expect(host.textContent).not.toContain('测试-勿用 李四');
-    expect(host.textContent).toContain('未还');
+    expect(textIncludes(host, '测试-勿用 张三')).toBe(true);
+    expect(textIncludes(host, '测试-勿用 李四')).toBe(false);
+    expect(textIncludes(host, '未还')).toBe(true);
 
     await clickText(host, '公司欠他人');
     await settle();
-    expect(host.textContent).toContain('测试-勿用 李四');
-    expect(host.textContent).not.toContain('测试-勿用 张三');
-    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
-    expect(arrearsPaths().some((p) => p.includes('category=US_TO_OTHER'))).toBe(true);
+    expect(textIncludes(host, '测试-勿用 李四')).toBe(true);
+    expect(textIncludes(host, '测试-勿用 张三')).toBe(false);
+    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(true);
+    expect(arrearsPaths().some((p) => new URL(p, 'http://localhost').searchParams.get('category') === 'US_TO_OTHER')).toBe(
+      true,
+    );
 
     await clickText(host, '分公司之间借款');
     await settle();
-    expect(host.textContent).toContain('暂无分公司借款数据');
+    expect(textIncludes(host, '暂无分公司借款数据')).toBe(true);
 
     await clickText(host, '他人欠公司');
     await clickText(document.body, '全部状态');
     await clickText(document.body, '坏账');
     await settle();
-    expect(host.textContent).toContain('坏账');
-    expect(host.textContent).not.toContain('测试-勿用 李四');
+    expect(textIncludes(host, '坏账')).toBe(true);
+    expect(textIncludes(host, '测试-勿用 李四')).toBe(false);
 
     await clickText(host, '公司欠他人');
     await mount(createElement(Harness, { active: false }));
     expect(host.querySelector('thead')).toBeNull();
     await mount(createElement(Harness, { active: true }));
-    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
+    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(true);
     expect(buttonByText(document.body, '坏账')).toBeInstanceOf(HTMLButtonElement);
   });
 
@@ -340,7 +352,7 @@ describe('欠款统计标签（arrears-records）', () => {
 
     await clickText(host, '重置');
     expect((host.querySelector('input[placeholder="搜索"]') as HTMLInputElement).value).toBe('');
-    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
+    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(true);
     expect(buttonByText(document.body, '租客')).toBeInstanceOf(HTMLButtonElement);
   });
 
@@ -357,17 +369,18 @@ describe('欠款统计标签（arrears-records）', () => {
     ];
     summary = { totalCount: 1, unpaidDebtTotal: '***' };
     await mount(createElement(Harness));
-    const text = host.textContent ?? '';
-    expect(text).toContain('***');
-    expect(text).not.toContain('NaN');
-    expect(text).toContain('测试-勿用 张三');
+    expect(textIncludes(host, '***')).toBe(true);
+    expect(textIncludes(host, 'NaN')).toBe(false);
+    expect(textIncludes(host, '测试-勿用 张三')).toBe(true);
   });
 
   it('无档案或不在欠款标签时不请求欠款接口', async () => {
     await mount(createElement(Harness, { active: false }));
     expect(arrearsPaths()).toEqual([]);
+    expect(apiRequest).toHaveBeenCalledTimes(0);
     await mount(createElement(Harness, { profileReady: false }));
     expect(arrearsPaths()).toEqual([]);
+    expect(apiRequest.mock.calls.filter((c) => String(c[0]).includes('arrears-records'))).toHaveLength(0);
   });
 
   it('公司变化会重发欠款请求，导出地址和成功文案正确', async () => {
@@ -375,6 +388,8 @@ describe('欠款统计标签（arrears-records）', () => {
     expect(arrearsPaths().length).toBe(1);
     await mount(createElement(Harness, { companyId: 'company-b' }));
     expect(arrearsPaths().length).toBe(2);
+    expect(host.querySelector('[data-probe="error"]')?.textContent).toBe('');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('');
 
     const spy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-11-28T00:00:00.000Z');
     await clickText(host, '导出欠款');
@@ -403,14 +418,16 @@ describe('欠款统计标签（arrears-records）', () => {
     await mount(createElement(Harness));
     await clickText(host, '查看');
     expect(host.querySelector('[data-probe="viewed"]')?.textContent).toBe('row-1');
+    expect(host.querySelector('[data-probe="settled"]')?.textContent).toBe('');
     await clickText(host, '收款');
     expect(host.querySelector('[data-probe="settled"]')?.textContent).toBe('AR-ROW');
+    expect(host.querySelector('[data-probe="viewed"]')?.textContent).toBe('row-1');
   });
 
   it('「应收账单收部分」不可点且带待采集提示', async () => {
     await mount(createElement(Harness));
     const btn = buttonByText(host, '应收账单收部分（待采集）');
     expect(btn.disabled).toBe(true);
-    expect(btn.title).toContain('待采集');
+    expect(btn.getAttribute('title')?.includes('待采集')).toBe(true);
   });
 });
