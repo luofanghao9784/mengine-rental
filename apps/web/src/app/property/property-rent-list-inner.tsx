@@ -96,7 +96,6 @@ import {
   appendRoomListPaging,
   buildRoomListFilterParams,
   buildRoomListFilterSignature,
-  buildRoomStatsQuery,
   formatRoomListAggregateMoney,
   formatRoomListTotalMeta,
   QFT_ROOM_LIST_DEBOUNCE_MS,
@@ -208,6 +207,19 @@ interface RoomStats {
   totalTenantDeposit: string;
   /** 挂牌定价合计（旧字段，保留给其它调用方，底栏不再使用）。 */
   expectedMonthlyRentTotal: string;
+  /**
+   * 药丸计数：后端固定去掉 `leaseState` / `subState` 再统计，
+   * 否则点「可租」后「全部」会变成可租数、「已定」「已租」会变成 0。
+   */
+  pillCounts: {
+    totalRooms: number;
+    vacantRooms: number;
+    reservedRooms: number;
+    leasedRooms: number;
+    expiredRooms: number;
+    frozenRooms: number;
+    unleasedRooms: number;
+  };
 }
 
 function formatQftLeaseDuration(start?: string | null, end?: string | null): string {
@@ -718,7 +730,14 @@ export function PropertyContent() {
   const viewState: RoomListQueryState = { viewMode, subView };
   const serverPagination = usesServerRoomPagination(viewState);
   const roomListQueryString = appendRoomListPaging(debouncedFilterSignature, viewState, page, pageSize);
-  const statsQueryString = buildRoomStatsQuery(roomListFilterInput);
+  /**
+   * 统计与列表共用**防抖后**的筛选串。
+   * 不再用未防抖的 `roomListFilterInput`：那样每敲一个字就发一次统计请求，
+   * 而且底栏会和防抖后的列表短暂对不上。
+   * 分页参数不带——聚合与页码无关；`leaseState` / `subState` 照常带上，
+   * 由后端拆成「底栏按全部筛选」+「药丸按去掉这两维」两套计数。
+   */
+  const statsQueryString = debouncedFilterSignature;
   /** 导出沿用列表筛选（不含分页），服务端固定导全量。 */
   const queryParams = buildRoomListFilterParams(roomListFilterInput);
 
@@ -2340,7 +2359,7 @@ export function PropertyContent() {
                     {
                       key: 'ALL',
                       label: '全部',
-                      count: stats?.totalRooms ?? 0,
+                      count: stats?.pillCounts.totalRooms ?? 0,
                       active: !leaseState && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('');
@@ -2351,7 +2370,7 @@ export function PropertyContent() {
                     {
                       key: 'VACANT',
                       label: '可租',
-                      count: stats?.vacantRooms ?? 0,
+                      count: stats?.pillCounts.vacantRooms ?? 0,
                       active: leaseState === 'VACANT' && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('VACANT');
@@ -2362,7 +2381,7 @@ export function PropertyContent() {
                     {
                       key: 'RESERVED',
                       label: '已定',
-                      count: stats?.reservedRooms ?? 0,
+                      count: stats?.pillCounts.reservedRooms ?? 0,
                       active: leaseState === 'RESERVED' && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('RESERVED');
@@ -2373,7 +2392,7 @@ export function PropertyContent() {
                     {
                       key: 'FROZEN',
                       label: '冻结',
-                      count: stats?.frozenRooms ?? 0,
+                      count: stats?.pillCounts.frozenRooms ?? 0,
                       active: opFilter === 'FROZEN',
                       onClick: () => {
                         setLeaseState('');
@@ -2391,7 +2410,7 @@ export function PropertyContent() {
                   {
                     key: 'UNLEASED',
                     label: '未租',
-                    count: (stats?.vacantRooms ?? 0) + (stats?.reservedRooms ?? 0),
+                    count: stats?.pillCounts.unleasedRooms ?? 0,
                     active: leaseState === 'UNLEASED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'UNLEASED' ? '' : 'UNLEASED');
@@ -2402,7 +2421,7 @@ export function PropertyContent() {
                   {
                     key: 'LEASED',
                     label: '已租',
-                    count: stats?.leasedRooms ?? 0,
+                    count: stats?.pillCounts.leasedRooms ?? 0,
                     active: leaseState === 'LEASED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'LEASED' ? '' : 'LEASED');
@@ -2413,7 +2432,7 @@ export function PropertyContent() {
                   {
                     key: 'EXPIRED',
                     label: '已到期',
-                    count: stats?.expiredRooms ?? 0,
+                    count: stats?.pillCounts.expiredRooms ?? 0,
                     active: leaseState === 'EXPIRED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'EXPIRED' ? '' : 'EXPIRED');
@@ -4408,6 +4427,11 @@ export function PropertyContent() {
                       </option>
                     ))}
                 </MwSelect>
+                {(vacantRoomsForPicker?.length ?? 0) >= QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE && (
+                  <p className="mt-1 text-[11px] text-[#a43e42]">
+                    仅列出前 {QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE} 间空置房；更多房源请用综合查询缩小范围，或在房态列表中点「登记」。
+                  </p>
+                )}
                 <p className="mt-1.5 text-[11px] text-[#8b8fa3]">
                   也可先关闭此弹窗，直接在房态列表或房态图中点击任意空房的“登记”按钮带入签约。
                 </p>
@@ -5320,7 +5344,7 @@ export function PropertyContent() {
                 <QrCode className="h-32 w-32 text-[#245ce5]" />
               </div>
               <p className="text-[12px] text-[#526077]">
-                当前门店可租房源 <strong className="text-[#191b2e]">{stats?.vacantRooms ?? 0}</strong> 间，扫码直连租客端预约看房与在线签约。
+                当前门店可租房源 <strong className="text-[#191b2e]">{stats?.pillCounts.vacantRooms ?? 0}</strong> 间，扫码直连租客端预约看房与在线签约。
               </p>
               <button type="button" onClick={() => setQrOpen(false)} className="mw-btn-primary w-full py-2 text-[12.5px] font-medium">
                 关闭

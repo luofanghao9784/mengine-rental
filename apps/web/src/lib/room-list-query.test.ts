@@ -11,6 +11,7 @@ import {
   QFT_ROOM_LIST_PAGE_SIZE_OPTIONS,
   QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE,
   roomListPagingParams,
+  statsQueryCarriesLeaseState,
   usesServerRoomPagination,
   type RoomListFilterInput,
 } from './room-list-query';
@@ -162,5 +163,15 @@ describe('底栏汇总展示', () => {
       '合计 1114 间：未租 214 间、已租 900 间',
     );
     expect(formatRoomListTotalMeta(undefined)).toBe('合计 0 间：未租 0 间、已租 0 间');
+  });
+
+  it('药丸计数由后端去掉 leaseState / subState 后统计，前端不再自行拆分', () => {
+    // 统计请求会把状态维度一起发出去（后端负责拆成「底栏」与「药丸」两套计数）；
+    // 这条断言锁住「前端能识别状态维度仍在 query 里」，避免有人把它当成
+    // 药丸口径而在前端再筛一遍。
+    const withStatus = buildRoomStatsQuery({ ...EMPTY_FILTER, leaseState: 'VACANT', opFilter: 'FROZEN' });
+    expect(statsQueryCarriesLeaseState(withStatus)).toBe(true);
+    const withoutStatus = buildRoomStatsQuery({ ...EMPTY_FILTER, leaseState: '', opFilter: 'ALL' });
+    expect(statsQueryCarriesLeaseState(withoutStatus)).toBe(false);
   });
 });

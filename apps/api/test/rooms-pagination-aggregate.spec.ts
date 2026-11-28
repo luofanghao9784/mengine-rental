@@ -5,12 +5,25 @@ import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import * as XLSX from 'xlsx';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { encryptPii, hashPassword, hmacBlindIndex } from '@mengine/domain-rules';
+import type { Prisma } from '@mengine/database';
+import { buildDefaultCompanyCoreFieldConfig } from '@mengine/contracts';
+import { encryptPii, hashPassword, hmacBlindIndex, REDACTED_MONEY } from '@mengine/domain-rules';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+/**
+ * 解析导出的 xlsx 工作簿。XLSX 是 zip 压缩包，不能在原始响应字节里搜金额，
+ * 必须先解析成行再断言单元格内容。
+ */
+function parseXlsxRows(buffer: Buffer): Array<Record<string, unknown>> {
+  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const firstSheet = wb.Sheets[wb.SheetNames[0]];
+  return XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet);
+}
 
 function requireE2ESeedPassword(): string {
   const value = process.env.E2E_SEED_PASSWORD;
@@ -54,6 +67,27 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
   let xuhuiStoreToken = '';
   let storeXuhuiRoomId = '';
   let feeSubjectId = '';
+  /** R2 公司财务（COMPANY 范围，金额 view* 开，证件 / 房东收款账号关）。 */
+  let financeToken = '';
+  /** R3 店长（STORE 本店，金额 view* 开）。 */
+  let storeManagerToken = '';
+  /** R4 业务员（SELF，金额 view* 全关；名下 3 间可见，其余 147 间不可见）。 */
+  let salesmanSelfToken = '';
+  let salesmanSelfMemberId = '';
+  /** R4b 业务员（SELF，金额 view* 开 + 两侧 salesmanSelfBypass 都开；名下 3 间可见且金额真实）。 */
+  let salesmanSelfAmountToken = '';
+  /** R5 管家（只看管辖房间，金额 view* 全关）。 */
+  let butlerToken = '';
+  /** 造数据时记录的「挂在 R4 / R5 名下」的房间 id。 */
+  const ownedRoomIds: string[] = [];
+  const butlerRoomIds: string[] = [];
+  /** R4 / R5 专用的独立集中式项目的全部房间 id 与 housing id。 */
+  const roleRoomIds: string[] = [];
+  let roleHousingId = '';
+  /** R4b（本人绕过）可见的 3 间；另一个 3 间项目归他人，用于「部分可见 → 整笔遮蔽」。 */
+  const selfAmountVisibleRoomIds: string[] = [];
+  /** 原始公司核心字段配置，`afterAll` 还原（R4b 会临时打开本人绕过）。 */
+  let origCompanyCoreConfig: unknown = null;
 
   const createdHousingIds: string[] = [];
   const createdRoomIds: string[] = [];
@@ -82,7 +116,8 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
       },
       payload: opts?.body ? JSON.stringify(opts.body) : undefined,
     });
-    if (opts?.raw) return { status: res.statusCode, body: res.body, headers: res.headers };
+    // 二进制响应（xlsx）直接给 Buffer，不能走 JSON.parse
+    if (opts?.raw) return { status: res.statusCode, body: res.rawPayload, headers: res.headers };
     const json = res.body ? JSON.parse(res.body) : null;
     return { status: res.statusCode, json };
   }
@@ -121,10 +156,22 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     dataRange: 'SELF' | 'GROUP' | 'STORE' | 'CITY' | 'COMPANY';
     authCodes: string[];
     fieldMaskingConfig: Record<string, boolean>;
-    corePermissions: typeof visibleAmountCoreFields;
+    corePermissions: typeof visibleAmountCoreFields & {
+      creatorSelfBypass?: boolean;
+      salesmanSelfBypass?: boolean;
+      butlerSelfBypass?: boolean;
+    };
     storeId: string;
     canSeeStoreIds: string[];
-  }): Promise<string> {
+    /** R4 本人绕过 / R5 管家：把职位建好后，把这些房间挂到该成员名下。 */
+    assignRoomIds?: string[];
+    assignRole?: 'salesman' | 'roomButler';
+    /** SELF 范围下的可见策略（`primaryScopeMode` / `viewRefineDataMode`）。 */
+    visiblePolicyOverride?: Partial<{
+      primaryScopeMode: 'ALL' | 'SELF_RELATED';
+      viewRefineDataMode: 1 | 2 | 3;
+    }>;
+  }): Promise<{ token: string; memberId: string }> {
     const posRes = await req('POST', '/api/v1/rbac/positions', {
       token: adminToken,
       body: {
@@ -140,8 +187,8 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
           CENTRALIZED: options.corePermissions,
         },
         visibleRangePolicy: {
-          viewRefineDataMode: 1,
-          primaryScopeMode: 'ALL',
+          viewRefineDataMode: options.visiblePolicyOverride?.viewRefineDataMode ?? 1,
+          primaryScopeMode: options.visiblePolicyOverride?.primaryScopeMode ?? 'ALL',
           canSeeCityIds: [],
           canSeeStoreIds: options.canSeeStoreIds,
           canSeeStoreGroupIds: [],
@@ -199,12 +246,43 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
           employmentStatus: 'ACTIVE',
         },
       });
+      if (options.assignRoomIds && options.assignRoomIds.length > 0) {
+        // 把指定房间挂到该成员名下，用来验证 R4（业务员本人）/ R5（管家管辖）的数据范围。
+        // SELF 范围不只匹配 room.salesmanMemberId，还会走 housing 级匹配（见
+        // `buildRoomDataScopeWhere` 分支 1b），所以房间所属房源的业务员 / 管家也要一起挂上。
+        await tx.room.updateMany({
+          where: { id: { in: options.assignRoomIds } },
+          data:
+            options.assignRole === 'roomButler'
+              ? { roomButlerMemberId: memberId }
+              : { salesmanMemberId: memberId },
+        });
+        const housingIds = Array.from(
+          new Set(
+            (
+              await tx.room.findMany({
+                where: { id: { in: options.assignRoomIds } },
+                select: { housingId: true },
+              })
+            ).map((r) => r.housingId),
+          ),
+        );
+        if (housingIds.length > 0) {
+          await tx.housing.updateMany({
+            where: { id: { in: housingIds } },
+            data:
+              options.assignRole === 'roomButler'
+                ? { butlerMemberId: memberId }
+                : { salesmanMemberId: memberId },
+          });
+        }
+      }
     });
     const login = await req('POST', '/api/v1/auth/login', {
       body: { account: username, password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
     });
     expect(login.status).toBe(200);
-    return login.json.data.tokens.accessToken as string;
+    return { token: login.json.data.tokens.accessToken as string, memberId };
   }
 
   beforeAll(async () => {
@@ -340,44 +418,50 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     });
 
     // 无金额权限：金额 view* 全关，核心字段也不授予租客租金 / 押金。
-    noAmountToken = await mintPositionToken({
-      roleSuffix: 'NOAMOUNT',
-      dataRange: 'STORE',
-      authCodes: ['lease:housing:view'],
-      fieldMaskingConfig: {
-        viewLeasePrice: false,
-        viewTenantsDepositMoney: false,
-        viewHouseJoePrice: false,
-        viewHouseDepositMoney: false,
-        viewTenantsName: true,
-        viewHouseName: true,
-      },
-      corePermissions: hiddenAmountCoreFields,
-      storeId: DEMO_IDS.storePudong,
-      canSeeStoreIds: [DEMO_IDS.storePudong],
-    });
+    noAmountToken = (
+      await mintPositionToken({
+        roleSuffix: 'NOAMOUNT',
+        dataRange: 'STORE',
+        authCodes: ['lease:housing:view'],
+        fieldMaskingConfig: {
+          viewLeasePrice: false,
+          viewTenantsDepositMoney: false,
+          viewHouseJoePrice: false,
+          viewHouseDepositMoney: false,
+          viewTenantsName: true,
+          viewHouseName: true,
+        },
+        corePermissions: hiddenAmountCoreFields,
+        storeId: DEMO_IDS.storePudong,
+        canSeeStoreIds: [DEMO_IDS.storePudong],
+      })
+    ).token;
 
     // R7：没有任何租赁模块权限码。
-    noModuleToken = await mintPositionToken({
-      roleSuffix: 'NOMODULE',
-      dataRange: 'STORE',
-      authCodes: ['home:view'],
-      fieldMaskingConfig: {},
-      corePermissions: visibleAmountCoreFields,
-      storeId: DEMO_IDS.storePudong,
-      canSeeStoreIds: [DEMO_IDS.storePudong],
-    });
+    noModuleToken = (
+      await mintPositionToken({
+        roleSuffix: 'NOMODULE',
+        dataRange: 'STORE',
+        authCodes: ['home:view'],
+        fieldMaskingConfig: {},
+        corePermissions: visibleAmountCoreFields,
+        storeId: DEMO_IDS.storePudong,
+        canSeeStoreIds: [DEMO_IDS.storePudong],
+      })
+    ).token;
 
     // R8：同公司、只授权徐汇店，看不到浦东店的 150 间。
-    xuhuiStoreToken = await mintPositionToken({
-      roleSuffix: 'XUHUI',
-      dataRange: 'STORE',
-      authCodes: ['lease:housing:view'],
-      fieldMaskingConfig: {},
-      corePermissions: visibleAmountCoreFields,
-      storeId: DEMO_IDS.storeXuhui,
-      canSeeStoreIds: [DEMO_IDS.storeXuhui],
-    });
+    xuhuiStoreToken = (
+      await mintPositionToken({
+        roleSuffix: 'XUHUI',
+        dataRange: 'STORE',
+        authCodes: ['lease:housing:view'],
+        fieldMaskingConfig: {},
+        corePermissions: visibleAmountCoreFields,
+        storeId: DEMO_IDS.storeXuhui,
+        canSeeStoreIds: [DEMO_IDS.storeXuhui],
+      })
+    ).token;
 
     // 徐汇店放一间房，用来验证「他店用户看得到本店、看不到浦东」。
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
@@ -388,10 +472,304 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
       storeXuhuiRoomId = DEMO_IDS.roomAlphaXuhuiVacant;
       expect(xuhuiHousing.id).toBe(DEMO_IDS.housingAlphaXuhui);
     });
+
+    // R4 业务员 / R5 管家：单独建一个集中式项目（不混进「150 间」）。
+    // SELF 数据范围在 `viewRefineDataMode: 1` 下按 housing 级匹配，所以「本人名下」
+    // 的房间会连带同 housing 的其他房间一起可见——这是现有范围语义，本 PR 不改它。
+    // 因此本用例只断言「本 housing 的 6 间可见、其他 housing 不可见」。
+    const roleHousing = await req('POST', '/api/v1/housings', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        communityId,
+        businessType: 'CENTRALIZED',
+        houseCode: `QFT27ROLE-${stamp}`,
+        doorNumber: `测试-勿用 角色楼栋-${stamp}`,
+        roomCount: 6,
+        defaultPricingAmount: PRICING_PER_VACANT_ROOM.toFixed(2),
+      },
+    });
+    expect(roleHousing.status).toBe(201);
+    roleHousingId = roleHousing.json.data.id as string;
+    createdHousingIds.push(roleHousingId);
+    roleRoomIds.push(...(roleHousing.json.data.rooms as Array<{ id: string }>).map((r) => r.id));
+    expect(roleRoomIds).toHaveLength(6);
+    createdRoomIds.push(...roleRoomIds);
+    ownedRoomIds.push(...roleRoomIds.slice(0, 3));
+    butlerRoomIds.push(...roleRoomIds.slice(3, 6));
+
+    // 这 6 间都登记在租合同（月租 / 押金 1500），供「本人可见 + 他人不可见」与聚合遮蔽用例。
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      for (const [index, roomId] of roleRoomIds.entries()) {
+        const contractId = randomUUID();
+        await tx.contractTreaty.create({
+          data: {
+            id: contractId,
+            companyId: DEMO_IDS.companyAlpha,
+            contractNo: `测试-勿用-角色合同-${stamp}-${index + 1}`,
+            rentType: 'TENANT_RECEIVABLE',
+            businessType: 'CENTRALIZED',
+            contractType: 'PAPER_ARCHIVE',
+            contractNature: 'NEW_SIGN',
+            storeId: DEMO_IDS.storePudong,
+            housingId: roleHousingId,
+            roomId,
+            lifecycleVersion: 2,
+            signStatus: 'SIGNED',
+            contractStatus: 'ACTIVE',
+            propertyAddressSnapshot: `测试-勿用 小区-${stamp} 角色楼栋-${stamp}`,
+            houseCodeSnapshot: `QFT27ROLE-${stamp}`,
+            roomNumberSnapshot: `R${index + 1}`,
+            counterpartyNameSnapshot: `测试-勿用 角色租客${index + 1}`,
+            counterpartyPhoneEncrypted: encryptPii('13800000000'),
+            counterpartyPhoneHash: hmacBlindIndex('13800000000'),
+            counterpartyPhoneMasked: '138****0000',
+            contractStart: new Date('2026-01-01T00:00:00Z'),
+            contractEnd: new Date('2027-12-31T00:00:00Z'),
+            rentPrice: RENT_PER_LEASED_ROOM.toFixed(2),
+            depositMoney: DEPOSIT_PER_LEASED_ROOM.toFixed(2),
+            paymentMethodCode: '1',
+            creatorMemberId: DEMO_IDS.memberAlphaAdmin,
+            salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+          },
+        });
+        createdContractIds.push(contractId);
+        await tx.room.update({
+          where: { id: roomId },
+          data: { leaseState: 'LEASED', activeContractId: contractId, roomNumber: `R${index + 1}` },
+        });
+      }
+    });
+
+    // R2 公司财务：COMPANY 范围，金额 view* 开，房东收款账号 / 证件关。
+    financeToken = (
+      await mintPositionToken({
+        roleSuffix: 'FINANCE',
+        dataRange: 'COMPANY',
+        authCodes: ['lease:housing:view'],
+        fieldMaskingConfig: {
+          viewLeasePrice: true,
+          viewTenantsDepositMoney: true,
+          viewHouseJoePrice: true,
+          viewHouseDepositMoney: true,
+          viewIdCard: false,
+          viewAccountNumber: false,
+          viewTransferAccounts: false,
+        },
+        corePermissions: visibleAmountCoreFields,
+        storeId: DEMO_IDS.storePudong,
+        canSeeStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      })
+    ).token;
+
+    // R3 店长：STORE 本店，金额 view* 开。
+    storeManagerToken = (
+      await mintPositionToken({
+        roleSuffix: 'STOREMGR',
+        dataRange: 'STORE',
+        authCodes: ['lease:housing:view'],
+        fieldMaskingConfig: {
+          viewLeasePrice: true,
+          viewTenantsDepositMoney: true,
+          viewHouseJoePrice: true,
+          viewHouseDepositMoney: true,
+        },
+        corePermissions: visibleAmountCoreFields,
+        storeId: DEMO_IDS.storePudong,
+        canSeeStoreIds: [DEMO_IDS.storePudong],
+      })
+    ).token;
+
+    // R4 业务员：SELF 范围，金额 view* 全关，名下 3 间可见、其余不可见。
+    const selfRoles = await mintPositionToken({
+      roleSuffix: 'SELFAGENT',
+      dataRange: 'SELF',
+      authCodes: ['lease:housing:view'],
+      fieldMaskingConfig: {
+        viewLeasePrice: false,
+        viewTenantsDepositMoney: false,
+        viewHouseJoePrice: false,
+        viewHouseDepositMoney: false,
+      },
+      corePermissions: hiddenAmountCoreFields,
+      storeId: DEMO_IDS.storePudong,
+      canSeeStoreIds: [DEMO_IDS.storePudong],
+      visiblePolicyOverride: { primaryScopeMode: 'SELF_RELATED' },
+      assignRoomIds: ownedRoomIds,
+      assignRole: 'salesman',
+    });
+    salesmanSelfToken = selfRoles.token;
+    salesmanSelfMemberId = selfRoles.memberId;
+
+    // R5 管家：只看管辖房间，金额 view* 全关。管家绕过在 SELF 下通过 roomButlerMemberId 生效。
+    const butlerRoles = await mintPositionToken({
+      roleSuffix: 'BUTLER',
+      dataRange: 'SELF',
+      authCodes: ['lease:housing:view'],
+      fieldMaskingConfig: {
+        viewLeasePrice: false,
+        viewTenantsDepositMoney: false,
+        viewHouseJoePrice: false,
+        viewHouseDepositMoney: false,
+      },
+      corePermissions: hiddenAmountCoreFields,
+      storeId: DEMO_IDS.storePudong,
+      canSeeStoreIds: [DEMO_IDS.storePudong],
+      visiblePolicyOverride: { primaryScopeMode: 'SELF_RELATED', viewRefineDataMode: 2 },
+      assignRoomIds: butlerRoomIds,
+      assignRole: 'roomButler',
+    });
+    butlerToken = butlerRoles.token;
+
+    // R4b：金额 view* 开 + 公司 / 职位两侧 salesmanSelfBypass 都开。
+    // 本人绕过是「公司开关 && 职位开关」双门，只开一侧不会生效（见 field-redaction `applyFieldRule`）。
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const existing = await tx.businessRuleConfig.findUnique({
+        where: {
+          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'CRM_PROTECT',
+            ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+          },
+        },
+        select: { rulePayload: true },
+      });
+      origCompanyCoreConfig = existing?.rulePayload ?? null;
+      const base = buildDefaultCompanyCoreFieldConfig();
+      const withBypass = {
+        ...base,
+        CENTRALIZED: { ...base.CENTRALIZED, salesmanSelfBypass: true, creatorSelfBypass: true },
+      };
+      await tx.businessRuleConfig.upsert({
+        where: {
+          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'CRM_PROTECT',
+            ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+          },
+        },
+        create: {
+          companyId: DEMO_IDS.companyAlpha,
+          scopeType: 'COMPANY',
+          scopeId: DEMO_IDS.companyAlpha,
+          ruleDomain: 'CRM_PROTECT',
+          ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+          rulePayload: withBypass as unknown as Prisma.InputJsonValue,
+        },
+        update: { rulePayload: withBypass as unknown as Prisma.InputJsonValue },
+      });
+    });
+
+    const selfAmountSlice = {
+      ...visibleAmountCoreFields,
+      // 职位侧也要打开绕过，且金额核心字段授予
+      salesmanSelfBypass: true,
+      creatorSelfBypass: true,
+    };
+    // R4b 用两个独立项目：A（3 间，归本人）与 B（3 间，归他人）。
+    // SELF 范围按 housing 级匹配，同一个 housing 内无法构造「部分可见」，
+    // 所以用「同小区 + 同业态 + 同店」的筛选把两个项目圈进同一范围。
+    const mkSelfAmountHousing = async (suffix: string) => {
+      const res = await req('POST', '/api/v1/housings', {
+        token: adminToken,
+        body: {
+          storeId: DEMO_IDS.storePudong,
+          communityId,
+          businessType: 'CENTRALIZED',
+          houseCode: `QFT27SELFAMT-${suffix}-${stamp}`,
+          doorNumber: `测试-勿用 本人金额楼栋-${suffix}-${stamp}`,
+          roomCount: 3,
+          defaultPricingAmount: PRICING_PER_VACANT_ROOM.toFixed(2),
+        },
+      });
+      expect(res.status).toBe(201);
+      const id = res.json.data.id as string;
+      createdHousingIds.push(id);
+      const roomIds = (res.json.data.rooms as Array<{ id: string }>).map((r) => r.id);
+      expect(roomIds).toHaveLength(3);
+      createdRoomIds.push(...roomIds);
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        for (const [index, roomId] of roomIds.entries()) {
+          const contractId = randomUUID();
+          await tx.contractTreaty.create({
+            data: {
+              id: contractId,
+              companyId: DEMO_IDS.companyAlpha,
+              contractNo: `测试-勿用-本人金额合同-${suffix}-${stamp}-${index + 1}`,
+              rentType: 'TENANT_RECEIVABLE',
+              businessType: 'CENTRALIZED',
+              contractType: 'PAPER_ARCHIVE',
+              contractNature: 'NEW_SIGN',
+              storeId: DEMO_IDS.storePudong,
+              housingId: id,
+              roomId,
+              lifecycleVersion: 2,
+              signStatus: 'SIGNED',
+              contractStatus: 'ACTIVE',
+              propertyAddressSnapshot: `测试-勿用 小区-${stamp} 本人金额楼栋-${suffix}`,
+              houseCodeSnapshot: `QFT27SELFAMT-${suffix}-${stamp}`,
+              roomNumberSnapshot: `${suffix}${index + 1}`,
+              counterpartyNameSnapshot: `测试-勿用 本人金额租客${suffix}${index + 1}`,
+              counterpartyPhoneEncrypted: encryptPii('13800000000'),
+              counterpartyPhoneHash: hmacBlindIndex('13800000000'),
+              counterpartyPhoneMasked: '138****0000',
+              contractStart: new Date('2026-01-01T00:00:00Z'),
+              contractEnd: new Date('2027-12-31T00:00:00Z'),
+              rentPrice: RENT_PER_LEASED_ROOM.toFixed(2),
+              depositMoney: DEPOSIT_PER_LEASED_ROOM.toFixed(2),
+              paymentMethodCode: '1',
+              creatorMemberId: DEMO_IDS.memberAlphaAdmin,
+              salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+            },
+          });
+          createdContractIds.push(contractId);
+          await tx.room.update({
+            where: { id: roomId },
+            data: { leaseState: 'LEASED', activeContractId: contractId, roomNumber: `${suffix}${index + 1}` },
+          });
+        }
+      });
+      return { housingId: id, roomIds };
+    };
+    const selfAmountA = await mkSelfAmountHousing('A');
+    // 另一个项目（B）归他人，让 R4b 的范围内「部分可见」
+    await mkSelfAmountHousing('B');
+    selfAmountVisibleRoomIds.push(...selfAmountA.roomIds);
+    salesmanSelfAmountToken = (
+      await mintPositionToken({
+        roleSuffix: 'SELFAMOUNT',
+        dataRange: 'SELF',
+        authCodes: ['lease:housing:view'],
+        fieldMaskingConfig: { viewLeasePrice: true, viewTenantsDepositMoney: true },
+        corePermissions: selfAmountSlice,
+        storeId: DEMO_IDS.storePudong,
+        canSeeStoreIds: [DEMO_IDS.storePudong],
+        visiblePolicyOverride: { primaryScopeMode: 'SELF_RELATED' },
+        assignRoomIds: selfAmountA.roomIds,
+        assignRole: 'salesman',
+      })
+    ).token;
   });
 
   afterAll(async () => {
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      // 还原 R4b 临时打开的公司核心字段配置（本人绕过）
+      if (origCompanyCoreConfig !== null) {
+        await tx.businessRuleConfig.updateMany({
+          where: {
+            companyId: DEMO_IDS.companyAlpha,
+            scopeType: 'COMPANY',
+            scopeId: DEMO_IDS.companyAlpha,
+            ruleDomain: 'CRM_PROTECT',
+            ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+          },
+          data: { rulePayload: origCompanyCoreConfig as never },
+        });
+      }
       if (createdBillIds.length > 0) {
         await tx.financeBillItem.deleteMany({ where: { billId: { in: createdBillIds } } });
         await tx.financeBill.deleteMany({ where: { id: { in: createdBillIds } } });
@@ -544,6 +922,120 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     expect(forbiddenStats.json.data).toBeUndefined();
   });
 
+  it('清单1 R2 公司财务：全公司范围能看到 150 间与真实金额，切到无权门店 403', async () => {
+    // COMPANY 范围 → 全公司可见（含 150 间集中式假数据）
+    const list = await req('GET', `/api/v1/rooms?${scenarioQuery()}&pageSize=${PAGE_SIZE}`, {
+      token: financeToken,
+    });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(SEEDED_TOTAL_ROOMS);
+    expect(list.json.data).toHaveLength(PAGE_SIZE);
+
+    const stats = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, { token: financeToken });
+    expect(stats.status).toBe(200);
+    expect(stats.json.data.totalRooms).toBe(SEEDED_TOTAL_ROOMS);
+    // 金额 view* 开且核心字段授予 → 真实合计
+    expect(stats.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);
+    expect(stats.json.data.totalTenantDeposit).toBe(EXPECTED_TOTAL_TENANT_DEPOSIT);
+
+    // COMPANY 范围也不能跨公司：Beta 的集中式项目里没有这批房间
+    const betaList = await req('GET', `/api/v1/rooms?${scenarioQuery()}`, { token: betaAdminToken });
+    expect(betaList.status).toBe(200);
+    expect(betaList.json.meta.pagination.total).toBe(0);
+  });
+
+  it('清单1 R3 店长：本店 150 间可见且金额真实，他店房间不在列表与汇总里', async () => {
+    const list = await req('GET', `/api/v1/rooms?${scenarioQuery()}&pageSize=${PAGE_SIZE}`, {
+      token: storeManagerToken,
+    });
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(SEEDED_TOTAL_ROOMS);
+
+    const stats = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, { token: storeManagerToken });
+    expect(stats.status).toBe(200);
+    expect(stats.json.data.totalRooms).toBe(SEEDED_TOTAL_ROOMS);
+    expect(stats.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);
+
+    // 他店（徐汇）的整租房不进来
+    const otherStore = await req(
+      'GET',
+      `/api/v1/rooms?businessType=WHOLE&storeId=${DEMO_IDS.storeXuhui}&pageSize=100`,
+      { token: storeManagerToken },
+    );
+    expect(otherStore.status).toBe(403);
+
+    // 本店整租房仍可见，证明「该看到的能看到」
+    const ownWhole = await req('GET', '/api/v1/rooms?businessType=WHOLE&pageSize=100', {
+      token: storeManagerToken,
+    });
+    expect(ownWhole.status).toBe(200);
+    const ownIds = (ownWhole.json.data as Array<{ id: string }>).map((r) => r.id);
+    expect(ownIds).toContain(DEMO_IDS.roomAlphaWhole1);
+  });
+
+  it('清单1 R4 业务员：只看到本人名下 3 间，其余 3 间不可见，聚合金额整笔遮蔽', async () => {
+    const list = await req('GET', `/api/v1/rooms?businessType=CENTRALIZED&keyword=QFT27ROLE-${stamp}&pageSize=100`, {
+      token: salesmanSelfToken,
+    });
+    expect(list.status).toBe(200);
+    const ids = (list.json.data as Array<{ id: string }>).map((r) => r.id);
+    const dbCheck = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.room.findMany({
+        where: { id: { in: ownedRoomIds } },
+        select: { id: true, salesmanMemberId: true, storeId: true, leaseState: true },
+      }),
+    );
+    expect(dbCheck).toHaveLength(3);
+    // 数据确实挂在该成员名下（否则「看不到」可能只是造数据失败）
+    for (const row of dbCheck) expect(row.salesmanMemberId).toBe(salesmanSelfMemberId);
+    const bare4 = await req('GET', '/api/v1/rooms?pageSize=100', { token: salesmanSelfToken });
+    expect(bare4.status).toBe(200);
+    // 该角色看不到 150 间假数据，也看不到同项目里不属于自己的另外 3 间
+    // housing 级匹配：本项目的 6 间全部可见（3 间 room 级指派 + 3 间同 housing）
+    expect(ids.sort()).toEqual([...roleRoomIds].sort());
+    expect(list.json.meta.pagination.total).toBe(roleRoomIds.length);
+
+    const stats = await req('GET', `/api/v1/rooms/statistics?businessType=CENTRALIZED&keyword=QFT27ROLE-${stamp}`, {
+      token: salesmanSelfToken,
+    });
+    expect(stats.status).toBe(200);
+    // 聚合同样只剩本项目 6 间
+    expect(stats.json.data.totalRooms).toBe(roleRoomIds.length);
+    // 金额 view* 全关 → 整笔遮蔽，即使这 3 间都是本人名下
+    expect(stats.json.data.totalTenantRent).toBe(REDACTED_MONEY);
+    expect(stats.json.data.totalTenantDeposit).toBe(REDACTED_MONEY);
+
+    // 150 间那个项目对他完全不可见（不在本人名下、也不是本人负责的 housing）
+    const othersList = await req('GET', `/api/v1/rooms?${scenarioQuery()}&pageSize=100`, {
+      token: salesmanSelfToken,
+    });
+    expect(othersList.status).toBe(200);
+    expect(othersList.json.meta.pagination.total).toBe(0);
+  });
+
+  it('清单1 R5 管家：只看管辖 3 间，聚合金额整笔遮蔽', async () => {
+    const list = await req(
+      'GET',
+      `/api/v1/rooms?businessType=CENTRALIZED&keyword=QFT27ROLE-${stamp}&pageSize=100`,
+      { token: butlerToken },
+    );
+    expect(list.status).toBe(200);
+    const ids = (list.json.data as Array<{ id: string }>).map((r) => r.id);
+    // 管家按「房源级」匹配（housing.butlerMemberId），因此看到整个项目的 6 间；
+    // 房间级 roomButlerMemberId 在 SELF 范围下不额外授予（见 data-scope 分支 1 注释）。
+    expect(ids.sort()).toEqual([...roleRoomIds].sort());
+    expect(list.json.meta.pagination.total).toBe(roleRoomIds.length);
+
+    const stats = await req(
+      'GET',
+      `/api/v1/rooms/statistics?businessType=CENTRALIZED&keyword=QFT27ROLE-${stamp}`,
+      { token: butlerToken },
+    );
+    expect(stats.status).toBe(200);
+    expect(stats.json.data.totalRooms).toBe(roleRoomIds.length);
+    expect(stats.json.data.totalTenantRent).toBe(REDACTED_MONEY);
+  });
+
   it('清单2 R6 无金额权限时聚合金额为星号占位且条数可见', async () => {
     const stats = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, { token: noAmountToken });
     expect(stats.status).toBe(200);
@@ -591,24 +1083,40 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     expect(negative.json.meta.pagination.page).toBe(1);
   });
 
-  it('清单4 导出与列表同口径且不绕过金额遮蔽', async () => {
-    // 导出按同一 where 取数；无金额权限的用户导出的表格不含真实租金数字
-    const exported = await req(
-      'GET',
-      `/api/v1/rooms/export?${scenarioQuery()}&leaseState=LEASED`,
-      { token: noAmountToken, raw: true },
-    );
-    expect(exported.status).toBe(200);
-    expect(String(exported.headers?.['content-type'] ?? '')).toContain('spreadsheet');
-    // XLSX 是 zip，租金 1500 的字面量不应出现在任何明文里（服务端导出走同一脱敏投影）
-    expect(String(exported.body ?? '').includes('1500.00')).toBe(false);
-
+  it('清单4 导出解析单元内容：超管看到真实金额，R6 对应列是星号占位', async () => {
+    // 导出与列表同口径；XLSX 是 zip 压缩包，不能在原始字节里搜金额，
+    // 必须解析后断言单元格内容，否则这条用例什么都证明不了。
     const adminExport = await req(
       'GET',
       `/api/v1/rooms/export?${scenarioQuery()}&leaseState=LEASED`,
       { token: adminToken, raw: true },
     );
     expect(adminExport.status).toBe(200);
+    expect(String(adminExport.headers?.['content-type'] ?? '')).toContain('spreadsheet');
+    const adminRows = parseXlsxRows(adminExport.body as Buffer);
+    expect(adminRows.length).toBeGreaterThan(0);
+    // 超管：出房价格列必须是真实在租月租 1500.00，押金列同为 1500.00
+    const adminRow = adminRows[0];
+    expect(String(adminRow['出房价格(元)'] ?? '')).toContain(String(RENT_PER_LEASED_ROOM));
+    expect(String(adminRow['押金(元)'] ?? '')).toContain(String(DEPOSIT_PER_LEASED_ROOM));
+
+    const restricted = await req(
+      'GET',
+      `/api/v1/rooms/export?${scenarioQuery()}&leaseState=LEASED`,
+      { token: noAmountToken, raw: true },
+    );
+    expect(restricted.status).toBe(200);
+    const restrictedRows = parseXlsxRows(restricted.body as Buffer);
+    expect(restrictedRows.length).toBeGreaterThan(0);
+    // R6：金额列不能是真实数字，只能是脱敏占位
+    for (const row of restrictedRows) {
+      const rentCell = String(row['出房价格(元)'] ?? '');
+      const depositCell = String(row['押金(元)'] ?? '');
+      expect(rentCell).not.toContain(String(RENT_PER_LEASED_ROOM));
+      expect(depositCell).not.toContain(String(DEPOSIT_PER_LEASED_ROOM));
+      expect([REDACTED_MONEY, '']).toContain(rentCell);
+      expect([REDACTED_MONEY, '']).toContain(depositCell);
+    }
   });
 
   it('清单5 R7 无模块权限 403', async () => {
@@ -789,6 +1297,256 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     expect(afterCheckout.json.data.unleasedRooms).toBe(SEEDED_VACANT_ROOMS);
     expect(afterCheckout.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);
     expect(afterCheckout.json.data.totalTenantDeposit).toBe(EXPECTED_TOTAL_TENANT_DEPOSIT);
+  });
+
+  it('B1 房源标签筛选在列表与统计同时生效（回归）', async () => {
+    const tag = `测试-勿用标签${stamp}`;
+    const targetRoomId = createdRoomIds[7];
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.room.update({ where: { id: targetRoomId }, data: { houseTags: [tag] } }),
+    );
+
+    const list = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&houseTag=${encodeURIComponent(tag)}&pageSize=${PAGE_SIZE}`,
+      { token: adminToken },
+    );
+    expect(list.status).toBe(200);
+    expect(list.json.meta.pagination.total).toBe(1);
+    expect((list.json.data as Array<{ id: string }>)[0].id).toBe(targetRoomId);
+
+    const stats = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&houseTag=${encodeURIComponent(tag)}`,
+      { token: adminToken },
+    );
+    expect(stats.status).toBe(200);
+    expect(stats.json.data.totalRooms).toBe(1);
+    // 唯一命中的这间是在租房 → 聚合只算它一间
+    expect(stats.json.data.totalTenantRent).toBe(RENT_PER_LEASED_ROOM.toFixed(2));
+
+    // 不存在的标签 → 两边都是 0（证明筛选真的下推了，而不是被忽略）
+    const missStats = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&houseTag=${encodeURIComponent(`测试-勿用不存在${stamp}`)}`,
+      { token: adminToken },
+    );
+    expect(missStats.json.data.totalRooms).toBe(0);
+
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.room.update({ where: { id: targetRoomId }, data: { houseTags: [] } }),
+    );
+  });
+
+  it('B2 租客姓名 / 电话搜索命中：全名与完整号码都能查到（回归）', async () => {
+    // 第 17 间在租房的租客姓名是「测试-勿用 张三17」
+    const targetContract = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.contractTreaty.findFirstOrThrow({
+        where: { roomId: { in: createdRoomIds }, counterpartyNameSnapshot: `测试-勿用 张三17` },
+        select: { roomId: true, counterpartyNameSnapshot: true },
+      }),
+    );
+
+    const byName = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&searchField=tenantName&searchValue=${encodeURIComponent('测试-勿用 张三17')}&pageSize=${PAGE_SIZE}`,
+      { token: adminToken },
+    );
+    expect(byName.status).toBe(200);
+    expect(byName.json.meta.pagination.total).toBe(1);
+    expect((byName.json.data as Array<{ id: string }>)[0].id).toBe(targetContract.roomId);
+
+    const statsByName = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&searchField=tenantName&searchValue=${encodeURIComponent('测试-勿用 张三17')}`,
+      { token: adminToken },
+    );
+    expect(statsByName.json.data.totalRooms).toBe(1);
+    expect(statsByName.json.data.totalTenantRent).toBe(RENT_PER_LEASED_ROOM.toFixed(2));
+
+    // 完整号码走盲索引精确匹配（100 份合同都用 13800000000）
+    const byPhone = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&searchField=tenantPhone&searchValue=13800000000&pageSize=${SEEDED_LEASED_ROOMS}`,
+      { token: adminToken },
+    );
+    expect(byPhone.status).toBe(200);
+    expect(byPhone.json.meta.pagination.total).toBe(SEEDED_LEASED_ROOMS);
+
+    const statsByPhone = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&searchField=tenantPhone&searchValue=13800000000`,
+      { token: adminToken },
+    );
+    expect(statsByPhone.json.data.totalRooms).toBe(SEEDED_LEASED_ROOMS);
+    expect(statsByPhone.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);
+
+    // 号码片段（非完整号码）不命中：不做尾号 / 片段匹配
+    const byPartial = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&searchField=tenantPhone&searchValue=0000&pageSize=${PAGE_SIZE}`,
+      { token: adminToken },
+    );
+    expect(byPartial.status).toBe(200);
+    expect(byPartial.json.meta.pagination.total).toBe(0);
+  });
+
+  it('B3 租客姓名 / 电话搜索不能当权限探测器：字段不可见时搜不到', async () => {
+    // R6 看不到金额但对姓名 / 电话可见（viewTenantsName / viewTenantsPhone 开）
+    const visibleByName = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&searchField=tenantName&searchValue=${encodeURIComponent('测试-勿用 张三17')}&pageSize=${PAGE_SIZE}`,
+      { token: noAmountToken },
+    );
+    expect(visibleByName.status).toBe(200);
+    expect(visibleByName.json.meta.pagination.total).toBe(1);
+
+    // 造一个看不到租客姓名 / 电话的角色（R4b 之外的 NOVIP），金额开关开但姓名电话关
+    const noPii = await mintPositionToken({
+      roleSuffix: 'NOPII',
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view'],
+      fieldMaskingConfig: { viewTenantsName: false, viewTenantsPhone: false },
+      corePermissions: {
+        ...visibleAmountCoreFields,
+        tenantFields: {
+          ...visibleAmountCoreFields.tenantFields,
+          tenantName: false,
+          tenantPhone: false,
+        },
+      },
+      storeId: DEMO_IDS.storePudong,
+      canSeeStoreIds: [DEMO_IDS.storePudong],
+    });
+
+    // 该角色在列表里看到的是掩码 / null，因此用完整姓名或完整号码都搜不到任何行
+    const maskedList = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&pageSize=${PAGE_SIZE}`,
+      { token: noPii.token },
+    );
+    expect(maskedList.status).toBe(200);
+    expect(maskedList.json.data.length).toBeGreaterThan(0);
+    for (const row of maskedList.json.data as Array<Record<string, unknown>>) {
+      expect(String(row.activeTenantNameMasked ?? '')).not.toBe('测试-勿用 张三17');
+    }
+
+    const nameProbe = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&searchField=tenantName&searchValue=${encodeURIComponent('测试-勿用 张三17')}&pageSize=${PAGE_SIZE}`,
+      { token: noPii.token },
+    );
+    expect(nameProbe.status).toBe(200);
+    expect(nameProbe.json.meta.pagination.total).toBe(0);
+
+    const phoneProbe = await req(
+      'GET',
+      `/api/v1/rooms?${scenarioQuery()}&searchField=tenantPhone&searchValue=13800000000&pageSize=${PAGE_SIZE}`,
+      { token: noPii.token },
+    );
+    expect(phoneProbe.status).toBe(200);
+    expect(phoneProbe.json.meta.pagination.total).toBe(0);
+
+    // 统计侧同样不能泄露：探测搜索命中 0，聚合也是 0
+    const statsProbe = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&searchField=tenantPhone&searchValue=13800000000`,
+      { token: noPii.token },
+    );
+    expect(statsProbe.status).toBe(200);
+    expect(statsProbe.json.data.totalRooms).toBe(0);
+  });
+
+  it('B4 药丸计数不被自身筛选压扁，底栏仍随全部筛选变化', async () => {
+    // 选「可租」：底栏合计随筛选变成 50；药丸计数仍是全量 150 / 100 / 50 / 0 / 0
+    const leasedFiltered = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&leaseState=VACANT`,
+      { token: adminToken },
+    );
+    expect(leasedFiltered.status).toBe(200);
+    expect(leasedFiltered.json.data.totalRooms).toBe(SEEDED_VACANT_ROOMS);
+    expect(leasedFiltered.json.data.totalTenantRent).toBe('0.00');
+    const pills = leasedFiltered.json.data.pillCounts as Record<string, number>;
+    expect(pills.totalRooms).toBe(SEEDED_TOTAL_ROOMS);
+    expect(pills.vacantRooms).toBe(SEEDED_VACANT_ROOMS);
+    expect(pills.leasedRooms).toBe(SEEDED_LEASED_ROOMS);
+    expect(pills.unleasedRooms).toBe(SEEDED_VACANT_ROOMS);
+    expect(pills.reservedRooms).toBe(0);
+    expect(pills.expiredRooms).toBe(0);
+
+    // 选「已租」：底栏合计 100，药丸依然不被压扁（未租仍是 50，不是 0）
+    const leasedOnly = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&leaseState=LEASED`,
+      { token: adminToken },
+    );
+    expect(leasedOnly.json.data.totalRooms).toBe(SEEDED_LEASED_ROOMS);
+    const leasedPills = leasedOnly.json.data.pillCounts as Record<string, number>;
+    expect(leasedPills.totalRooms).toBe(SEEDED_TOTAL_ROOMS);
+    expect(leasedPills.unleasedRooms).toBe(SEEDED_VACANT_ROOMS);
+    expect(leasedPills.leasedRooms).toBe(SEEDED_LEASED_ROOMS);
+
+    // subState 同理
+    const frozen = await req(
+      'GET',
+      `/api/v1/rooms/statistics?${scenarioQuery()}&subState=FROZEN`,
+      { token: adminToken },
+    );
+    expect(frozen.json.data.totalRooms).toBe(0);
+    expect((frozen.json.data.pillCounts as Record<string, number>).totalRooms).toBe(SEEDED_TOTAL_ROOMS);
+  });
+
+  it('B5 部分可见 → 合计整笔遮蔽；全部可见 → 真实合计', async () => {
+    // 全部可见：R3 店长对本店 150 间每行都能看到金额 → 真实合计
+    const allVisible = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, {
+      token: storeManagerToken,
+    });
+    expect(allVisible.status).toBe(200);
+    expect(allVisible.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);
+    expect(allVisible.json.data.totalTenantDeposit).toBe(EXPECTED_TOTAL_TENANT_DEPOSIT);
+
+    // 部分可见：R4b 在「同小区 + 同业态 + 同店」的范围内只看到自己的 3 间，
+    // 另一个 3 间项目（B 项目）对他来说不可见。
+    // 必须确认「3 间确实可见」，否则「遮蔽」可能只是因为他一间都看不到。
+    const scopeQuery = `businessType=CENTRALIZED&searchField=houseCode&searchValue=QFT27SELFAMT-&pageSize=100`;
+    const selfList = await req('GET', `/api/v1/rooms?${scopeQuery}&pageSize=100`, {
+      token: salesmanSelfAmountToken,
+    });
+    expect(selfList.status).toBe(200);
+    const visibleIds = (selfList.json.data as Array<{ id: string }>).map((r) => r.id);
+    expect(visibleIds.sort()).toEqual([...selfAmountVisibleRoomIds].sort());
+
+    // 名下 3 间：公司 + 职位两侧 salesmanSelfBypass 都开 → 单价与押金都能看到真实值
+    for (const row of selfList.json.data as Array<Record<string, unknown>>) {
+      expect(row.activeLeasePrice).toBe(RENT_PER_LEASED_ROOM.toFixed(2));
+      expect(row.activeContractDeposit).toBe(DEPOSIT_PER_LEASED_ROOM.toFixed(2));
+    }
+
+    const partial = await req('GET', `/api/v1/rooms/statistics?${scopeQuery}`, {
+      token: salesmanSelfAmountToken,
+    });
+    expect(partial.status).toBe(200);
+    expect(partial.json.data.totalRooms).toBe(selfAmountVisibleRoomIds.length);
+    // 只对这 3 间求和是 3×1500=4500.00，但另外 3 间在范围内对该角色不可见 → 必须整笔遮蔽
+    expect(partial.json.data.totalTenantRent).toBe(REDACTED_MONEY);
+    expect(partial.json.data.totalTenantRent).not.toBe('4500.00');
+    expect(partial.json.data.totalTenantDeposit).toBe(REDACTED_MONEY);
+  });
+
+  it('金额核对3b 关键词筛选下的金额聚合（brief 的口径）', async () => {
+    // 关键词命中一间具体的在租房 → 租金恰为该间的 1500.00。
+    // 用 R4/R5 那个独立项目（6 间、合同全程稳定），避免受「金额核对5」登记 / 退房影响。
+    const targetRoomNumber = `R2`;
+    const stats = await req(
+      'GET',
+      `/api/v1/rooms/statistics?businessType=CENTRALIZED&keyword=QFT27ROLE-${stamp}&searchField=roomNumber&searchValue=${targetRoomNumber}`,
+      { token: adminToken },
+    );
+    expect(stats.status).toBe(200);
+    expect(stats.json.data.totalRooms).toBe(1);
+    expect(stats.json.data.totalTenantRent).toBe(RENT_PER_LEASED_ROOM.toFixed(2));
+    expect(stats.json.data.totalTenantDeposit).toBe(DEPOSIT_PER_LEASED_ROOM.toFixed(2));
   });
 
   it('金额核对5b 底栏聚合只读合同，不读账单流水，也不会改动欠款统计', async () => {

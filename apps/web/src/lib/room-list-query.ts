@@ -190,6 +190,19 @@ export function buildRoomStatsQuery(input: RoomListFilterInput): string {
 }
 
 /**
+ * 药丸计数不应该带上 `leaseState` / `subState`。
+ *
+ * 药丸（全部 / 可租 / 已定 / 冻结 / 未租 / 已租 / 已到期）都读同一组计数；如果把
+ * 状态维度也带给它，点「可租」之后「全部」会变成可租数、「已定」「已租」会变成 0。
+ * 后端已经固定按去掉这两维再统计（`roomPillStatsFilters`），前端在这里给出
+ * 「当前请求是否把状态维度也发给了统计」，供单测锁定这条约定。
+ */
+export function statsQueryCarriesLeaseState(query: string): boolean {
+  const params = new URLSearchParams(query);
+  return params.has('leaseState') || params.has('subState');
+}
+
+/**
  * 筛选签名：只随筛选条件变化，不随页码、视图切换变化。
  * 列表页用它判断「筛选变了要回第 1 页」。
  */
