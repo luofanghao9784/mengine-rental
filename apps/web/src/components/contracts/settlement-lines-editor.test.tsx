@@ -95,7 +95,7 @@ describe('SettlementLinesEditor', () => {
       );
     });
     expect(formatSettlementTotalLabel(REDACTED_MONEY).text).toBe(`${REDACTED_MONEY}元`);
-    expect(container!.textContent).toMatch(new RegExp(REDACTED_MONEY));
+    expect(container!.textContent?.includes(REDACTED_MONEY)).toBe(true);
     expect(container!.textContent).not.toMatch(/1483\.70/);
     expect(container!.textContent).not.toMatch(/1500\.00/);
     const input = container!.querySelector('input');
