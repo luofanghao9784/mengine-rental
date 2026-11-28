@@ -7,45 +7,64 @@ import {
   ArrowRightLeft,
   CalendarClock,
   ChevronDown,
+  Download,
   Edit3,
+  HelpCircle,
+  ListChecks,
   PhoneCall,
   Plus,
   RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Trophy,
   UserCheck,
   X,
 } from 'lucide-react';
+import { RESERVE_CUSTOMER_PURPOSE_OPTIONS } from '@mengine/contracts';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
-import { apiRequest } from '@/lib/api';
+import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { useWorkStores } from '@/lib/work-stores';
 import type { FollowUpLogEntry, ReserveCustomerRow } from './crm-types';
 import {
   BUSINESS_TYPE_LABELS,
   CLIENT_STATE_BADGES,
-  CRM_DEMAND_TYPE_LABELS,
   CRM_SOURCE_CHANNEL_LABELS,
   URGENCY_LABELS,
 } from '@/lib/labels';
+import { ReserveCustomerFormModal } from './reserve-customer-form-modal';
 import {
-  ReserveCustomerCreateModal,
-  ReserveCustomerEditModal,
-  createEmptyReserveCustomerForm,
-  reserveCustomerRowToEditForm,
-} from './reserve-customer-form-modal';
+  RESERVE_CUSTOMER_BUY_CREATE_PENDING,
+  RESERVE_CUSTOMER_COLUMN_LABELS,
+  RESERVE_CUSTOMER_EMPTY_TEXT,
+  RESERVE_CUSTOMER_LIST_CUSTOMIZE_PENDING,
+  RESERVE_CUSTOMER_MORE_FILTERS_PENDING,
+  RESERVE_CUSTOMER_SCOPE_TABS,
+  RESERVE_CUSTOMER_STATE_OPTIONS,
+  RESERVE_CUSTOMER_STATE_PENDING,
+  RESERVE_CUSTOMER_USER_GUIDE_PENDING,
+  formatReserveCustomerRange,
+  formatReserveCustomerRecordRange,
+  reserveCustomerRentScopeLabel,
+  type ReserveCustomerScopeTab,
+} from './reserve-customer-columns';
 import {
   RESERVE_CUSTOMER_BATCH_SALESMAN_ENDPOINT,
+  RESERVE_CUSTOMER_EXPORT_ENDPOINT,
   buildBatchSalesmanBody,
-  buildReserveCustomerCreateBody,
-  buildReserveCustomerEditBody,
   buildReserveCustomerFollowUpBody,
   buildReserveCustomerInlineFollowUpBody,
-  buildReserveCustomerListQuery,
+  buildReserveCustomerQftCreateBody,
+  buildReserveCustomerQftEditBody,
+  buildReserveCustomerQftListQuery,
+  createEmptyReserveCustomerQftForm,
+  reserveCustomerRowToQftEditForm,
+  validateReserveCustomerQftCreateForm,
+  type ReserveCustomerQftFormValues,
 } from './reserve-customer-requests';
 
 export interface CrmProtectRuleData {
@@ -91,35 +110,25 @@ export function ReserveCustomerTab({
   profileMemberId,
   protectRuleData,
 }: ReserveCustomerTabProps) {
-  const [poolFilter, setPoolFilter] = useState<string>('');
+  const [scopeTab, setScopeTab] = useState<ReserveCustomerScopeTab>('RENT');
   const [storeFilter, setStoreFilter] = useState<string>('');
+  const [groupFilter, setGroupFilter] = useState<string>('');
+  const [purposeFilter, setPurposeFilter] = useState<string>('');
   const [clientStateFilter, setClientStateFilter] = useState<string>('');
-  const [demandTypeFilter, setDemandTypeFilter] = useState<string>('');
-  const [onlyMineFilter, setOnlyMineFilter] = useState(false);
-  const [keyword, setKeyword] = useState<string>('');
-  const [urgencyFilter, setUrgencyFilter] = useState<string>('');
+  const [surnameInput, setSurnameInput] = useState<string>('');
+  const [surnameFilter, setSurnameFilter] = useState<string>('');
+  const [expandedFiltersOpen, setExpandedFiltersOpen] = useState(false);
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
   const [openRowMenu, setOpenRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  const [newCustomerOpen, setNewCustomerOpen] = useState(false);
-  const [rcForm, setRcForm] = useState(() => createEmptyReserveCustomerForm());
-
-  const [editCustomerTarget, setEditCustomerTarget] = useState<ReserveCustomerRow | null>(null);
-  const [editRcForm, setEditRcForm] = useState({
-    clientSurname: '',
-    salutation: '',
-    phone: '',
-    seekRentAddress: '',
-    businessType: 'JOINT' as 'CENTRALIZED' | 'WHOLE' | 'JOINT',
-    demandTypeCode: 'join_demand',
-    sourceChannelCode: 'mini_program',
-    minMoney: '',
-    maxMoney: '',
-    urgencyLevel: 'HIGH',
-    publicOrPrivate: 1 as 1 | 2,
-  });
+  const [formOpen, setFormOpen] = useState(false);
+  const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
+  const [formState, setFormState] = useState<ReserveCustomerQftFormValues>(() => createEmptyReserveCustomerQftForm());
+  const [editingCustomer, setEditingCustomer] = useState<ReserveCustomerRow | null>(null);
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
   const [batchSalesmanOpen, setBatchSalesmanOpen] = useState(false);
   const [batchSalesmanSaving, setBatchSalesmanSaving] = useState(false);
@@ -152,12 +161,13 @@ export function ReserveCustomerTab({
     };
   }, [openRowMenu]);
 
-  const listQuery = buildReserveCustomerListQuery({
-    poolFilter,
-    storeFilter,
-    clientStateFilter,
-    demandTypeFilter,
-    onlyMineFilter,
+  const listQuery = buildReserveCustomerQftListQuery({
+    scopeTab,
+    storeId: storeFilter,
+    groupId: groupFilter,
+    purposeCode: purposeFilter,
+    clientState: clientStateFilter,
+    clientSurname: surnameFilter,
   });
 
   const { data: customers } = useQuery({
@@ -167,22 +177,7 @@ export function ReserveCustomerTab({
       (await apiRequest<ReserveCustomerRow[]>(`/api/v1/crm/reserve-customers?${listQuery}`)).data,
   });
 
-  const filteredCustomers = useMemo(() => {
-    const list = customers || [];
-    const q = keyword.trim().toLowerCase();
-    return list.filter((rc) => {
-      if (urgencyFilter && (rc.urgencyLevel || 'MEDIUM') !== urgencyFilter) return false;
-      if (!q) return true;
-      return [
-        `${rc.clientSurname}${rc.salutation || ''}`,
-        rc.phoneMasked,
-        rc.seekRentAddress,
-        rc.storeName,
-      ]
-        .filter(Boolean)
-        .some((v) => String(v).toLowerCase().includes(q));
-    });
-  }, [customers, keyword, urgencyFilter]);
+  const filteredCustomers = useMemo(() => customers || [], [customers]);
 
   const pagedCustomers = useMemo(() => {
     const start = (page - 1) * pageSize;
@@ -190,43 +185,99 @@ export function ReserveCustomerTab({
   }, [filteredCustomers, page, pageSize]);
 
   const resetFilters = () => {
-    setPoolFilter('');
     setStoreFilter('');
+    setGroupFilter('');
+    setPurposeFilter('');
     setClientStateFilter('');
-    setDemandTypeFilter('');
-    setOnlyMineFilter(false);
-    setKeyword('');
-    setUrgencyFilter('');
+    setSurnameInput('');
+    setSurnameFilter('');
+    setPage(1);
+  };
+
+  const switchScopeTab = (next: ReserveCustomerScopeTab) => {
+    setScopeTab(next);
+    setSelectedCustomerIds([]);
     setPage(1);
   };
 
   const { data: stores } = useWorkStores();
-  const handleCreateCustomer = async (e: React.FormEvent) => {
+
+  const { data: groups } = useQuery({
+    queryKey: ['crm-store-groups', profileCompanyId, formOpen ? formState.storeId : storeFilter],
+    enabled: Boolean(profileCompanyId),
+    queryFn: async () => {
+      const storeId = formOpen ? formState.storeId : storeFilter;
+      const p = new URLSearchParams();
+      if (storeId) p.set('storeId', storeId);
+      const qs = p.toString();
+      return (await apiRequest<Array<{ id: string; groupName: string }>>(`/api/v1/org/groups${qs ? `?${qs}` : ''}`)).data;
+    },
+  });
+
+  const openCreateForm = () => {
+    if (scopeTab === 'BUY') return;
+    setModalError(null);
+    setFormMode('create');
+    setEditingCustomer(null);
+    setFormState(
+      createEmptyReserveCustomerQftForm({
+        storeId: storeFilter || stores?.[0]?.id || '',
+        salesmanMemberId: profileMemberId ?? '',
+      }),
+    );
+    setFormOpen(true);
+  };
+
+  const openEditForm = (rc: ReserveCustomerRow) => {
+    setModalError(null);
+    setFormMode('edit');
+    setEditingCustomer(rc);
+    setFormState(reserveCustomerRowToQftEditForm(rc));
+    setFormOpen(true);
+  };
+
+  const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault();
     setModalError(null);
     onError('');
+    if (formMode === 'create') {
+      const invalid = validateReserveCustomerQftCreateForm(formState);
+      if (invalid) {
+        setModalError(invalid);
+        return;
+      }
+    }
+    setSaving(true);
     try {
-      await apiRequest('/api/v1/crm/reserve-customers', { method: 'POST', body: buildReserveCustomerCreateBody(rcForm) });
-      setNewCustomerOpen(false);
-      setRcForm({ ...rcForm, clientSurname: '', phone: '', seekRentAddress: '', minMoney: '', maxMoney: '' });
-      onNotice('已录入储备租客求租线索');
+      if (formMode === 'create') {
+        await apiRequest('/api/v1/crm/reserve-customers', {
+          method: 'POST',
+          body: buildReserveCustomerQftCreateBody(formState),
+        });
+        onNotice('已录入储备租客求租线索');
+      } else if (editingCustomer) {
+        await apiRequest(`/api/v1/crm/reserve-customers/${editingCustomer.id}`, {
+          method: 'PATCH',
+          body: buildReserveCustomerQftEditBody(formState),
+        });
+        onNotice('已保存储备客源信息');
+      }
+      setFormOpen(false);
       await onRefresh();
     } catch (err) {
       setModalError((err as Error).message);
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleEditCustomer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editCustomerTarget) return;
-    setModalError(null);
+  const handleExport = async () => {
+    setToolNotice(null);
     try {
-      await apiRequest(`/api/v1/crm/reserve-customers/${editCustomerTarget.id}`, { method: 'PATCH', body: buildReserveCustomerEditBody(editRcForm) });
-      setEditCustomerTarget(null);
-      onNotice('已保存储备客源信息');
-      await onRefresh();
+      await apiDownloadFile(`${RESERVE_CUSTOMER_EXPORT_ENDPOINT}?${listQuery}`, '储备客源.xlsx');
+      onNotice('已导出客源，范围与列表一致');
     } catch (err) {
-      setModalError((err as Error).message);
+      onError((err as Error).message);
     }
   };
 
@@ -347,390 +398,432 @@ export function ReserveCustomerTab({
   const activeCustomerForMenu = openRowMenu ? filteredCustomers.find((r) => r.id === openRowMenu.id) || null : null;
   return (
     <>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-white px-4">
-            {tabButtons}
-            <div className="flex flex-wrap items-center gap-2 py-1.5">
-              {canBatchSalesman && (
-                <button
-                  type="button"
-                  onClick={openBatchSalesmanModal}
-                  className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
-                >
-                  <UserCheck className="h-3.5 w-3.5 text-[#245ce5]" />
-                  批量修改业务员
-                  {selectedCustomerIds.length > 0 && ` (${selectedCustomerIds.length})`}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => { setModalError(null); onOpenProtectSettings(); }}
-                className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
-              >
-                <ShieldCheck className="h-3.5 w-3.5 text-[#245ce5]" />
-                偏好设置
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenRankings()}
-                className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
-              >
-                <Trophy className="h-3.5 w-3.5 text-[#eb9b12]" />
-                数据统计
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setModalError(null);
-                  setNewCustomerOpen(true);
-                }}
-                className="mw-btn-primary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                录入求租
-              </button>
-            </div>
-          </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-white px-4">
+        {tabButtons}
+        <div className="flex flex-wrap items-center gap-2 py-1.5">
+          {canBatchSalesman && (
+            <button
+              type="button"
+              onClick={openBatchSalesmanModal}
+              className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+            >
+              <UserCheck className="h-3.5 w-3.5 text-[#245ce5]" />
+              批量修改业务员
+              {selectedCustomerIds.length > 0 && ` (${selectedCustomerIds.length})`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setModalError(null);
+              onOpenProtectSettings();
+            }}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-[#245ce5]" />
+            偏好设置
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenRankings()}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <Trophy className="h-3.5 w-3.5 text-[#eb9b12]" />
+            数据统计
+          </button>
+          <button
+            type="button"
+            onClick={() => setToolNotice(RESERVE_CUSTOMER_LIST_CUSTOMIZE_PENDING)}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 text-[#245ce5]" />
+            列表自定义
+            <span className="rounded bg-[#eef4ff] px-1 text-[10px] text-[#185bb1]">待采集</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setToolNotice(RESERVE_CUSTOMER_USER_GUIDE_PENDING)}
+            className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-[#245ce5]" />
+            使用说明
+            <span className="rounded bg-[#eef4ff] px-1 text-[10px] text-[#185bb1]">待采集</span>
+          </button>
+          <button
+            type="button"
+            onClick={openCreateForm}
+            disabled={scopeTab === 'BUY'}
+            title={scopeTab === 'BUY' ? RESERVE_CUSTOMER_BUY_CREATE_PENDING : undefined}
+            className="mw-btn-primary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            录入求租
+            {scopeTab === 'BUY' && <span className="rounded bg-white/25 px-1 text-[10px]">待采集</span>}
+          </button>
+        </div>
+      </div>
       {errorMessage && (
         <div className="mx-4 mt-2.5 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-4 py-2 text-[12px] text-[#a43e42]">{errorMessage}</div>
       )}
       {statusNotice && (
         <div className="mx-4 mt-2.5 rounded-[10px] border border-[#bfe5d2] bg-[#edf8f2] px-4 py-2 text-[12px] text-[#216c54]">{statusNotice}</div>
       )}
-<div className="space-y-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
-  <div className="flex flex-wrap items-center gap-2">
-    <div className="flex items-center gap-1">
-      <span className="text-[#647189]">店面：</span>
-      <MwSelect
-        aria-label="储备客源店面"
-        size="xs"
-        value={storeFilter}
-        onChange={(e) => {
-          setStoreFilter(e.target.value);
-          setPage(1);
-        }}
-        className="min-w-[116px]"
-      >
-        <option value="">全部店面</option>
-        {(stores || []).map((s) => (
-          <option key={s.id} value={s.id}>
-            {s.storeName}
-          </option>
-        ))}
-      </MwSelect>
-    </div>
-    <div className="flex items-center gap-1">
-      <span className="text-[#647189]">客源归属：</span>
-      <MwSelect
-        aria-label="客源归属筛选"
-        size="xs"
-        value={poolFilter}
-        onChange={(e) => {
-          setPoolFilter(e.target.value);
-          setPage(1);
-        }}
-        className="min-w-[96px]"
-      >
-        <option value="">全部</option>
-        <option value="1">私客</option>
-        <option value="2">公客</option>
-      </MwSelect>
-    </div>
-    <div className="flex items-center gap-1">
-      <span className="text-[#647189]">客户状态：</span>
-      <MwSelect
-        aria-label="客户状态筛选"
-        size="xs"
-        value={clientStateFilter}
-        onChange={(e) => {
-          setClientStateFilter(e.target.value);
-          setPage(1);
-        }}
-        className="min-w-[100px]"
-      >
-        <option value="">全部</option>
-        <option value="FOLLOWING">有效</option>
-        <option value="BOOKED">已定</option>
-        <option value="SIGNED">我租</option>
-        <option value="LOST">无效</option>
-      </MwSelect>
-    </div>
-    <div className="flex items-center gap-1">
-      <span className="text-[#647189]">着急程度：</span>
-      <MwSelect
-        aria-label="着急程度"
-        size="xs"
-        value={urgencyFilter}
-        onChange={(e) => {
-          setUrgencyFilter(e.target.value);
-          setPage(1);
-        }}
-        className="min-w-[96px]"
-      >
-        <option value="">全部</option>
-        <option value="HIGH">着急</option>
-        <option value="MEDIUM">一般</option>
-        <option value="LOW">不着急</option>
-      </MwSelect>
-    </div>
-    <div className="relative flex items-center">
-      <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
-      <input
-        type="text"
-        value={keyword}
-        onChange={(e) => {
-          setKeyword(e.target.value);
-          setPage(1);
-        }}
-        placeholder="搜客户姓氏 / 电话 / 求租位置"
-        className="h-[28px] w-52 rounded-[6px] border border-[#dce4ec] bg-white pl-8 pr-2.5 text-[12px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none"
-      />
-    </div>
-    <button
-      type="button"
-      onClick={resetFilters}
-      className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
-    >
-      <RotateCcw className="h-3 w-3" />
-      重置
-    </button>
-  </div>
-
-  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-    {[
-      { k: '', l: '全部' },
-      { k: 'join_demand', l: '合租' },
-      { k: 'whole_demand', l: '整租' },
-      { k: 'buy_demand', l: '求购' },
-    ].map((d) => (
-      <button
-        key={d.k || 'ALL'}
-        type="button"
-        onClick={() => {
-          setDemandTypeFilter(d.k);
-          setPage(1);
-        }}
-        className={`rounded-full border px-2.5 py-0.5 transition ${
-          demandTypeFilter === d.k
-            ? 'border-[#245ce5]/45 bg-[#e4eeff] font-semibold text-[#185bb1]'
-            : 'border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb]'
-        }`}
-      >
-        {d.l}
-      </button>
-    ))}
-    <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#dce4ec] bg-white px-2.5 py-0.5 text-[11.5px] text-[#4f5368]">
-      <input
-        type="checkbox"
-        checked={onlyMineFilter}
-        onChange={(e) => {
-          setOnlyMineFilter(e.target.checked);
-          setPage(1);
-        }}
-      />
-      我的客源
-    </label>
-    {protectRuleData && (
-      <span className="ml-auto text-[11px] text-[#647189] tabular-nums">
-        私客保护 {protectRuleData.privateProtectDays} 天 · 掉公 {protectRuleData.autoReleasePublicDays} 天 · 上限{' '}
-        {protectRuleData.maxPrivateCustomersPerStaff} 人
-      </span>
-    )}
-  </div>
-</div>
-  <div className="flex min-h-0 flex-1 flex-col">
-    <div className="mw-saas-sheet-body">
-      <table className="mw-qft-table">
-        <thead>
-          <tr>
-            <th className="w-9 px-3">
-              <input
-                type="checkbox"
-                aria-label="全选当前页储备客源"
-                checked={
-                  pagedCustomers.length > 0 &&
-                  pagedCustomers.every((rc) => selectedCustomerIds.includes(rc.id))
-                }
-                onChange={(e) =>
-                  setSelectedCustomerIds(e.target.checked ? pagedCustomers.map((rc) => rc.id) : [])
-                }
-              />
-            </th>
-            <th>店面</th>
-            <th>客户姓氏</th>
-            <th>联系电话</th>
-            <th>求租类型</th>
-            <th>客户来源</th>
-            <th>业务员</th>
-            <th>求租位置</th>
-            <th>业务类型</th>
-            <th>价格区间（元）</th>
-            <th>着急程度</th>
-            <th>客源归属</th>
-            <th>客户状态</th>
-            <th>跟进</th>
-            <th className="mw-qft-sticky-right">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          {pagedCustomers.length === 0 ? (
-            <tr>
-              <td colSpan={15} className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]">
-                暂无符合条件的储备客源线索
-              </td>
-            </tr>
-          ) : (
-            pagedCustomers.map((rc) => {
-              const stBadge = CLIENT_STATE_BADGES[rc.clientState] || CLIENT_STATE_BADGES.FOLLOWING;
-              const urgencyLabel = rc.urgencyLevel ? URGENCY_LABELS[rc.urgencyLevel] || rc.urgencyLevel : '一般';
-              const salesmanName = rc.salesmanMemberId ? memberMap.get(rc.salesmanMemberId) : null;
-              const signUrl = `/renting/shared-house?action=registerTenant&reserveCustomerId=${encodeURIComponent(rc.id)}&prefillName=${encodeURIComponent(rc.clientSurname + (rc.salutation || ''))}&channelDicId=${encodeURIComponent(rc.sourceChannelCode || '')}&salesmanMemberId=${encodeURIComponent(rc.salesmanMemberId || '')}`;
-              return (
-                <tr key={rc.id}>
-                  <td className="px-3">
-                    <input
-                      type="checkbox"
-                      aria-label={`选择储备客源 ${rc.clientSurname}`}
-                      checked={selectedCustomerIds.includes(rc.id)}
-                      onChange={(e) =>
-                        setSelectedCustomerIds((prev) =>
-                          e.target.checked ? [...prev, rc.id] : prev.filter((id) => id !== rc.id),
-                        )
-                      }
-                    />
-                  </td>
-                  <td className="text-[#4f5368]">{rc.storeName}</td>
-                  <td className="whitespace-nowrap px-3 py-2 font-semibold text-[#191b2e]">
-                    {rc.clientSurname}
-                    {rc.salutation ? ` ${rc.salutation}` : ''}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189] tabular-nums">{rc.phoneMasked || '—'}</td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    <span className="rounded bg-[#eef4ff] px-2 py-0.5 text-[11px] font-medium text-[#185bb1]">
-                      {CRM_DEMAND_TYPE_LABELS[rc.demandTypeCode || 'join_demand'] || '合租求租'}
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                    {rc.sourceChannelCode
-                      ? CRM_SOURCE_CHANNEL_LABELS[rc.sourceChannelCode] || rc.sourceChannelCode
-                      : '自然到访'}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">
-                    {salesmanName || '未分配'}
-                  </td>
-                  <td className="max-w-[180px] truncate px-3 py-2 text-[#191b2e]" title={rc.seekRentAddress || ''}>
-                    {rc.seekRentAddress || '不限商圈'}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                    {rc.businessType ? BUSINESS_TYPE_LABELS[rc.businessType] || rc.businessType : '全业态'}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 font-mono font-medium text-[#191b2e] tabular-nums">
-                    ¥{rc.minMoney || '0'} ~ ¥{rc.maxMoney || '不限'}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    <span
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                        rc.urgencyLevel === 'HIGH'
-                          ? 'bg-[#fff1f0] text-[#a43e42]'
-                          : 'bg-[#f1f5f9] text-[#526077]'
-                      }`}
-                    >
-                      {urgencyLabel}
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    <span className="rounded-md border border-[#e2e8f0] bg-[#f8fafc] px-2 py-0.5 text-[11px] font-medium text-[#475569]">
-                      {rc.publicOrPrivate === 1 ? '私客' : '公客'}
-                    </span>
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2">
-                    <span className={stBadge.className}>{stBadge.label}</span>
-                  </td>
-                  <td className="max-w-[200px] truncate px-3 py-2 text-[#647189]" title={rc.followUpLogs?.[0]?.content || ''}>
-                    {rc.followUpLogs?.[0]?.content || '—'}
-                  </td>
-                  <td className="mw-qft-sticky-right">
-                    <div className="inline-flex items-center justify-end gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCrmDetailTab('info');
-                          setInlineFollowText('');
-                          setDetailCustomer(rc);
-                        }}
-                        className="mw-qft-btn-view"
-                      >
-                        查看
-                      </button>
-                      <Link
-                        href={signUrl}
-                        className="mw-qft-btn-view"
-                      >
-                        选房签约
-                      </Link>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setModalError(null);
-                          setFollowNote('');
-                          setFollowNextState((rc.clientState as 'FOLLOWING' | 'BOOKED' | 'SIGNED' | 'LOST') || 'FOLLOWING');
-                          setFollowCustomerTarget(rc);
-                        }}
-                        className="mw-qft-btn-view inline-flex items-center gap-1"
-                      >
-                        <PhoneCall className="h-3 w-3" />
-                        跟进
-                        {(rc.followUpLogs?.length ?? 0) > 0 && (
-                          <span className="rounded-full bg-[#e4eeff] px-1 text-[10px] font-semibold text-[#185bb1]">
-                            {rc.followUpLogs?.length}
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          setOpenRowMenu({
-                            id: rc.id,
-                            x: Math.min(rect.right - 148, window.innerWidth - 160),
-                            y: Math.min(rect.bottom + 6, window.innerHeight - 190),
-                          });
-                        }}
-                        className="mw-qft-btn-more"
-                      >
-                        更多
-                        <ChevronDown className="h-3 w-3" />
-                      </button>
-                    </div>
+      <div className="space-y-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
+        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="客源范围">
+          {RESERVE_CUSTOMER_SCOPE_TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={scopeTab === t.key}
+              onClick={() => switchScopeTab(t.key)}
+              className={`rounded-full border px-3 py-0.5 text-[12px] transition ${
+                scopeTab === t.key
+                  ? 'border-[#245ce5]/45 bg-[#e4eeff] font-semibold text-[#185bb1]'
+                  : 'border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+          <span className="text-[10.5px] text-[#8b8fa3]">我的客源 = 业务员或跟进人是当前用户</span>
+          {protectRuleData && (
+            <span className="ml-auto text-[11px] text-[#647189] tabular-nums">
+              私客保护 {protectRuleData.privateProtectDays} 天 · 掉公 {protectRuleData.autoReleasePublicDays} 天 · 上限{' '}
+              {protectRuleData.maxPrivateCustomersPerStaff} 人
+            </span>
+          )}
+        </div>
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setSurnameFilter(surnameInput.trim());
+            setPage(1);
+          }}
+        >
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">店面：</span>
+            <MwSelect
+              aria-label="储备客源店面"
+              size="xs"
+              value={storeFilter}
+              onChange={(e) => {
+                setStoreFilter(e.target.value);
+                setGroupFilter('');
+                setPage(1);
+              }}
+              className="min-w-[116px]"
+            >
+              <option value="">全部店面</option>
+              {(stores || []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.storeName}
+                </option>
+              ))}
+            </MwSelect>
+            <MwSelect
+              aria-label="储备客源分组"
+              size="xs"
+              value={groupFilter}
+              onChange={(e) => {
+                setGroupFilter(e.target.value);
+                setPage(1);
+              }}
+              className="min-w-[104px]"
+            >
+              <option value="">全部分组</option>
+              {(groups || []).map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.groupName}
+                </option>
+              ))}
+            </MwSelect>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">租赁用途：</span>
+            <MwSelect
+              aria-label="租赁用途筛选"
+              size="xs"
+              value={purposeFilter}
+              onChange={(e) => {
+                setPurposeFilter(e.target.value);
+                setPage(1);
+              }}
+              className="min-w-[96px]"
+            >
+              <option value="">全部</option>
+              {RESERVE_CUSTOMER_PURPOSE_OPTIONS.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </MwSelect>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]" title={RESERVE_CUSTOMER_STATE_PENDING}>
+              客户状态：
+            </span>
+            <MwSelect
+              aria-label="客户状态筛选"
+              size="xs"
+              value={clientStateFilter}
+              onChange={(e) => {
+                setClientStateFilter(e.target.value);
+                setPage(1);
+              }}
+              className="min-w-[100px]"
+            >
+              <option value="">全部</option>
+              {RESERVE_CUSTOMER_STATE_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </MwSelect>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">客户姓氏：</span>
+            <input
+              type="text"
+              aria-label="客户姓氏筛选"
+              value={surnameInput}
+              onChange={(e) => setSurnameInput(e.target.value)}
+              className="h-[28px] w-28 rounded-[6px] border border-[#dce4ec] bg-white px-2 text-[12px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none"
+            />
+          </div>
+          <button type="submit" className="mw-btn-primary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]">
+            <Search className="h-3 w-3" />
+            搜索
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              resetFilters();
+            }}
+            className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <RotateCcw className="h-3 w-3" />
+            重置
+          </button>
+          <button
+            type="button"
+            aria-expanded={expandedFiltersOpen}
+            onClick={() => setExpandedFiltersOpen((v) => !v)}
+            className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <ListChecks className="h-3 w-3" />
+            更多
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExport()}
+            className="inline-flex h-[28px] items-center gap-1 rounded-[6px] bg-[#1f9d6b] px-2.5 text-[12px] font-medium text-white hover:bg-[#188257]"
+          >
+            <Download className="h-3 w-3" />
+            导出客源
+          </button>
+        </form>
+        {expandedFiltersOpen && (
+          <div className="rounded-[8px] border border-dashed border-[#dce4ec] bg-white px-3 py-2 text-[11.5px] text-[#8b8fa3]">
+            {RESERVE_CUSTOMER_MORE_FILTERS_PENDING}
+          </div>
+        )}
+        {toolNotice && (
+          <div className="rounded-[8px] border border-[#f3d9a8] bg-[#fef7ec] px-3 py-2 text-[11.5px] text-[#9a5b10]">{toolNotice}</div>
+        )}
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="mw-saas-sheet-body">
+          <table className="mw-qft-table">
+            <thead>
+              <tr>
+                <th className="w-9 px-3">
+                  <input
+                    type="checkbox"
+                    aria-label="全选当前页储备客源"
+                    checked={
+                      pagedCustomers.length > 0 &&
+                      pagedCustomers.every((rc) => selectedCustomerIds.includes(rc.id))
+                    }
+                    onChange={(e) =>
+                      setSelectedCustomerIds(e.target.checked ? pagedCustomers.map((rc) => rc.id) : [])
+                    }
+                  />
+                </th>
+                {RESERVE_CUSTOMER_COLUMN_LABELS.map((label) => (
+                  <th key={label} className={label === '其他操作' ? 'mw-qft-sticky-right' : undefined}>
+                    {label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {pagedCustomers.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={RESERVE_CUSTOMER_COLUMN_LABELS.length + 1}
+                    className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]"
+                  >
+                    {RESERVE_CUSTOMER_EMPTY_TEXT}
                   </td>
                 </tr>
-              );
-            })
-          )}
-        </tbody>
-      </table>
-    </div>
-
-    <QftPagination
-      page={page}
-      pageSize={pageSize}
-      total={filteredCustomers.length}
-      onPageChange={setPage}
-      onPageSizeChange={(n) => {
-        setPageSize(n);
-        setPage(1);
-      }}
-      leftSummary={
-        <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#526077] tabular-nums">
-          <span>共 <strong className="text-[#191b2e]">{filteredCustomers.length}</strong> 位储备客源</span>
-          <span>私客 {filteredCustomers.filter((c) => c.publicOrPrivate === 1).length}</span>
-          <span>公客 {filteredCustomers.filter((c) => c.publicOrPrivate !== 1).length}</span>
-          <span className="text-[#a43e42]">紧急 {filteredCustomers.filter((c) => c.urgencyLevel === 'HIGH').length}</span>
-          <span className="text-[#9a5b10]">已约看房 {filteredCustomers.filter((c) => c.clientState === 'BOOKED').length}</span>
+              ) : (
+                pagedCustomers.map((rc) => {
+                  const stBadge = CLIENT_STATE_BADGES[rc.clientState] || CLIENT_STATE_BADGES.FOLLOWING;
+                  const urgencyLabel = rc.urgencyLevel ? URGENCY_LABELS[rc.urgencyLevel] || rc.urgencyLevel : '一般';
+                  const salesmanName =
+                    rc.salesmanName ?? (rc.salesmanMemberId ? memberMap.get(rc.salesmanMemberId) : null);
+                  const followCount = rc.followUpCount ?? rc.followUpLogs?.length ?? 0;
+                  const signUrl = `/renting/shared-house?action=registerTenant&reserveCustomerId=${encodeURIComponent(rc.id)}&prefillName=${encodeURIComponent(rc.clientSurname + (rc.salutation || ''))}&channelDicId=${encodeURIComponent(rc.sourceChannelCode || '')}&salesmanMemberId=${encodeURIComponent(rc.salesmanMemberId || '')}`;
+                  return (
+                    <tr key={rc.id}>
+                      <td className="px-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`选择储备客源 ${rc.clientSurname}`}
+                          checked={selectedCustomerIds.includes(rc.id)}
+                          onChange={(e) =>
+                            setSelectedCustomerIds((prev) =>
+                              e.target.checked ? [...prev, rc.id] : prev.filter((id) => id !== rc.id),
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="text-[#4f5368]">{rc.storeName}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-semibold text-[#191b2e]">
+                        {rc.clientSurname}
+                        {rc.salutation ? ` ${rc.salutation}` : ''}
+                      </td>
+                      <td className="max-w-[180px] truncate px-3 py-2 text-[#191b2e]" title={rc.seekRentAddress || ''}>
+                        {rc.seekRentAddress || '—'}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                        {reserveCustomerRentScopeLabel(rc.rentScope)}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.layoutRooms || '—'}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[#191b2e] tabular-nums">
+                        {formatReserveCustomerRange(rc.minArea, rc.maxArea) ?? '—'}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono font-medium text-[#191b2e] tabular-nums">
+                        {formatReserveCustomerRange(rc.minMoney, rc.maxMoney) ?? '—'}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                        {rc.sourceChannelCode
+                          ? CRM_SOURCE_CHANNEL_LABELS[rc.sourceChannelCode] || rc.sourceChannelCode
+                          : '—'}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.purposeCode || '—'}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">
+                        {salesmanName || '未分配'}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                            rc.urgencyLevel === 'HIGH'
+                              ? 'bg-[#fff1f0] text-[#a43e42]'
+                              : 'bg-[#f1f5f9] text-[#526077]'
+                          }`}
+                        >
+                          {urgencyLabel}
+                        </span>
+                      </td>
+                      <td
+                        className="whitespace-nowrap px-3 py-2 text-[#647189]"
+                        title={rc.followUpLogs?.[0]?.content || ''}
+                      >
+                        {followCount} 次
+                        {rc.followUpAt ? ` · ${rc.followUpAt.slice(0, 10)}` : ''}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <span className={stBadge.className}>{stBadge.label}</span>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.dataSource || '手动录入'}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rc.createdByName || '-'}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189] tabular-nums">
+                        {rc.createdAt ? rc.createdAt.slice(0, 16).replace('T', ' ') : '—'}
+                      </td>
+                      <td className="mw-qft-sticky-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCrmDetailTab('info');
+                              setInlineFollowText('');
+                              setDetailCustomer(rc);
+                            }}
+                            className="mw-qft-btn-view"
+                          >
+                            查看
+                          </button>
+                          <Link href={signUrl} className="mw-qft-btn-view">
+                            选房签约
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setModalError(null);
+                              setFollowNote('');
+                              setFollowNextState((rc.clientState as 'FOLLOWING' | 'BOOKED' | 'SIGNED' | 'LOST') || 'FOLLOWING');
+                              setFollowCustomerTarget(rc);
+                            }}
+                            className="mw-qft-btn-view inline-flex items-center gap-1"
+                          >
+                            <PhoneCall className="h-3 w-3" />
+                            跟进
+                            {followCount > 0 && (
+                              <span className="rounded-full bg-[#e4eeff] px-1 text-[10px] font-semibold text-[#185bb1]">
+                                {followCount}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setOpenRowMenu({
+                                id: rc.id,
+                                x: Math.min(rect.right - 148, window.innerWidth - 160),
+                                y: Math.min(rect.bottom + 6, window.innerHeight - 190),
+                              });
+                            }}
+                            className="mw-qft-btn-more"
+                          >
+                            更多
+                            <ChevronDown className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
-      }
-    />
-  </div>
+
+        <QftPagination
+          page={page}
+          pageSize={pageSize}
+          total={filteredCustomers.length}
+          onPageChange={setPage}
+          onPageSizeChange={(n) => {
+            setPageSize(n);
+            setPage(1);
+          }}
+          rightMeta={formatReserveCustomerRecordRange(page, pageSize, filteredCustomers.length)}
+          leftSummary={
+            <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#526077] tabular-nums">
+              <span>共 <strong className="text-[#191b2e]">{filteredCustomers.length}</strong> 位储备客源</span>
+              <span>私客 {filteredCustomers.filter((c) => c.publicOrPrivate === 1).length}</span>
+              <span>公客 {filteredCustomers.filter((c) => c.publicOrPrivate !== 1).length}</span>
+              <span className="text-[#a43e42]">着急 {filteredCustomers.filter((c) => c.urgencyLevel === 'HIGH').length}</span>
+              <span className="text-[#9a5b10]">已约看房 {filteredCustomers.filter((c) => c.clientState === 'BOOKED').length}</span>
+            </div>
+          }
+        />
+      </div>
         {activeCustomerForMenu && openRowMenu && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -741,9 +834,7 @@ export function ReserveCustomerTab({
               type="button"
               onClick={() => {
                 setOpenRowMenu(null);
-                setModalError(null);
-                setEditRcForm(reserveCustomerRowToEditForm(activeCustomerForMenu));
-                setEditCustomerTarget(activeCustomerForMenu);
+                openEditForm(activeCustomerForMenu);
               }}
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
             >
@@ -787,22 +878,18 @@ export function ReserveCustomerTab({
           </div>
         )}
 
-        <ReserveCustomerCreateModal
-          open={newCustomerOpen}
-          modalError={modalError}
-          form={rcForm}
-          onChange={setRcForm}
-          onClose={() => setNewCustomerOpen(false)}
-          onSubmit={(e) => void handleCreateCustomer(e)}
-        />
-
-        <ReserveCustomerEditModal
-          target={editCustomerTarget}
-          modalError={modalError}
-          form={editRcForm}
-          onChange={setEditRcForm}
-          onClose={() => setEditCustomerTarget(null)}
-          onSubmit={(e) => void handleEditCustomer(e)}
+        <ReserveCustomerFormModal
+          open={formOpen}
+          mode={formMode}
+          form={formState}
+          onFormChange={setFormState}
+          stores={stores ?? []}
+          groups={groups ?? []}
+          members={members}
+          saving={saving}
+          error={modalError}
+          onSubmit={(e) => void handleSubmitForm(e)}
+          onClose={() => setFormOpen(false)}
         />
         {followCustomerTarget && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
@@ -940,11 +1027,9 @@ export function ReserveCustomerTab({
             <div>
               <span className="text-[#647189]">需求类型：</span>
               <span className="text-[#191b2e]">
-                {detailCustomer.demandTypeCode === 'buy_demand'
-                  ? '买房求购'
-                  : detailCustomer.demandTypeCode === 'whole_demand'
-                    ? '整租求租'
-                    : '合租求租'}
+                {detailCustomer.demandKind === 'BUY'
+                  ? '求购'
+                  : `求租 · ${reserveCustomerRentScopeLabel(detailCustomer.rentScope)}${detailCustomer.layoutRooms ? ` · ${detailCustomer.layoutRooms}` : ''}`}
               </span>
             </div>
             <div>

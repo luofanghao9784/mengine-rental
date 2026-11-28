@@ -1,11 +1,26 @@
 'use client';
 
 import React from 'react';
+import { X } from 'lucide-react';
+import {
+  RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS,
+  RESERVE_CUSTOMER_PURPOSE_OPTIONS,
+  RESERVE_CUSTOMER_SALUTATION_OPTIONS,
+  RESERVE_CUSTOMER_SOURCE_OPTIONS,
+} from '@mengine/contracts';
 import { MwSelect } from '@/components/mw-select';
-import { CRM_SOURCE_CHANNEL_LABELS } from '@/lib/labels';
-import type { ReserveCustomerRow } from './crm-types';
-import type { ReserveCustomerCreateFormValues, ReserveCustomerEditFormValues } from './reserve-customer-requests';
+import {
+  RESERVE_CUSTOMER_CONTACT_TYPE_OPTIONS,
+  RESERVE_CUSTOMER_FORM_LOWER_PENDING,
+  RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
+  RESERVE_CUSTOMER_URGENCY_OPTIONS,
+} from './reserve-customer-columns';
+import type {
+  ReserveCustomerCreateFormValues,
+  ReserveCustomerQftFormValues,
+} from './reserve-customer-requests';
 
+/** 搬家前的旧录入表单初值；`reserve-customer-move.equivalence.test.tsx` 用它锁住旧请求体形状。 */
 export function createEmptyReserveCustomerForm(): ReserveCustomerCreateFormValues {
   return {
     storeId: '',
@@ -23,296 +38,344 @@ export function createEmptyReserveCustomerForm(): ReserveCustomerCreateFormValue
   };
 }
 
-export function reserveCustomerRowToEditForm(row: ReserveCustomerRow): ReserveCustomerEditFormValues {
-  return {
-    clientSurname: row.clientSurname,
-    salutation: row.salutation || '',
-    phone: '',
-    seekRentAddress: row.seekRentAddress || '',
-    businessType: (row.businessType as 'CENTRALIZED' | 'WHOLE' | 'JOINT') || 'JOINT',
-    demandTypeCode: row.demandTypeCode || 'join_demand',
-    sourceChannelCode: row.sourceChannelCode || 'mini_program',
-    minMoney: row.minMoney || '',
-    maxMoney: row.maxMoney || '',
-    urgencyLevel: row.urgencyLevel || 'MEDIUM',
-    publicOrPrivate: row.publicOrPrivate === 2 ? 2 : 1,
-  };
-}
+const FIELD_CLASS =
+  'h-[32px] w-full rounded-[7px] border border-[#dce4ec] bg-white px-2 text-[12.5px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none';
 
-interface ReserveCustomerCreateModalProps {
-  open: boolean;
-  modalError: string | null;
-  form: ReserveCustomerCreateFormValues;
-  onChange: (next: ReserveCustomerCreateFormValues) => void;
-  onClose: () => void;
-  onSubmit: (e: React.FormEvent) => void;
-}
-
-export function ReserveCustomerCreateModal({
-  open,
-  modalError,
-  form,
-  onChange,
-  onClose,
-  onSubmit,
-}: ReserveCustomerCreateModalProps) {
-  if (!open) return null;
+function FieldLabel({ children, required }: { children: React.ReactNode; required?: boolean }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-      <form onSubmit={onSubmit} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
-        <h3 className="text-[16px] font-semibold text-[#191b2e]">录入租客求租客源</h3>
-        {modalError && (
-          <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
-            {modalError}
-          </div>
-        )}
-        <div className="grid grid-cols-3 gap-2">
-          <input
-            required
-            placeholder="客户姓氏 *"
-            value={form.clientSurname}
-            onChange={(e) => onChange({ ...form, clientSurname: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-          />
-          <input
-            placeholder="称谓（先生/女士）"
-            value={form.salutation}
-            onChange={(e) => onChange({ ...form, salutation: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-          />
-          <input
-            required
-            placeholder="手机号 *"
-            value={form.phone}
-            onChange={(e) => onChange({ ...form, phone: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-          />
-        </div>
-        <input
-          placeholder="意向区域 / 地铁站商圈"
-          value={form.seekRentAddress}
-          onChange={(e) => onChange({ ...form, seekRentAddress: e.target.value })}
-          className="h-[36px] w-full rounded border border-[#dce4ec] px-2.5 text-[12px]"
-        />
-        <div className="grid grid-cols-2 gap-2">
-          <MwSelect
-            size="md"
-            value={form.demandTypeCode}
-            onChange={(e) => onChange({ ...form, demandTypeCode: e.target.value })}
-            className="w-full"
-          >
-            <option value="join_demand">合租求租</option>
-            <option value="whole_demand">整租求租</option>
-            <option value="buy_demand">买房求购</option>
-          </MwSelect>
-          <MwSelect
-            size="md"
-            value={form.businessType}
-            onChange={(e) => onChange({ ...form, businessType: e.target.value as typeof form.businessType })}
-            className="w-full"
-          >
-            <option value="JOINT">合租</option>
-            <option value="WHOLE">整租</option>
-            <option value="CENTRALIZED">集中</option>
-          </MwSelect>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <MwSelect
-            size="md"
-            value={form.sourceChannelCode}
-            onChange={(e) => onChange({ ...form, sourceChannelCode: e.target.value })}
-            className="w-full"
-          >
-            {Object.entries(CRM_SOURCE_CHANNEL_LABELS).map(([k, l]) => (
-              <option key={k} value={k}>
-                来源：{l}
-              </option>
-            ))}
-          </MwSelect>
-          <MwSelect
-            size="md"
-            value={String(form.publicOrPrivate)}
-            onChange={(e) => onChange({ ...form, publicOrPrivate: Number(e.target.value) as 1 | 2 })}
-            className="w-full"
-          >
-            <option value="1">私客保护池</option>
-            <option value="2">公客共享池</option>
-          </MwSelect>
-        </div>
-        <div className="grid grid-cols-3 gap-2">
-          <input
-            placeholder="最低预算 (如 2000)"
-            value={form.minMoney}
-            onChange={(e) => onChange({ ...form, minMoney: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 font-mono text-[12px]"
-          />
-          <input
-            placeholder="最高预算 (如 3000)"
-            value={form.maxMoney}
-            onChange={(e) => onChange({ ...form, maxMoney: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 font-mono text-[12px]"
-          />
-          <MwSelect
-            size="md"
-            value={form.urgencyLevel}
-            onChange={(e) => onChange({ ...form, urgencyLevel: e.target.value })}
-            className="w-full"
-          >
-            <option value="HIGH">紧急入住</option>
-            <option value="MEDIUM">一般需求</option>
-            <option value="LOW">长期观望</option>
-          </MwSelect>
-        </div>
-        <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
-            取消
-          </button>
-          <button type="submit" className="mw-btn-primary px-4 py-2 text-[12px]">
-            保存客源
-          </button>
-        </div>
-      </form>
-    </div>
+    <span className="mb-0.5 block text-[11.5px] text-[#647189]">
+      {required && <span className="text-[#d4380d]">*</span>}
+      {children}
+    </span>
   );
 }
 
-interface ReserveCustomerEditModalProps {
-  target: ReserveCustomerRow | null;
-  modalError: string | null;
-  form: ReserveCustomerEditFormValues;
-  onChange: (next: ReserveCustomerEditFormValues) => void;
-  onClose: () => void;
+export interface ReserveCustomerFormModalProps {
+  open: boolean;
+  mode: 'create' | 'edit';
+  form: ReserveCustomerQftFormValues;
+  onFormChange: (next: ReserveCustomerQftFormValues) => void;
+  stores: Array<{ id: string; storeName: string }>;
+  groups: Array<{ id: string; groupName: string }>;
+  members: Array<{ id: string; displayName: string }>;
+  saving?: boolean;
+  error?: string | null;
   onSubmit: (e: React.FormEvent) => void;
+  onClose: () => void;
 }
 
-export function ReserveCustomerEditModal({
-  target,
-  modalError,
+/** 录入求租 / 编辑储备客源弹窗（验收表第 7、8 行）。下半截未采集，不编造字段。 */
+export function ReserveCustomerFormModal({
+  open,
+  mode,
   form,
-  onChange,
-  onClose,
+  onFormChange,
+  stores,
+  groups,
+  members,
+  saving = false,
+  error,
   onSubmit,
-}: ReserveCustomerEditModalProps) {
-  if (!target) return null;
+  onClose,
+}: ReserveCustomerFormModalProps) {
+  if (!open) return null;
+  const create = mode === 'create';
+  const patch = (partial: Partial<ReserveCustomerQftFormValues>) => onFormChange({ ...form, ...partial });
+  const title = create ? '录入求租' : '编辑储备客源';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-      <form onSubmit={onSubmit} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
-        <h3 className="text-[16px] font-semibold text-[#191b2e]">修改储备客源</h3>
-        {modalError && (
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#191b2e]/35 p-4">
+      <form
+        onSubmit={onSubmit}
+        aria-label={title}
+        className="my-6 w-full max-w-3xl space-y-3 rounded-[16px] bg-white p-5 text-[12.5px] shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2">
+          <h3 className="text-[15.5px] font-semibold text-[#191b2e]">{title}</h3>
+          <button
+            type="button"
+            aria-label="关闭录入求租"
+            onClick={onClose}
+            className="rounded p-1 text-[#8b8fa3] hover:bg-[#f3f6fa]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {error && (
           <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
-            {modalError}
+            {error}
           </div>
         )}
-        <div className="grid grid-cols-3 gap-2">
-          <input
-            required
-            placeholder="姓氏"
-            value={form.clientSurname}
-            onChange={(e) => onChange({ ...form, clientSurname: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-          />
-          <input
-            placeholder="称谓"
-            value={form.salutation}
-            onChange={(e) => onChange({ ...form, salutation: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-          />
-          <input
-            placeholder="新手机号(留空不变)"
-            value={form.phone}
-            onChange={(e) => onChange({ ...form, phone: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 text-[12px]"
-          />
-        </div>
-        <input
-          placeholder="意向区域地址"
-          value={form.seekRentAddress}
-          onChange={(e) => onChange({ ...form, seekRentAddress: e.target.value })}
-          className="h-[36px] w-full rounded border border-[#dce4ec] px-2.5 text-[12px]"
-        />
-        <div className="grid grid-cols-2 gap-2">
-          <div className="space-y-1">
-            <MwSelect
-              size="md"
-              disabled={Boolean(target)}
-              value={form.demandTypeCode}
-              onChange={(e) => onChange({ ...form, demandTypeCode: e.target.value })}
-              className="w-full cursor-not-allowed bg-[#f4f6fb] text-[#8b8fa3]"
-            >
-              <option value="join_demand">合租求租</option>
-              <option value="whole_demand">整租求租</option>
-              <option value="buy_demand">买房求购</option>
-            </MwSelect>
-            <span className="block text-[10.5px] text-[#8b8fa3]">需求类型创建后暂不支持变更</span>
+
+        <fieldset className="space-y-2 rounded-[10px] border border-[#e5eaf2] bg-[#fafbfd] p-3">
+          <legend className="px-1.5 text-[12px] font-semibold text-[#191b2e]">基本信息</legend>
+
+          {create && (
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <FieldLabel required>店面</FieldLabel>
+                <div className="flex gap-1">
+                  <MwSelect
+                    aria-label="录入求租店面"
+                    size="sm"
+                    required
+                    value={form.storeId}
+                    onChange={(e) => patch({ storeId: e.target.value, groupId: '' })}
+                    className="w-full"
+                  >
+                    <option value="">请选择店面</option>
+                    {stores.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.storeName}
+                      </option>
+                    ))}
+                  </MwSelect>
+                  <MwSelect
+                    aria-label="录入求租分组"
+                    size="sm"
+                    value={form.groupId}
+                    onChange={(e) => patch({ groupId: e.target.value })}
+                    className="w-full"
+                  >
+                    <option value="">请选择分组</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.groupName}
+                      </option>
+                    ))}
+                  </MwSelect>
+                </div>
+              </div>
+              <label>
+                <FieldLabel required>业务员</FieldLabel>
+                <MwSelect
+                  aria-label="业务员"
+                  size="sm"
+                  required
+                  value={form.salesmanMemberId}
+                  onChange={(e) => patch({ salesmanMemberId: e.target.value })}
+                  className="w-full"
+                >
+                  <option value="">请选择业务员</option>
+                  {members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName}
+                    </option>
+                  ))}
+                </MwSelect>
+              </label>
+              <label>
+                <FieldLabel>客户来源</FieldLabel>
+                <MwSelect
+                  aria-label="客户来源"
+                  size="sm"
+                  value={form.sourceChannelCode}
+                  onChange={(e) => patch({ sourceChannelCode: e.target.value })}
+                  className="w-full"
+                >
+                  <option value="">请选择</option>
+                  {RESERVE_CUSTOMER_SOURCE_OPTIONS.map((o) => (
+                    <option key={o} value={o}>
+                      {o}
+                    </option>
+                  ))}
+                </MwSelect>
+              </label>
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <FieldLabel required>客户姓氏</FieldLabel>
+              <div className="flex gap-1">
+                <input
+                  aria-label="客户姓氏"
+                  required
+                  value={form.clientSurname}
+                  onChange={(e) => patch({ clientSurname: e.target.value })}
+                  className={FIELD_CLASS}
+                />
+                <MwSelect
+                  aria-label="称呼"
+                  size="sm"
+                  value={form.salutation}
+                  onChange={(e) => patch({ salutation: e.target.value })}
+                  className="w-[88px] shrink-0"
+                >
+                  <option value="">称呼</option>
+                  {RESERVE_CUSTOMER_SALUTATION_OPTIONS.map((o) => (
+                    <option key={o} value={o}>
+                      {o}
+                    </option>
+                  ))}
+                </MwSelect>
+              </div>
+            </div>
+            <div className="col-span-2">
+              <FieldLabel required={create}>电话号码</FieldLabel>
+              <div className="flex gap-1">
+                <MwSelect
+                  aria-label="联系方式类型"
+                  size="sm"
+                  value={form.contactType}
+                  onChange={(e) => patch({ contactType: e.target.value as ReserveCustomerQftFormValues['contactType'] })}
+                  className="w-[88px] shrink-0"
+                >
+                  {RESERVE_CUSTOMER_CONTACT_TYPE_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </MwSelect>
+                <input
+                  aria-label="电话号码"
+                  required={create}
+                  value={form.phone}
+                  onChange={(e) => patch({ phone: e.target.value })}
+                  placeholder={create ? undefined : '留空表示不修改'}
+                  className={`${FIELD_CLASS} font-mono`}
+                />
+              </div>
+            </div>
           </div>
-          <MwSelect
-            size="md"
-            value={form.businessType}
-            onChange={(e) => onChange({ ...form, businessType: e.target.value as typeof form.businessType })}
-            className="w-full"
-          >
-            <option value="JOINT">合租</option>
-            <option value="WHOLE">整租</option>
-            <option value="CENTRALIZED">集中</option>
-          </MwSelect>
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          <div className="space-y-1">
-            <MwSelect
-              size="md"
-              disabled={Boolean(target)}
-              value={form.sourceChannelCode}
-              onChange={(e) => onChange({ ...form, sourceChannelCode: e.target.value })}
-              className="w-full cursor-not-allowed bg-[#f4f6fb] text-[#8b8fa3]"
-            >
-              {Object.entries(CRM_SOURCE_CHANNEL_LABELS).map(([k, l]) => (
-                <option key={k} value={k}>
-                  来源：{l}
-                </option>
-              ))}
-            </MwSelect>
-            <span className="block text-[10.5px] text-[#8b8fa3]">来源渠道创建后暂不支持变更</span>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <FieldLabel>需求面积（m²）</FieldLabel>
+              <div className="flex items-center gap-1">
+                <input
+                  aria-label="需求面积下限"
+                  inputMode="decimal"
+                  value={form.minArea}
+                  onChange={(e) => patch({ minArea: e.target.value })}
+                  className={`${FIELD_CLASS} font-mono`}
+                />
+                <span className="text-[#8b8fa3]">-</span>
+                <input
+                  aria-label="需求面积上限"
+                  inputMode="decimal"
+                  value={form.maxArea}
+                  onChange={(e) => patch({ maxArea: e.target.value })}
+                  className={`${FIELD_CLASS} font-mono`}
+                />
+              </div>
+            </div>
+            <label>
+              <FieldLabel required>求租类型</FieldLabel>
+              <MwSelect
+                aria-label="求租类型"
+                size="sm"
+                required
+                value={form.rentScope}
+                onChange={(e) => patch({ rentScope: e.target.value as ReserveCustomerQftFormValues['rentScope'] })}
+                className="w-full"
+              >
+                {RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <label>
+              <FieldLabel required>需求户型</FieldLabel>
+              <MwSelect
+                aria-label="需求户型"
+                size="sm"
+                required
+                value={form.layoutRooms}
+                onChange={(e) => patch({ layoutRooms: e.target.value })}
+                className="w-full"
+              >
+                <option value="">请选择</option>
+                {RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS.map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
           </div>
-          <MwSelect
-            size="md"
-            value={String(form.publicOrPrivate)}
-            onChange={(e) => onChange({ ...form, publicOrPrivate: Number(e.target.value) as 1 | 2 })}
-            className="w-full"
-          >
-            <option value="1">私客保护池</option>
-            <option value="2">公客共享池</option>
-          </MwSelect>
-        </div>
-        <div className="grid grid-cols-3 gap-2">
-          <input
-            placeholder="最低预算"
-            value={form.minMoney}
-            onChange={(e) => onChange({ ...form, minMoney: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 font-mono text-[12px]"
-          />
-          <input
-            placeholder="最高预算"
-            value={form.maxMoney}
-            onChange={(e) => onChange({ ...form, maxMoney: e.target.value })}
-            className="h-[36px] rounded border border-[#dce4ec] px-2 font-mono text-[12px]"
-          />
-          <MwSelect
-            size="md"
-            value={form.urgencyLevel}
-            onChange={(e) => onChange({ ...form, urgencyLevel: e.target.value })}
-            className="w-full"
-          >
-            <option value="HIGH">紧急入住</option>
-            <option value="MEDIUM">一般需求</option>
-            <option value="LOW">长期观望</option>
-          </MwSelect>
-        </div>
-        <div className="flex justify-end gap-2 pt-2">
+
+          <div className="grid grid-cols-3 gap-2">
+            <label>
+              <FieldLabel>租赁用途</FieldLabel>
+              <MwSelect
+                aria-label="租赁用途"
+                size="sm"
+                value={form.purposeCode}
+                onChange={(e) => patch({ purposeCode: e.target.value })}
+                className="w-full"
+              >
+                <option value="">请选择</option>
+                {RESERVE_CUSTOMER_PURPOSE_OPTIONS.map((o) => (
+                  <option key={o} value={o}>
+                    {o}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <div>
+              <FieldLabel required>价格（元）</FieldLabel>
+              <div className="flex items-center gap-1">
+                <input
+                  aria-label="价格下限"
+                  required={create}
+                  inputMode="decimal"
+                  value={form.minMoney}
+                  onChange={(e) => patch({ minMoney: e.target.value })}
+                  className={`${FIELD_CLASS} font-mono`}
+                />
+                <span className="text-[#8b8fa3]">-</span>
+                <input
+                  aria-label="价格上限"
+                  required={create}
+                  inputMode="decimal"
+                  value={form.maxMoney}
+                  onChange={(e) => patch({ maxMoney: e.target.value })}
+                  className={`${FIELD_CLASS} font-mono`}
+                />
+              </div>
+            </div>
+            <label>
+              <FieldLabel>着急程度</FieldLabel>
+              <MwSelect
+                aria-label="着急程度"
+                size="sm"
+                value={form.urgencyLevel}
+                onChange={(e) => patch({ urgencyLevel: e.target.value as ReserveCustomerQftFormValues['urgencyLevel'] })}
+                className="w-full"
+              >
+                {RESERVE_CUSTOMER_URGENCY_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+          </div>
+
+          <label className="block">
+            <FieldLabel required={create}>求租位置</FieldLabel>
+            <input
+              aria-label="求租位置"
+              required={create}
+              value={form.seekRentAddress}
+              onChange={(e) => patch({ seekRentAddress: e.target.value })}
+              className={FIELD_CLASS}
+            />
+          </label>
+        </fieldset>
+
+        <p className="text-[10.5px] text-[#8b8fa3]">{RESERVE_CUSTOMER_FORM_LOWER_PENDING}</p>
+
+        <div className="flex justify-end gap-2 border-t border-[#edf1f7] pt-3">
           <button type="button" onClick={onClose} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
-            取消
+            关闭
           </button>
-          <button type="submit" className="mw-btn-primary px-4 py-2 text-[12px]">
-            保存修改
+          <button type="submit" disabled={saving} className="mw-btn-primary px-4 py-2 text-[12px]">
+            {saving ? '保存中...' : '保存'}
           </button>
         </div>
       </form>
