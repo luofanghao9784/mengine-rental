@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   addMoney,
@@ -8,15 +8,22 @@ import {
   contractAuditRestriction,
   encryptPii,
   applyQftCashierAutoFinalSkip,
-  computeQftFinanceBalanceSummary,
+  evaluateFieldPermissions,
   evaluateFlowAuditTransition,
   maskBankAccount,
+  REDACTED_MONEY,
+  redactAggregate,
+  redactMoney,
+  resolveBillAmountVisible,
+  resolveFieldVisible,
   subMoney,
   toDecimal,
   toMoneyStr,
   toRateStr,
+  type FieldRedactionActor,
   type FlowAuditStageName,
   type FlowStageStatus,
+  type QftFinanceBalanceSummary,
 } from '@mengine/domain-rules';
 import {
   assertHousingOperationalInScope,
@@ -33,7 +40,51 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
+import { loadCoreFieldAccessContext } from '../property/property-registration.service';
+import { signedAllocationForBillItem } from './finance-allocation-display';
+import { sortBillItemsForSettlement } from './finance-settlement-order';
 import { redactLegacyArrearsPayload } from './arrears.service';
+
+export type FinanceBillListFilters = {
+  tradeDirection?: string;
+  billStatus?: string;
+  quickFilter?: string;
+  keyword?: string;
+  storeId?: string;
+  sourceType?: string;
+  businessType?: string;
+  salesmanMemberId?: string;
+  startDate?: string;
+  endDate?: string;
+};
+
+export type FinanceFlowListFilters = {
+  finalAuditStatus?: string;
+  ledgerStatus?: string;
+  storeId?: string;
+  tradeDirection?: string;
+  paymentMethodCode?: string;
+  natureCode?: string;
+  keyword?: string;
+  startDate?: string;
+  endDate?: string;
+};
+
+type BillRedactionShape = {
+  id: string;
+  tradeDirection: string;
+  sourceType?: string;
+  billTerm?: string | null;
+  salesmanMemberId?: string | null;
+  butlerMemberId?: string | null;
+  housing?: { businessType: string } | null;
+  items?: Array<{
+    level2Code?: string | null;
+    remark?: string | null;
+    feeSubject?: { subjectName?: string | null } | null;
+  }>;
+};
 
 const contractAuditSelect = {
   lifecycleVersion: true, contractStatus: true, signStatus: true, rentType: true,
@@ -128,6 +179,268 @@ export class FinanceService {
     };
   }
 
+  private serializeBillWithRedaction(
+    b: Parameters<FinanceService['serializeBill']>[0],
+    amountVisible: boolean,
+  ) {
+    const base = this.serializeBill(b);
+    return {
+      ...base,
+      receivableAmount: redactMoney(base.receivableAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
+      realAmount: redactMoney(base.realAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
+      debtAmount: redactMoney(base.debtAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
+      lateFeeAmount: redactMoney(base.lateFeeAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
+    };
+  }
+
+  private billSelfMatch(
+    tenant: TenantContext,
+    bill: { salesmanMemberId?: string | null; butlerMemberId?: string | null },
+  ) {
+    return {
+      isSalesman: Boolean(bill.salesmanMemberId && bill.salesmanMemberId === tenant.memberId),
+      isButler: Boolean(bill.butlerMemberId && bill.butlerMemberId === tenant.memberId),
+    };
+  }
+
+  private resolveBillBusinessType(bill: BillRedactionShape): CoreBizType {
+    const raw = bill.housing?.businessType;
+    if (raw === 'CENTRALIZED' || raw === 'WHOLE' || raw === 'JOINT') return raw;
+    return 'WHOLE';
+  }
+
+  private hasBillDepositSignal(bill: BillRedactionShape): boolean {
+    if (bill.sourceType === 'DEPOSIT_EARNEST') return true;
+    if (isFirstHostingPayableCycleBill(bill)) return true;
+    if (typeof bill.billTerm === 'string' && bill.billTerm.startsWith('1/')) return true;
+    return (
+      Array.isArray(bill.items) &&
+      bill.items.some(
+        (it) =>
+          it.level2Code === 'deposit' ||
+          Boolean(it.level2Code && it.level2Code.toLowerCase().includes('deposit')) ||
+          Boolean(it.feeSubject?.subjectName && it.feeSubject.subjectName.includes('押')) ||
+          Boolean(it.remark && it.remark.includes('押')),
+      )
+    );
+  }
+
+  private resolveFinanceBillAmountVisible(
+    actor: FieldRedactionActor,
+    tenant: TenantContext,
+    bill: BillRedactionShape,
+  ): boolean {
+    const businessType = this.resolveBillBusinessType(bill);
+    if (bill.sourceType === 'DEPOSIT_EARNEST') {
+      return resolveBillAmountVisible(actor, {
+        tradeDirection: 'RECEIVABLE',
+        hasDepositSignal: true,
+        isFirstHostingPayableCycle: false,
+        businessType,
+        selfMatch: this.billSelfMatch(tenant, bill),
+      });
+    }
+    return resolveBillAmountVisible(actor, {
+      tradeDirection: bill.tradeDirection === 'PAYABLE' ? 'PAYABLE' : 'RECEIVABLE',
+      hasDepositSignal: this.hasBillDepositSignal(bill),
+      isFirstHostingPayableCycle: isFirstHostingPayableCycleBill(bill),
+      businessType,
+      selfMatch: this.billSelfMatch(tenant, bill),
+    });
+  }
+
+  private resolveFinanceFlowAmountVisible(
+    actor: FieldRedactionActor,
+    flow: { tradeDirection: string },
+  ): boolean {
+    if (actor.isSuperManager) return true;
+    if (flow.tradeDirection === 'PAYABLE') {
+      return resolveFieldVisible(actor, { party: 'LANDLORD', businessType: 'WHOLE', field: 'rent' });
+    }
+    return resolveFieldVisible(actor, { party: 'TENANT', businessType: 'WHOLE', field: 'rent' });
+  }
+
+  private buildFinanceBillListWhere(
+    tenant: TenantContext,
+    filters: FinanceBillListFilters,
+  ): Prisma.FinanceBillWhereInput {
+    const scopeWhere = buildFinanceBillScopeWhere(tenant);
+    const quickWhere: Prisma.FinanceBillWhereInput = {};
+    if (filters.quickFilter === 'UNSETTLED') {
+      quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
+    } else if (filters.quickFilter === 'PENDING_RECV') {
+      quickWhere.tradeDirection = 'RECEIVABLE';
+      quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
+    } else if (filters.quickFilter === 'PENDING_PAY') {
+      quickWhere.tradeDirection = 'PAYABLE';
+      quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
+    } else if (filters.quickFilter === 'PAID_RECV') {
+      quickWhere.tradeDirection = 'RECEIVABLE';
+      quickWhere.billStatus = 'SETTLED';
+    } else if (filters.quickFilter === 'PAID_PAY') {
+      quickWhere.tradeDirection = 'PAYABLE';
+      quickWhere.billStatus = 'SETTLED';
+    } else if (filters.quickFilter === 'OVERDUE') {
+      quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
+    }
+
+    const tradeDirection =
+      filters.tradeDirection ||
+      (filters.quickFilter === 'RECEIVABLE'
+        ? 'RECEIVABLE'
+        : filters.quickFilter === 'PAYABLE'
+          ? 'PAYABLE'
+          : undefined);
+    const billStatus =
+      filters.billStatus || (filters.quickFilter === 'AMORTIZE' ? 'PARTIAL' : undefined);
+
+    return {
+      AND: [
+        scopeWhere,
+        quickWhere,
+        { deletedAt: null },
+        ...(tradeDirection ? [{ tradeDirection: tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
+        ...(billStatus ? [{ billStatus: billStatus as Prisma.EnumBillStatusFilter }] : []),
+        workStoreWhere(tenant, filters.storeId),
+        ...(filters.sourceType ? [{ sourceType: filters.sourceType as Prisma.EnumBillSourceTypeFilter }] : []),
+        ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
+        ...(filters.businessType ? [{ housing: { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } }] : []),
+        ...(filters.keyword
+          ? [
+              {
+                OR: [
+                  { billCode: { contains: filters.keyword, mode: 'insensitive' as const } },
+                  { counterpartyName: { contains: filters.keyword, mode: 'insensitive' as const } },
+                  { propertyAddressSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
+                  { houseCodeSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
+                ],
+              },
+            ]
+          : []),
+        ...(filters.startDate || filters.endDate
+          ? [
+              {
+                tradeDate: {
+                  ...(filters.startDate ? { gte: new Date(`${filters.startDate}T00:00:00Z`) } : {}),
+                  ...(filters.endDate ? { lte: new Date(`${filters.endDate}T23:59:59Z`) } : {}),
+                },
+              },
+            ]
+          : []),
+      ],
+    };
+  }
+
+  private summarizeBillsWithRedaction(
+    bills: Array<
+      BillRedactionShape & {
+        receivableAmount: { toString(): string };
+        realAmount: { toString(): string };
+        debtAmount: { toString(): string };
+        serviceFeeAmount?: { toString(): string };
+        items?: Array<{ couponMoney: { toString(): string }; discountMoney: { toString(): string } }>;
+      }
+    >,
+    visibility: Map<string, boolean>,
+  ): QftFinanceBalanceSummary {
+    const pick = (predicate: (b: (typeof bills)[number]) => boolean, amountOf: (b: (typeof bills)[number]) => string) =>
+      redactAggregate(
+        bills
+          .filter(predicate)
+          .map((b) => ({ amount: amountOf(b), visible: visibility.get(b.id) === true })),
+      );
+
+    const offsetOf = (b: (typeof bills)[number]) => {
+      const offset = (b.items || []).reduce((sum, it) => {
+        const line = it as { couponMoney?: { toString(): string }; discountMoney?: { toString(): string } };
+        return sum
+          .plus(toDecimal(line.couponMoney ?? 0))
+          .plus(toDecimal(line.discountMoney ?? 0));
+      }, toDecimal(0));
+      return toMoneyStr(offset);
+    };
+
+    const isRecv = (b: (typeof bills)[number]) => b.tradeDirection === 'RECEIVABLE';
+    const isPay = (b: (typeof bills)[number]) => b.tradeDirection === 'PAYABLE';
+
+    return {
+      income: {
+        pendingRecv: pick(isRecv, (b) => toMoneyStr(b.debtAmount)),
+        receivable: pick(isRecv, (b) => toMoneyStr(b.receivableAmount)),
+        offset: pick(isRecv, offsetOf),
+        serviceFee: pick(isRecv, (b) => toMoneyStr(b.serviceFeeAmount ?? 0)),
+        received: pick(isRecv, (b) => toMoneyStr(b.realAmount)),
+      },
+      expense: {
+        pendingPay: pick(isPay, (b) => toMoneyStr(b.debtAmount)),
+        payable: pick(isPay, (b) => toMoneyStr(b.receivableAmount)),
+        offset: pick(isPay, offsetOf),
+        serviceFee: pick(isPay, (b) => toMoneyStr(b.serviceFeeAmount ?? 0)),
+        paid: pick(isPay, (b) => toMoneyStr(b.realAmount)),
+      },
+    };
+  }
+
+  private buildFinanceFlowListWhere(
+    tenant: TenantContext,
+    filters: FinanceFlowListFilters,
+  ): Prisma.FinanceFlowRecordWhereInput {
+    const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
+    const natureWhere: Prisma.FinanceFlowRecordWhereInput =
+      filters.natureCode === 'REVERSAL'
+        ? { OR: [{ isReversed: true }, { natureCode: 'REVERSAL' }] }
+        : filters.natureCode === 'NORMAL'
+          ? { isReversed: false, natureCode: 'NORMAL' }
+          : {};
+
+    return {
+      AND: [
+        flowScopeWhere,
+        natureWhere,
+        ...(filters.finalAuditStatus
+          ? [{ finalAuditStatus: filters.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
+          : []),
+        ...(filters.ledgerStatus ? [{ ledgerStatus: filters.ledgerStatus as Prisma.EnumLedgerStatusFilter }] : []),
+        workStoreWhere(tenant, filters.storeId),
+        ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
+        ...(filters.paymentMethodCode ? [{ paymentMethodCode: filters.paymentMethodCode }] : []),
+        ...(filters.startDate || filters.endDate
+          ? [
+              {
+                transactionAt: {
+                  ...(filters.startDate ? { gte: new Date(`${filters.startDate}T00:00:00Z`) } : {}),
+                  ...(filters.endDate ? { lte: new Date(`${filters.endDate}T23:59:59Z`) } : {}),
+                },
+              },
+            ]
+          : []),
+        ...(filters.keyword
+          ? [
+              {
+                OR: [
+                  { serialNumber: { contains: filters.keyword, mode: 'insensitive' as const } },
+                  { remark: { contains: filters.keyword, mode: 'insensitive' as const } },
+                  {
+                    allocations: {
+                      some: {
+                        bill: {
+                          OR: [
+                            { counterpartyName: { contains: filters.keyword, mode: 'insensitive' as const } },
+                            { propertyAddressSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
+                            { houseCodeSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            ]
+          : []),
+      ],
+    };
+  }
+
   private async getFinancePolicyInTx(tx: Prisma.TransactionClient, companyId: string) {
     const configs = await tx.businessRuleConfig.findMany({
       where: { companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'FINANCE_POLICY' },
@@ -186,10 +499,12 @@ export class FinanceService {
           counterpartyName: string;
           propertyAddressSnapshot: string | null;
           tradeDate?: Date;
+          tradeDirection: string;
         };
         billItem?: {
           level1Code: string;
           level2Code: string;
+          tradeDirection: string;
           remark: string | null;
           feeSubject?: { subjectName: string } | null;
         } | null;
@@ -204,6 +519,7 @@ export class FinanceService {
       subjectName: string;
       level1Code: string;
       level2Code: string;
+      itemTradeDirection: string;
       remark: string | null;
       allocatedAmount: string;
     }> = [];
@@ -229,13 +545,20 @@ export class FinanceService {
           });
         }
       }
-      if (a.billItem) {
+      if (a.billItem && a.bill) {
+        const rawAlloc = a.allocatedAmount ? toMoneyStr(a.allocatedAmount) : toMoneyStr(f.tradeAmount);
+        const signed = signedAllocationForBillItem(
+          a.bill.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
+          a.billItem.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
+          rawAlloc,
+        );
         itemDetails.push({
           subjectName: a.billItem.feeSubject?.subjectName || a.billItem.level2Code,
           level1Code: a.billItem.level1Code,
           level2Code: a.billItem.level2Code,
+          itemTradeDirection: a.billItem.tradeDirection,
           remark: a.billItem.remark,
-          allocatedAmount: a.allocatedAmount ? toMoneyStr(a.allocatedAmount) : toMoneyStr(f.tradeAmount),
+          allocatedAmount: signed,
         });
       }
     }
@@ -275,77 +598,15 @@ export class FinanceService {
     };
   }
 
-  async listBills(
-    tenant: TenantContext,
-    filters: {
-      tradeDirection?: string;
-      billStatus?: string;
-      quickFilter?: string;
-      keyword?: string;
-      storeId?: string;
-      sourceType?: string;
-      businessType?: string;
-      salesmanMemberId?: string;
-      startDate?: string;
-      endDate?: string;
-    },
-    page = 1,
-    pageSize = 20,
-  ) {
+  async listBills(tenant: TenantContext, filters: FinanceBillListFilters, page = 1, pageSize = 30) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = buildFinanceBillScopeWhere(tenant);
-      const quickWhere: Prisma.FinanceBillWhereInput = {};
-      if (filters.quickFilter === 'UNSETTLED') {
-        quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
-      } else if (filters.quickFilter === 'PENDING_RECV') {
-        quickWhere.tradeDirection = 'RECEIVABLE';
-        quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
-      } else if (filters.quickFilter === 'PENDING_PAY') {
-        quickWhere.tradeDirection = 'PAYABLE';
-        quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
-      } else if (filters.quickFilter === 'PAID_RECV') {
-        quickWhere.tradeDirection = 'RECEIVABLE';
-        quickWhere.billStatus = 'SETTLED';
-      } else if (filters.quickFilter === 'PAID_PAY') {
-        quickWhere.tradeDirection = 'PAYABLE';
-        quickWhere.billStatus = 'SETTLED';
-      } else if (filters.quickFilter === 'OVERDUE') {
-        quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
-      }
-
-      const where: Prisma.FinanceBillWhereInput = {
-        AND: [
-          scopeWhere,
-          quickWhere,
-          ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
-          ...(filters.billStatus ? [{ billStatus: filters.billStatus as Prisma.EnumBillStatusFilter }] : []),
-          workStoreWhere(tenant, filters.storeId),
-          ...(filters.sourceType ? [{ sourceType: filters.sourceType as Prisma.EnumBillSourceTypeFilter }] : []),
-          ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
-          ...(filters.businessType ? [{ housing: { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } }] : []),
-          ...(filters.keyword
-            ? [
-                {
-                  OR: [
-                    { billCode: { contains: filters.keyword, mode: 'insensitive' as const } },
-                    { counterpartyName: { contains: filters.keyword, mode: 'insensitive' as const } },
-                    { propertyAddressSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
-                    { houseCodeSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
-                  ],
-                },
-              ]
-            : []),
-          ...(filters.startDate || filters.endDate
-            ? [
-                {
-                  tradeDate: {
-                    ...(filters.startDate ? { gte: new Date(`${filters.startDate}T00:00:00Z`) } : {}),
-                    ...(filters.endDate ? { lte: new Date(`${filters.endDate}T23:59:59Z`) } : {}),
-                  },
-                },
-              ]
-            : []),
-        ],
+      const where = this.buildFinanceBillListWhere(tenant, filters);
+      const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+      const actor: FieldRedactionActor = {
+        isSuperManager: tenant.isSuperManager,
+        fieldFlags: evaluateFieldPermissions(tenant),
+        companyCoreConfig: coreCtx.companyCoreConfig,
+        positionCorePerms: coreCtx.positionCorePerms,
       };
 
       const [items, total] = await Promise.all([
@@ -362,6 +623,13 @@ export class FinanceService {
             },
             salesman: { select: { displayName: true } },
             butler: { select: { displayName: true } },
+            items: {
+              select: {
+                level2Code: true,
+                remark: true,
+                feeSubject: { select: { subjectName: true } },
+              },
+            },
           },
           orderBy: [{ tradeDate: 'desc' }, { createdAt: 'desc' }],
           skip: (page - 1) * pageSize,
@@ -370,7 +638,12 @@ export class FinanceService {
         tx.financeBill.count({ where }),
       ]);
 
-      return { items: items.map((b) => this.serializeBill(b)), total };
+      return {
+        items: items.map((b) =>
+          this.serializeBillWithRedaction(b, this.resolveFinanceBillAmountVisible(actor, tenant, b)),
+        ),
+        total,
+      };
     });
   }
 
@@ -391,7 +664,7 @@ export class FinanceService {
           salesman: { select: { displayName: true } },
           butler: { select: { displayName: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
-          flowAllocations: { include: { flow: true } },
+          flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
         },
       });
       if (!bill) {
@@ -419,16 +692,139 @@ export class FinanceService {
         })),
         flows: bill.flowAllocations.map((al) => ({
           id: al.flow.id,
+          billItemId: al.billItemId,
           serialNumber: al.flow.serialNumber,
           tradeDirection: al.flow.tradeDirection,
           paymentMethodCode: al.flow.paymentMethodCode,
-          allocatedAmount: toMoneyStr(al.allocatedAmount),
+          allocatedAmount: signedAllocationForBillItem(bill.tradeDirection, al.billItem.tradeDirection, al.allocatedAmount),
           finalAuditStatus: al.flow.finalAuditStatus,
           isReversed: al.flow.isReversed,
           transactionAt: al.flow.transactionAt.toISOString(),
         })),
       };
     });
+  }
+
+  private flowSerializeInclude = {
+    store: { select: { storeName: true } },
+    wallet: { select: { walletName: true, sonMerchantNo: true } },
+    allocations: {
+      include: {
+        bill: {
+          select: {
+            id: true,
+            billCode: true,
+            houseCodeSnapshot: true,
+            sourceType: true,
+            counterpartyName: true,
+            propertyAddressSnapshot: true,
+            tradeDate: true,
+            tradeDirection: true,
+          },
+        },
+        billItem: {
+          select: {
+            level1Code: true,
+            level2Code: true,
+            tradeDirection: true,
+            remark: true,
+            feeSubject: { select: { subjectName: true } },
+          },
+        },
+      },
+    },
+  } satisfies Prisma.FinanceFlowRecordInclude;
+
+  private async applySettleAllocationsInTx(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    bill: Prisma.FinanceBillGetPayload<{
+      include: { items: true };
+    }>,
+    flowId: string,
+    payAmt: ReturnType<typeof toDecimal>,
+  ): Promise<void> {
+    const orderedItems = sortBillItemsForSettlement(bill);
+    const offsetDirection = bill.tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
+    const hasOffsetItems = orderedItems.some((item) => item.tradeDirection === offsetDirection);
+    const currentDebt = toDecimal(bill.debtAmount);
+    const isFullSettlement = payAmt.gte(currentDebt);
+
+    if (hasOffsetItems && isFullSettlement) {
+      const primary = orderedItems.filter((item) => item.tradeDirection === bill.tradeDirection);
+      const offset = orderedItems.filter((item) => item.tradeDirection === offsetDirection);
+      let primaryAlloc = toDecimal(0);
+      let offsetAlloc = toDecimal(0);
+      for (const item of primary) {
+        const outstanding = toDecimal(item.amount).minus(item.realAmount);
+        if (outstanding.lte(0)) continue;
+        primaryAlloc = primaryAlloc.plus(outstanding);
+        await tx.financeFlowAllocation.create({
+          data: {
+            companyId: tenant.companyId,
+            flowId,
+            billId: bill.id,
+            billItemId: item.id,
+            allocatedAmount: toMoneyStr(outstanding),
+          },
+        });
+        await tx.financeBillItem.update({
+          where: { id: item.id },
+          data: { realAmount: toMoneyStr(item.amount) },
+        });
+      }
+      for (const item of offset) {
+        const outstanding = toDecimal(item.amount).minus(item.realAmount);
+        if (outstanding.lte(0)) continue;
+        offsetAlloc = offsetAlloc.plus(outstanding);
+        await tx.financeFlowAllocation.create({
+          data: {
+            companyId: tenant.companyId,
+            flowId,
+            billId: bill.id,
+            billItemId: item.id,
+            allocatedAmount: toMoneyStr(outstanding),
+          },
+        });
+        await tx.financeBillItem.update({
+          where: { id: item.id },
+          data: { realAmount: toMoneyStr(item.amount) },
+        });
+      }
+      const netAlloc = primaryAlloc.minus(offsetAlloc);
+      if (!netAlloc.eq(payAmt)) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          `Mixed bill net allocation (${toMoneyStr(netAlloc)}) must equal payment (${toMoneyStr(payAmt)})`,
+        );
+      }
+      return;
+    }
+
+    let remaining = payAmt;
+    for (const item of orderedItems) {
+      if (remaining.lte(0)) break;
+      if (hasOffsetItems && item.tradeDirection !== bill.tradeDirection) continue;
+      const itemOutstanding = toDecimal(item.amount).minus(item.realAmount);
+      if (itemOutstanding.lte(0)) continue;
+      const alloc = remaining.gt(itemOutstanding) ? itemOutstanding : remaining;
+      remaining = remaining.minus(alloc);
+
+      await tx.financeFlowAllocation.create({
+        data: {
+          companyId: tenant.companyId,
+          flowId,
+          billId: bill.id,
+          billItemId: item.id,
+          allocatedAmount: toMoneyStr(alloc),
+        },
+      });
+      await tx.financeBillItem.update({
+        where: { id: item.id },
+        data: { realAmount: addMoney(item.realAmount, alloc) },
+      });
+    }
   }
 
   async createBill(
@@ -646,7 +1042,11 @@ export class FinanceService {
             throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
           }
         }
-        return this.serializeFlow(existingFlow);
+        const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
+          where: { id: existingFlow.id },
+          include: this.flowSerializeInclude,
+        });
+        return this.serializeFlow(flowFull);
       }
 
       const bill = await tx.financeBill.findFirst({
@@ -699,29 +1099,7 @@ export class FinanceService {
         },
       });
 
-      // Allocate settlement sequentially across bill items
-      let remaining = payAmt;
-      for (const item of bill.items) {
-        if (remaining.lte(0)) break;
-        const itemOutstanding = toDecimal(item.amount).minus(item.realAmount);
-        if (itemOutstanding.lte(0)) continue;
-        const alloc = remaining.gt(itemOutstanding) ? itemOutstanding : remaining;
-        remaining = remaining.minus(alloc);
-
-        await tx.financeFlowAllocation.create({
-          data: {
-            companyId: tenant.companyId,
-            flowId: flow.id,
-            billId: bill.id,
-            billItemId: item.id,
-            allocatedAmount: toMoneyStr(alloc),
-          },
-        });
-        await tx.financeBillItem.update({
-          where: { id: item.id },
-          data: { realAmount: addMoney(item.realAmount, alloc) },
-        });
-      }
+      await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, payAmt);
 
       const nextReal = toDecimal(bill.realAmount).plus(payAmt);
       const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
@@ -754,7 +1132,11 @@ export class FinanceService {
         tradeAmount: toMoneyStr(payAmt),
       });
 
-      return this.serializeFlow(flow);
+      const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
+        where: { id: flow.id },
+        include: this.flowSerializeInclude,
+      });
+      return this.serializeFlow(flowFull);
     });
   }
 
@@ -802,24 +1184,7 @@ export class FinanceService {
           },
         });
 
-        for (const item of bill.items) {
-          const out = toDecimal(item.amount).minus(item.realAmount);
-          if (out.gt(0)) {
-            await tx.financeFlowAllocation.create({
-              data: {
-                companyId: tenant.companyId,
-                flowId: flow.id,
-                billId: bill.id,
-                billItemId: item.id,
-                allocatedAmount: toMoneyStr(out),
-              },
-            });
-            await tx.financeBillItem.update({
-              where: { id: item.id },
-              data: { realAmount: toMoneyStr(item.amount) },
-            });
-          }
-        }
+        await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, debt);
 
         await tx.financeBill.update({
           where: { id: bill.id },
@@ -854,45 +1219,75 @@ export class FinanceService {
     }
   }
 
-  async getBillsBalanceSummary(
-    tenant: TenantContext,
-    filters: { storeId?: string; startDate?: string; endDate?: string },
-  ) {
+  async getBillsBalanceSummary(tenant: TenantContext, filters: FinanceBillListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const billScopeWhere = buildFinanceBillScopeWhere(tenant);
       const where: Prisma.FinanceBillWhereInput = {
-        AND: [
-          billScopeWhere,
-          { deletedAt: null, billStatus: { not: 'CANCELLED' } },
-          workStoreWhere(tenant, filters.storeId),
-          ...(filters.startDate || filters.endDate
-            ? [
-                {
-                  tradeDate: {
-                    ...(filters.startDate ? { gte: new Date(`${filters.startDate}T00:00:00Z`) } : {}),
-                    ...(filters.endDate ? { lte: new Date(`${filters.endDate}T23:59:59Z`) } : {}),
-                  },
-                },
-              ]
-            : []),
-        ],
+        AND: [this.buildFinanceBillListWhere(tenant, filters), { billStatus: { not: 'CANCELLED' } }],
+      };
+      const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+      const actor: FieldRedactionActor = {
+        isSuperManager: tenant.isSuperManager,
+        fieldFlags: evaluateFieldPermissions(tenant),
+        companyCoreConfig: coreCtx.companyCoreConfig,
+        positionCorePerms: coreCtx.positionCorePerms,
       };
       const bills = await tx.financeBill.findMany({
         where,
-        include: { items: { select: { couponMoney: true, discountMoney: true } } },
+        include: {
+          housing: { select: { businessType: true } },
+          items: {
+            select: {
+              couponMoney: true,
+              discountMoney: true,
+              level2Code: true,
+              remark: true,
+              feeSubject: { select: { subjectName: true } },
+            },
+          },
+        },
       });
-      const rows = bills.map((b) => {
-        const offset = b.items.reduce((sum, it) => sum.plus(it.couponMoney).plus(it.discountMoney), toDecimal(0));
-        return {
-          tradeDirection: b.tradeDirection as 'RECEIVABLE' | 'PAYABLE',
-          receivableAmount: toMoneyStr(b.receivableAmount),
-          realAmount: toMoneyStr(b.realAmount),
-          debtAmount: toMoneyStr(b.debtAmount),
-          serviceFeeAmount: toMoneyStr(b.serviceFeeAmount),
-          offsetAmount: toMoneyStr(offset),
-        };
+      const visibility = new Map<string, boolean>();
+      for (const bill of bills) {
+        visibility.set(bill.id, this.resolveFinanceBillAmountVisible(actor, tenant, bill));
+      }
+      return this.summarizeBillsWithRedaction(bills, visibility);
+    });
+  }
+
+  async getFlowListSummary(tenant: TenantContext, filters: FinanceFlowListFilters) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const where = this.buildFinanceFlowListWhere(tenant, filters);
+      const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+      const actor: FieldRedactionActor = {
+        isSuperManager: tenant.isSuperManager,
+        fieldFlags: evaluateFieldPermissions(tenant),
+        companyCoreConfig: coreCtx.companyCoreConfig,
+        positionCorePerms: coreCtx.positionCorePerms,
+      };
+      const totalCount = await tx.financeFlowRecord.count({ where });
+      const flows = await tx.financeFlowRecord.findMany({
+        where,
+        select: { id: true, tradeDirection: true, tradeAmount: true },
       });
-      return computeQftFinanceBalanceSummary(rows);
+      const incomeItems = flows
+        .filter((f) => f.tradeDirection !== 'PAYABLE')
+        .map((f) => ({
+          amount: toMoneyStr(f.tradeAmount),
+          visible: this.resolveFinanceFlowAmountVisible(actor, f),
+        }));
+      const expenseItems = flows
+        .filter((f) => f.tradeDirection === 'PAYABLE')
+        .map((f) => ({
+          amount: toMoneyStr(f.tradeAmount),
+          visible: this.resolveFinanceFlowAmountVisible(actor, f),
+        }));
+      const incomeTotal = redactAggregate(incomeItems);
+      const expenseTotal = redactAggregate(expenseItems);
+      const balance =
+        incomeTotal === REDACTED_MONEY || expenseTotal === REDACTED_MONEY
+          ? redactAggregate([{ amount: '0', visible: false }])
+          : toMoneyStr(toDecimal(incomeTotal).minus(toDecimal(expenseTotal)));
+      return { incomeTotal, expenseTotal, balance, totalCount };
     });
   }
 
@@ -936,78 +1331,15 @@ export class FinanceService {
     return { advancedCount, errors };
   }
 
-  async listFlows(
-    tenant: TenantContext,
-    filters: {
-      finalAuditStatus?: string;
-      ledgerStatus?: string;
-      storeId?: string;
-      tradeDirection?: string;
-      paymentMethodCode?: string;
-      natureCode?: string;
-      keyword?: string;
-      startDate?: string;
-      endDate?: string;
-    },
-    page = 1,
-    pageSize = 20,
-  ) {
+  async listFlows(tenant: TenantContext, filters: FinanceFlowListFilters, page = 1, pageSize = 30) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
-      const natureWhere: Prisma.FinanceFlowRecordWhereInput =
-        filters.natureCode === 'REVERSAL'
-          ? { OR: [{ isReversed: true }, { natureCode: 'REVERSAL' }] }
-          : filters.natureCode === 'NORMAL'
-            ? { isReversed: false, natureCode: 'NORMAL' }
-            : {};
-
-      const where: Prisma.FinanceFlowRecordWhereInput = {
-        AND: [
-          flowScopeWhere,
-          natureWhere,
-          ...(filters.finalAuditStatus
-            ? [{ finalAuditStatus: filters.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
-            : []),
-          ...(filters.ledgerStatus
-            ? [{ ledgerStatus: filters.ledgerStatus as Prisma.EnumLedgerStatusFilter }]
-            : []),
-          workStoreWhere(tenant, filters.storeId),
-          ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
-          ...(filters.paymentMethodCode ? [{ paymentMethodCode: filters.paymentMethodCode }] : []),
-          ...(filters.startDate || filters.endDate
-            ? [
-                {
-                  transactionAt: {
-                    ...(filters.startDate ? { gte: new Date(`${filters.startDate}T00:00:00Z`) } : {}),
-                    ...(filters.endDate ? { lte: new Date(`${filters.endDate}T23:59:59Z`) } : {}),
-                  },
-                },
-              ]
-            : []),
-          ...(filters.keyword
-            ? [
-                {
-                  OR: [
-                    { serialNumber: { contains: filters.keyword, mode: 'insensitive' as const } },
-                    { remark: { contains: filters.keyword, mode: 'insensitive' as const } },
-                    {
-                      allocations: {
-                        some: {
-                          bill: {
-                            OR: [
-                              { counterpartyName: { contains: filters.keyword, mode: 'insensitive' as const } },
-                              { propertyAddressSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
-                              { houseCodeSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
-                            ],
-                          },
-                        },
-                      },
-                    },
-                  ],
-                },
-              ]
-            : []),
-        ],
+      const where = this.buildFinanceFlowListWhere(tenant, filters);
+      const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+      const actor: FieldRedactionActor = {
+        isSuperManager: tenant.isSuperManager,
+        fieldFlags: evaluateFieldPermissions(tenant),
+        companyCoreConfig: coreCtx.companyCoreConfig,
+        positionCorePerms: coreCtx.positionCorePerms,
       };
       const [items, total] = await Promise.all([
         tx.financeFlowRecord.findMany({
@@ -1026,12 +1358,14 @@ export class FinanceService {
                     counterpartyName: true,
                     propertyAddressSnapshot: true,
                     tradeDate: true,
+                    tradeDirection: true,
                   },
                 },
                 billItem: {
                   select: {
                     level1Code: true,
                     level2Code: true,
+                    tradeDirection: true,
                     remark: true,
                     feeSubject: { select: { subjectName: true } },
                   },
@@ -1045,7 +1379,20 @@ export class FinanceService {
         }),
         tx.financeFlowRecord.count({ where }),
       ]);
-      return { items: items.map((f) => this.serializeFlow(f)), total };
+      return {
+        items: items.map((f) => {
+          const base = this.serializeFlow(f);
+          const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
+          return {
+            ...base,
+            tradeAmount: redactMoney(base.tradeAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
+            companyServiceFee: redactMoney(base.companyServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
+            tenantServiceFee: redactMoney(base.tenantServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
+            payeeServiceFee: redactMoney(base.payeeServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
+          };
+        }),
+        total,
+      };
     });
   }
 
@@ -1376,8 +1723,8 @@ export class FinanceService {
         },
       });
 
-      // Reopen affected bills and items
-      const billDeltas = new Map<string, string>();
+      // Reopen affected bills and items（保留分摊记录，汇总时排除 isReversed）
+      const affectedBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))];
       for (const alloc of flow.allocations) {
         const item = await tx.financeBillItem.findUnique({ where: { id: alloc.billItemId } });
         if (item) {
@@ -1387,13 +1734,12 @@ export class FinanceService {
             data: { realAmount: toDecimal(itemNextReal).isNegative() ? '0.00' : itemNextReal },
           });
         }
-        billDeltas.set(alloc.billId, addMoney(billDeltas.get(alloc.billId) || '0.00', alloc.allocatedAmount));
       }
 
-      for (const [billId, reversedAmt] of billDeltas.entries()) {
+      for (const billId of affectedBillIds) {
         const bill = await tx.financeBill.findUnique({ where: { id: billId } });
         if (!bill) continue;
-        const nextRealDec = toDecimal(bill.realAmount).minus(reversedAmt);
+        const nextRealDec = toDecimal(bill.realAmount).minus(flow.tradeAmount);
         const safeReal = nextRealDec.isNegative() ? toDecimal('0.00') : nextRealDec;
         const nextDebt = toDecimal(bill.receivableAmount).minus(safeReal);
         await tx.financeBill.update({
@@ -1440,7 +1786,7 @@ export class FinanceService {
 
       await appendOutboxEvent(tx, tenant.companyId, 'FinanceFlowRecord', flow.id, 'flow.reversed', {
         reversalFlowId: reversalFlow.id,
-        affectedBillIds: Array.from(billDeltas.keys()),
+        affectedBillIds,
       });
 
       return this.serializeFlow(reversalFlow);
