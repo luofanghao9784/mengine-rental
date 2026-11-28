@@ -83,7 +83,10 @@ export function ContractTemplateTable({
           ) : rows.map((row) => (
             <tr key={row.id} className="border-t border-[#e5eaf2]">
               <td className="px-3 py-2">{row.categoryLabel}</td>
-              <td className="px-3 py-2">{row.templateName}</td>
+              <td className="px-3 py-2">
+                {row.templateName}
+                {row.isActive ? null : <span className="ml-1 text-[11px] text-[#8b8fa3]">（已停用）</span>}
+              </td>
               <td className="px-3 py-2">{row.applicableStoreLabel}</td>
               <td className="px-3 py-2">{row.houseTypeCode || '—'}</td>
               <td className="px-3 py-2">{row.contractKindLabel}</td>

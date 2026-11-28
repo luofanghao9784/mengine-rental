@@ -256,4 +256,76 @@ describe('合同设置面板', () => {
     expect(apiRequest.mock.calls.some((call) => call[1]?.method === 'PUT')).toBe(true);
     expect(apiRequest.mock.calls.some((call) => call[1]?.method === 'PATCH' && call[1]?.body?.isActive === false)).toBe(true);
   });
+
+  it('切换显示已停用后能再启用模板', async () => {
+    let active = true;
+    const listed: string[] = [];
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: { isActive?: boolean } }) => {
+      if (init?.method === 'PATCH' && typeof init.body?.isActive === 'boolean') {
+        active = init.body.isActive;
+        return { data: { id: 'tpl-1' } };
+      }
+      if (String(path).startsWith('/api/v1/contract-templates')) {
+        listed.push(String(path));
+        return {
+          data: [{
+            id: 'tpl-1',
+            templateName: '测试-勿用 标准模板',
+            categoryLabel: '电子合同',
+            applicableStoreLabel: '全部',
+            houseTypeCode: null,
+            contractKind: 'STANDARD',
+            contractKindLabel: '标准',
+            legalSubjectName: '示例公司A',
+            businessType: 'WHOLE',
+            rentType: 'TENANT_RECEIVABLE',
+            contractType: 'STANDARD_ELECTRONIC',
+            trustType: null,
+            templateContentHtml: '<p>承租人</p>',
+            stampPersonOnly: false,
+            stampConfig: { personMemberIds: [] },
+            isActive: active,
+          }],
+        };
+      }
+      return { data: [] };
+    });
+    ({ container, root } = renderPanel());
+    await settle();
+    expect(container!.textContent).not.toContain('（已停用）');
+    const show = buttonByText(container!, '显示已停用');
+    expect(show?.getAttribute('aria-pressed')).toBe('false');
+    await act(async () => {
+      show?.click();
+    });
+    await settle();
+    expect(buttonByText(container!, '显示已停用')?.getAttribute('aria-pressed')).toBe('true');
+    expect(listed).toContain('/api/v1/contract-templates?templateMedium=ELECTRONIC&includeInactive=true');
+
+    await act(async () => {
+      buttonByText(container!, '更多')?.click();
+    });
+    await act(async () => {
+      buttonByText(container!, '停用')?.click();
+    });
+    await settle();
+    expect(active).toBe(false);
+    const disableCall = apiRequest.mock.calls.find((call) => call[1]?.method === 'PATCH' && call[1]?.body?.isActive === false);
+    expect(disableCall?.[0]).toBe('/api/v1/contract-templates/tpl-1');
+    expect(container!.textContent).toContain('（已停用）');
+
+    await act(async () => {
+      buttonByText(container!, '更多')?.click();
+    });
+    const enableButton = buttonByText(container!, '启用');
+    expect(enableButton).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => {
+      enableButton?.click();
+    });
+    await settle();
+    expect(active).toBe(true);
+    const enableCall = apiRequest.mock.calls.find((call) => call[1]?.method === 'PATCH' && call[1]?.body?.isActive === true);
+    expect(enableCall?.[0]).toBe('/api/v1/contract-templates/tpl-1');
+    expect(container!.textContent).not.toContain('（已停用）');
+  });
 });

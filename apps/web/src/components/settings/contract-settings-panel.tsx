@@ -69,14 +69,19 @@ export function ContractSettingsPanel() {
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
   const [stampTarget, setStampTarget] = useState<TemplateApiRow | null>(null);
   const [moreTarget, setMoreTarget] = useState<TemplateApiRow | null>(null);
+  const [showInactive, setShowInactive] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const listEnabled = mainTab === 'templates' && shouldRequestTemplateList(medium);
   const { data: templates = [] } = useQuery({
-    queryKey: ['contract-templates', medium],
+    queryKey: ['contract-templates', medium, showInactive],
     enabled: listEnabled,
-    queryFn: async () => (await apiRequest<TemplateApiRow[]>(`/api/v1/contract-templates?templateMedium=${medium}`)).data,
+    queryFn: async () => (
+      await apiRequest<TemplateApiRow[]>(
+        `/api/v1/contract-templates?templateMedium=${medium}${showInactive ? '&includeInactive=true' : ''}`,
+      )
+    ).data,
   });
 
   const { data: subjects = [] } = useQuery({
@@ -93,6 +98,13 @@ export function ContractSettingsPanel() {
 
   const refreshTemplates = async () => {
     await queryClient.invalidateQueries({ queryKey: ['contract-templates'] });
+  };
+
+  /** 停用或启用后就地改这一行，列表不用重取，刚停用的模板仍能立刻再启用。 */
+  const applyTemplateActive = (templateId: string, isActive: boolean) => {
+    queryClient.setQueryData<TemplateApiRow[]>(['contract-templates', medium, showInactive], (rows) =>
+      rows?.map((row) => (row.id === templateId ? { ...row, isActive } : row)),
+    );
   };
 
   const openCreate = (kind: 'STANDARD' | 'NON_STANDARD') => {
@@ -184,7 +196,15 @@ export function ContractSettingsPanel() {
               ))}
             </div>
             {canManage && shouldRequestTemplateList(medium) && (
-              <div className="flex gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={showInactive}
+                  onClick={() => setShowInactive((prev) => !prev)}
+                  className={`rounded-[8px] px-2.5 py-1 text-[12px] ${showInactive ? 'bg-[#e4eeff] text-[#245ce5]' : 'text-[#526077]'}`}
+                >
+                  显示已停用
+                </button>
                 <button type="button" className="mw-btn-primary px-3 py-1.5 text-[12px]" onClick={() => openCreate('STANDARD')}>+ 新增标准合同</button>
                 <button type="button" className="mw-btn-primary px-3 py-1.5 text-[12px]" onClick={() => openCreate('NON_STANDARD')}>+ 新增非标准合同</button>
               </div>
@@ -334,15 +354,17 @@ export function ContractSettingsPanel() {
               type="button"
               className="mw-btn-secondary w-full px-3 py-2 text-[12px]"
               onClick={() => {
-                void apiRequest(`/api/v1/contract-templates/${moreTarget.id}`, { method: 'PATCH', body: { isActive: false } })
-                  .then(async () => {
+                const nextActive = !moreTarget.isActive;
+                const targetId = moreTarget.id;
+                void apiRequest(`/api/v1/contract-templates/${targetId}`, { method: 'PATCH', body: { isActive: nextActive } })
+                  .then(() => {
                     setMoreTarget(null);
-                    await refreshTemplates();
+                    applyTemplateActive(targetId, nextActive);
                   })
                   .catch((err: Error) => setError(err.message));
               }}
             >
-              停用
+              {moreTarget.isActive ? '停用' : '启用'}
             </button>
             <button
               type="button"
