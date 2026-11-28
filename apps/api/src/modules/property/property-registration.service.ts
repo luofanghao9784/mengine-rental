@@ -675,7 +675,7 @@ function tryConvertEveryStoredIrregularRow(
  * 与登记接口的 PayOtherFeeRowSchema 同一口径。
  * 写入快照用解析后的整行，保留 dicId、feeSubjectId、remark。
  * 比较回推基础只看 costName、costMethod、costMoney，备注不改变应付。
- * null 或非数组直接 400，不再当成「未传」忽略。
+ * 沿用 #15 的校验：null 或非数组返回 400。
  */
 function requireLandlordFeeSnapshot(raw: unknown, fieldName: string) {
   if (!Array.isArray(raw)) {
