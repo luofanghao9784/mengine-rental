@@ -20,6 +20,27 @@ import { CurrentTenant, Public, RequirePermission, type TenantContext } from '..
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { IotService } from './iot.service';
 
+function parseAllowedQuery<T extends string>(raw: string | undefined, allowed: readonly T[], fieldName: string): T | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = raw.trim() as T;
+  if (!allowed.includes(value)) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${fieldName} 不在允许范围内`);
+  }
+  return value;
+}
+
+function parseBinaryStateQuery(raw: string | undefined, fieldName: string): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  if (raw === '0' || raw === '1') return Number(raw);
+  throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${fieldName} 只能是 0 或 1`);
+}
+
+function parseTrueQuery(raw: string | undefined, fieldName: string): boolean | undefined {
+  if (raw === undefined || raw.trim() === '' || raw === 'false') return undefined;
+  if (raw === 'true') return true;
+  throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${fieldName} 只能是 true`);
+}
+
 function parsePositiveIntQuery(raw: string | undefined, defaultValue: number, fieldName: string): number {
   if (raw === undefined || raw.trim() === '') return defaultValue;
   const trimmed = raw.trim();
@@ -91,16 +112,49 @@ export class IotController {
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('keyword') keyword?: string,
     @Query('relayState') relayStateStr?: string,
+    @Query('onlineState') onlineStateStr?: string,
+    @Query('butlerMemberId', new ParseOptionalUuidPipe('butlerMemberId')) butlerMemberId?: string,
+    @Query('butlerKeyword') butlerKeyword?: string,
+    @Query('businessType') businessType?: string,
+    @Query('building') building?: string,
+    @Query('unitName') unitName?: string,
+    @Query('propertyKeyword') propertyKeyword?: string,
+    @Query('lowBattery') lowBatteryStr?: string,
+    @Query('lowSurplus') lowSurplusStr?: string,
+    @Query('linkState') linkState?: string,
+    @Query('sort') sort?: string,
+    @Query('sortOrder') sortOrder?: string,
+    @Query('export') exportStr?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
-    const page = parsePositiveIntQuery(pageStr, 1, 'page');
-    const pageSize = Math.min(100, parsePositiveIntQuery(pageSizeStr, 30, 'pageSize'));
+    const exporting = exportStr === '1' || exportStr === 'true';
+    const page = exporting ? 1 : parsePositiveIntQuery(pageStr, 1, 'page');
+    const pageSize = exporting ? 1000 : Math.min(100, parsePositiveIntQuery(pageSizeStr, 30, 'pageSize'));
     const relayState = relayStateStr === '0' || relayStateStr === '1' ? Number(relayStateStr) : undefined;
+    const onlineState = parseBinaryStateQuery(onlineStateStr, 'onlineState');
     return this.iotService.listUnifiedDevices(
       tenant,
       deviceType,
-      { abnormalOnly: abnormalOnlyStr === 'true', brandNo, storeId, keyword, relayState },
+      {
+        abnormalOnly: abnormalOnlyStr === 'true',
+        brandNo,
+        storeId,
+        keyword,
+        relayState,
+        onlineState,
+        butlerMemberId,
+        butlerKeyword,
+        businessType: parseAllowedQuery(businessType, ['WHOLE', 'JOINT', 'CENTRALIZED'], 'businessType'),
+        building,
+        unitName,
+        propertyKeyword,
+        lowBattery: parseTrueQuery(lowBatteryStr, 'lowBattery'),
+        lowSurplus: parseTrueQuery(lowSurplusStr, 'lowSurplus'),
+        linkState: parseAllowedQuery(linkState, ['LINKED', 'UNLINKED'], 'linkState'),
+        sort: parseAllowedQuery(sort, ['battery'], 'sort'),
+        sortOrder: parseAllowedQuery(sortOrder, ['asc', 'desc'], 'sortOrder'),
+      },
       page,
       pageSize,
     );
