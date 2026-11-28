@@ -12,7 +12,7 @@ import {
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { finalizeCheckoutInTx } from '../contract/checkout-finalizer';
+import { finalizeCheckoutInTx, type FinalizeCheckoutParams } from '../contract/checkout-finalizer';
 
 export interface SmsTemplateItem {
   templateCode: string;
@@ -380,6 +380,7 @@ export class GovernanceService {
             c.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION || c.contractStatus === 'CHECKING_OUT'
           );
           if (isCurrentCheckout && nextStatus === 'APPROVED') {
+            const frozen = snap.tenantV2Settlement as FinalizeCheckoutParams['frozenTenantV2Settlement'] | undefined;
             await finalizeCheckoutInTx(tx, tenant.companyId, tenant.memberId, tenant.requestId, {
               contractId: a.bizEntityId,
               actualCheckoutDate: String(snap.actualCheckoutDate || new Date().toISOString().slice(0, 10)),
@@ -389,6 +390,24 @@ export class GovernanceService {
               refundBankName: snap.refundBankName ? String(snap.refundBankName) : null,
               refundAccountEncrypted: snap.refundAccountEncrypted ? String(snap.refundAccountEncrypted) : null,
               refundAccountMasked: snap.refundAccountMasked ? String(snap.refundAccountMasked) : null,
+              checkoutNature:
+                snap.checkoutNature === 'NORMAL' || snap.checkoutNature === 'BREACH' || snap.checkoutNature === 'NO_DEAL'
+                  ? snap.checkoutNature
+                  : undefined,
+              penaltyAmount: snap.penaltyAmount != null ? String(snap.penaltyAmount) : undefined,
+              prepaidElectricity:
+                snap.prepaidElectricity && typeof snap.prepaidElectricity === 'object'
+                  ? (snap.prepaidElectricity as { quantity: string; unitPrice: string })
+                  : undefined,
+              energyDeductTotal: snap.energyDeductTotal != null ? String(snap.energyDeductTotal) : undefined,
+              settlementRefundLines: Array.isArray(snap.settlementRefundLines)
+                ? (snap.settlementRefundLines as FinalizeCheckoutParams['settlementRefundLines'])
+                : undefined,
+              settlementDeductLines: Array.isArray(snap.settlementDeductLines)
+                ? (snap.settlementDeductLines as FinalizeCheckoutParams['settlementDeductLines'])
+                : undefined,
+              checkoutRemark: snap.checkoutRemark != null ? String(snap.checkoutRemark) : undefined,
+              frozenTenantV2Settlement: frozen,
             });
           } else if (isCurrentCheckout && nextStatus === 'REJECTED') {
             const previousStatus = ContractStatusSchema.safeParse(snap.previousContractStatus);

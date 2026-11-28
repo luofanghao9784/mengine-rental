@@ -12,6 +12,7 @@ import {
   CreateContractTemplateRequestSchema,
   CreateEnterpriseContractRequestSchema,
   ExchangeContractRequestSchema,
+  CheckoutPreviewQuerySchema,
   ExecuteCheckoutRequestSchema,
   ExtendContractRequestSchema,
   RenewContractRequestSchema,
@@ -309,10 +310,20 @@ export class ContractController {
   previewCheckout(
     @CurrentTenant() tenant: TenantContext,
     @Param('contractId', ParseUUIDPipe) contractId: string,
-    @Query('actualCheckoutDate') actualCheckoutDate?: string,
+    @Query(new ZodValidationPipe(CheckoutPreviewQuerySchema))
+    query: ReturnType<typeof CheckoutPreviewQuerySchema.parse>,
   ) {
-    const date = actualCheckoutDate || new Date().toISOString().slice(0, 10);
-    return this.contractService.previewCheckout(tenant, contractId, date);
+    const date = query.actualCheckoutDate || new Date().toISOString().slice(0, 10);
+    const prepaidElectricity =
+      query.prepaidElectricityQuantity && query.prepaidElectricityUnitPrice
+        ? { quantity: query.prepaidElectricityQuantity, unitPrice: query.prepaidElectricityUnitPrice }
+        : null;
+    return this.contractService.previewCheckout(tenant, contractId, date, {
+      checkoutNature: query.checkoutNature,
+      penaltyAmount: query.penaltyAmount,
+      prepaidElectricity,
+      energyDeductTotal: query.energyDeductTotal,
+    });
   }
 
   @Post('contracts/:contractId/checkout')

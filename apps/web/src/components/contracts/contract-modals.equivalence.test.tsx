@@ -5,6 +5,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { ContractCheckoutModal } from '@/components/contracts/contract-checkout-modal';
 import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
 import { ContractListShell } from '@/components/contracts/contract-list-shell';
@@ -516,6 +517,126 @@ describe('合同弹窗搬家后的请求等价', () => {
         },
       },
     ]);
+  });
+
+  it('v2 无确认权限时「确定」禁用', async () => {
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
+      calls.push({
+        path,
+        method: init?.method ?? 'GET',
+        body: init?.body ?? null,
+        withIdempotency: init?.withIdempotency === true,
+      });
+      if (path.includes('checkout-preview')) {
+        return {
+          data: {
+            contractId: CONTRACT.id,
+            lifecycleVersion: 2,
+            depositHeld: '600.00',
+            proratedRentAmount: '1483.70',
+            unpaidBillsTotal: '0.00',
+            netRefundOrCollect: '2289.96',
+            canConfirmCheckout: false,
+            checkoutAuditRequired: false,
+            settlement: {
+              moneyVisible: false,
+              settlementDisplayTotal: REDACTED_MONEY,
+              refundTotal: REDACTED_MONEY,
+              deductTotal: REDACTED_MONEY,
+              refundLines: [],
+              deductLines: [],
+            },
+          },
+        };
+      }
+      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      return { data: {} };
+    });
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractCheckoutModal contract={CONTRACT} onClose={() => undefined} onCompleted={() => undefined} />
+        </Harness>,
+      );
+    });
+    await settle();
+    const confirm = buttonByText(host, '确定');
+    expect(confirm.disabled).toBe(true);
+  });
+
+  it('v2 修改违约金后重新请求预览并展示新合计', async () => {
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
+      calls.push({
+        path,
+        method: init?.method ?? 'GET',
+        body: init?.body ?? null,
+        withIdempotency: init?.withIdempotency === true,
+      });
+      if (path.includes('checkout-preview')) {
+        const penalty = path.includes('penaltyAmount=') ? new URL(path, 'http://local').searchParams.get('penaltyAmount') : null;
+        const total = penalty === '600.00' ? '-1689.96' : '-2289.96';
+        return {
+          data: {
+            contractId: CONTRACT.id,
+            lifecycleVersion: 2,
+            depositHeld: '600.00',
+            proratedRentAmount: '1483.70',
+            unpaidBillsTotal: '0.00',
+            netRefundOrCollect: penalty === '600.00' ? '1689.96' : '2289.96',
+            canConfirmCheckout: true,
+            checkoutAuditRequired: false,
+            settlement: {
+              moneyVisible: true,
+              settlementDisplayTotal: total,
+              refundTotal: '2289.96',
+              deductTotal: penalty === '600.00' ? '600.00' : '0.00',
+              refundLines: [],
+              deductLines: [],
+            },
+          },
+        };
+      }
+      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      return { data: {} };
+    });
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractCheckoutModal contract={CONTRACT} onClose={() => undefined} onCompleted={() => undefined} />
+        </Harness>,
+      );
+    });
+    await settle();
+    expect(host.textContent).toContain('-2289.96');
+    const foldButtons = Array.from(host.querySelectorAll('button')).filter(
+      (b) =>
+        b.textContent?.startsWith('收 应退还租客：¥') || b.textContent?.startsWith('收 应扣除租客：¥'),
+    );
+    expect(foldButtons[0]?.textContent).toStrictEqual('收 应退还租客：¥2289.96');
+    expect(foldButtons[1]?.textContent).toStrictEqual('收 应扣除租客：¥0.00');
+    const breachBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '违约退房');
+    if (!breachBtn) throw new Error('找不到违约退房');
+    await act(async () => {
+      breachBtn.click();
+    });
+    await settle();
+    const penaltyInput = inputByLabel(host, '违约盈利（元）');
+    await setInputValue(penaltyInput, '600');
+    await settle();
+    expect(host.textContent).toContain('-1689.96');
+    const foldButtonsAfterPenalty = Array.from(host.querySelectorAll('button')).filter(
+      (b) =>
+        b.textContent?.startsWith('收 应退还租客：¥') || b.textContent?.startsWith('收 应扣除租客：¥'),
+    );
+    expect(foldButtonsAfterPenalty[0]?.textContent).toStrictEqual('收 应退还租客：¥2289.96');
+    expect(foldButtonsAfterPenalty[1]?.textContent).toStrictEqual('收 应扣除租客：¥600.00');
+    const previewCalls = recordedCalls().filter((c) => c.path.includes('checkout-preview'));
+    const today = new Date().toISOString().slice(0, 10);
+    const withPenalty = previewCalls.filter((c) => c.path.includes('penaltyAmount=600.00'));
+    expect(withPenalty).toHaveLength(1);
+    expect(withPenalty[0]!.path).toStrictEqual(
+      `/api/v1/contracts/c-1/checkout-preview?actualCheckoutDate=${today}&checkoutNature=BREACH&penaltyAmount=600.00`,
+    );
   });
 
   it('列表壳按收付方向标记，房东本批不包进壳', () => {
