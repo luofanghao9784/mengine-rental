@@ -44,8 +44,10 @@ describe('ArrearsMarkBadDebtDialog', () => {
       root.render(createElement(Harness));
     });
     const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('确认标记坏账'));
-    expect(btn).toBeTruthy();
-    await act(async () => btn?.click());
+    if (!(btn instanceof HTMLButtonElement)) throw new Error('找不到确认标记坏账按钮');
+    await act(async () => {
+      btn.click();
+    });
     expect(apiRequest).toHaveBeenCalledWith(
       '/api/v1/finance/bills/bill-1',
       expect.objectContaining({ method: 'PATCH', body: expect.objectContaining({ isBadDebt: true, version: 2 }) }),
