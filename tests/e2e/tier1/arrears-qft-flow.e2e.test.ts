@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
@@ -36,12 +37,16 @@ describe('欠款统计：造账 → 部分收款 → 标坏账', () => {
     });
 
     assertApiSuccess(
-      await client.post(`/api/v1/finance/bills/${bill.id}/settle`, {
-        paymentMethodCode: 'wechat_pay',
-        tradeAmount: '1000.00',
-        transactionAt: '2026-02-10T10:00:00.000Z',
-        version: bill.version,
-      }),
+      await client.post(
+        `/api/v1/finance/bills/${bill.id}/settle`,
+        {
+          paymentMethodCode: 'wechat_pay',
+          tradeAmount: '1000.00',
+          transactionAt: '2026-02-10T10:00:00.000Z',
+          version: bill.version,
+        },
+        { headers: { 'Idempotency-Key': `arrears-e2e-settle-${randomUUID()}` } },
+      ),
       200,
     );
 
