@@ -287,6 +287,12 @@ export class ContractController {
     return this.contractService.signContract(tenant, contractId, body);
   }
 
+  @Get('contracts/:contractId/renewal-hint')
+  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_CREATE)
+  getRenewalHint(@CurrentTenant() tenant: TenantContext, @Param('contractId', ParseUUIDPipe) contractId: string) {
+    return this.contractService.getRenewalHint(tenant, contractId);
+  }
+
   @Post('contracts/:contractId/renew')
   @RequirePermission(AUTH_CODES.CONTRACT_TREATY_CREATE)
   renewContract(

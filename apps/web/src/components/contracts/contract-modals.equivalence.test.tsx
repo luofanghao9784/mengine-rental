@@ -115,8 +115,10 @@ describe('合同弹窗搬家后的请求等价', () => {
   let host: HTMLDivElement;
   let root: Root;
 
-  beforeEach(() => {
-    calls.length = 0;
+beforeEach(() => {
+  Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value: vi.fn() });
+  Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value: vi.fn() });
+  calls.length = 0;
     apiRequest.mockReset();
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
       calls.push({
@@ -140,6 +142,7 @@ describe('合同弹窗搬家后的请求等价', () => {
         };
       }
       if (path.startsWith('/api/v1/rooms')) return { data: ROOMS };
+      if (path.includes('contract-templates')) return { data: [] };
       if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
       return { data: {} };
     });
@@ -156,21 +159,80 @@ describe('合同弹窗搬家后的请求等价', () => {
     document.body.innerHTML = '';
   });
 
-  it('续约提交的路径、请求体和幂等标记与搬家前一致', async () => {
+  it('续约核对账单与提交路径、请求体和幂等标记与 PR15 一致', async () => {
+    apiRequest.mockImplementation(async (path: string, opts?: { method?: string; body?: unknown }) => {
+      calls.push({
+        path: String(path),
+        method: opts?.method ?? 'GET',
+        body: opts?.body,
+        withIdempotency: Boolean(opts && 'withIdempotency' in opts && opts.withIdempotency),
+      });
+      if (String(path).includes('preview-bills')) {
+        return {
+          data: {
+            totalStages: 1,
+            billsToGenerateCount: 1,
+            totalAmount: '1500.00',
+            totalRentAmount: '1500.00',
+            depositAmount: '0.00',
+            earnestDeduction: '0.00',
+            couponDeduction: '0.00',
+            otherFeesTotal: '0.00',
+            stages: [
+              {
+                payCount: 1,
+                startDate: '2026-11-27',
+                endDate: '2027-11-26',
+                dueDate: '2026-11-27',
+                freeRentDays: 0,
+                willGenerateBill: true,
+                grossRentAmount: '1500.00',
+                netRentAmount: '1500.00',
+                depositAmount: '0.00',
+                earnestDeducted: '0.00',
+                couponDeducted: '0.00',
+                otherFeesAmount: '0.00',
+                otherFeeItems: [],
+                stageTotalAmount: '1500.00',
+              },
+            ],
+          },
+        };
+      }
+      if (String(path).includes('renewal-hint')) {
+        return {
+          data: {
+            creditRatingLabel: '-',
+            creditReportConnected: false,
+            moveInDate: '2026-11-27',
+            totalRentPayments: 0,
+            overdueCount: 0,
+            maxOverdueDays: 0,
+          },
+        };
+      }
+      return { data: {} };
+    });
+
     const notices: string[] = [];
     await act(async () => {
       root.render(
         <Harness>
           <ContractRenewModal
-            contract={CONTRACT}
+            contract={{ ...CONTRACT, contractStart: '2025-11-27', housingId: 'h-a', roomId: 'room-a', businessType: 'WHOLE' }}
             onClose={() => undefined}
             onCompleted={(notice) => notices.push(notice)}
+            todayIso="2025-01-01"
           />
         </Harness>,
       );
     });
     await settle();
-    await clickText(host, '确认续约生成账单');
+    await clickText(host, '核对账单');
+    await settle();
+    await clickText(document, '确认无误并提交签约');
+    await settle();
+    await clickText(document, '继续续约');
     await settle();
 
     expect(postCalls('/renew')).toEqual([
@@ -182,9 +244,11 @@ describe('合同弹窗搬家后的请求等价', () => {
           newContractEnd: '2027-11-26',
           newRentPrice: '1500.00',
           newDepositMoney: '1500.00',
-          paymentMethodCode: 'monthly',
+          paymentMethodCode: 'quarterly',
           freeRentDays: 0,
           version: 3,
+          contractType: 'STANDARD_ELECTRONIC',
+          advanceDays: 15,
         },
       },
     ]);
@@ -323,7 +387,7 @@ describe('合同弹窗搬家后的请求等价', () => {
   });
 
   it('遮蔽金额不会变成续约或换房的默认值，原条件换房不提交星号或 0.00', async () => {
-    const hidden = { ...CONTRACT, rentPrice: '***', depositMoney: '***', contractEnd: '***' };
+    const hidden = { ...CONTRACT, contractStart: '2025-11-27', rentPrice: '***', depositMoney: '***', contractEnd: '***' };
     await act(async () => {
       root.render(
         <Harness>
@@ -331,9 +395,8 @@ describe('合同弹窗搬家后的请求等价', () => {
         </Harness>,
       );
     });
-    expect(inputByLabel(host, '新月租金').value).toBe('');
-    expect(inputByLabel(host, '新押金 (含差额)').value).toBe('');
-    expect(inputByLabel(host, '新到期日期').value).toBe('');
+    expect(inputByLabel(host, '出房价格（元/月）*').value).toBe('***');
+    expect(inputByLabel(host, '房屋押金（元）*').value).toBe('***');
 
     await act(async () => {
       root.render(

@@ -393,13 +393,42 @@ export const ContractSignRequestSchema = z.object({
   caChannelId: uuidSchema.nullable().optional(),
   paperFileUrls: z.array(z.string()).default([]),
 });
-export const RenewContractRequestSchema = z.object({
-  newContractEnd: dateStringSchema,
-  newRentPrice: decimalMoneySchema,
-  newDepositMoney: decimalMoneySchema.optional(),
-  paymentMethodCode: z.string().max(64).optional(),
-  freeRentDays: z.number().int().min(0).default(0),
-  version: z.number().int().min(1),
+const rejectMaskedMoney = (value: string | undefined, path: (string | number)[], ctx: z.RefinementCtx) => {
+  if (value === undefined) return;
+  if (value === '***' || value.includes('*')) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: '不能使用掩码金额提交续约',
+      path,
+    });
+  }
+};
+
+export const RenewContractRequestSchema = z
+  .object({
+    newContractEnd: dateStringSchema,
+    newRentPrice: decimalMoneySchema,
+    newDepositMoney: decimalMoneySchema.optional(),
+    paymentMethodCode: z.string().max(64).optional(),
+    freeRentDays: z.number().int().min(0).default(0),
+    version: z.number().int().min(1),
+    internalRemark: z.string().max(1500).optional(),
+    templateId: uuidSchema.optional(),
+    contractType: z.enum(['STANDARD_ELECTRONIC', 'PAPER_ARCHIVE']).optional(),
+    advanceDays: z.number().int().min(0).max(366).optional(),
+  })
+  .superRefine((body, ctx) => {
+    rejectMaskedMoney(body.newRentPrice, ['newRentPrice'], ctx);
+    rejectMaskedMoney(body.newDepositMoney, ['newDepositMoney'], ctx);
+  });
+
+export const RenewalHintResponseSchema = z.object({
+  creditRatingLabel: z.string(),
+  creditReportConnected: z.boolean(),
+  moveInDate: dateStringSchema.nullable(),
+  totalRentPayments: z.number().int().min(0),
+  overdueCount: z.number().int().min(0),
+  maxOverdueDays: z.number().int().min(0),
 });
 export const ExecuteCheckoutRequestSchema = z.object({
   actualCheckoutDate: dateStringSchema,

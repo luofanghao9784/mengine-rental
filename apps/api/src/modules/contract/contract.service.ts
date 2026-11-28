@@ -2942,6 +2942,110 @@ export class ContractService {
     return this.getContractDetail(tenant, contractId);
   }
 
+  /** 沿续约链向前遍历的上限（防环与超长链）。待与全房通核对是否有正式上限。 */
+  static readonly RENEWAL_CHAIN_MAX_DEPTH = 50;
+
+  private assertRenewMoneyNotMasked(input: { newRentPrice: string; newDepositMoney?: string }) {
+    const reject = (label: string, value?: string) => {
+      if (value === undefined) return;
+      if (value === REDACTED_MONEY || value.includes('*')) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          `${label} 为掩码，不能用于续约提交`,
+        );
+      }
+    };
+    reject('newRentPrice', input.newRentPrice);
+    reject('newDepositMoney', input.newDepositMoney);
+  }
+
+  async getRenewalHint(tenant: TenantContext, contractId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const current = await tx.contractTreaty.findFirst({ where: { id: contractId, deletedAt: null } });
+      if (!current) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
+      }
+      await this.assertContractInScope(tx, tenant, current);
+      const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+      const access = this.computeContractFieldAccess(current, tenant, coreCtx);
+      const canSeeLeaseStart = access.canSeeLeaseStart;
+
+      const chainIds: string[] = [];
+      const seen = new Set<string>();
+      let cursor: string | null = contractId;
+      let depth = 0;
+      while (cursor && depth < ContractService.RENEWAL_CHAIN_MAX_DEPTH) {
+        if (seen.has(cursor)) break;
+        seen.add(cursor);
+        const chainRow: { id: string; renewedFromContractId: string | null } | null = await tx.contractTreaty.findFirst({
+          where: { id: cursor, deletedAt: null },
+          select: { id: true, renewedFromContractId: true },
+        });
+        if (!chainRow) break;
+        chainIds.push(chainRow.id);
+        cursor = chainRow.renewedFromContractId;
+        depth += 1;
+      }
+
+      const earliest = await tx.contractTreaty.findMany({
+        where: { id: { in: chainIds } },
+        select: { contractStart: true },
+        orderBy: { contractStart: 'asc' },
+        take: 1,
+      });
+      const moveInDate =
+        canSeeLeaseStart && earliest[0] ? earliest[0].contractStart.toISOString().slice(0, 10) : null;
+
+      const bills = await tx.financeBill.findMany({
+        where: {
+          contractId: { in: chainIds },
+          deletedAt: null,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: 'RECEIVABLE',
+          billStatus: 'SETTLED',
+          billPeriodStart: { not: null },
+        },
+        select: {
+          tradeDate: true,
+          debtAmount: true,
+          flowAllocations: { select: { flow: { select: { transactionAt: true } } } },
+        },
+      });
+
+      let totalRentPayments = 0;
+      let overdueCount = 0;
+      let maxOverdueDays = 0;
+      for (const bill of bills) {
+        if (toDecimal(bill.debtAmount).greaterThan(0)) continue;
+        totalRentPayments += 1;
+        const due = bill.tradeDate;
+        let settledAt: Date | null = null;
+        for (const alloc of bill.flowAllocations) {
+          const txAt = alloc.flow?.transactionAt;
+          if (txAt && (!settledAt || txAt > settledAt)) settledAt = txAt;
+        }
+        if (!settledAt) continue;
+        const dueDay = new Date(`${due.toISOString().slice(0, 10)}T00:00:00Z`).getTime();
+        const settledDay = new Date(`${settledAt.toISOString().slice(0, 10)}T00:00:00Z`).getTime();
+        if (settledDay > dueDay) {
+          overdueCount += 1;
+          const days = Math.round((settledDay - dueDay) / 86_400_000);
+          if (days > maxOverdueDays) maxOverdueDays = days;
+        }
+      }
+
+      return {
+        creditRatingLabel: '-',
+        creditReportConnected: false,
+        moveInDate,
+        totalRentPayments,
+        overdueCount,
+        maxOverdueDays,
+      };
+    });
+  }
+
   async renewContract(
     tenant: TenantContext,
     contractId: string,
@@ -2952,8 +3056,13 @@ export class ContractService {
       paymentMethodCode?: string;
       freeRentDays?: number;
       version: number;
+      internalRemark?: string;
+      templateId?: string;
+      contractType?: 'STANDARD_ELECTRONIC' | 'PAPER_ARCHIVE';
+      advanceDays?: number;
     },
   ) {
+    this.assertRenewMoneyNotMasked(input);
     const renewedId = await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const parent = await tx.contractTreaty.findFirst({ where: { id: contractId, deletedAt: null } });
       if (!parent) {
@@ -3000,7 +3109,7 @@ export class ContractService {
           contractNo: renewalNo,
           rentType: parent.rentType,
           businessType: parent.businessType,
-          contractType: parent.contractType,
+          contractType: input.contractType ?? parent.contractType,
           contractNature: 'RENEWAL',
           storeId: parent.storeId,
           housingId: parent.housingId,
@@ -3022,6 +3131,9 @@ export class ContractService {
           renewedFromContractId: parent.id,
           salesmanMemberId: tenant.memberId,
           housekeeperMemberId: tenant.memberId,
+          ...(input.templateId !== undefined ? { templateId: input.templateId } : {}),
+          ...(input.internalRemark !== undefined ? { internalRemark: input.internalRemark } : {}),
+          ...(input.advanceDays !== undefined ? { advanceDays: input.advanceDays } : { advanceDays: parent.advanceDays }),
         },
       });
 
