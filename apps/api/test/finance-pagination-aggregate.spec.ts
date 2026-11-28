@@ -699,7 +699,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(res.status).toBe(200);
     expect(res.json.meta.pagination.total).toBe(158);
     const codes = res.json.data.map((b: { billCode: string }) => b.billCode);
-    expect(codes.some((c: string) => c.includes('XUHUI'))).toBe(false);
+    expect(codes.every((c: string) => !c.includes('XUHUI'))).toBe(true);
   });
 
   it('清单6 R9他公司管理员无法读取本公司账单列表', async () => {
