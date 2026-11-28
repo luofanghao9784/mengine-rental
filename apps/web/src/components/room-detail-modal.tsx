@@ -65,7 +65,7 @@ export interface RoomModalSummary {
   ownerFloorPrice: string | null;
   activeTenantNameMasked: string | null;
   activeTenantPhoneMasked: string | null;
-  vacantDays: number;
+  vacantDays: number | null;
   wegArrearsDays?: number;
   availableActions: string[];
   _fieldPermissions: Record<string, boolean>;

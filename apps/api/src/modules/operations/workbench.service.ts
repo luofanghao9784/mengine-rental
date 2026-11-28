@@ -21,6 +21,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { deriveRoomVacantDays, loadRoomVacantSinceMap } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 const WORKBENCH_VIEW_CODE = 'WORKBENCH_VIEW';
@@ -363,6 +364,12 @@ export class WorkbenchService {
       // ----------------------------------------------------------------------
       // 1. Housing Overview, Occupancy, Vacancy & Residual Value
       // ----------------------------------------------------------------------
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, rooms);
+      const roomVacantDaysMap = new Map<string, number>();
+      for (const r of rooms) {
+        roomVacantDaysMap.set(r.id, deriveRoomVacantDays(r, vacantSinceMap, now) ?? 0);
+      }
+
       const validRooms = rooms.filter((r) => !r.isFrozen);
       const frozenRooms = rooms.filter((r) => r.isFrozen);
 
@@ -391,6 +398,7 @@ export class WorkbenchService {
       }> = [];
 
       for (const r of rooms) {
+        const derivedVacantDays = roomVacantDaysMap.get(r.id) ?? 0;
         const b = housingBizCounts[r.businessType];
         if (b) b.total += 1;
         if (r.isDirty) dirtyCount += 1;
@@ -414,14 +422,14 @@ export class WorkbenchService {
           else if (r.leaseState === 'RESERVED') b.reserved += 1;
           else if (r.leaseState === 'EXPIRED') b.expired += 1;
           if (r.leaseState === 'VACANT' || r.leaseState === 'RESERVED') {
-            b.vacantDaysSum += r.vacantDays;
+            b.vacantDaysSum += derivedVacantDays;
           }
         }
 
         if (r.leaseState === 'VACANT') {
-          if (r.vacantDays <= 7) vacancyBuckets.d0_7 += 1;
-          else if (r.vacantDays <= 15) vacancyBuckets.d8_15 += 1;
-          else if (r.vacantDays <= 30) vacancyBuckets.d16_30 += 1;
+          if (derivedVacantDays <= 7) vacancyBuckets.d0_7 += 1;
+          else if (derivedVacantDays <= 15) vacancyBuckets.d8_15 += 1;
+          else if (derivedVacantDays <= 30) vacancyBuckets.d16_30 += 1;
           else vacancyBuckets.d30plus += 1;
 
           const commName = r.housing?.community?.communityName || '';
@@ -432,7 +440,7 @@ export class WorkbenchService {
             address: `${commName} ${door}${rm}`.trim(),
             businessType: r.businessType,
             pricingAmount: toMoneyStr(r.pricingAmount),
-            vacantDays: r.vacantDays,
+            vacantDays: derivedVacantDays,
             butlerName: r.butler?.displayName || '未分配',
             leaseState: r.leaseState,
           });
@@ -446,7 +454,7 @@ export class WorkbenchService {
       const validReserved = validRooms.filter((r) => r.leaseState === 'RESERVED').length;
       const validExpired = validRooms.filter((r) => r.leaseState === 'EXPIRED').length;
       const totalVacantDaysThisPeriod = validRooms.reduce(
-        (acc, r) => acc + (r.leaseState === 'VACANT' ? Math.min(30, r.vacantDays) : 0),
+        (acc, r) => acc + (r.leaseState === 'VACANT' ? Math.min(30, roomVacantDaysMap.get(r.id) ?? 0) : 0),
         0,
       );
       const monthlyVacancyRate =
@@ -454,9 +462,9 @@ export class WorkbenchService {
 
       // Empty room monthly loss estimate across last 6 months (uses daily rent * monthly vacant days for current month, 0 otherwise if no vacant rooms)
       const currentMonthLoss = validRooms
-        .filter((r) => r.leaseState === 'VACANT' && r.vacantDays > 0)
+        .filter((r) => r.leaseState === 'VACANT' && (roomVacantDaysMap.get(r.id) ?? 0) > 0)
         .reduce((sum, r) => {
-          const daysInMonth = Math.min(30, r.vacantDays);
+          const daysInMonth = Math.min(30, roomVacantDaysMap.get(r.id) ?? 0);
           return addMoney(sum, toMoneyStr(toDecimal(r.pricingAmount).div(30).mul(daysInMonth)));
         }, '0.00');
       const last6Months = getLastNMonths(todayStr, 6);

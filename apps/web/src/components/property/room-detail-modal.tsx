@@ -99,7 +99,7 @@ export interface RoomModalSummary {
   housingSalesmanName?: string | null;
   housingHelperMemberId?: string | null;
   housingHelperName?: string | null;
-  vacantDays: number;
+  vacantDays: number | null;
   wegArrearsDays?: number;
   availableActions: string[];
   _fieldPermissions: Record<string, boolean>;

@@ -6,6 +6,7 @@ import { getFrozenConditions } from '@/components/qft/qft-list-interactions';
 import { MwSelect } from '@/components/mw-select';
 import { STAFF_ROLE_FILTER_LABELS } from '@/components/property/property-labels';
 import { SearchableMemberSelect } from '@/components/property/searchable-member-select';
+import { QFT_VACANT_DAYS_RANGE_LABELS, QFT_VACANT_DAYS_RANGE_OPTIONS } from '@/lib/vacant-days-display';
 
 export interface ExtendedRoomFilters {
   businessType: string;
@@ -29,7 +30,9 @@ export interface ExtendedRoomFilters {
   maxArea: string;
   roomTypeName: string;
   houseTag: string;
+  vacantDaysRange: string;
   minVacantDays: string;
+  maxVacantDays: string;
   salesmanMemberId: string;
   butlerMemberId: string;
   hasPrivateBath: boolean;
@@ -67,7 +70,9 @@ export const INITIAL_EXTENDED_FILTERS: ExtendedRoomFilters = {
   maxArea: '',
   roomTypeName: '',
   houseTag: '',
+  vacantDaysRange: '',
   minVacantDays: '',
+  maxVacantDays: '',
   salesmanMemberId: '',
   butlerMemberId: '',
   hasPrivateBath: false,
@@ -122,6 +127,7 @@ const textFields = {
   maxFloor: '最高楼层',
   orientation: '朝向',
   minVacantDays: '最少空置天数',
+  maxVacantDays: '最多空置天数',
 };
 
 type RoomFilterStores = ReadonlyArray<{ id: string; storeName: string }>;
@@ -135,6 +141,11 @@ export function getFrozenRoomConditions(
     { key: 'storeId', label: '店面', display: (value) => stores.find((store) => store.id === value.storeId)?.storeName ?? '' },
     { key: 'subState', label: '运营状态', display: (value) => operationOptions[value.subState] ?? '' },
     { key: 'decorationState', label: '装修状态', display: (value) => decorationOptions[value.decorationState] ?? '' },
+    {
+      key: 'vacantDaysRange',
+      label: '空置时间',
+      display: (value) => (value.vacantDaysRange && value.vacantDaysRange !== 'custom' ? (QFT_VACANT_DAYS_RANGE_LABELS[value.vacantDaysRange] ?? '') : ''),
+    },
     { key: 'staffMemberId', label: '归属人', display: (value) => memberName(value.staffMemberId) },
     { key: 'salesmanMemberId', label: '出房业务员', display: (value) => memberName(value.salesmanMemberId) },
     { key: 'butlerMemberId', label: '房源管家', display: (value) => memberName(value.butlerMemberId) },
@@ -354,17 +365,53 @@ export function MoreFiltersDrawer({
                 <option value="朝北">朝北</option>
               </MwSelect>
             </label>
-            <label className="space-y-1">
-              <span className="text-[#526077]">空置时间大于 (天)</span>
-              <input
-                type="number"
-                min={0}
-                placeholder="如 15"
-                value={draft.minVacantDays}
-                onChange={(e) => setField('minVacantDays', e.target.value)}
-                className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
-              />
-            </label>
+            <div className="space-y-1">
+              <span className="text-[#526077]">空置时间</span>
+              <MwSelect
+                size="sm"
+                aria-label="空置时间"
+                value={draft.vacantDaysRange}
+                onChange={(e) => {
+                  const nextRange = e.target.value;
+                  onChange({
+                    ...draft,
+                    vacantDaysRange: nextRange,
+                    ...(nextRange !== 'custom' ? { minVacantDays: '', maxVacantDays: '' } : {}),
+                  });
+                }}
+                className="w-full"
+              >
+                <option value="">不限</option>
+                {QFT_VACANT_DAYS_RANGE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </MwSelect>
+              {draft.vacantDaysRange === 'custom' && (
+                <div className="flex items-center gap-1.5 pt-1">
+                  <input
+                    type="number"
+                    min={0}
+                    aria-label="最少空置天数"
+                    placeholder="起(天)"
+                    value={draft.minVacantDays}
+                    onChange={(e) => setField('minVacantDays', e.target.value)}
+                    className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                  />
+                  <span className="text-[#8b8fa3]">~</span>
+                  <input
+                    type="number"
+                    min={0}
+                    aria-label="最多空置天数"
+                    placeholder="止(天)"
+                    value={draft.maxVacantDays}
+                    onChange={(e) => setField('maxVacantDays', e.target.value)}
+                    className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                  />
+                </div>
+              )}
+            </div>
             <div className="space-y-1">
               <span className="text-[#526077]">按角色筛选归属人</span>
               <div className="flex gap-1.5">

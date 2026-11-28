@@ -107,6 +107,7 @@ import {
   usesServerRoomPagination,
 } from '@/lib/room-list-query';
 import { useDebouncedValue } from '@/lib/use-debounced-value';
+import { formatVacantDaysCardBadge, formatVacantDaysTableCell } from '@/lib/vacant-days-display';
 import { BUSINESS_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
 
 interface RoomRow {
@@ -151,7 +152,7 @@ interface RoomRow {
   earnestAmount?: string | null;
   auditStatus?: string | null;
   verifyStatus?: string | null;
-  vacantDays: number;
+  vacantDays: number | null;
   wegArrearsDays?: number;
   insideAreaSqm?: string | null;
   orientation?: string | null;
@@ -709,7 +710,9 @@ export function PropertyContent() {
     maxArea: extFilters.maxArea,
     roomTypeName: extFilters.roomTypeName,
     houseTag: extFilters.houseTag,
+    vacantDaysRange: extFilters.vacantDaysRange,
     minVacantDays: extFilters.minVacantDays,
+    maxVacantDays: extFilters.maxVacantDays,
     salesmanMemberId: extFilters.salesmanMemberId,
     butlerMemberId: extFilters.butlerMemberId,
     hasPrivateBath: extFilters.hasPrivateBath,
@@ -757,7 +760,9 @@ export function PropertyContent() {
       extFilters.maxArea ||
       extFilters.roomTypeName ||
       extFilters.houseTag ||
+      extFilters.vacantDaysRange ||
       extFilters.minVacantDays ||
+      extFilters.maxVacantDays ||
       extFilters.salesmanMemberId ||
       extFilters.butlerMemberId ||
       extFilters.hasPrivateBath ||
@@ -843,7 +848,7 @@ export function PropertyContent() {
     // 这里只剩展示排序，不能再对已加载页做过滤，否则总数与列表条数对不上。
     const list = [...(roomsRaw || [])];
     if (businessType === 'WHOLE' && viewMode === 'grid' && wholeSortMode === 'time') {
-      return [...list].sort((a, b) => b.vacantDays - a.vacantDays);
+      return [...list].sort((a, b) => (b.vacantDays ?? -1) - (a.vacantDays ?? -1));
     }
     if (viewMode === 'table' && tableSort.field) {
       const mul = tableSort.dir === 'asc' ? 1 : -1;
@@ -860,8 +865,8 @@ export function PropertyContent() {
           return (a.activeContractEnd || '').localeCompare(b.activeContractEnd || '') * mul;
         }
         if (tableSort.field === 'vacantDays') {
-          const av = a.leaseState === 'VACANT' ? a.vacantDays : 0;
-          const bv = b.leaseState === 'VACANT' ? b.vacantDays : 0;
+          const av = a.leaseState === 'VACANT' ? (a.vacantDays ?? -1) : 0;
+          const bv = b.leaseState === 'VACANT' ? (b.vacantDays ?? -1) : 0;
           return (av - bv) * mul;
         }
         return 0;
@@ -2915,11 +2920,15 @@ export function PropertyContent() {
                                       </button>
                                     </div>
                                     <div className="mt-1.5 truncate text-[11.5px] text-[#4f5368]">
-                                      {r.activeTenantNameMasked
-                                        ? `${r.activeTenantNameMasked} ${r.activeTenantPhoneMasked || ''}`
-                                        : r.leaseState === 'VACANT'
-                                          ? `空置 ${r.vacantDays} 天`
-                                          : '查看详情'}
+                                      {r.activeTenantNameMasked ? (
+                                        `${r.activeTenantNameMasked} ${r.activeTenantPhoneMasked || ''}`
+                                      ) : r.leaseState === 'VACANT' ? (
+                                        <span className="font-medium text-[#e11d48] tabular-nums">
+                                          {formatVacantDaysCardBadge(r.leaseState, r.vacantDays)}
+                                        </span>
+                                      ) : (
+                                        '查看详情'
+                                      )}
                                     </div>
                                     {r.activeContractEnd && (
                                       <div className="mt-0.5 font-mono text-[10.5px] text-[#8b8fa3]">到期 {r.activeContractEnd}</div>
@@ -3011,9 +3020,15 @@ export function PropertyContent() {
                               </button>
                             </div>
                             <div className="mt-1.5 truncate text-[11.5px] text-[#4f5368]">
-                              {r.activeTenantNameMasked
-                                ? `${r.activeTenantNameMasked} ${r.activeTenantPhoneMasked || ''}`
-                                : `空置 ${r.vacantDays} 天`}
+                              {r.activeTenantNameMasked ? (
+                                `${r.activeTenantNameMasked} ${r.activeTenantPhoneMasked || ''}`
+                              ) : r.leaseState === 'VACANT' ? (
+                                <span className="font-medium text-[#e11d48] tabular-nums">
+                                  {formatVacantDaysCardBadge(r.leaseState, r.vacantDays)}
+                                </span>
+                              ) : (
+                                '查看详情'
+                              )}
                             </div>
                           </div>
                           <div className="mt-2 flex items-center justify-end gap-1 border-t border-[#f0f4f9] pt-2" onClick={(e) => e.stopPropagation()}>
@@ -3336,7 +3351,7 @@ export function PropertyContent() {
                           return (
                             <div className="text-center">
                               <span className="font-mono font-medium text-[#e11d48] tabular-nums">
-                                {r.leaseState === 'VACANT' ? r.vacantDays : 0}
+                                {formatVacantDaysTableCell(r.leaseState, r.vacantDays)}
                               </span>
                             </div>
                           );

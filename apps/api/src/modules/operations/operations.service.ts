@@ -40,6 +40,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { deriveRoomVacantDays, loadRoomVacantSinceMap } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 
@@ -2873,8 +2874,10 @@ export class OperationsService {
       const roomWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
       const rooms = await tx.room.findMany({
         where: roomWhere,
-        select: { businessType: true, leaseState: true, isFrozen: true, isDirty: true, isConfiguring: true, vacantDays: true, pricingAmount: true },
+        select: { id: true, businessType: true, leaseState: true, isFrozen: true, isDirty: true, isConfiguring: true, createdAt: true, pricingAmount: true },
       });
+      const vacNow = new Date();
+      const vacantSinceMap = await loadRoomVacantSinceMap(tx, rooms);
 
       const byBusinessType = {
         JOINT: { total: 0, leased: 0, vacant: 0, reserved: 0 },
@@ -2895,9 +2898,10 @@ export class OperationsService {
         if (r.leaseState === 'EXPIRED') expiredRooms += 1;
         if (r.leaseState === 'VACANT') {
           vacantRooms += 1;
-          if (r.vacantDays <= 7) vacancyBuckets.d0_7 += 1;
-          else if (r.vacantDays <= 15) vacancyBuckets.d8_15 += 1;
-          else if (r.vacantDays <= 30) vacancyBuckets.d16_30 += 1;
+          const derivedVacantDays = deriveRoomVacantDays(r, vacantSinceMap, vacNow) ?? 0;
+          if (derivedVacantDays <= 7) vacancyBuckets.d0_7 += 1;
+          else if (derivedVacantDays <= 15) vacancyBuckets.d8_15 += 1;
+          else if (derivedVacantDays <= 30) vacancyBuckets.d16_30 += 1;
           else vacancyBuckets.d30plus += 1;
         }
         const b = byBusinessType[r.businessType];
@@ -3539,6 +3543,8 @@ export class OperationsService {
       const totalRevNum = Number(totalTenantRevenue);
 
       // 3. 空置率统计 (Vacancy Analytics)
+      const vacNow = new Date();
+      const vacSinceMap = await loadRoomVacantSinceMap(tx, filteredRooms);
       const vacBucketList = [
         { key: 'd0_7', label: '0 - 7 天（新空置）', count: 0, monthlyRentLoss: '0.00' },
         { key: 'd8_15', label: '8 - 15 天（关注）', count: 0, monthlyRentLoss: '0.00' },
@@ -3588,17 +3594,18 @@ export class OperationsService {
         if (r.leaseState === 'LEASED') leasedCountAll += 1;
         if (r.leaseState === 'RESERVED') reservedCountAll += 1;
         if (r.leaseState === 'VACANT') {
+          const derivedVacantDays = deriveRoomVacantDays(r, vacSinceMap, vacNow) ?? 0;
           vacantCount += 1;
-          totalVacantDays += r.vacantDays;
+          totalVacantDays += derivedVacantDays;
           totalVacantMonthlyLoss = addMoney(totalVacantMonthlyLoss, r.pricingAmount);
-          const estLoss = toMoneyStr(toDecimal(r.pricingAmount).div(30).mul(r.vacantDays));
+          const estLoss = toMoneyStr(toDecimal(r.pricingAmount).div(30).mul(derivedVacantDays));
           totalVacantEstimatedLoss = addMoney(totalVacantEstimatedLoss, estLoss);
 
           vs.vacantRooms += 1;
-          vs.vacantDaysSum += r.vacantDays;
+          vs.vacantDaysSum += derivedVacantDays;
           vs.monthlyRentLoss = addMoney(vs.monthlyRentLoss, r.pricingAmount);
 
-          const bIdx = r.vacantDays <= 7 ? 0 : r.vacantDays <= 15 ? 1 : r.vacantDays <= 30 ? 2 : 3;
+          const bIdx = derivedVacantDays <= 7 ? 0 : derivedVacantDays <= 15 ? 1 : derivedVacantDays <= 30 ? 2 : 3;
           vacBucketList[bIdx].count += 1;
           vacBucketList[bIdx].monthlyRentLoss = addMoney(vacBucketList[bIdx].monthlyRentLoss, r.pricingAmount);
 
@@ -3609,7 +3616,7 @@ export class OperationsService {
             communityName: r.housing.community.communityName,
             storeName: r.store.storeName,
             businessType: r.businessType,
-            vacantDays: r.vacantDays,
+            vacantDays: derivedVacantDays,
             cumulativeVacantDays: r.cumulativeVacantDays,
             pricingAmount: toMoneyStr(r.pricingAmount),
             estimatedLoss: estLoss,
