@@ -352,6 +352,7 @@ describe('集中式租赁项目继续登记', () => {
       await browser.waitForSelector(ACTIVE_FORM_DIALOG, 8000);
       await browser.waitForText('第 2 步：集中式项目房型配置', 15000);
 
+      // 合并 main #34 后用 waitForSelector；填写前加短重试避免对话框未挂载。
       const roomNumInput = 'dialog[open] input[placeholder*="201"]';
       let roomNumFilled = false;
       const roomNumDeadline = Date.now() + 30_000;
