@@ -6,4 +6,5 @@ export * from './rule-inheritance';
 export * from './contract-finance';
 export * from './leasing-rules';
 export * from './contract-lifecycle';
+export * from './arrears';
 export * from './contract-row-actions';

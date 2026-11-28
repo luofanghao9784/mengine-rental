@@ -42,6 +42,7 @@ import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import { loadCoreFieldAccessContext } from '../property/property-registration.service';
+import { redactLegacyArrearsPayload } from './arrears.service';
 
 export type FinanceBillListFilters = {
   tradeDirection?: string;
@@ -2126,8 +2127,19 @@ export class FinanceService {
         },
         include: {
           store: { select: { storeName: true } },
-          housing: { select: { businessType: true, houseCode: true, community: { select: { areaName: true } } } },
+          housing: {
+            select: {
+              businessType: true,
+              houseCode: true,
+              building: true,
+              doorNumber: true,
+              community: { select: { areaName: true } },
+            },
+          },
           salesman: { select: { displayName: true } },
+          contract: { select: { counterpartyPhoneMasked: true } },
+          items: { include: { feeSubject: { select: { subjectName: true } } } },
+          flowAllocations: { include: { flow: { select: { transactionAt: true } } } },
         },
         orderBy: [{ overdueDays: 'desc' }, { tradeDate: 'asc' }],
       });
@@ -2154,7 +2166,7 @@ export class FinanceService {
         }
       }
 
-      return {
+      const payload = {
         summary: {
           totalCount: filtered.length,
           arrearageMoney,
@@ -2167,6 +2179,7 @@ export class FinanceService {
           counterpartyType: b.counterpartyType,
         })),
       };
+      return redactLegacyArrearsPayload(tx, tenant, payload, filtered);
     });
   }
 

@@ -2,7 +2,7 @@
 
 import React from 'react';
 
-/** 租客 / 房东共用的列表壳。本 PR 只包租客，房东仍走页面里的原表格。 */
+/** 租客 / 房东共用的列表壳。 */
 export function ContractListShell({
   rentType,
   children,

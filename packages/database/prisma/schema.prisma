@@ -1254,6 +1254,13 @@ model ReserveCustomer {
   companyId           String       @map("company_id") @db.Uuid
   storeId             String       @map("store_id") @db.Uuid
   groupId             String?      @map("group_id") @db.Uuid
+  /** 求租 / 求购（全房通 tab）；默认求租，旧数据兼容 */
+  demandKind          String       @default("RENT") @map("demand_kind") @db.VarChar(16)
+  /** 电话 / 微信 / QQ */
+  contactType         String?      @map("contact_type") @db.VarChar(16)
+  /** 数据来源展示值；缺省由接口折成「手动录入」 */
+  dataSource          String?      @map("data_source") @db.VarChar(64)
+  createdByMemberId   String?      @map("created_by_member_id") @db.Uuid
   clientSurname       String       @map("client_surname") @db.VarChar(64)
   salutation          String?      @db.VarChar(24)
   phoneEncrypted      String?      @map("phone_encrypted") @db.VarChar(512)

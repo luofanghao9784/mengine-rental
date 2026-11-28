@@ -52,6 +52,7 @@ export interface TenantContractRow {
   displayStatus: string;
   displayBadge?: string | null;
   contractType?: string;
+  contractNature?: string;
   propertyAddressSnapshot: string;
   roomNumberSnapshot: string | null;
   counterpartyNameSnapshot: string;
