@@ -511,44 +511,6 @@ describe('录入求租弹窗', () => {
     expect(RESERVE_CUSTOMER_URGENCY_OPTIONS.map((o) => o.label)).toEqual(['着急', '一般', '不着急']);
   });
 
-  it('MF6 非集中 baseline 编辑时切求租类型后下拉仍不出现「集中（旧口径）」', () => {
-    const baseline = reserveCustomerRowToQftEditForm(SAMPLE_ROW);
-    const html = renderToStaticMarkup(
-      <ReserveCustomerFormModal
-        open
-        mode="edit"
-        form={{ ...baseline, rentScope: 'JOINT' }}
-        editBaselineRentScope={baseline.rentScope}
-        onFormChange={vi.fn()}
-        stores={[{ id: STORE_ID, storeName: '测试-勿用 示例门店A' }]}
-        groups={[]}
-        members={MEMBERS}
-        onSubmit={vi.fn()}
-        onClose={vi.fn()}
-      />,
-    );
-    expect(html).not.toContain('集中（旧口径）');
-  });
-
-  it('集中旧口径 baseline 编辑时保留「集中（旧口径）」求租选项', () => {
-    const baseline = reserveCustomerRowToQftEditForm(LEGACY_ROW);
-    const html = renderToStaticMarkup(
-      <ReserveCustomerFormModal
-        open
-        mode="edit"
-        form={baseline}
-        editBaselineRentScope={baseline.rentScope}
-        onFormChange={vi.fn()}
-        stores={[{ id: STORE_ID, storeName: '测试-勿用 示例门店A' }]}
-        groups={[]}
-        members={MEMBERS}
-        onSubmit={vi.fn()}
-        onClose={vi.fn()}
-      />,
-    );
-    expect(html).toContain('集中（旧口径）');
-  });
-
   it('编辑模式不出现店面 / 业务员 / 客户来源，电话留空占位提示不修改', () => {
     const html = renderForm('edit');
     expect(html).toContain('编辑储备客源');

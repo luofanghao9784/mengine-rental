@@ -13,7 +13,7 @@ import { MwSelect } from '@/components/mw-select';
 import {
   RESERVE_CUSTOMER_CONTACT_TYPE_OPTIONS,
   RESERVE_CUSTOMER_FORM_LOWER_PENDING,
-  RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
+  buildReserveCustomerRentScopeOptions,
   RESERVE_CUSTOMER_URGENCY_OPTIONS,
 } from './reserve-customer-columns';
 import {
@@ -69,14 +69,7 @@ export function ReserveCustomerFormModal({
   const patch = (partial: Partial<ReserveCustomerQftFormValues>) => onFormChange({ ...form, ...partial });
   const title = create ? '录入求租' : '编辑储备客源';
 
-  const rentScopeOptions = create
-    ? RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS
-    : [
-        ...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
-        ...(editBaselineRentScope === 'CENTRALIZED'
-          ? [{ value: 'CENTRALIZED' as const, label: '集中（旧口径）' }]
-          : []),
-      ];
+  const rentScopeOptions = buildReserveCustomerRentScopeOptions(create ? 'create' : 'edit', editBaselineRentScope);
 
   const layoutSelectOptions: Array<{ value: string; label: string }> = [];
   if (!create) layoutSelectOptions.push({ value: '', label: '请选择' });

@@ -927,6 +927,14 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     });
     expect(srcPatch.status).toBe(200);
     expect((await rawRow(fresh.id)).sourceChannelCode).toBe('闲鱼');
+
+    for (const purposeCode of [' 待采集', '待采集 ', `待采集\u200b`]) {
+      const zw = await req('POST', '/api/v1/crm/reserve-customers', {
+        token: adminToken,
+        body: qftBody({ purposeCode }),
+      });
+      expect(zw.status).toBe(400);
+    }
   });
 
   it('B3 导出客户来源与用途中文与列表一致（旧英文码）', async () => {

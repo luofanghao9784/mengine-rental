@@ -59,13 +59,22 @@ export function formatReserveCustomerRentTypeLabel(businessType: string | null |
   return '不限';
 }
 
+const RESERVE_CUSTOMER_ZERO_WIDTH_CHARS = /[\u200B-\u200D\uFEFF]/g;
+
+/** 占位校验前先 trim 并去掉零宽字符（N22）。 */
+export function normalizeReserveCustomerStorageCompareValue(value: string): string {
+  return value.replace(RESERVE_CUSTOMER_ZERO_WIDTH_CHARS, '').trim();
+}
+
 /** 展示层占位文案不得写入数据库。 */
 export function isReserveCustomerForbiddenStorageValue(value: string | null | undefined): boolean {
   if (value == null || value === '') return false;
-  if (value === RESERVE_CUSTOMER_PENDING_COLLECT_LABEL) return true;
-  if (value === RESERVE_CUSTOMER_SOURCE_ALL_LABEL) return true;
-  if (value.includes('（旧口径）')) return true;
-  if (Object.values(RESERVE_CUSTOMER_LEGACY_DEMAND_TYPE_LABELS).includes(value)) return true;
+  const normalized = normalizeReserveCustomerStorageCompareValue(value);
+  if (!normalized) return false;
+  if (normalized === RESERVE_CUSTOMER_PENDING_COLLECT_LABEL) return true;
+  if (normalized === RESERVE_CUSTOMER_SOURCE_ALL_LABEL) return true;
+  if (normalized.includes('（旧口径）')) return true;
+  if (Object.values(RESERVE_CUSTOMER_LEGACY_DEMAND_TYPE_LABELS).includes(normalized)) return true;
   return false;
 }
 
