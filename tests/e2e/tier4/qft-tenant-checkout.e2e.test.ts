@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calculateTenantCheckoutSettlement } from '@mengine/domain-rules';
+import { calculateTenantCheckoutSettlement } from '../../../packages/domain-rules/src/tenant-checkout-settlement';
 
 /**
  * 端到端金额断言在 CI Postgres 用例中覆盖；此处锁定手算合计，防止回归。
