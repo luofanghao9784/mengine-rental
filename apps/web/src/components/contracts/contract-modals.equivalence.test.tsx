@@ -5,6 +5,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { ContractCheckoutModal } from '@/components/contracts/contract-checkout-modal';
 import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
 import { ContractListShell } from '@/components/contracts/contract-list-shell';
@@ -408,9 +409,9 @@ describe('合同弹窗搬家后的请求等价', () => {
             checkoutAuditRequired: false,
             settlement: {
               moneyVisible: false,
-              settlementDisplayTotal: '***',
-              refundTotal: '***',
-              deductTotal: '***',
+              settlementDisplayTotal: REDACTED_MONEY,
+              refundTotal: REDACTED_MONEY,
+              deductTotal: REDACTED_MONEY,
               refundLines: [],
               deductLines: [],
             },
@@ -475,6 +476,7 @@ describe('合同弹窗搬家后的请求等价', () => {
       );
     });
     await settle();
+    expect(host.textContent).toContain('-2289.96');
     const breachBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '违约退房');
     if (!breachBtn) throw new Error('找不到违约退房');
     await act(async () => {
@@ -484,6 +486,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     const penaltyInput = inputByLabel(host, '违约盈利（元）');
     await setInputValue(penaltyInput, '600');
     await settle();
+    expect(host.textContent).toContain('-1689.96');
     const previewCalls = recordedCalls().filter((c) => c.path.includes('checkout-preview'));
     const today = new Date().toISOString().slice(0, 10);
     const withPenalty = previewCalls.filter((c) => c.path.includes('penaltyAmount=600.00'));

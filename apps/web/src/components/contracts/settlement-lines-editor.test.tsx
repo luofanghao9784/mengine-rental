@@ -41,7 +41,7 @@ describe('SettlementLinesEditor', () => {
       root!.render(
         <SettlementLinesEditor
           side="REFUND"
-          title="收 应退还租客：¥600.00"
+          title="收 应退还租客"
           lines={[
             {
               key: 'deposit',
@@ -75,7 +75,7 @@ describe('SettlementLinesEditor', () => {
       root!.render(
         <SettlementLinesEditor
           side="DEDUCT"
-          title="收 应扣除租客：¥0.00"
+          title="收 应扣除租客"
           lines={[]}
           total="0.00"
           moneyVisible
@@ -104,7 +104,7 @@ describe('SettlementLinesEditor', () => {
       root!.render(
         <SettlementLinesEditor
           side="REFUND"
-          title="收 应退还租客：¥100.00"
+          title="收 应退还租客"
           lines={[line]}
           total="100.00"
           moneyVisible
@@ -119,7 +119,7 @@ describe('SettlementLinesEditor', () => {
       root!.render(
         <SettlementLinesEditor
           side="REFUND"
-          title="收 应退还租客：¥200.00"
+          title="收 应退还租客"
           lines={[{ ...line, amount: '200.00' }]}
           total="200.00"
           moneyVisible
@@ -138,7 +138,7 @@ describe('SettlementLinesEditor', () => {
       root!.render(
         <SettlementLinesEditor
           side="REFUND"
-          title={`收 应退还租客：¥${REDACTED_MONEY}`}
+          title="收 应退还租客"
           lines={[
             {
               key: 'deposit',
@@ -162,7 +162,7 @@ describe('SettlementLinesEditor', () => {
     expect([...rowSpans].map((el) => el.textContent)).toEqual([REDACTED_MONEY]);
     const foldButton = container!.querySelector('button');
     if (!foldButton) throw new Error('missing settlement fold button');
-    expect(foldButton.textContent).toStrictEqual(`收 应退还租客：¥${REDACTED_MONEY}¥${REDACTED_MONEY}`);
+    expect(foldButton.textContent).toStrictEqual(`收 应退还租客：¥${REDACTED_MONEY}`);
     expect(container!.textContent).not.toMatch(/1483\.70/);
     expect(container!.textContent).not.toMatch(/1500\.00/);
     const input = container!.querySelector('input');

@@ -49,8 +49,9 @@ export function SettlementLinesEditor({
         className="flex w-full items-center justify-between px-3 py-2 text-left text-[13px] font-semibold text-[#191b2e]"
         onClick={onToggleCollapsed}
       >
-        <span>{title}</span>
-        <span className="font-mono text-[#245ce5]">¥{displayTotal}</span>
+        <span>
+          {title}：¥{displayTotal}
+        </span>
       </button>
       {!collapsed && (
         <div className="border-t border-[#dce4ec] px-3 pb-3">

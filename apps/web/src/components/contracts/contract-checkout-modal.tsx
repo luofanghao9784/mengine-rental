@@ -443,7 +443,7 @@ export function ContractCheckoutModal({
           {motionlessRow({ label: '退房结算合计 ⓘ', value: `${totalLabel.text}${totalLabel.suffix}` })}
           <SettlementLinesEditor
             side="REFUND"
-            title={`收 应退还租客：¥${activePreview?.settlement?.refundTotal ?? '0.00'}`}
+            title="收 应退还租客"
             lines={refundLines}
             total={activePreview?.settlement?.refundTotal ?? '0.00'}
             moneyVisible={moneyVisible}
@@ -460,7 +460,7 @@ export function ContractCheckoutModal({
           />
           <SettlementLinesEditor
             side="DEDUCT"
-            title={`收 应扣除租客：¥${activePreview?.settlement?.deductTotal ?? '0.00'}`}
+            title="收 应扣除租客"
             lines={deductLines}
             total={activePreview?.settlement?.deductTotal ?? '0.00'}
             moneyVisible={moneyVisible}
