@@ -444,6 +444,8 @@ export async function seedCleanRoomDemo(prisma: PrismaClient): Promise<void> {
     AUTH_CODES.CONTRACT_TREATY_CREATE,
     AUTH_CODES.CONTRACT_TREATY_SIGN,
     AUTH_CODES.FINANCE_BILL_VIEW,
+    // 巡房页的查看与导出已改为 lease:patrol:view，示例业务员保留原有的巡房入口。
+    'lease:patrol:view',
   ]);
 
   await prisma.positionPermission.createMany({

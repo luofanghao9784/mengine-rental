@@ -410,7 +410,7 @@ export class OperationsService {
             confirmer: { select: { displayName: true } },
             butler: { select: { displayName: true } },
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),
