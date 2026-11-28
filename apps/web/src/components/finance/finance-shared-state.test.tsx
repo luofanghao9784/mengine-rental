@@ -461,7 +461,7 @@ describe('财务页拆标签后的共享状态', () => {
 
     await goto('plan');
     expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans'))).toEqual([
-      '/api/v1/finance/income-plans?page=1&pageSize=20',
+      '/api/v1/finance/income-plans?page=1&pageSize=30',
     ]);
     expect((host.textContent ?? '').includes('列表中无数据存在！')).toBe(true);
     await clickText(host, '与房源有关收支计划');

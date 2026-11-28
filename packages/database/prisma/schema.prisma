@@ -3351,9 +3351,9 @@ model IncomeExpenditurePlan {
   creator   CompanyMember                @relation("PlanCreator", fields: [createdByMemberId], references: [id])
   periods   IncomeExpenditurePlanPeriod[]
 
-  @@index([companyId, storeId, planDirection, auditStatus])
-  @@index([companyId, housingId])
-  @@index([companyId, createdByMemberId])
+  @@index([companyId, storeId, planDirection, auditStatus], map: "income_expenditure_plans_company_store_dir_audit_idx")
+  @@index([companyId, housingId], map: "income_expenditure_plans_company_housing_idx")
+  @@index([companyId, createdByMemberId], map: "income_expenditure_plans_company_creator_idx")
   @@map("income_expenditure_plans")
 }
 
@@ -3374,8 +3374,8 @@ model IncomeExpenditurePlanPeriod {
   plan    IncomeExpenditurePlan   @relation(fields: [planId], references: [id], onDelete: Cascade)
   bill    FinanceBill?            @relation(fields: [billId], references: [id], onDelete: SetNull)
 
-  @@unique([planId, seq])
-  @@index([companyId, planId])
-  @@index([companyId, dueDate])
+  @@unique([planId, seq], map: "income_expenditure_plan_periods_plan_id_seq_key")
+  @@index([companyId, planId], map: "income_expenditure_plan_periods_company_plan_idx")
+  @@index([companyId, dueDate], map: "income_expenditure_plan_periods_company_due_idx")
   @@map("income_expenditure_plan_periods")
 }

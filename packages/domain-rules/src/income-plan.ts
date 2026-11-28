@@ -1,3 +1,4 @@
+import Decimal from 'decimal.js';
 import { addMoney, assertNonNegativeMoney, compareMoney, subMoney, toDecimal, toMoneyStr } from './money';
 import { isPriceProtectedPlanKind } from './income-plan-kinds';
 
@@ -30,6 +31,10 @@ export function assertValidPlanSplitInput(input: SplitPlanPeriodInput): void {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.firstDueDate)) {
     throw new Error('首次收付款日格式必须为 YYYY-MM-DD');
   }
+  const parsed = new Date(`${input.firstDueDate}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== input.firstDueDate) {
+    throw new Error('首次收付款日不是有效日期');
+  }
 }
 
 /**
@@ -39,7 +44,7 @@ export function splitEvenPlanAmounts(totalAmount: string, periodCount: number): 
   assertNonNegativeMoney(totalAmount, '计划总金额');
   if (periodCount < 1) throw new Error('期数必须为正整数');
   const total = toDecimal(totalAmount);
-  const base = total.dividedBy(periodCount).toDecimalPlaces(2, 1);
+  const base = total.dividedBy(periodCount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
   const amounts: string[] = [];
   let allocated = toDecimal(0);
   for (let i = 0; i < periodCount - 1; i++) {
@@ -68,12 +73,12 @@ export function splitEvenPlanPeriods(input: SplitPlanPeriodInput): PlanPeriodSpl
   assertValidPlanSplitInput(input);
   const amounts = splitEvenPlanAmounts(input.totalAmount, input.periodCount);
   const periods: PlanPeriodSplit[] = [];
-  let due = input.firstDueDate;
   for (let i = 0; i < input.periodCount; i++) {
-    periods.push({ seq: i + 1, dueDate: due, amount: amounts[i] });
-    if (i < input.periodCount - 1) {
-      due = addPlanIntervalMonths(due, input.intervalMonths);
-    }
+    periods.push({
+      seq: i + 1,
+      dueDate: addPlanIntervalMonths(input.firstDueDate, i * input.intervalMonths),
+      amount: amounts[i],
+    });
   }
   return periods;
 }
@@ -90,7 +95,9 @@ export function assertPeriodsSumEqualsTotal(periods: ReadonlyArray<{ amount: str
 
 export function evenPerPeriodAmountPreview(totalAmount: string, periodCount: number): string {
   if (periodCount < 1) return '0.00';
-  return toMoneyStr(toDecimal(totalAmount).dividedBy(periodCount).toDecimalPlaces(2, 1));
+  return toMoneyStr(
+    toDecimal(totalAmount).dividedBy(periodCount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP),
+  );
 }
 
 export function formatIntervalMonthsLabel(months: number): string {

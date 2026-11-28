@@ -19,6 +19,7 @@ import {
   redactMoney,
   REDACTED_MONEY,
   splitEvenPlanPeriods,
+  toDecimal,
   toMoneyStr,
 } from '@mengine/domain-rules';
 import { buildQftExcelBuffer } from '../../common/excel.util';
@@ -67,6 +68,13 @@ function buildIncomePlanScopeWhere(tenant: TenantContext): Prisma.IncomeExpendit
 }
 
 function monthBounds(month: string): { start: Date; end: Date } {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      '月份格式必须为 YYYY-MM（例如 2026-11）',
+    );
+  }
   const [y, m] = month.split('-').map(Number);
   const start = new Date(Date.UTC(y, m - 1, 1));
   const end = new Date(Date.UTC(y, m, 1));
@@ -74,8 +82,8 @@ function monthBounds(month: string): { start: Date; end: Date } {
 }
 
 function sumCompleted(periods: { completedAmount: Prisma.Decimal }[]): string {
-  let sum = 0;
-  for (const p of periods) sum += Number(p.completedAmount);
+  let sum = toDecimal(0);
+  for (const p of periods) sum = sum.plus(p.completedAmount);
   return toMoneyStr(sum);
 }
 
@@ -136,7 +144,10 @@ export class IncomePlanService {
 
       const where: Prisma.IncomeExpenditurePlanWhereInput = { AND: and };
       const skip = (filters.page - 1) * filters.pageSize;
-      const [total, plans] = await Promise.all([
+      const flags = evaluateFieldPermissions(tenant);
+      const isVisibleKind = (kindCode: string) =>
+        incomePlanAmountVisible(tenant.isSuperManager, flags, kindCode);
+      const [total, plans, totalByKind, completedAggregate] = await Promise.all([
         tx.incomeExpenditurePlan.count({ where }),
         tx.incomeExpenditurePlan.findMany({
           where,
@@ -149,22 +160,30 @@ export class IncomePlanService {
             periods: { select: { completedAmount: true } },
           },
         }),
+        tx.incomeExpenditurePlan.groupBy({
+          by: ['kindCode'],
+          where,
+          _sum: { totalAmount: true },
+        }),
+        tx.incomeExpenditurePlanPeriod.aggregate({
+          where: { plan: where },
+          _sum: { completedAmount: true },
+        }),
       ]);
 
-      const flags = evaluateFieldPermissions(tenant);
       const rows = plans.map((p) => this.mapRow(tenant, p));
-      const summaryTotal = redactAggregate(
-        plans.map((p) => ({
-          amount: toMoneyStr(p.totalAmount.toString()),
-          visible: incomePlanAmountVisible(tenant.isSuperManager, flags, p.kindCode),
-        })),
-      );
-      const completedTotal = redactAggregate(
-        plans.map((p) => ({
-          amount: sumCompleted(p.periods),
-          visible: incomePlanAmountVisible(tenant.isSuperManager, flags, p.kindCode),
-        })),
-      );
+      const summaryRows = totalByKind.map((group) => ({
+        amount: toMoneyStr(group._sum.totalAmount ?? 0),
+        visible: isVisibleKind(group.kindCode),
+      }));
+      const summaryVisible = summaryRows.every((row) => row.visible);
+      const summaryTotal = redactAggregate(summaryRows);
+      const completedTotal = redactAggregate([
+        {
+          amount: toMoneyStr(completedAggregate._sum.completedAmount ?? 0),
+          visible: summaryVisible,
+        },
+      ]);
       return {
         items: rows,
         pagination: { page: filters.page, pageSize: filters.pageSize, total },
@@ -224,6 +243,13 @@ export class IncomePlanService {
       intervalMonths: input.intervalMonths,
       firstDueDate: input.firstDueDate,
     });
+    if (periods.some((period) => compareMoney(period.amount, '0.00') === 0)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '每期金额不能为 0.00，请调整计划总金额或期数',
+      );
+    }
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const store = await tx.storeFront.findFirst({

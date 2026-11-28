@@ -49,6 +49,7 @@ const INCOME_PLAN_EXPORT = '/api/v1/finance/income-plans/export?';
 
 let housingRows: PlanMonth[] = [];
 let unrelatedItems: unknown[] = [];
+let unrelatedSummary = { totalAmount: '0.00', completedAmount: '0.00' };
 
 function housingPlanPaths(): string[] {
   return apiRequest.mock.calls
@@ -148,6 +149,7 @@ describe('收支计划标签（PR6 与房源无关）', () => {
   beforeEach(() => {
     housingRows = [];
     unrelatedItems = [];
+    unrelatedSummary = { totalAmount: '0.00', completedAmount: '0.00' };
     apiRequest.mockReset();
     apiDownloadFile.mockReset();
     apiRequest.mockImplementation(async (path: string) => {
@@ -158,7 +160,7 @@ describe('收支计划标签（PR6 与房源无关）', () => {
           data: {
             items: unrelatedItems,
             pagination: { page: 1, pageSize: 20, total: unrelatedItems.length },
-            summary: { totalAmount: '0.00', completedAmount: '0.00' },
+            summary: unrelatedSummary,
           },
         };
       }
@@ -357,5 +359,86 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     await clickText(host, '导出计划');
     await settle();
     expect(host.querySelector('[data-probe="error"]')?.textContent).toBe('导出失败');
+  });
+
+  it('列表有数据时渲染各列、掩码金额和汇总，不可删除的行没有删除按钮', async () => {
+    unrelatedItems = [
+      {
+        id: 'plan-protected',
+        storeName: '测试-勿用 门店A',
+        planTypeLabel: '应收',
+        kindCode: '房租或押金类收入',
+        reasonText: '测试-勿用 房租',
+        relatedPartyLabel: '其他：测试-勿用 单位',
+        periodCount: 12,
+        intervalLabel: '1个月',
+        totalAmount: '***',
+        registrarName: '测试-勿用 管理员',
+        completedAmount: '***',
+        auditLabel: '未审核',
+        remark: '测试-勿用 备注',
+        canDelete: false,
+      },
+      {
+        id: 'plan-normal',
+        storeName: '测试-勿用 门店A',
+        planTypeLabel: '应支',
+        kindCode: '其他类支出',
+        reasonText: '测试-勿用 普通',
+        relatedPartyLabel: '供应商：测试-勿用 供应商',
+        periodCount: 4,
+        intervalLabel: '3个月',
+        totalAmount: '200.00',
+        registrarName: '测试-勿用 管理员',
+        completedAmount: '0.00',
+        auditLabel: '未审核',
+        remark: '',
+        canDelete: true,
+      },
+    ];
+    unrelatedSummary = { totalAmount: '***', completedAmount: '***' };
+    await mount(<Harness />);
+
+    const rows = Array.from(host.querySelectorAll('tbody tr'));
+    expect(rows).toHaveLength(2);
+    expect(Array.from(rows[0].querySelectorAll('td')).map((td) => td.textContent?.trim())).toEqual([
+      '测试-勿用 门店A',
+      '应收',
+      '房租或押金类收入',
+      '测试-勿用 房租',
+      '其他：测试-勿用 单位',
+      '12',
+      '1个月',
+      '***',
+      '测试-勿用 管理员',
+      '***',
+      '未审核',
+      '测试-勿用 备注',
+      '',
+    ]);
+    expect(Array.from(rows[1].querySelectorAll('td')).map((td) => td.textContent?.trim())).toEqual([
+      '测试-勿用 门店A',
+      '应支',
+      '其他类支出',
+      '测试-勿用 普通',
+      '供应商：测试-勿用 供应商',
+      '4',
+      '3个月',
+      '200.00',
+      '测试-勿用 管理员',
+      '0.00',
+      '未审核',
+      '',
+      '删除',
+    ]);
+    expect(host.textContent).toContain('计划总金额汇总：***　已完成金额汇总：***');
+    expect(Array.from(rows[0].querySelectorAll('button')).some((b) => b.textContent?.trim() === '删除')).toBe(false);
+    expect(Array.from(rows[1].querySelectorAll('button')).some((b) => b.textContent?.trim() === '删除')).toBe(true);
+  });
+
+  it('点「收支计划统计报表」提示未接入', async () => {
+    await mount(<Harness />);
+    await clickText(host, '收支计划统计报表');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toContain('未接入');
   });
 });

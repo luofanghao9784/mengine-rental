@@ -121,6 +121,73 @@ describe('收支计划 与房源无关', () => {
     };
   }
 
+  async function listWith(token: string, params: Record<string, string>) {
+    const res = await req('GET', `${endpoint}?${new URLSearchParams(params)}`, token);
+    expect(res.status).toBe(200);
+    return res.json.data as {
+      items: { id: string; reasonText: string; totalAmount: string; completedAmount: string }[];
+      pagination: { page: number; pageSize: number; total: number };
+      summary: { totalAmount: string; completedAmount: string };
+    };
+  }
+
+  async function createStoredPlan(
+    reason: string,
+    options: {
+      kindCode?: string;
+      planDirection?: 'RECEIVABLE' | 'PAYABLE';
+      auditStatus?: 'PENDING' | 'APPROVED' | 'REJECTED';
+      completedAmount?: string;
+      totalAmount?: string;
+      createdAt?: Date;
+      storeId?: string;
+    } = {},
+  ) {
+    const totalAmount = options.totalAmount ?? '100.00';
+    const completedAmount = options.completedAmount ?? '0.00';
+    return prisma.withTenant(companyAlpha, (tx) =>
+      tx.incomeExpenditurePlan.create({
+        data: {
+          companyId: companyAlpha,
+          storeId: options.storeId ?? storePudong,
+          planDirection: options.planDirection ?? 'RECEIVABLE',
+          housingId: null,
+          kindCode: options.kindCode ?? '其他类收入',
+          reasonText: reason,
+          relatedPartyType: '其他',
+          relatedPartyName: '测试-勿用 单位',
+          totalAmount,
+          periodCount: 1,
+          intervalMonths: 1,
+          payMode: 'EVEN',
+          firstDueDate: new Date('2026-06-01T00:00:00.000Z'),
+          remark: null,
+          auditStatus: options.auditStatus ?? 'PENDING',
+          createdByMemberId: DEMO_IDS.memberAlphaAdmin,
+          ...(options.createdAt ? { createdAt: options.createdAt } : {}),
+          periods: {
+            create: [
+              {
+                companyId: companyAlpha,
+                seq: 1,
+                dueDate: new Date('2026-06-01T00:00:00.000Z'),
+                amount: totalAmount,
+                completedAmount,
+                status: completedAmount === '0.00' ? 'PENDING' : 'PARTIAL',
+              },
+            ],
+          },
+        },
+      }),
+    );
+  }
+
+  async function setAuditStatus(planId: string, status: 'APPROVED' | 'REJECTED') {
+    await prisma.withTenant(companyAlpha, (tx) =>
+      tx.incomeExpenditurePlan.update({ where: { id: planId }, data: { auditStatus: status } }),
+    );
+  }
+
   async function exported(token: string, keyword: string) {
     const res = await app.inject({
       method: 'GET', url: `${endpoint}/export?${new URLSearchParams({ keyword })}`,
@@ -285,6 +352,7 @@ describe('收支计划 与房源无关', () => {
     const token = await mint('无权限', 'STORE', []);
     expect((await req('GET', endpoint, token)).status).toBe(403);
     expect((await req('GET', endpoint + '/export', token)).status).toBe(403);
+    expect((await req('GET', `${endpoint}/${randomUUID()}`, token)).status).toBe(403);
     expect((await req('POST', endpoint, token, planInput(`${runTag} 拒绝`))).status).toBe(403);
   });
 
@@ -336,5 +404,192 @@ describe('收支计划 与房源无关', () => {
     expect(res.status).toBe(400);
     expect(res.json.error.message).toBe('totalAmount: 金额格式不正确，请输入有效数字（最多保留两位小数，如 1888 或 1888.00）');
     expect((await list(admin, tag)).items).toEqual([]);
+  });
+
+  it('B1 列表汇总按全部命中计划聚合，两页汇总相同且等于全量', async () => {
+    const tag = `${runTag} 汇总全量`;
+    const base = Date.UTC(2026, 0, 1);
+    for (const [i, amount] of ['100.00', '200.00', '300.00', '400.00'].entries()) {
+      await createStoredPlan(`${tag}${i}`, {
+        totalAmount: amount,
+        createdAt: new Date(base + i * 1000),
+      });
+    }
+    const first = await listWith(admin, { keyword: tag, page: '1', pageSize: '2' });
+    const second = await listWith(admin, { keyword: tag, page: '2', pageSize: '2' });
+    expect(first.pagination).toEqual({ page: 1, pageSize: 2, total: 4 });
+    expect(first.items.map((p) => p.totalAmount)).toEqual(['400.00', '300.00']);
+    expect(second.items.map((p) => p.totalAmount)).toEqual(['200.00', '100.00']);
+    expect(first.summary).toEqual({ totalAmount: '1000.00', completedAmount: '0.00' });
+    expect(second.summary).toEqual({ totalAmount: '1000.00', completedAmount: '0.00' });
+  });
+
+  it('B1 受保护种类只在第 2 页时第 1 页汇总也整体遮蔽', async () => {
+    const token = await mint('汇总遮蔽', 'STORE', [view], { viewPayInfo: true });
+    const tag = `${runTag} 汇总遮蔽`;
+    const base = Date.UTC(2026, 0, 1);
+    const protectedPlan = await createStoredPlan(`${tag}受保护`, {
+      kindCode: '房租或押金类收入',
+      totalAmount: '100.00',
+      createdAt: new Date(base),
+    });
+    for (const [i, amount] of ['200.00', '300.00', '400.00'].entries()) {
+      await createStoredPlan(`${tag}${i}`, {
+        totalAmount: amount,
+        createdAt: new Date(base + (i + 1) * 1000),
+      });
+    }
+
+    const adminFirst = await listWith(admin, { keyword: tag, page: '1', pageSize: '2' });
+    expect(adminFirst.items.some((p) => p.id === protectedPlan.id)).toBe(false);
+    expect(adminFirst.summary.totalAmount).toBe('1000.00');
+
+    const first = await listWith(token, { keyword: tag, page: '1', pageSize: '2' });
+    expect(first.items.some((p) => p.id === protectedPlan.id)).toBe(false);
+    expect(first.summary).toEqual({ totalAmount: '***', completedAmount: '***' });
+
+    const second = await listWith(token, { keyword: tag, page: '2', pageSize: '2' });
+    expect(second.items.some((p) => p.id === protectedPlan.id)).toBe(true);
+    expect(second.summary).toEqual({ totalAmount: '***', completedAmount: '***' });
+  });
+
+  it.each<{ label: string; filter: Record<string, string>; expected: string[] }>([
+    { label: '计划类型', filter: { planDirection: 'RECEIVABLE' }, expected: ['甲', '丙'] },
+    { label: '审核状态', filter: { auditStatus: 'APPROVED' }, expected: ['乙'] },
+    { label: '款项种类', filter: { kindCode: '其他类收入' }, expected: ['甲'] },
+    { label: '款项原因', filter: { reasonText: '乙' }, expected: ['乙'] },
+    { label: '月份', filter: { month: '2026-03' }, expected: ['乙'] },
+  ])('B4 筛选：$label', async ({ label, filter, expected }) => {
+    const tag = `${runTag} 筛选${label}`;
+    await create(admin, `${tag}甲`, {
+      kindCode: '其他类收入',
+      firstDueDate: '2026-01-10',
+      periodCount: 2,
+      totalAmount: '100.00',
+    });
+    const b = await create(admin, `${tag}乙`, {
+      planDirection: 'PAYABLE',
+      kindCode: '其他类支出',
+      firstDueDate: '2026-03-10',
+      periodCount: 1,
+      totalAmount: '200.00',
+    });
+    const c = await create(admin, `${tag}丙`, {
+      kindCode: '房租或押金类收入',
+      firstDueDate: '2026-05-10',
+      periodCount: 1,
+      totalAmount: '300.00',
+    });
+    await setAuditStatus(b.id, 'APPROVED');
+    await setAuditStatus(c.id, 'REJECTED');
+
+    const result = await listWith(admin, { keyword: tag, ...filter });
+    expect(result.items.map((p) => p.reasonText.slice(tag.length)).sort()).toEqual([...expected].sort());
+  });
+
+  it('B4 受保护种类应支方向同样整体遮蔽', async () => {
+    const token = await mint('应支遮蔽', 'STORE', [view], { viewPayInfo: true });
+    const tag = `${runTag} 应支遮蔽`;
+    await create(admin, tag, {
+      planDirection: 'PAYABLE',
+      kindCode: '房东退房类支出',
+      totalAmount: '800.00',
+      periodCount: 2,
+    });
+    const result = await list(token, tag);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ totalAmount: '***', completedAmount: '***' });
+    expect(result.summary).toEqual({ totalAmount: '***', completedAmount: '***' });
+  });
+
+  it('B4 删除保护：已审核计划不能删除，返回 409', async () => {
+    const plan = await createStoredPlan(`${runTag} 删除已审核`, { auditStatus: 'APPROVED' });
+    const res = await req('DELETE', `${endpoint}/${plan.id}`, admin);
+    expect(res.status).toBe(409);
+    expect(res.json.error.message).toBe('仅未审核计划可删除');
+  });
+
+  it('B4 删除保护：已有完成金额的计划不能删除，返回 409', async () => {
+    const plan = await createStoredPlan(`${runTag} 删除有完成金额`, {
+      completedAmount: '1.00',
+      totalAmount: '100.00',
+    });
+    const res = await req('DELETE', `${endpoint}/${plan.id}`, admin);
+    expect(res.status).toBe(409);
+    expect(res.json.error.message).toBe('已有完成金额的计划不可删除');
+  });
+
+  it('B4 款项种类字典校验：非法种类返回 400', async () => {
+    const tag = `${runTag} 非法种类`;
+    const res = await req('POST', endpoint, admin, planInput(tag, { kindCode: '测试-勿用 非法种类' }));
+    expect(res.status).toBe(400);
+    expect(res.json.error.message).toContain('款项种类不在字典范围内');
+    expect((await list(admin, tag)).items).toEqual([]);
+  });
+
+  it('B4 备注字数上限：应支超过 200 字返回 400', async () => {
+    const tag = `${runTag} 备注超限`;
+    const res = await req('POST', endpoint, admin, planInput(tag, {
+      planDirection: 'PAYABLE',
+      kindCode: '其他类支出',
+      remark: '测'.repeat(201),
+    }));
+    expect(res.status).toBe(400);
+    expect(res.json.error.message).toBe('备注不能超过 200 字');
+  });
+
+  it('B4 分页 skip：第 2 页内容不同且正确', async () => {
+    const tag = `${runTag} 分页`;
+    const base = Date.UTC(2026, 1, 1);
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const plan = await createStoredPlan(`${tag}${i}`, {
+        totalAmount: `${(i + 1) * 100}.00`,
+        createdAt: new Date(base + i * 1000),
+      });
+      ids.push(plan.id);
+    }
+    const all = await listWith(admin, { keyword: tag, page: '1', pageSize: '200' });
+    const first = await listWith(admin, { keyword: tag, page: '1', pageSize: '2' });
+    const second = await listWith(admin, { keyword: tag, page: '2', pageSize: '2' });
+    expect(all.pagination.total).toBe(4);
+    expect(first.pagination.total).toBe(4);
+    expect(first.items.map((p) => p.id)).toEqual(all.items.slice(0, 2).map((p) => p.id));
+    expect(second.items.map((p) => p.id)).toEqual(all.items.slice(2).map((p) => p.id));
+    expect(second.items.map((p) => p.id)).not.toEqual(first.items.map((p) => p.id));
+    expect(new Set([...first.items, ...second.items].map((p) => p.id)).size).toBe(4);
+    expect(ids).toHaveLength(4);
+  });
+
+  it('B4 店面不存在返回 404', async () => {
+    const tag = `${runTag} 店面不存在`;
+    const res = await req('POST', endpoint, admin, planInput(tag, { storeId: randomUUID() }));
+    expect(res.status).toBe(404);
+    expect(res.json.error.message).toBe('店面不存在');
+  });
+
+  it('N2 边界输入返回 400 且文案明确', async () => {
+    const monthRes = await req('GET', `${endpoint}?month=abc`, admin);
+    expect(monthRes.status).toBe(400);
+    expect(monthRes.json.error.message).toContain('月份格式必须为 YYYY-MM');
+
+    const dateRes = await req('POST', endpoint, admin, planInput(`${runTag} 非法日期`, {
+      firstDueDate: '2026-02-30',
+    }));
+    expect(dateRes.status).toBe(400);
+    expect(dateRes.json.error.message).toContain('首次收付款日不是有效日期');
+
+    const hugeRes = await req('POST', endpoint, admin, planInput(`${runTag} 超大金额`, {
+      totalAmount: '99999999999999.99',
+    }));
+    expect(hugeRes.status).toBe(400);
+    expect(hugeRes.json.error.message).toContain('金额不能超过 999999999999.99');
+
+    const zeroRes = await req('POST', endpoint, admin, planInput(`${runTag} 零金额期次`, {
+      totalAmount: '0.01',
+      periodCount: 3,
+    }));
+    expect(zeroRes.status).toBe(400);
+    expect(zeroRes.json.error.message).toContain('每期金额不能为 0.00');
   });
 });
