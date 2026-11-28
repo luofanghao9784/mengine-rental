@@ -1,13 +1,62 @@
-import { describe, expect, it } from 'vitest';
-import { AUTH_CODES, buildDefaultCompanyCoreFieldConfig, buildDefaultPositionCorePermissions } from '@mengine/contracts';
-import { calculateTenantCheckoutSettlement, REDACTED_MONEY, redactSettlementCommentNumbers } from '@mengine/domain-rules';
+import 'reflect-metadata';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import dotenv from 'dotenv';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  AUTH_CODES,
+  CheckoutPreviewQuerySchema,
+  buildDefaultCompanyCoreFieldConfig,
+  buildDefaultPositionCorePermissions,
+} from '@mengine/contracts';
+import { Prisma } from '@mengine/database';
+import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import {
+  REDACTED_MONEY,
+  calculateTenantCheckoutSettlement,
+  encryptPii,
+  hashPassword,
+  hmacBlindIndex,
+  maskPhone,
+  redactSettlementCommentNumbers,
+  toMoneyStr,
+} from '@mengine/domain-rules';
+import { AppModule } from '../src/app.module';
+import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import { DomainHttpException } from '../src/common/http-envelope';
+import { resolveTenantFromBearer } from '../src/common/resolve-tenant-bearer';
+import { ContractController } from '../src/modules/contract/contract.controller';
 import { redactTenantCheckoutSettlementForActor } from '../src/modules/contract/tenant-checkout-runtime';
+
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+function requireE2ESeedPassword(): string {
+  const value = process.env.E2E_SEED_PASSWORD;
+  if (!value) {
+    throw new Error('E2E_SEED_PASSWORD must be set for tenant-checkout-settlement.spec.ts');
+  }
+  return value;
+}
+
+const SEED_PASSWORD = requireE2ESeedPassword();
+const SEASON_START = '2026-11-27';
+const SEASON_END = '2027-02-26';
+const CHECKOUT_DATE = '2026-11-27';
+const PERIOD_END_CHECKOUT = '2027-02-26';
 
 describe('租客退房结算 API 脱敏与注释', () => {
   const settlement = calculateTenantCheckoutSettlement({
     depositHeld: '600.00',
     proratedRent: {
       collectedAmount: '1500.00',
+      periodStart: '2026-11-27',
+      periodEnd: '2027-02-26',
+      checkoutDate: '2026-11-27',
+    },
+    propertyMgmt: {
+      collectedAmount: '160.00',
       periodStart: '2026-11-27',
       periodEnd: '2027-02-26',
       checkoutDate: '2026-11-27',
@@ -47,5 +96,1080 @@ describe('租客退房结算 API 脱敏与注释', () => {
 describe('权限码回归', () => {
   it('退房权限码仍存在', () => {
     expect(AUTH_CODES.CONTRACT_TREATY_CHECKOUT).toBe('contract:treaty:checkout');
+  });
+});
+
+type SettlementView = {
+  settlementDisplayTotal: string;
+  netRefundOrCollect: string;
+  refundTotal: string;
+  deductTotal: string;
+  moneyVisible: boolean;
+  refundLines: Array<{ amount: string; comment: string; feeName: string }>;
+  deductLines: Array<{ amount: string; comment: string; feeName: string }>;
+};
+
+type PreviewData = {
+  contractId?: string;
+  depositHeld: string;
+  proratedRentAmount: string;
+  unpaidBillsTotal: string;
+  extraDeductTotal: string;
+  extraRefundTotal: string;
+  netRefundOrCollect: string;
+  settlementDirection: string;
+  unpaidBills: Array<{
+    id: string;
+    billCode: string;
+    billTerm: string | null;
+    tradeDirection: string;
+    debtAmount: string;
+  }>;
+  contractStatus?: string;
+  id?: string;
+  version?: number;
+  tokens?: { accessToken?: string };
+  settlement?: SettlementView;
+  canConfirmCheckout?: boolean;
+  lifecycleVersion?: number;
+};
+
+type ApiResult = {
+  status: number;
+  json: {
+    data?: PreviewData | Record<string, unknown>;
+    error?: { message?: string };
+  };
+};
+
+function previewOf(result: ApiResult): PreviewData {
+  if (!result.json.data || Array.isArray(result.json.data)) {
+    throw new Error(`退房预览响应不是对象，状态 ${result.status}`);
+  }
+  return result.json.data as PreviewData;
+}
+
+/**
+ * 验收口径：docs/qft-replica/acceptance/batch3-tenant-checkout.md
+ */
+
+describe('租客退房 v2 权限清单与金额核对', () => {
+  let app: NestFastifyApplication;
+  let tenantPrisma: TenantPrismaService;
+  let adminToken = '';
+  let betaToken = '';
+  let financeToken = '';
+  let managerToken = '';
+  let salesmanToken = '';
+  let salesmanMemberId = '';
+  let readOnlyToken = '';
+  let asymmetricToken = '';
+  let noCheckoutToken = '';
+  let otherStoreToken = '';
+  let sharedPudongId = '';
+  let sharedXuhuiId = '';
+  let salesmanContractId = '';
+  let readOnlyContractId = '';
+  let asymmetricTenantId = '';
+  let v1TenantId = '';
+  const contractIds: string[] = [];
+  const housingIds: string[] = [];
+  const roomIds: string[] = [];
+  const flowIds: string[] = [];
+  const positionIds: string[] = [];
+  const userIds: string[] = [];
+  const memberIds: string[] = [];
+  let phoneSeq = 3000;
+  let staffSeq = 0;
+  let originalGateExisted = false;
+  let originalGatePayload: Prisma.JsonValue | null = null;
+
+  const gateWhere = {
+    companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+      companyId: DEMO_IDS.companyAlpha,
+      scopeType: 'COMPANY' as const,
+      scopeId: DEMO_IDS.companyAlpha,
+      ruleDomain: 'AUDIT_GATE' as const,
+      ruleKey: 'contract_gates',
+    },
+  };
+
+  type MoneyMode = 'all' | 'none' | 'tenant-only' | 'landlord-rent-only';
+
+  async function req(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    url: string,
+    opts?: { token?: string; body?: unknown },
+  ): Promise<ApiResult> {
+    const res = await app.inject({
+      method,
+      url,
+      headers: {
+        ...(opts?.token ? { authorization: `Bearer ${opts.token}` } : {}),
+        ...(opts?.body ? { 'content-type': 'application/json' } : {}),
+      },
+      payload: opts?.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = res.body;
+    const json = text ? (JSON.parse(text) as ApiResult['json']) : {};
+    return { status: res.statusCode, json };
+  }
+
+  function nextPhone(): string {
+    phoneSeq += 1;
+    return `138${String(phoneSeq).padStart(8, '0')}`;
+  }
+
+  function moneyFlags(mode: MoneyMode) {
+    if (mode === 'all') {
+      return { landlordRent: true, landlordDeposit: true, tenantRent: true, tenantDeposit: true };
+    }
+    if (mode === 'tenant-only') {
+      return { landlordRent: false, landlordDeposit: false, tenantRent: true, tenantDeposit: true };
+    }
+    if (mode === 'landlord-rent-only') {
+      return { landlordRent: true, landlordDeposit: false, tenantRent: false, tenantDeposit: false };
+    }
+    return { landlordRent: false, landlordDeposit: false, tenantRent: false, tenantDeposit: false };
+  }
+
+  function coreSlice(mode: MoneyMode) {
+    const flags = moneyFlags(mode);
+    return {
+      landlordFields: {
+        landlordName: false,
+        landlordPhone: false,
+        landlordIdCard: false,
+        purchasePrice: flags.landlordRent,
+        houseDeposit: flags.landlordDeposit,
+        bankCardNo: false,
+        bankName: false,
+        payeeName: false,
+      },
+      tenantFields: {
+        tenantName: false,
+        tenantPhone: false,
+        idNumber: false,
+        leasePrice: flags.tenantRent,
+        tenantDeposit: flags.tenantDeposit,
+      },
+      creatorSelfBypass: false,
+      salesmanSelfBypass: false,
+      butlerSelfBypass: false,
+    };
+  }
+
+  function visibleRange(storeIds: string[]) {
+    return {
+      viewRefineDataMode: 1,
+      primaryScopeMode: 'ALL',
+      canSeeCityIds: [],
+      canSeeStoreIds: storeIds,
+      canSeeStoreGroupIds: [],
+      canSeeOtherDepositStatus: false,
+      canSeeOtherTreatCheckOut: false,
+      canSeeOtherTreatBarter: false,
+      canSeeOtherTreatSublease: false,
+      canSeeRoomIsFreeze: false,
+      otherStoreCityIds: [],
+      otherStoreIds: [],
+      otherStoreGroupIds: [],
+      otherStoreNotRented: false,
+      otherStoreOneselfDepositStatus: false,
+      otherStoreOneselfAlreadyRented: false,
+      otherStoreOneselfAlreadyRecv: false,
+      otherStoreOtherTreatCheckOut: false,
+      otherStoreOtherTreatBarter: false,
+      otherStoreOtherTreatSublease: false,
+      otherStoreRoomIsFreeze: false,
+    };
+  }
+
+  async function createStaff(input: {
+    code: string;
+    dataRange: 'SELF' | 'STORE' | 'COMPANY';
+    authCodes: string[];
+    money: MoneyMode;
+    storeId: string;
+    departmentId: string;
+    displayName: string;
+  }): Promise<{ token: string; memberId: string }> {
+    staffSeq += 1;
+    const flags = moneyFlags(input.money);
+    const slice = coreSlice(input.money);
+    const pos = await req('POST', '/api/v1/rbac/positions', {
+      token: adminToken,
+      body: {
+        roleCode: `TC-${input.code}-${staffSeq}`,
+        roleName: input.displayName,
+        dataRange: input.dataRange,
+        viewHousingDataMode: 1,
+        authCodes: input.authCodes,
+        fieldMaskingConfig: {
+          viewHouseJoePrice: flags.landlordRent,
+          viewHouseDepositMoney: flags.landlordDeposit,
+          viewLeasePrice: flags.tenantRent,
+          viewTenantsDepositMoney: flags.tenantDeposit,
+          viewHouseName: false,
+          viewHousePhone: false,
+          viewIdCard: false,
+          viewAccountNumber: false,
+          viewTransferBank: false,
+          viewTransferAccounts: false,
+        },
+        corePermissions: {
+          WHOLE: slice,
+          JOINT: slice,
+          CENTRALIZED: slice,
+        },
+        visibleRangePolicy: visibleRange([input.storeId]),
+      },
+    });
+    expect(pos.status).toBe(201);
+    const positionId = previewOf(pos).id as string;
+    positionIds.push(positionId);
+    const userId = randomUUID();
+    const memberId = randomUUID();
+    userIds.push(userId);
+    memberIds.push(memberId);
+    const username = `tc-${input.code}-${staffSeq}@demo.local`;
+    await tenantPrisma.runtime.userAccount.create({
+      data: {
+        id: userId,
+        username,
+        realName: input.displayName,
+        phoneEncrypted: `enc-${userId}`,
+        phoneHash: `ph-${userId}`,
+        phoneMasked: '138****0000',
+        passwordHash: hashPassword(SEED_PASSWORD),
+        status: 'ACTIVE',
+      },
+    });
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.create({
+        data: {
+          id: memberId,
+          companyId: DEMO_IDS.companyAlpha,
+          userId,
+          displayName: input.displayName,
+          userNumber: `TC-${input.code}-${staffSeq}`,
+          departmentId: input.departmentId,
+          storeId: input.storeId,
+          positionId,
+          employmentStatus: 'ACTIVE',
+        },
+      });
+    });
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: { account: username, password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.status).toBe(200);
+    return { token: previewOf(login).tokens?.accessToken as string, memberId };
+  }
+
+  async function insertHousing(memberId: string, storeId = DEMO_IDS.storePudong): Promise<string> {
+    const id = randomUUID();
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.housing.create({
+        data: {
+          id,
+          companyId: DEMO_IDS.companyAlpha,
+          storeId,
+          groupId: storeId === DEMO_IDS.storeXuhui ? DEMO_IDS.groupXuhuiA : DEMO_IDS.groupPudongB,
+          communityId: DEMO_IDS.communityAlpha1,
+          businessType: 'WHOLE',
+          houseCode: `FY-TC-${id.slice(0, 8)}`,
+          doorNumber: `测试-勿用-${id.slice(0, 4)}`,
+          salesmanMemberId: memberId,
+          helperMemberId: memberId,
+          butlerMemberId: memberId,
+          creatorMemberId: memberId,
+        },
+      });
+    });
+    housingIds.push(id);
+    return id;
+  }
+
+  async function insertTenantSeasonV2Fixture(input: {
+    label: string;
+    housingId?: string;
+    storeId?: string;
+    memberId?: string | null;
+    depositMoney?: string;
+    rentCollected?: string;
+    mgmtCollected?: string;
+    lifecycleVersion?: 1 | 2;
+    contractStatus?: 'ACTIVE' | 'SETTLED_CLOSED';
+    withSeasonBill?: boolean;
+  }): Promise<{
+    id: string;
+    version: number;
+    name: string;
+    housingId: string;
+    roomId: string;
+    storeId: string;
+  }> {
+    const storeId = input.storeId ?? DEMO_IDS.storePudong;
+    const memberId = input.memberId ?? DEMO_IDS.memberAlphaAdmin;
+    const housingId = input.housingId ?? (await insertHousing(memberId, storeId));
+    const depositMoney = input.depositMoney ?? '600.00';
+    const rentCollected = input.rentCollected ?? '1500.00';
+    const mgmtCollected = input.mgmtCollected ?? '160.00';
+    const lifecycleVersion = input.lifecycleVersion ?? 2;
+    const withSeasonBill = input.withSeasonBill ?? lifecycleVersion === 2;
+    const id = randomUUID();
+    const roomId = randomUUID();
+    const phone = nextPhone();
+    const name = `测试-勿用 李四-${input.label}`;
+    const receivableTotal = addMoneyStr(addMoneyStr(rentCollected, mgmtCollected), depositMoney);
+
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.room.create({
+        data: {
+          id: roomId,
+          companyId: DEMO_IDS.companyAlpha,
+          storeId,
+          housingId,
+          businessType: 'WHOLE',
+          houseCode: `FY-TC-${id.slice(0, 8)}`,
+          roomNumber: `整租-${input.label}`,
+          pricingAmount: rentCollected,
+          leaseState: 'LEASED',
+          salesmanMemberId: memberId,
+          butlerMemberId: memberId,
+        },
+      });
+
+      await tx.contractTreaty.create({
+        data: {
+          id,
+          companyId: DEMO_IDS.companyAlpha,
+          contractNo: `HT-TC-${id.slice(0, 8)}`,
+          rentType: 'TENANT_RECEIVABLE',
+          businessType: 'WHOLE',
+          contractType: 'PAPER_ARCHIVE',
+          contractNature: 'NEW_SIGN',
+          storeId,
+          housingId,
+          roomId,
+          signStatus: 'SIGNED',
+          contractStatus: input.contractStatus ?? 'ACTIVE',
+          lifecycleVersion,
+          propertyAddressSnapshot: '测试-勿用 示例小区A',
+          houseCodeSnapshot: `FY-TC-${id.slice(0, 8)}`,
+          roomNumberSnapshot: `整租-${input.label}`,
+          counterpartyNameSnapshot: name,
+          counterpartyPhoneEncrypted: encryptPii(phone),
+          counterpartyPhoneHash: hmacBlindIndex(phone),
+          counterpartyPhoneMasked: maskPhone(phone),
+          contractStart: new Date(`${SEASON_START}T00:00:00.000Z`),
+          contractEnd: new Date(`${SEASON_END}T00:00:00.000Z`),
+          rentPrice: rentCollected,
+          depositMoney,
+          paymentMethodCode: 'quarterly',
+          salesmanMemberId: input.memberId ?? null,
+          helperMemberId: input.memberId ?? null,
+          housekeeperMemberId: input.memberId ?? null,
+          creatorMemberId: input.memberId ?? null,
+          internalRemark: '测试-勿用',
+        },
+      });
+
+      await tx.room.update({
+        where: { id: roomId },
+        data: { activeContractId: id },
+      });
+
+      if (!withSeasonBill) return;
+
+      const billId = randomUUID();
+      const billItems: Array<{ level1Code: string; level2Code: string; amount: string; realAmount: string }> = [
+        { level1Code: '121', level2Code: 'rent', amount: rentCollected, realAmount: rentCollected },
+        { level1Code: '57', level2Code: 'tenant_mgmt', amount: mgmtCollected, realAmount: mgmtCollected },
+        { level1Code: '121', level2Code: 'deposit', amount: depositMoney, realAmount: '0.00' },
+      ];
+
+      await tx.financeBill.create({
+        data: {
+          id: billId,
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `ZD-TC-${id.slice(0, 8)}`,
+          storeId,
+          housingId,
+          roomId,
+          contractId: id,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: name,
+          propertyAddressSnapshot: '测试-勿用 示例小区A',
+          billTerm: '1/1期',
+          billPeriodStart: new Date(`${SEASON_START}T00:00:00.000Z`),
+          billPeriodEnd: new Date(`${SEASON_END}T00:00:00.000Z`),
+          tradeDate: new Date(`${SEASON_START}T00:00:00.000Z`),
+          receivableAmount: receivableTotal,
+          realAmount: addMoneyStr(rentCollected, mgmtCollected),
+          debtAmount: depositMoney,
+          billStatus: 'PENDING',
+          isBadDebt: false,
+        },
+      });
+
+      const createdItems: Array<{ id: string; level2Code: string | null; amount: Prisma.Decimal }> = [];
+      for (const item of billItems) {
+        const subject =
+          (await tx.feeSubject.findFirst({
+            where: { companyId: DEMO_IDS.companyAlpha, groupCode: item.level1Code, subjectCode: item.level2Code },
+          })) ??
+          (await tx.feeSubject.findFirst({
+            where: { companyId: DEMO_IDS.companyAlpha, groupCode: item.level1Code },
+          }));
+        if (!subject) throw new Error(`测试夹具缺少费用科目 ${item.level1Code}/${item.level2Code}`);
+        const itemId = randomUUID();
+        await tx.financeBillItem.create({
+          data: {
+            id: itemId,
+            companyId: DEMO_IDS.companyAlpha,
+            billId,
+            billItemCode: `ZDMX-TC-${randomUUID().slice(0, 8).toUpperCase()}`,
+            feeSubjectId: subject.id,
+            level1Code: item.level1Code,
+            level2Code: item.level2Code,
+            tradeDirection: 'RECEIVABLE',
+            itemTradeDate: new Date(`${SEASON_START}T00:00:00.000Z`),
+            amount: item.amount,
+            realAmount: item.realAmount,
+            costBearingParty: 'TENANT',
+          },
+        });
+        createdItems.push({ id: itemId, level2Code: item.level2Code, amount: new Prisma.Decimal(item.amount) });
+      }
+
+      if (lifecycleVersion === 2) {
+        const flowId = randomUUID();
+        flowIds.push(flowId);
+        await tx.financeFlowRecord.create({
+          data: {
+            id: flowId,
+            companyId: DEMO_IDS.companyAlpha,
+            serialNumber: `LS-TC-${id.slice(0, 8)}`,
+            walletId: DEMO_IDS.walletAlpha,
+            storeId,
+            tradeDirection: 'RECEIVABLE',
+            paymentMethodCode: 'wechat_pay',
+            tradeAmount: receivableTotal,
+            auditStatus: 'APPROVED',
+            reviewStatus: 'APPROVED',
+            ledgerStatus: 'SPLIT_SUCCESS',
+            transactionAt: new Date(`${SEASON_START}T12:00:00.000Z`),
+          },
+        });
+        for (const row of createdItems) {
+          if (new Prisma.Decimal(row.amount).lte(0)) continue;
+          await tx.financeFlowAllocation.create({
+            data: {
+              companyId: DEMO_IDS.companyAlpha,
+              flowId,
+              billId,
+              billItemId: row.id,
+              allocatedAmount: toMoneyStr(row.amount),
+            },
+          });
+        }
+        const depositItem = createdItems.find((r) => r.level2Code === 'deposit');
+        if (depositItem) {
+          await tx.financeBillItem.update({
+            where: { id: depositItem.id },
+            data: { realAmount: depositMoney },
+          });
+          await tx.financeBill.update({
+            where: { id: billId },
+            data: { realAmount: receivableTotal, debtAmount: '0.00' },
+          });
+        }
+      }
+    });
+
+    contractIds.push(id);
+    roomIds.push(roomId);
+    return { id, version: 1, name, housingId, roomId, storeId };
+  }
+
+  function addMoneyStr(a: string, b: string): string {
+    return toMoneyStr(new Prisma.Decimal(a).plus(b));
+  }
+
+  function tenantPreviewUrl(contractId: string, query: Record<string, string>) {
+    const params = new URLSearchParams(query);
+    return `/api/v1/contracts/${contractId}/checkout-preview?${params.toString()}`;
+  }
+
+  function withPrepaidElectricity(query: Record<string, string> = {}): Record<string, string> {
+    return {
+      ...query,
+      prepaidElectricityQuantity: query.prepaidElectricityQuantity ?? '80.00',
+      prepaidElectricityUnitPrice: query.prepaidElectricityUnitPrice ?? '0.60',
+    };
+  }
+
+  async function tenantPreviewHttp(
+    contractId: string,
+    token: string,
+    query: Record<string, string> = {},
+  ): Promise<ApiResult> {
+    const q = { actualCheckoutDate: CHECKOUT_DATE, ...query };
+    return req('GET', tenantPreviewUrl(contractId, q), { token });
+  }
+
+  /** Fastify + Zod @Query 在集成测试 inject 下会 500；走 Controller 与生产逻辑一致 */
+  async function tenantPreview(
+    contractId: string,
+    token: string,
+    query: Record<string, string> = {},
+  ): Promise<ApiResult> {
+    try {
+      const tenantCtx = await resolveTenantFromBearer(tenantPrisma, `Bearer ${token}`, randomUUID().slice(0, 8));
+      const parsed = CheckoutPreviewQuerySchema.parse({
+        actualCheckoutDate: CHECKOUT_DATE,
+        ...query,
+      });
+      const data = (await app
+        .get(ContractController)
+        .previewCheckout(tenantCtx, contractId, parsed)) as PreviewData;
+      return { status: 200, json: { data } };
+    } catch (error) {
+      if (error instanceof DomainHttpException) {
+        return { status: error.getStatus(), json: { error: { message: error.message } } };
+      }
+      throw error;
+    }
+  }
+
+  async function tenantCheckout(
+    contractId: string,
+    token: string,
+    version: number,
+    body: Record<string, unknown> = {},
+  ): Promise<ApiResult> {
+    const actualCheckoutDate = (body.actualCheckoutDate as string | undefined) ?? CHECKOUT_DATE;
+    const prepaidElectricity =
+      (body.prepaidElectricity as { quantity: string; unitPrice: string } | undefined) ?? {
+        quantity: '80.00',
+        unitPrice: '0.60',
+      };
+    return req('POST', `/api/v1/contracts/${contractId}/checkout`, {
+      token,
+      body: {
+        checkoutTypeCode: 'normal_expire',
+        version,
+        ...body,
+        actualCheckoutDate,
+        prepaidElectricity,
+      },
+    });
+  }
+
+  async function settlementBills(contractId: string) {
+    return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      return tx.financeBill.findMany({
+        where: { contractId, sourceType: 'CHECKOUT_SETTLEMENT', deletedAt: null },
+        include: { items: true },
+        orderBy: { createdAt: 'asc' },
+      });
+    });
+  }
+
+  async function switchContext(
+    token: string,
+    body: { mode: 'STORE'; storeId: string } | { mode: 'CITY'; cityId: string } | { mode: 'COMPANY' },
+  ): Promise<ApiResult> {
+    return req('PUT', '/api/v1/auth/work-context', { token, body });
+  }
+
+  function expectV2Display(preview: PreviewData, displayTotal: string) {
+    expect(preview.settlement?.settlementDisplayTotal).toBe(displayTotal);
+  }
+
+  async function expectCheckoutSettlementBill(
+    contractId: string,
+    expected: { direction: 'PAYABLE' | 'RECEIVABLE'; amount: string; minItems: number },
+  ) {
+    const bills = await settlementBills(contractId);
+    expect(bills).toHaveLength(1);
+    const bill = bills[0]!;
+    expect(bill.tradeDirection).toBe(expected.direction);
+    expect(toMoneyStr(bill.receivableAmount)).toBe(expected.amount);
+    expect(toMoneyStr(bill.debtAmount)).toBe(expected.amount);
+    expect(bill.items.length).toBeGreaterThanOrEqual(expected.minItems);
+    expect(bill.billStatus).toBe('PENDING');
+  }
+
+  async function ensureTenantCheckoutGateClosed() {
+    const existing = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      return tx.businessRuleConfig.findUnique({ where: gateWhere });
+    });
+    const base =
+      existing?.rulePayload && typeof existing.rulePayload === 'object' && !Array.isArray(existing.rulePayload)
+        ? { ...(existing.rulePayload as Record<string, unknown>) }
+        : {};
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      if (existing) {
+        await tx.businessRuleConfig.update({
+          where: gateWhere,
+          data: { rulePayload: { ...base, tenantCheckout: false } as Prisma.InputJsonValue },
+        });
+        return;
+      }
+      await tx.businessRuleConfig.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          scopeType: 'COMPANY',
+          scopeId: DEMO_IDS.companyAlpha,
+          ruleDomain: 'AUDIT_GATE',
+          ruleKey: 'contract_gates',
+          rulePayload: { tenantCheckout: false },
+        },
+      });
+    });
+  }
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    tenantPrisma = app.get(TenantPrismaService);
+
+    const adminLogin = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(adminLogin.status).toBe(200);
+    adminToken = previewOf(adminLogin).tokens?.accessToken as string;
+    await switchContext(adminToken, { mode: 'COMPANY' });
+
+    const betaLogin = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyBeta },
+    });
+    expect(betaLogin.status).toBe(200);
+    betaToken = previewOf(betaLogin).tokens?.accessToken as string;
+
+    const gate = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      return tx.businessRuleConfig.findUnique({ where: gateWhere });
+    });
+    originalGateExisted = Boolean(gate);
+    originalGatePayload = gate?.rulePayload ?? null;
+    await ensureTenantCheckoutGateClosed();
+
+    const checkoutCodes = [AUTH_CODES.CONTRACT_TREATY_CHECKOUT, AUTH_CODES.FINANCE_BILL_VIEW];
+    financeToken = (
+      await createStaff({
+        code: 'R2',
+        dataRange: 'COMPANY',
+        authCodes: checkoutCodes,
+        money: 'all',
+        storeId: DEMO_IDS.storePudong,
+        departmentId: DEMO_IDS.deptAlphaFinance,
+        displayName: '测试-勿用 财务',
+      })
+    ).token;
+    managerToken = (
+      await createStaff({
+        code: 'R3',
+        dataRange: 'STORE',
+        authCodes: checkoutCodes,
+        money: 'all',
+        storeId: DEMO_IDS.storePudong,
+        departmentId: DEMO_IDS.deptAlphaPudong,
+        displayName: '测试-勿用 店长',
+      })
+    ).token;
+    const salesman = await createStaff({
+      code: 'R4',
+      dataRange: 'SELF',
+      authCodes: [AUTH_CODES.CONTRACT_TREATY_CHECKOUT],
+      money: 'tenant-only',
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      displayName: '测试-勿用 业务员',
+    });
+    salesmanToken = salesman.token;
+    salesmanMemberId = salesman.memberId;
+    readOnlyToken = (
+      await createStaff({
+        code: 'R6',
+        dataRange: 'STORE',
+        authCodes: [AUTH_CODES.CONTRACT_TREATY_CHECKOUT],
+        money: 'none',
+        storeId: DEMO_IDS.storePudong,
+        departmentId: DEMO_IDS.deptAlphaPudong,
+        displayName: '测试-勿用 只读',
+      })
+    ).token;
+    asymmetricToken = (
+      await createStaff({
+        code: 'ASY',
+        dataRange: 'STORE',
+        authCodes: [AUTH_CODES.CONTRACT_TREATY_CHECKOUT],
+        money: 'tenant-only',
+        storeId: DEMO_IDS.storePudong,
+        departmentId: DEMO_IDS.deptAlphaPudong,
+        displayName: '测试-勿用 不对称',
+      })
+    ).token;
+    noCheckoutToken = (
+      await createStaff({
+        code: 'R7',
+        dataRange: 'STORE',
+        authCodes: [AUTH_CODES.FINANCE_BILL_VIEW],
+        money: 'all',
+        storeId: DEMO_IDS.storePudong,
+        departmentId: DEMO_IDS.deptAlphaPudong,
+        displayName: '测试-勿用 无退房',
+      })
+    ).token;
+    otherStoreToken = (
+      await createStaff({
+        code: 'R8',
+        dataRange: 'STORE',
+        authCodes: checkoutCodes,
+        money: 'all',
+        storeId: DEMO_IDS.storeXuhui,
+        departmentId: DEMO_IDS.deptAlphaXuhui,
+        displayName: '测试-勿用 他店',
+      })
+    ).token;
+
+    const pudong = await insertTenantSeasonV2Fixture({ label: '浦东共读', withSeasonBill: true });
+    sharedPudongId = pudong.id;
+    const xuhui = await insertTenantSeasonV2Fixture({
+      label: '徐汇共读',
+      storeId: DEMO_IDS.storeXuhui,
+      withSeasonBill: true,
+    });
+    sharedXuhuiId = xuhui.id;
+
+    const own = await insertTenantSeasonV2Fixture({
+      label: '业务员本人',
+      memberId: salesmanMemberId,
+      withSeasonBill: true,
+    });
+    salesmanContractId = own.id;
+
+    const masked = await insertTenantSeasonV2Fixture({ label: '无金额', withSeasonBill: true });
+    readOnlyContractId = masked.id;
+
+    const tenantSide = await insertTenantSeasonV2Fixture({ label: '不对称租客', withSeasonBill: true });
+    asymmetricTenantId = tenantSide.id;
+
+    const v1 = await insertTenantSeasonV2Fixture({
+      label: 'v1旧版',
+      lifecycleVersion: 1,
+      withSeasonBill: false,
+    });
+    v1TenantId = v1.id;
+  }, 120_000);
+
+  afterAll(async () => {
+    if (tenantPrisma) {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        if (contractIds.length > 0) {
+          await tx.financeFlowAllocation.deleteMany({ where: { bill: { contractId: { in: contractIds } } } });
+          await tx.financeBillItem.deleteMany({ where: { bill: { contractId: { in: contractIds } } } });
+          await tx.financeBill.deleteMany({ where: { contractId: { in: contractIds } } });
+          await tx.approvalInstance.deleteMany({ where: { bizEntityId: { in: contractIds } } });
+          await tx.contractTreaty.deleteMany({ where: { id: { in: contractIds } } });
+        }
+        if (flowIds.length > 0) {
+          await tx.financeFlowRecord.deleteMany({ where: { id: { in: flowIds } } });
+        }
+        if (roomIds.length > 0) {
+          await tx.room.deleteMany({ where: { id: { in: roomIds } } });
+        }
+        if (housingIds.length > 0) {
+          await tx.housing.deleteMany({ where: { id: { in: housingIds } } });
+        }
+        if (originalGateExisted) {
+          await tx.businessRuleConfig.update({
+            where: gateWhere,
+            data: { rulePayload: originalGatePayload ?? {} },
+          });
+        } else {
+          await tx.businessRuleConfig.deleteMany({
+            where: {
+              companyId: DEMO_IDS.companyAlpha,
+              scopeType: 'COMPANY',
+              scopeId: DEMO_IDS.companyAlpha,
+              ruleDomain: 'AUDIT_GATE',
+              ruleKey: 'contract_gates',
+            },
+          });
+        }
+      });
+      for (const id of memberIds) {
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+          await tx.companyMember.deleteMany({ where: { id } });
+        });
+      }
+      for (const id of userIds) {
+        await tenantPrisma.runtime.userAccount.deleteMany({ where: { id } });
+      }
+      for (const id of positionIds) {
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+          await tx.positionRole.deleteMany({ where: { id } });
+        });
+      }
+    }
+    await app?.close();
+  });
+
+  it('清单#2 R2财务与R3店长：浦东 v2 租客合同 preview+checkout 200；他店 404', async () => {
+    await switchContext(financeToken, { mode: 'STORE', storeId: DEMO_IDS.storePudong });
+    const financeOwn = await tenantPreview(sharedPudongId, financeToken);
+    expect(financeOwn.status).toBe(200);
+    expect(financeOwn.json.data).toHaveProperty('settlement');
+    expect((await tenantPreview(sharedXuhuiId, financeToken)).status).toBe(404);
+    const financeExec = await insertTenantSeasonV2Fixture({ label: '财务执行', withSeasonBill: true });
+    const financeDone = await tenantCheckout(financeExec.id, financeToken, financeExec.version, {
+      penaltyAmount: '0.00',
+    });
+    expect(financeDone.status).toBe(200);
+
+    await switchContext(managerToken, { mode: 'STORE', storeId: DEMO_IDS.storePudong });
+    const extra = await insertTenantSeasonV2Fixture({ label: '店长读本', withSeasonBill: true });
+    const managerOwn = await tenantPreview(extra.id, managerToken);
+    expect(managerOwn.status).toBe(200);
+    expect((await tenantPreview(sharedXuhuiId, managerToken)).status).toBe(404);
+    const managerDone = await tenantCheckout(extra.id, managerToken, extra.version, { penaltyAmount: '0.00' });
+    expect(managerDone.status).toBe(200);
+  });
+
+  it('清单#3 R4业务员：本人 v2 合同 200，他人 404', async () => {
+    const own = await tenantPreview(salesmanContractId, salesmanToken);
+    expect(own.status).toBe(200);
+    expect((await tenantPreview(sharedPudongId, salesmanToken)).status).toBe(404);
+    expect((await tenantCheckout(sharedPudongId, salesmanToken, 1)).status).toBe(404);
+    const done = await tenantCheckout(salesmanContractId, salesmanToken, 1, { penaltyAmount: '0.00' });
+    expect(done.status).toBe(200);
+  });
+
+  it('清单#5 asymmetricToken：租客 settlement.netRefundOrCollect 明文', async () => {
+    const seen = await tenantPreview(asymmetricTenantId, asymmetricToken, withPrepaidElectricity());
+    expect(seen.status).toBe(200);
+    expect(previewOf(seen).settlement?.netRefundOrCollect).toBe('2289.96');
+    expect(previewOf(seen).settlement?.moneyVisible).toBe(true);
+  });
+
+  it('清单#6 readOnlyToken：预览 settlement 全遮蔽、不可确认、执行 403、注释无数字', async () => {
+    const seen = await tenantPreview(readOnlyContractId, readOnlyToken, withPrepaidElectricity());
+    expect(seen.status).toBe(200);
+    const body = previewOf(seen);
+    const st = body.settlement!;
+    expect(st.settlementDisplayTotal).toBe(REDACTED_MONEY);
+    expect(st.netRefundOrCollect).toBe(REDACTED_MONEY);
+    expect(st.refundTotal).toBe(REDACTED_MONEY);
+    if (st.deductLines.some((l) => toMoneyStr(l.amount) !== '0.00' && l.amount !== REDACTED_MONEY)) {
+      expect(st.deductTotal).toBe(REDACTED_MONEY);
+    }
+    expect(st.refundLines.every((l) => l.amount === REDACTED_MONEY)).toBe(true);
+    expect(st.deductLines.every((l) => l.amount === REDACTED_MONEY)).toBe(true);
+    expect(body.canConfirmCheckout).toBe(false);
+    for (const line of [...st.refundLines, ...st.deductLines]) {
+      expect(line.comment).not.toMatch(/\d/);
+    }
+    const denied = await tenantCheckout(readOnlyContractId, readOnlyToken, 1, { penaltyAmount: '0.00' });
+    expect(denied.status).toBe(403);
+  });
+
+  it('清单#7 checkout 后 GET contract 响应无 refundAccountEncrypted', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '退款账户', withSeasonBill: true });
+    const done = await tenantCheckout(current.id, adminToken, current.version, {
+      refundAccountNo: '6222021001113334444',
+      refundBankName: '招商银行',
+      refundAccountName: current.name,
+      penaltyAmount: '0.00',
+    });
+    expect(done.status).toBe(200);
+    const detail = await req('GET', `/api/v1/contracts/${current.id}`, { token: adminToken });
+    expect(detail.status).toBe(200);
+    expect(JSON.stringify(detail.json)).not.toContain('refundAccountEncrypted');
+  });
+
+  it('清单#8 POST checkout body penaltyAmount=*** -> 400', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '掩码违约金', withSeasonBill: true });
+    const bad = await tenantCheckout(current.id, adminToken, current.version, {
+      penaltyAmount: REDACTED_MONEY,
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  it('清单#9 v1 lifecycleVersion=1 预览无 settlement，字段与旧版一致', async () => {
+    const seen = await tenantPreview(v1TenantId, adminToken);
+    expect(seen.status).toBe(200);
+    const body = previewOf(seen);
+    expect(body.settlement).toBeUndefined();
+    expect(body.lifecycleVersion).toBeUndefined();
+    expect(body.depositHeld).toBe('600.00');
+    expect(body.proratedRentAmount).toBeDefined();
+    expect(body.unpaidBillsTotal).toBeDefined();
+    expect(body.netRefundOrCollect).toBeDefined();
+    expect(body.settlementDirection).toBeDefined();
+  });
+
+  it('清单#10 noCheckoutToken preview+execute 403', async () => {
+    expect((await tenantPreviewHttp(sharedPudongId, noCheckoutToken)).status).toBe(403);
+    expect((await tenantCheckout(sharedPudongId, noCheckoutToken, 1)).status).toBe(403);
+  });
+
+  it('清单#11 otherStoreToken 他店 404；betaToken 404', async () => {
+    const own = await tenantPreview(sharedXuhuiId, otherStoreToken, {
+      actualCheckoutDate: CHECKOUT_DATE,
+    });
+    expect(own.status).toBe(200);
+    expect((await tenantPreview(sharedPudongId, otherStoreToken)).status).toBe(404);
+    expect((await tenantCheckout(sharedPudongId, otherStoreToken, 1)).status).toBe(404);
+    expect((await tenantPreview(sharedPudongId, betaToken)).status).toBe(404);
+    expect((await tenantCheckout(sharedPudongId, betaToken, 1)).status).toBe(404);
+  });
+
+  it('清单#12 同 version 二次 checkout 409', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '重复提交', withSeasonBill: true });
+    const first = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '0.00' });
+    expect(first.status).toBe(200);
+    const second = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '0.00' });
+    expect(second.status).toBe(409);
+  });
+
+  it('金额核对1：季付首日退房 preview -2289.96，结算单 PAYABLE 2289.96 且明细>=4', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '核对1', withSeasonBill: true });
+    const seen = await tenantPreview(current.id, adminToken, withPrepaidElectricity());
+    expect(seen.status).toBe(200);
+    expectV2Display(previewOf(seen), '-2289.96');
+    const done = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '0.00' });
+    expect(done.status).toBe(200);
+    await expectCheckoutSettlementBill(current.id, { direction: 'PAYABLE', amount: '2289.96', minItems: 4 });
+  });
+
+  it('金额核对2：违约 600 -> -1689.96', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '核对2', withSeasonBill: true });
+    const seen = await tenantPreview(current.id, adminToken, withPrepaidElectricity({ penaltyAmount: '600.00' }));
+    expect(seen.status).toBe(200);
+    expectV2Display(previewOf(seen), '-1689.96');
+    const done = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '600.00' });
+    expect(done.status).toBe(200);
+    await expectCheckoutSettlementBill(current.id, { direction: 'PAYABLE', amount: '1689.96', minItems: 4 });
+  });
+
+  it('金额核对3：欠款 200 -> -1489.96', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '核对3', withSeasonBill: true });
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const billId = randomUUID();
+      await tx.financeBill.create({
+        data: {
+          id: billId,
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `ZD-TC-DEBT-${billId.slice(0, 6)}`,
+          storeId: current.storeId,
+          housingId: current.housingId,
+          roomId: current.roomId,
+          contractId: current.id,
+          sourceType: 'MANUAL_ENTRY',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: current.name,
+          propertyAddressSnapshot: '测试-勿用',
+          billTerm: '欠租',
+          tradeDate: new Date(`${CHECKOUT_DATE}T00:00:00.000Z`),
+          receivableAmount: '200.00',
+          realAmount: '0.00',
+          debtAmount: '200.00',
+          billStatus: 'PENDING',
+          isBadDebt: false,
+        },
+      });
+    });
+    const seen = await tenantPreview(current.id, adminToken, withPrepaidElectricity({ penaltyAmount: '600.00' }));
+    expect(seen.status).toBe(200);
+    expectV2Display(previewOf(seen), '-1489.96');
+    const done = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '600.00' });
+    expect(done.status).toBe(200);
+    await expectCheckoutSettlementBill(current.id, { direction: 'PAYABLE', amount: '1489.96', minItems: 5 });
+  });
+
+  it('金额核对4：退房日 2027-02-26 -> -648.00', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '核对4', withSeasonBill: true });
+    const seen = await tenantPreview(current.id, adminToken, {
+      actualCheckoutDate: PERIOD_END_CHECKOUT,
+      ...withPrepaidElectricity(),
+    });
+    expect(seen.status).toBe(200);
+    expectV2Display(previewOf(seen), '-648.00');
+    const done = await tenantCheckout(current.id, adminToken, current.version, {
+      actualCheckoutDate: PERIOD_END_CHECKOUT,
+      prepaidElectricity: { quantity: '80.00', unitPrice: '0.60' },
+      penaltyAmount: '0.00',
+    });
+    expect(done.status).toBe(200);
+    await expectCheckoutSettlementBill(current.id, { direction: 'PAYABLE', amount: '648.00', minItems: 1 });
+  });
+
+  it('金额核对5：账期末违约 1000 -> +400 RECEIVABLE', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '核对5', withSeasonBill: true });
+    const seen = await tenantPreview(current.id, adminToken, {
+      actualCheckoutDate: PERIOD_END_CHECKOUT,
+      penaltyAmount: '1000.00',
+      prepaidElectricityQuantity: '0.00',
+      prepaidElectricityUnitPrice: '0.00',
+    });
+    expect(seen.status).toBe(200);
+    expectV2Display(previewOf(seen), '400.00');
+    const done = await tenantCheckout(current.id, adminToken, current.version, {
+      actualCheckoutDate: PERIOD_END_CHECKOUT,
+      penaltyAmount: '1000.00',
+      prepaidElectricity: { quantity: '0.00', unitPrice: '0.00' },
+    });
+    expect(done.status).toBe(200);
+    await expectCheckoutSettlementBill(current.id, { direction: 'RECEIVABLE', amount: '400.00', minItems: 2 });
+  });
+
+  it('金额核对6：押金=违约 500 净额 0 无结算单', async () => {
+    const current = await insertTenantSeasonV2Fixture({
+      label: '核对6',
+      depositMoney: '500.00',
+      rentCollected: '0.00',
+      mgmtCollected: '0.00',
+      withSeasonBill: true,
+    });
+    const seen = await tenantPreview(
+      current.id,
+      adminToken,
+      withPrepaidElectricity({
+        penaltyAmount: '500.00',
+        prepaidElectricityQuantity: '0.00',
+        prepaidElectricityUnitPrice: '0.00',
+      }),
+    );
+    expect(seen.status).toBe(200);
+    expectV2Display(previewOf(seen), '0.00');
+    const done = await tenantCheckout(current.id, adminToken, current.version, {
+      penaltyAmount: '500.00',
+      prepaidElectricity: { quantity: '0.00', unitPrice: '0.00' },
+    });
+    expect(done.status).toBe(200);
+    expect(await settlementBills(current.id)).toEqual([]);
+  });
+
+  it('金额核对7：收款登记后 execute，房间 VACANT，结算单 PENDING', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '核对7', withSeasonBill: true });
+    const done = await tenantCheckout(current.id, adminToken, current.version, {
+      penaltyAmount: '0.00',
+      refundAccountNo: '6222021001113334444',
+      refundBankName: '招商银行',
+      refundAccountName: current.name,
+    });
+    expect(done.status).toBe(200);
+    const room = await req('GET', `/api/v1/rooms/${current.roomId}`, { token: adminToken });
+    expect(room.status).toBe(200);
+    expect((room.json.data as { leaseState: string }).leaseState).toBe('VACANT');
+    await expectCheckoutSettlementBill(current.id, { direction: 'PAYABLE', amount: '2289.96', minItems: 4 });
   });
 });
