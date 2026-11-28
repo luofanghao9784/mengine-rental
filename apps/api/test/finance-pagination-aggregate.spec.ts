@@ -434,7 +434,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(detail.json.data.realAmount).toBe('800.00');
     expect(detail.json.data.debtAmount).toBe('1200.00');
 
-    const keyword = encodeURIComponent('测试-勿用 流程核对');
+    const keyword = encodeURIComponent(`${tag} 流程核对`);
     const summary = await req(
       'GET',
       `/api/v1/finance/bills/balance-summary?storeId=${storePudong}&keyword=${keyword}`,
