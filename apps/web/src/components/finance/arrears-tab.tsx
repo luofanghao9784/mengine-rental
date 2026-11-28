@@ -1,29 +1,33 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import React, { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, RotateCcw } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import { QftPagination } from '@/components/qft-pagination';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
-import { BILL_STATUS_BADGES } from '@/lib/labels';
+import { formatMoneyCell } from '@/lib/format';
+import { ArrearsMarkBadDebtDialog } from './arrears-mark-bad-debt-dialog';
 
-/** 与页面内原 BillRow 字段对齐，并带上欠款接口的 counterpartyType。 */
+/** 与财务页 BillRow 对齐，便于「收款」弹窗复用。 */
 export interface ArrearsBillRow {
   id: string;
   billCode: string;
+  version: number;
   storeId?: string | null;
   storeName?: string | null;
   houseCode?: string | null;
   areaName?: string | null;
+  buildingName?: string | null;
+  doorNumber?: string | null;
   businessType?: string | null;
   salesmanName?: string | null;
   butlerName?: string | null;
   sourceType?: string;
-  tradeDirection: 'RECEIVABLE' | 'PAYABLE';
+  propertyAddressSnapshot: string | null;
   counterpartyName: string;
   counterpartyType: string;
-  propertyAddressSnapshot: string | null;
+  counterpartyPhone?: string | null;
   billTerm: string | null;
   billPeriodStart?: string | null;
   billPeriodEnd?: string | null;
@@ -32,28 +36,29 @@ export interface ArrearsBillRow {
   realAmount: string;
   debtAmount: string;
   lateFeeAmount: string;
-  billStatus: string;
-  syncStatus: string;
+  repaymentDeadline?: string | null;
+  arrearsRemark?: string | null;
+  entryClerk?: string | null;
+  repaymentStatus: 'UNPAID' | 'SETTLED' | 'BAD_DEBT' | null;
+  tradeDirection: 'RECEIVABLE' | 'PAYABLE';
   isOverdue: boolean;
   overdueDays: number;
   isBadDebt?: boolean;
   isFrozen?: boolean;
   remark?: string | null;
-  version: number;
+  billStatus: string;
+  syncStatus: string;
 }
 
 type ArrearsSubTab = 'OTHER_TO_US' | 'US_TO_OTHER' | 'INTER_BRANCH';
-type ArrearsStatusFilter = 'ALL' | 'UNPAID' | 'BAD_DEBT';
+type ArrearsStatusFilter = 'ALL' | 'UNPAID' | 'SETTLED' | 'BAD_DEBT';
+type ArrearsOverdueFilter = 'ALL' | 'OVERDUE' | 'NOT_OVERDUE';
 
-interface ArrearsPayload {
-  summary: {
-    totalCount: number;
-    arrearageMoney: string;
-    realPayMoney: string;
-    restTotalMoney: string;
-    overdueBuckets: { d1_3: number; d4_7: number; d8_15: number; d15plus: number };
-  };
+interface ArrearsRecordsPayload {
+  summary: { totalCount: number; unpaidDebtTotal: string };
   items: ArrearsBillRow[];
+  page: number;
+  pageSize: number;
 }
 
 export interface ArrearsTabRootProps {
@@ -81,10 +86,16 @@ interface ArrearsTabContextValue extends Omit<ArrearsTabRootProps, 'children' | 
   setStatusFilter: (next: ArrearsStatusFilter) => void;
   counterparty: string;
   setCounterparty: (next: string) => void;
-  arrearsData: ArrearsPayload | undefined;
+  overdueFilter: ArrearsOverdueFilter;
+  setOverdueFilter: (next: ArrearsOverdueFilter) => void;
+  statMonth: string;
+  setStatMonth: (next: string) => void;
+  arrearsData: ArrearsRecordsPayload | undefined;
   pagedArrears: ArrearsBillRow[];
   filteredCount: number;
   downloadExcel: () => Promise<void>;
+  refresh: () => void;
+  onMarkBadDebt: (bill: ArrearsBillRow) => void;
 }
 
 const ArrearsTabContext = React.createContext<ArrearsTabContextValue | null>(null);
@@ -95,10 +106,29 @@ function useArrearsTabContext(): ArrearsTabContextValue {
   return value;
 }
 
-/**
- * 根组件在财务页存活期间一直挂载。
- * 切走标签只让子节点返回 null，子标签、身份和状态筛选与改前页面内 useState 一样保留。
- */
+function recordsQueryString(input: {
+  subTab: ArrearsSubTab;
+  statusFilter: ArrearsStatusFilter;
+  counterparty: string;
+  overdueFilter: ArrearsOverdueFilter;
+  statMonth: string;
+  keyword: string;
+  page: number;
+  pageSize: number;
+}): string {
+  const params = new URLSearchParams({
+    category: input.subTab,
+    repaymentFilter: input.statusFilter,
+    overdueTerm: input.overdueFilter,
+    page: String(input.page),
+    pageSize: String(input.pageSize),
+  });
+  if (input.counterparty) params.set('counterpartyIdentity', input.counterparty);
+  if (input.statMonth) params.set('statMonth', input.statMonth);
+  if (input.keyword.trim()) params.set('keyword', input.keyword.trim());
+  return params.toString();
+}
+
 export function ArrearsTabRoot({
   active,
   companyId,
@@ -116,55 +146,48 @@ export function ArrearsTabRoot({
   onError,
   children,
 }: ArrearsTabRootProps) {
+  const queryClient = useQueryClient();
   const [subTab, setSubTab] = useState<ArrearsSubTab>('OTHER_TO_US');
   const [statusFilter, setStatusFilter] = useState<ArrearsStatusFilter>('ALL');
   const [counterparty, setCounterparty] = useState('');
+  const [overdueFilter, setOverdueFilter] = useState<ArrearsOverdueFilter>('ALL');
+  const [statMonth, setStatMonth] = useState('');
+  const [badDebtTarget, setBadDebtTarget] = useState<ArrearsBillRow | null>(null);
 
-  const { data: arrearsData } = useQuery({
-    queryKey: ['finance-arrears', companyId, counterparty],
-    enabled: Boolean(profileReady && active),
-    queryFn: async () =>
-      (
-        await apiRequest<ArrearsPayload>(
-          `/api/v1/finance/arrears${counterparty ? `?counterpartyType=${counterparty}` : ''}`,
-        )
-      ).data,
+  const qs = recordsQueryString({
+    subTab,
+    statusFilter,
+    counterparty,
+    overdueFilter,
+    statMonth,
+    keyword,
+    page,
+    pageSize,
   });
 
-  const filteredArrears = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    return (arrearsData?.items || []).filter((b) => {
-      if (subTab === 'OTHER_TO_US' && b.tradeDirection !== 'RECEIVABLE') return false;
-      if (subTab === 'US_TO_OTHER' && b.tradeDirection !== 'PAYABLE') return false;
-      if (subTab === 'INTER_BRANCH' && b.counterpartyType !== 'OTHER') return false;
-      if (statusFilter === 'UNPAID' && b.isBadDebt) return false;
-      if (statusFilter === 'BAD_DEBT' && !b.isBadDebt) return false;
-      if (kw) {
-        const hit =
-          b.billCode.toLowerCase().includes(kw) ||
-          b.counterpartyName.toLowerCase().includes(kw) ||
-          (b.propertyAddressSnapshot || '').toLowerCase().includes(kw);
-        if (!hit) return false;
-      }
-      return true;
-    });
-  }, [arrearsData, subTab, statusFilter, keyword]);
+  const { data: arrearsData } = useQuery({
+    queryKey: ['finance-arrears', companyId, qs],
+    enabled: Boolean(profileReady && active),
+    queryFn: async () =>
+      (await apiRequest<ArrearsRecordsPayload>(`/api/v1/finance/arrears-records?${qs}`)).data,
+  });
 
-  const pagedArrears = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredArrears.slice(start, start + pageSize);
-  }, [filteredArrears, page, pageSize]);
+  const pagedArrears = arrearsData?.items ?? [];
+  const filteredCount = arrearsData?.summary.totalCount ?? 0;
 
   const downloadExcel = async () => {
     onError(null);
     const today = new Date().toISOString().slice(0, 10);
     try {
-      const qs = counterparty ? `?counterpartyType=${encodeURIComponent(counterparty)}` : '';
-      const fname = await apiDownloadFile(`/api/v1/finance/arrears/export${qs}`, `欠款统计明细_${today}.xlsx`);
-      onNotice(`已导出欠款统计 Excel：${fname}`);
+      const fname = await apiDownloadFile(`/api/v1/finance/arrears-records/export?${qs}`, `欠款统计明细_${today}.xlsx`);
+      onNotice(`已导出欠款 Excel：${fname}`);
     } catch (err) {
       onError((err as Error).message || '导出 Excel 失败');
     }
+  };
+
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ['finance-arrears'] });
   };
 
   const value: ArrearsTabContextValue = {
@@ -186,13 +209,37 @@ export function ArrearsTabRoot({
     setStatusFilter,
     counterparty,
     setCounterparty,
+    overdueFilter,
+    setOverdueFilter,
+    statMonth,
+    setStatMonth,
     arrearsData,
     pagedArrears,
-    filteredCount: filteredArrears.length,
+    filteredCount,
     downloadExcel,
+    refresh,
+    onMarkBadDebt: setBadDebtTarget,
   };
 
-  return <ArrearsTabContext.Provider value={value}>{children}</ArrearsTabContext.Provider>;
+  return (
+    <ArrearsTabContext.Provider value={value}>
+      {children}
+      {badDebtTarget ? (
+        <ArrearsMarkBadDebtDialog
+          open
+          billId={badDebtTarget.id}
+          billCode={badDebtTarget.billCode}
+          version={badDebtTarget.version}
+          onClose={() => setBadDebtTarget(null)}
+          onSuccess={() => {
+            refresh();
+            onNotice('坏账状态已更新');
+          }}
+          onError={(message) => onError(message)}
+        />
+      ) : null}
+    </ArrearsTabContext.Provider>
+  );
 }
 
 export function ArrearsTabSubTabs() {
@@ -231,16 +278,42 @@ export function ArrearsTabToolbar() {
   const { active, downloadExcel } = useArrearsTabContext();
   if (!active) return null;
   return (
-    <button
-      type="button"
-      onClick={() => void downloadExcel()}
-      className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
-    >
-      <Download className="h-3.5 w-3.5 text-[#245ce5]" />
-      <span>导出欠款</span>
-    </button>
+  <div className="flex items-center gap-2">
+      <button
+        type="button"
+        disabled
+        title="待采集：全房通「应收账单收部分」行为尚未核对"
+        className="mw-btn-primary inline-flex h-[32px] cursor-not-allowed items-center px-2.5 text-[12px] opacity-60"
+      >
+        应收账单收部分（待采集）
+      </button>
+      <button
+        type="button"
+        onClick={() => void downloadExcel()}
+        className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+      >
+        <Download className="h-3.5 w-3.5 text-[#245ce5]" />
+        <span>导出欠款</span>
+      </button>
+    </div>
   );
 }
+
+const IDENTITY_LABEL: Record<string, string> = {
+  TENANT: '租客',
+  LANDLORD: '房东',
+  OTHER: '其他',
+  SHAREHOLDER: '股东',
+  SUPPLIER: '供应商',
+  DECORATION: '装修公司',
+  PROPERTY: '物业',
+};
+
+const REPAYMENT_LABEL: Record<string, string> = {
+  UNPAID: '未还',
+  SETTLED: '已还完',
+  BAD_DEBT: '坏账',
+};
 
 export function ArrearsTabPanel() {
   const {
@@ -252,6 +325,10 @@ export function ArrearsTabPanel() {
     setCounterparty,
     statusFilter,
     setStatusFilter,
+    overdueFilter,
+    setOverdueFilter,
+    statMonth,
+    setStatMonth,
     onPageChange,
     onResetFilters,
     pagedArrears,
@@ -261,40 +338,41 @@ export function ArrearsTabPanel() {
     onPageSizeChange,
     onViewBill,
     onSettleBill,
+    subTab,
+    onMarkBadDebt,
   } = useArrearsTabContext();
   if (!active) return null;
+
+  const emptyBranch = subTab === 'INTER_BRANCH';
+  const emptyText = emptyBranch ? '暂无分公司借款数据' : '列表中无数据存在！';
+
   return (
     <div className="flex flex-1 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[#647189]">
-            共 <strong className="font-semibold text-[#191b2e]">{arrearsData?.summary.totalCount ?? 0}</strong> 笔未结 · 净欠款{' '}
-            <strong className="font-mono text-[#a43e42]">¥{arrearsData?.summary.restTotalMoney ?? '0.00'}</strong>
-          </span>
-          <span className="rounded-full border border-[#f3d9a8] bg-[#fef7ec] px-2 py-0.5 text-[11px] text-[#9a5b10]">
-            1-3天: {arrearsData?.summary.overdueBuckets.d1_3 ?? 0}
-          </span>
-          <span className="rounded-full border border-[#f3d9a8] bg-[#fef7ec] px-2 py-0.5 text-[11px] text-[#9a5b10]">
-            4-7天: {arrearsData?.summary.overdueBuckets.d4_7 ?? 0}
-          </span>
-          <span className="rounded-full border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11px] text-[#a43e42]">
-            8-15天: {arrearsData?.summary.overdueBuckets.d8_15 ?? 0}
-          </span>
-          <span className="rounded-full border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11px] text-[#a43e42]">
-            15天以上: {arrearsData?.summary.overdueBuckets.d15plus ?? 0}
-          </span>
-        </div>
+        <p className="text-[#647189]">
+          未还欠款总金额：
+          <strong className="ml-1 font-mono text-[#a43e42]">{formatMoneyCell(arrearsData?.summary.unpaidDebtTotal ?? '0.00')}</strong>
+          <span className="ml-2 text-[#8b8fa3]">（共 {filteredCount} 条）</span>
+        </p>
         <div className="flex flex-wrap items-center gap-2">
           <input
-            value={keyword}
+            type="month"
+            value={statMonth}
             onChange={(e) => {
-              onKeywordChange(e.target.value);
+              setStatMonth(e.target.value);
+              onPageChange(1);
             }}
-            placeholder="账单号 / 物业地址 / 欠款人"
-            className="h-[28px] w-48 rounded-[6px] border border-[#dce4ec] bg-white px-2.5 text-[12px] focus:border-[#245ce5] focus:outline-none"
+            className="h-[28px] rounded-[6px] border border-[#dce4ec] bg-white px-2 text-[12px]"
+            aria-label="统计月份"
+          />
+          <input
+            value={keyword}
+            onChange={(e) => onKeywordChange(e.target.value)}
+            placeholder="搜索"
+            className="h-[28px] w-40 rounded-[6px] border border-[#dce4ec] bg-white px-2.5 text-[12px] focus:border-[#245ce5] focus:outline-none"
           />
           <MwSelect
-            aria-label="欠款人身份筛选"
+            aria-label="欠款身份"
             size="xs"
             value={counterparty}
             onChange={(e) => {
@@ -303,12 +381,31 @@ export function ArrearsTabPanel() {
             }}
             className="min-w-[120px]"
           >
-            <option value="">全部欠款人身份</option>
-            <option value="TENANT">仅租客欠款</option>
-            <option value="LANDLORD">仅房东欠款</option>
+            <option value="">全部</option>
+            <option value="TENANT">租客</option>
+            <option value="LANDLORD">房东</option>
+            <option value="SHAREHOLDER">股东</option>
+            <option value="SUPPLIER">供应商</option>
+            <option value="DECORATION">装修公司</option>
+            <option value="PROPERTY">物业</option>
+            <option value="OTHER">其他</option>
           </MwSelect>
           <MwSelect
-            aria-label="欠款状态筛选"
+            aria-label="期限"
+            size="xs"
+            value={overdueFilter}
+            onChange={(e) => {
+              setOverdueFilter(e.target.value as ArrearsOverdueFilter);
+              onPageChange(1);
+            }}
+            className="min-w-[100px]"
+          >
+            <option value="ALL">全部期限</option>
+            <option value="OVERDUE">逾期</option>
+            <option value="NOT_OVERDUE">未逾期</option>
+          </MwSelect>
+          <MwSelect
+            aria-label="欠费状态"
             size="xs"
             value={statusFilter}
             onChange={(e) => {
@@ -317,9 +414,10 @@ export function ArrearsTabPanel() {
             }}
             className="min-w-[110px]"
           >
-            <option value="ALL">全部欠款状态</option>
-            <option value="UNPAID">正常欠款</option>
-            <option value="BAD_DEBT">坏账标记</option>
+            <option value="ALL">全部状态</option>
+            <option value="UNPAID">未还</option>
+            <option value="SETTLED">已还完</option>
+            <option value="BAD_DEBT">坏账</option>
           </MwSelect>
           <button
             type="button"
@@ -336,90 +434,76 @@ export function ArrearsTabPanel() {
         <table className="mw-qft-table">
           <thead>
             <tr>
-              <th>账单编号</th>
-              <th>店面</th>
               <th>房源编号</th>
+              <th>店面</th>
+              <th>区域</th>
               <th>物业地址</th>
-              <th>收付款人</th>
-              <th>收付身份</th>
-              <th>应收付日</th>
-              <th>逾期天数</th>
-              <th>应收付金额</th>
-              <th>已核销金额</th>
-              <th>欠款总额</th>
-              <th>坏账标记</th>
-              <th>收付状态</th>
+              <th>座栋</th>
+              <th>门牌号</th>
+              <th>姓名</th>
+              <th>身份</th>
+              <th>电话</th>
+              <th>欠款时间</th>
+              <th>欠款总金额（元）</th>
+              <th>剩余欠款（元）</th>
+              <th>还款期限</th>
+              <th>欠款说明</th>
+              <th>录入人员</th>
+              <th>还款状态</th>
               <th className="mw-qft-sticky-right">操作</th>
             </tr>
           </thead>
           <tbody>
             {pagedArrears.length === 0 ? (
               <tr>
-                <td colSpan={14} className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]">
-                  暂无匹配的欠款账单记录
+                <td colSpan={17} className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]">
+                  {emptyText}
                 </td>
               </tr>
             ) : (
-              pagedArrears.map((b) => {
-                const sb = BILL_STATUS_BADGES[b.billStatus] || BILL_STATUS_BADGES.PENDING;
-                return (
-                  <tr key={b.id} className="hover:bg-[#f8fbff]">
-                    <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#245ce5]">{b.billCode}</td>
-                    <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{b.storeName || '—'}</td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{b.houseCode || '—'}</td>
-                    <td className="max-w-[180px] truncate px-3 py-2 text-[#191b2e]" title={b.propertyAddressSnapshot || ''}>
-                      {b.propertyAddressSnapshot || '综合账目'}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 font-medium text-[#191b2e]">{b.counterpartyName}</td>
-                    <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                      {b.counterpartyType === 'TENANT' ? '租客' : b.counterpartyType === 'LANDLORD' ? '房东' : '其他'}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{b.tradeDate}</td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums">
-                      {b.isOverdue ? (
-                        <span className="font-semibold text-[#a43e42]">逾期 {b.overdueDays} 天</span>
-                      ) : (
-                        <span className="text-[#8b8fa3]">未逾期</span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono text-[#191b2e] tabular-nums">¥{b.receivableAmount}</td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono text-[#216c54] tabular-nums">¥{b.realAmount}</td>
-                    <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#a43e42] tabular-nums">¥{b.debtAmount}</td>
-                    <td className="whitespace-nowrap px-3 py-2">
-                      {b.isBadDebt ? (
-                        <span className="rounded-full border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11px] text-[#a43e42]">坏账</span>
-                      ) : (
-                        <span className="text-[#8b8fa3]">正常</span>
-                      )}
-                    </td>
-                    <td className="whitespace-nowrap px-3 py-2">
-                      <span className={sb.className}>{sb.label}</span>
-                    </td>
-                    <td className="mw-qft-sticky-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onViewBill(b.id);
-                          }}
-                          className="mw-qft-btn-view"
-                        >
-                          查看
+              pagedArrears.map((b) => (
+                <tr key={b.id} className="hover:bg-[#f8fbff]">
+                  <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{b.houseCode || '—'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{b.storeName || '—'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{b.areaName || '—'}</td>
+                  <td className="max-w-[160px] truncate px-3 py-2 text-[#191b2e]" title={b.propertyAddressSnapshot || ''}>
+                    {b.propertyAddressSnapshot || '—'}
+                  </td>
+                  <td className="px-3 py-2 text-[#4f5368]">{b.buildingName || '—'}</td>
+                  <td className="px-3 py-2 text-[#4f5368]">{b.doorNumber || '—'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-medium text-[#191b2e]">{b.counterpartyName || '—'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{IDENTITY_LABEL[b.counterpartyType] || '其他'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{b.counterpartyPhone || '—'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{b.tradeDate}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono tabular-nums text-[#191b2e]">
+                    {formatMoneyCell(b.receivableAmount)}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold tabular-nums text-[#a43e42]">
+                    {formatMoneyCell(b.debtAmount)}
+                  </td>
+                  <td className="px-3 py-2 text-[#8b8fa3]">{b.repaymentDeadline || '—'}</td>
+                  <td className="max-w-[120px] truncate px-3 py-2 text-[#4f5368]">{b.arrearsRemark || '—'}</td>
+                  <td className="px-3 py-2 text-[#8b8fa3]">{b.entryClerk || '—'}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                    {b.repaymentStatus ? REPAYMENT_LABEL[b.repaymentStatus] : '—'}
+                  </td>
+                  <td className="mw-qft-sticky-right">
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button type="button" onClick={() => onViewBill(b.id)} className="mw-qft-btn-view">
+                        查看
+                      </button>
+                      {b.repaymentStatus === 'UNPAID' ? (
+                        <button type="button" onClick={() => onSettleBill(b)} className="mw-qft-btn-more">
+                          收款
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onSettleBill(b);
-                          }}
-                          className="mw-qft-btn-more"
-                        >
-                          立即补缴平账
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })
+                      ) : null}
+                      <button type="button" onClick={() => onMarkBadDebt(b)} className="mw-qft-btn-more">
+                        坏账
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))
             )}
           </tbody>
         </table>

@@ -1,0 +1,350 @@
+import 'reflect-metadata';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import dotenv from 'dotenv';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { hashPassword, REDACTED_MONEY } from '@mengine/domain-rules';
+import { AUTH_CODES } from '@mengine/contracts';
+import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import { AppModule } from '../src/app.module';
+import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+describe('欠款统计 arrears-records 与旧接口脱敏', () => {
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let adminToken = '';
+  let betaToken = '';
+  let feeSubjectId = '';
+  let storeId = '';
+  const stamp = Date.now().toString().slice(-6);
+  const billIds: string[] = [];
+  let r6Token = '';
+  const positionIds: string[] = [];
+  const userIds: string[] = [];
+  const memberIds: string[] = [];
+  const userPassword = process.env.E2E_SEED_PASSWORD;
+  if (!userPassword) throw new Error('E2E_SEED_PASSWORD 未设置');
+
+  const viewFlags = (on: string[] = []) => {
+    const keys = [
+      'viewLeasePrice',
+      'viewTenantsDepositMoney',
+      'viewHouseJoePrice',
+      'viewHouseDepositMoney',
+      'viewTenantsName',
+      'viewHouseName',
+      'viewTenantsPhone',
+      'viewHousePhone',
+    ] as const;
+    const flags: Record<string, boolean> = {};
+    for (const k of keys) flags[k] = on.includes(k);
+    return flags;
+  };
+
+  async function req(
+    method: 'GET' | 'POST' | 'PATCH',
+    url: string,
+    opts?: { token?: string; body?: unknown; headers?: Record<string, string> },
+  ) {
+    const res = await app.inject({
+      method,
+      url,
+      headers: {
+        ...(opts?.token ? { authorization: `Bearer ${opts.token}` } : {}),
+        ...(opts?.body ? { 'content-type': 'application/json' } : {}),
+        'idempotency-key': randomUUID(),
+        ...(opts?.headers || {}),
+      },
+      payload: opts?.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const json = res.body ? JSON.parse(res.body) : null;
+    return { status: res.statusCode, json };
+  }
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter({ logger: false }), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: userPassword, companyId: DEMO_IDS.companyAlpha },
+    });
+    adminToken = login.json.data.tokens.accessToken;
+    const beta = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: userPassword, companyId: DEMO_IDS.companyBeta },
+    });
+    betaToken = beta.json.data.tokens.accessToken;
+
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const subject = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'RECEIVABLE' } });
+      feeSubjectId = subject.id;
+      const store = await tx.storeFront.findFirstOrThrow({ where: { companyId: DEMO_IDS.companyAlpha } });
+      storeId = store.id;
+    });
+
+    const createPos = await req('POST', '/api/v1/rbac/positions', {
+      token: adminToken,
+      body: {
+        roleCode: `ARR-R6-${stamp}`,
+        roleName: `欠款无金额-${stamp}`,
+        dataRange: 'COMPANY',
+        viewHousingDataMode: 1,
+        authCodes: [AUTH_CODES.FINANCE_BILL_VIEW],
+        fieldMaskingConfig: viewFlags([]),
+        corePermissions: {
+          WHOLE: {
+            landlordFields: { purchasePrice: false, houseDeposit: false, landlordName: false, landlordPhone: false },
+            tenantFields: { leasePrice: false, tenantDeposit: false, tenantName: false, tenantPhone: false },
+            creatorSelfBypass: false,
+            salesmanSelfBypass: false,
+            butlerSelfBypass: false,
+          },
+        },
+      },
+    });
+    expect(createPos.status).toBe(201);
+    const positionId = createPos.json.data.id;
+    positionIds.push(positionId);
+    const userId = randomUUID();
+    const memberId = randomUUID();
+    userIds.push(userId);
+    memberIds.push(memberId);
+    const username = `arr.r6.${stamp}@demo.local`;
+    await prisma.runtime.userAccount.create({
+      data: {
+        id: userId,
+        username,
+        realName: `测试-勿用 欠款R6`,
+        phoneEncrypted: `enc-${userId}`,
+        phoneHash: `ph-${userId}`,
+        phoneMasked: '138****0000',
+        passwordHash: hashPassword(userPassword),
+        status: 'ACTIVE',
+      },
+    });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.create({
+        data: {
+          id: memberId,
+          companyId: DEMO_IDS.companyAlpha,
+          userId,
+          displayName: '测试-勿用 欠款R6',
+          userNumber: `ARR6${stamp}`.slice(0, 20),
+          departmentId: DEMO_IDS.deptAlphaPudong,
+          storeId,
+          positionId,
+          employmentStatus: 'ACTIVE',
+        },
+      });
+    });
+    const r6Login = await req('POST', '/api/v1/auth/login', {
+      body: { account: username, password: userPassword, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(r6Login.status).toBe(200);
+    r6Token = r6Login.json.data.tokens.accessToken;
+  });
+
+  afterAll(async () => {
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      if (billIds.length) await tx.financeBill.deleteMany({ where: { id: { in: billIds } } });
+      if (memberIds.length) await tx.companyMember.deleteMany({ where: { id: { in: memberIds } } });
+      if (positionIds.length) await tx.positionRole.deleteMany({ where: { id: { in: positionIds } } });
+    });
+    if (userIds.length) await prisma.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
+    await app.close();
+  });
+
+  async function createReceivableBill(amount: string, tradeDate: string, tenantName: string) {
+    const res = await req('POST', '/api/v1/finance/bills', {
+      token: adminToken,
+      body: {
+        storeId,
+        tradeDirection: 'RECEIVABLE',
+        sourceType: 'MANUAL_ENTRY',
+        counterpartyType: 'TENANT',
+        counterpartyName: tenantName,
+        propertyAddressSnapshot: '测试-勿用 小区A 1幢101',
+        tradeDate,
+        items: [{ feeSubjectId, itemTradeDate: tradeDate, amount, costBearingParty: 'TENANT' }],
+      },
+    });
+    expect(res.status).toBe(201);
+    billIds.push(res.json.data.id);
+    return res.json.data;
+  }
+
+  it('金额核对：部分收款、逾期、坏账不计汇总、应付 tab 隔离', async () => {
+    const bill1 = await createReceivableBill('3000.00', '2026-08-01', '测试-勿用 张三');
+    const settle1 = await req('POST', `/api/v1/finance/bills/${bill1.id}/settle`, {
+      token: adminToken,
+      body: {
+        paymentMethodCode: 'wechat_pay',
+        tradeAmount: '1000.00',
+        transactionAt: '2026-08-15T10:00:00.000Z',
+        version: bill1.version,
+      },
+    });
+    expect(settle1.status).toBe(200);
+
+    const bill2 = await createReceivableBill('4500.00', '2026-01-01', '测试-勿用 李四');
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.update({
+        where: { id: bill2.id },
+        data: { isOverdue: true, overdueDays: 30, billStatus: 'OVERDUE' },
+      });
+    });
+
+    const list1 = await req('GET', '/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID', {
+      token: adminToken,
+    });
+    expect(list1.status).toBe(200);
+    const row1 = list1.json.data.items.find((r: { id: string }) => r.id === bill1.id);
+    const row2 = list1.json.data.items.find((r: { id: string }) => r.id === bill2.id);
+    expect(row1.debtAmount).toBe('2000.00');
+    expect(row1.receivableAmount).toBe('3000.00');
+    expect(row2.debtAmount).toBe('4500.00');
+    expect(list1.json.data.summary.unpaidDebtTotal).toBe('6500.00');
+
+    const bill2fresh = await req('GET', `/api/v1/finance/bills/${bill2.id}`, { token: adminToken });
+    const bad = await req('PATCH', `/api/v1/finance/bills/${bill2.id}`, {
+      token: adminToken,
+      body: { version: bill2fresh.json.data.version, isBadDebt: true, badDebtRemark: '测试-勿用 坏账说明' },
+    });
+    expect(bad.status).toBe(200);
+
+    const listAfterBad = await req(
+      'GET',
+      '/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID',
+      { token: adminToken },
+    );
+    expect(listAfterBad.json.data.summary.unpaidDebtTotal).toBe('2000.00');
+    const badFilter = await req(
+      'GET',
+      '/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=BAD_DEBT',
+      { token: adminToken },
+    );
+    expect(badFilter.json.data.items.some((r: { id: string }) => r.id === bill2.id)).toBe(true);
+
+    const legacy = await req('GET', '/api/v1/finance/arrears', { token: adminToken });
+    expect(legacy.json.data.items.some((r: { id: string }) => r.id === bill2.id)).toBe(false);
+
+    const payBill = await req('POST', '/api/v1/finance/bills', {
+      token: adminToken,
+      body: {
+        storeId,
+        tradeDirection: 'PAYABLE',
+        sourceType: 'MANUAL_ENTRY',
+        counterpartyType: 'LANDLORD',
+        counterpartyName: '测试-勿用 房东A',
+        propertyAddressSnapshot: '测试-勿用 小区A',
+        tradeDate: '2026-08-01',
+        items: [{ feeSubjectId, itemTradeDate: '2026-08-01', amount: '5000.00', costBearingParty: 'LANDLORD' }],
+      },
+    });
+    billIds.push(payBill.json.data.id);
+    const paySettle = await req('POST', `/api/v1/finance/bills/${payBill.json.data.id}/settle`, {
+      token: adminToken,
+      body: {
+        paymentMethodCode: 'bank_transfer',
+        tradeAmount: '1500.00',
+        transactionAt: '2026-08-20T10:00:00.000Z',
+        version: payBill.json.data.version,
+      },
+    });
+    expect(paySettle.status).toBe(200);
+    const payList = await req('GET', '/api/v1/finance/arrears-records?category=US_TO_OTHER&repaymentFilter=UNPAID', {
+      token: adminToken,
+    });
+    const payRow = payList.json.data.items.find((r: { id: string }) => r.id === payBill.json.data.id);
+    expect(payRow?.debtAmount).toBe('3500.00');
+    expect(listAfterBad.json.data.items.every((r: { tradeDirection: string }) => r.tradeDirection === 'RECEIVABLE')).toBe(
+      true,
+    );
+  });
+
+  it('R6 金额与汇总遮蔽；旧接口形状不变', async () => {
+    const masked = await req('GET', '/api/v1/finance/arrears-records?category=OTHER_TO_US', { token: r6Token });
+    expect(masked.status).toBe(200);
+    for (const row of masked.json.data.items) {
+      if (row.tradeDirection === 'RECEIVABLE') {
+        expect(row.receivableAmount).toBe(REDACTED_MONEY);
+        expect(row.debtAmount).toBe(REDACTED_MONEY);
+      }
+    }
+    if (masked.json.data.items.length > 0) {
+      expect(masked.json.data.summary.unpaidDebtTotal).toBe(REDACTED_MONEY);
+    }
+    const legacyAdmin = await req('GET', '/api/v1/finance/arrears', { token: adminToken });
+    const legacyR6 = await req('GET', '/api/v1/finance/arrears', { token: r6Token });
+    expect(legacyAdmin.status).toBe(200);
+    expect(legacyR6.status).toBe(200);
+    expect(legacyAdmin.json.data.summary).toHaveProperty('restTotalMoney');
+    if (legacyR6.json.data.items.length > 0) {
+      expect(legacyR6.json.data.items[0].debtAmount).toBe(REDACTED_MONEY);
+    }
+  });
+
+  it('R9 他公司不可读', async () => {
+    const cross = await req('GET', '/api/v1/finance/arrears-records', { token: betaToken });
+    expect(cross.status).toBe(200);
+    expect(cross.json.data.items.every((r: { storeId: string }) => r.storeId !== storeId)).toBe(true);
+  });
+
+  it('R7 无 FINANCE_BILL_VIEW 返回 403', async () => {
+    const pos = await req('POST', '/api/v1/rbac/positions', {
+      token: adminToken,
+      body: {
+        roleCode: `ARR-R7-${stamp}`,
+        roleName: `欠款无模块-${stamp}`,
+        dataRange: 'COMPANY',
+        viewHousingDataMode: 1,
+        authCodes: [],
+        fieldMaskingConfig: {},
+        corePermissions: { WHOLE: { landlordFields: {}, tenantFields: {}, creatorSelfBypass: false, salesmanSelfBypass: false, butlerSelfBypass: false } },
+      },
+    });
+    positionIds.push(pos.json.data.id);
+    const r7UserId = randomUUID();
+    const r7MemberId = randomUUID();
+    userIds.push(r7UserId);
+    memberIds.push(r7MemberId);
+    const r7Username = `arr.r7.${stamp}@demo.local`;
+    await prisma.runtime.userAccount.create({
+      data: {
+        id: r7UserId,
+        username: r7Username,
+        realName: '测试-勿用 R7',
+        phoneEncrypted: `enc-${r7UserId}`,
+        phoneHash: `ph-${r7UserId}`,
+        phoneMasked: '138****0000',
+        passwordHash: hashPassword(userPassword),
+        status: 'ACTIVE',
+      },
+    });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.create({
+        data: {
+          id: r7MemberId,
+          companyId: DEMO_IDS.companyAlpha,
+          userId: r7UserId,
+          displayName: '测试-勿用 R7',
+          userNumber: `ARR7${stamp}`.slice(0, 20),
+          departmentId: DEMO_IDS.deptAlphaPudong,
+          storeId,
+          positionId: pos.json.data.id,
+          employmentStatus: 'ACTIVE',
+        },
+      });
+    });
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: { account: r7Username, password: userPassword, companyId: DEMO_IDS.companyAlpha },
+    });
+    const denied = await req('GET', '/api/v1/finance/arrears-records', { token: login.json.data.tokens.accessToken });
+    expect(denied.status).toBe(403);
+  });
+});
