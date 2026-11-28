@@ -297,8 +297,8 @@ export function PatrolTaskTab() {
                       {task.status === 'PENDING' && canWrite ? (
                         <button type="button" onClick={() => void run(() => cancel(task))}>取消</button>
                       ) : null}
-                      {canRepair ? (
-                        <button type="button" onClick={() => void run(() => convert(task))}>转报修</button>
+                      {canRepair && task.status === 'ISSUE_FOUND' && !task.convertedWorkOrderId ? (
+                        <button type="button" data-testid="patrol-convert-repair" onClick={() => void run(() => convert(task))}>转报修</button>
                       ) : null}
                     </td>
                   </tr>
