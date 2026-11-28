@@ -395,8 +395,8 @@ describe('全房通房东合同列表', () => {
         if (createdPositionIds.length > 0) await tx.positionRole.deleteMany({ where: { id: { in: createdPositionIds } } });
         if (createdStoreIds.length > 0) await tx.storeFront.deleteMany({ where: { id: { in: createdStoreIds } } });
       });
-      for (const userId of createdUserIds) {
-        await tenantPrisma.runtime.userAccount.delete({ where: { id: userId } }).catch(() => undefined);
+      if (createdUserIds.length > 0) {
+        await tenantPrisma.runtime.userAccount.deleteMany({ where: { id: { in: createdUserIds } } });
       }
     }
     await app?.close();
@@ -543,9 +543,10 @@ describe('全房通房东合同列表', () => {
   it('R4 业务员 SELF 只看自己名下房东合同', async () => {
     const res = await list(r4Token, 'LANDLORD_PAYABLE', {});
     expectOk(res, 200);
-    const ids = res.json.data.map((row: { id: string }) => row.id);
-    expect(ids).toContain(landlordId);
-    expect(ids).not.toContain(landlordId2);
+    const ownCount = res.json.data.filter((row: { id: string }) => row.id === landlordId).length;
+    const otherCount = res.json.data.filter((row: { id: string }) => row.id === landlordId2).length;
+    expect(ownCount).toBe(1);
+    expect(otherCount).toBe(0);
   });
 
   it('R7 无 CONTRACT_TREATY_VIEW 时列表 403', async () => {

@@ -251,11 +251,9 @@ function ContractsContent() {
   useEffect(() => {
     if (!profile || !checkoutContractIdParam || handledCheckoutIdRef.current === checkoutContractIdParam) return;
     handledCheckoutIdRef.current = checkoutContractIdParam;
-    void apiRequest<ContractDetail>(`/api/v1/contracts/${checkoutContractIdParam}`)
-      .then((res) => {
-        setCheckoutTarget(res.data);
-      })
-      .catch(() => undefined);
+    void apiRequest<ContractDetail>(`/api/v1/contracts/${checkoutContractIdParam}`).then((res) => {
+      setCheckoutTarget(res.data);
+    });
   }, [profile, checkoutContractIdParam]);
 
   const { data: contractDetail } = useQuery({
