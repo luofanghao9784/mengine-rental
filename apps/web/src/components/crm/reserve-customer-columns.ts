@@ -51,6 +51,31 @@ export const RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS = [
   { value: 'ANY', label: '不限' },
 ] as const;
 
+export type ReserveCustomerRentScopeOptionValue =
+  (typeof RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS)[number]['value'] | 'CENTRALIZED';
+
+export const RESERVE_CUSTOMER_LEGACY_CENTRALIZED_RENT_SCOPE_OPTION = {
+  value: 'CENTRALIZED' as const,
+  label: '集中（旧口径）',
+};
+
+/**
+ * 求租类型下拉选项（纯函数，B9/N15/N20）。
+ * 集中（旧口径）仅当编辑且打开弹窗时 baseline 为 CENTRALIZED 时出现，与当前表单值无关。
+ */
+export function buildReserveCustomerRentScopeOptions(
+  mode: 'create' | 'edit',
+  editBaselineRentScope?: ReserveCustomerRentScopeOptionValue,
+): Array<{ value: ReserveCustomerRentScopeOptionValue; label: string }> {
+  if (mode === 'create') {
+    return [...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS];
+  }
+  return [
+    ...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
+    ...(editBaselineRentScope === 'CENTRALIZED' ? [RESERVE_CUSTOMER_LEGACY_CENTRALIZED_RENT_SCOPE_OPTION] : []),
+  ];
+}
+
 export const RESERVE_CUSTOMER_CONTACT_TYPE_OPTIONS = [
   { value: 'PHONE', label: '电话' },
   { value: 'WECHAT', label: '微信' },
