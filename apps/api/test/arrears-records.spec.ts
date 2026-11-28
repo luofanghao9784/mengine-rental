@@ -21,6 +21,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   let feeSubjectId = '';
   let storeId = '';
   const stamp = Date.now().toString().slice(-6);
+  const arrearsScopeTag = `ARR-E2E-${stamp}`;
   const billIds: string[] = [];
   let r6Token = '';
   const positionIds: string[] = [];
@@ -188,9 +189,18 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     r6Token = r6Login.json.data.tokens.accessToken;
   });
 
+  function arrearsRecordsUrl(query: string) {
+    const joiner = query.includes('?') ? '&' : '?';
+    return `${query}${joiner}keyword=${encodeURIComponent(arrearsScopeTag)}`;
+  }
+
   afterAll(async () => {
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
-      if (billIds.length) await tx.financeBill.deleteMany({ where: { id: { in: billIds } } });
+      if (billIds.length) {
+        await tx.financeFlowAllocation.deleteMany({ where: { billId: { in: billIds } } });
+        await tx.financeBillItem.deleteMany({ where: { billId: { in: billIds } } });
+        await tx.financeBill.deleteMany({ where: { id: { in: billIds } } });
+      }
       if (memberIds.length) await tx.companyMember.deleteMany({ where: { id: { in: memberIds } } });
       if (positionIds.length) await tx.positionRole.deleteMany({ where: { id: { in: positionIds } } });
     });
@@ -206,8 +216,8 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
         tradeDirection: 'RECEIVABLE',
         sourceType: 'MANUAL_ENTRY',
         counterpartyType: 'TENANT',
-        counterpartyName: tenantName,
-        propertyAddressSnapshot: '测试-勿用 小区A 1幢101',
+        counterpartyName: `${tenantName} ${arrearsScopeTag}`,
+        propertyAddressSnapshot: `测试-勿用 小区A 1幢101 ${arrearsScopeTag}`,
         tradeDate,
         items: [{ feeSubjectId, itemTradeDate: tradeDate, amount, costBearingParty: 'TENANT' }],
       },
@@ -238,7 +248,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       });
     });
 
-    const list1 = await req('GET', '/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID', {
+    const list1 = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
       token: adminToken,
     });
     expect(list1.status).toBe(200);
@@ -256,17 +266,13 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     });
     expect(bad.status).toBe(200);
 
-    const listAfterBad = await req(
-      'GET',
-      '/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID',
-      { token: adminToken },
-    );
+    const listAfterBad = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+      token: adminToken,
+    });
     expect(listAfterBad.json.data.summary.unpaidDebtTotal).toBe('2000.00');
-    const badFilter = await req(
-      'GET',
-      '/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=BAD_DEBT',
-      { token: adminToken },
-    );
+    const badFilter = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=BAD_DEBT'), {
+      token: adminToken,
+    });
     expect(badFilter.json.data.items.some((r: { id: string }) => r.id === bill2.id)).toBe(true);
 
     const legacy = await req('GET', '/api/v1/finance/arrears', { token: adminToken });
@@ -279,8 +285,8 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
         tradeDirection: 'PAYABLE',
         sourceType: 'MANUAL_ENTRY',
         counterpartyType: 'LANDLORD',
-        counterpartyName: '测试-勿用 房东A',
-        propertyAddressSnapshot: '测试-勿用 小区A',
+        counterpartyName: `测试-勿用 房东A ${arrearsScopeTag}`,
+        propertyAddressSnapshot: `测试-勿用 小区A ${arrearsScopeTag}`,
         tradeDate: '2026-08-01',
         items: [{ feeSubjectId, itemTradeDate: '2026-08-01', amount: '5000.00', costBearingParty: 'LANDLORD' }],
       },
@@ -296,7 +302,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       },
     });
     expect(paySettle.status).toBe(200);
-    const payList = await req('GET', '/api/v1/finance/arrears-records?category=US_TO_OTHER&repaymentFilter=UNPAID', {
+    const payList = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=US_TO_OTHER&repaymentFilter=UNPAID'), {
       token: adminToken,
     });
     const payRow = payList.json.data.items.find((r: { id: string }) => r.id === payBill.json.data.id);
@@ -307,7 +313,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   });
 
   it('R6 金额与汇总遮蔽；旧接口形状不变', async () => {
-    const masked = await req('GET', '/api/v1/finance/arrears-records?category=OTHER_TO_US', { token: r6Token });
+    const masked = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US'), { token: r6Token });
     expect(masked.status).toBe(200);
     for (const row of masked.json.data.items) {
       if (row.tradeDirection === 'RECEIVABLE') {
