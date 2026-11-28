@@ -64,7 +64,7 @@
 
 ## 4. 列表稳定排序（#26 后续 N2）
 
-`listContracts` / 导出默认排序在相同 `createdAt` 或相同 `contractEnd` 时增加次级键 `id desc`，避免分页抖动。blast-radius 用例断言租客列表仍按 `createdAt` 倒序、平局行按 `id desc`；**本 PR 另改列表电话脱敏**：无权限时租客/房东列表电话由部分掩码改为 `REDACTED_PHONE`，有权角色仍为 `maskPhone` 形态。
+`listContracts` / 导出默认排序在相同 `createdAt` 或相同 `contractEnd` 时增加次级键 `id desc`，避免分页抖动。blast-radius：房东 spec 锁排序；租客 spec 锁种子金额、`createdAt` 日期序与有权 `maskPhone` 形态；**列表电话脱敏**：无权限时租客/房东列表与导出统一 `REDACTED_PHONE`。
 
 ## 5. 待采集（本 PR 不实锤）
 
