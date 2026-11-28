@@ -462,6 +462,7 @@ export function PlanTabPanel() {
         <QftPagination
           page={page}
           pageSize={pageSize}
+          pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
           total={rows.length}
           onPageChange={onPageChange}
           onPageSizeChange={onPageSizeChange}
