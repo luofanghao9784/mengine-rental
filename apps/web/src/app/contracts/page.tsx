@@ -21,6 +21,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
+import { REDACTED_MONEY, redactAggregate } from '../../../../../packages/domain-rules/src/redacted-money';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -37,6 +38,7 @@ import { ContractCheckoutModal } from '@/components/contracts/contract-checkout-
 import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
 import { ContractListShell } from '@/components/contracts/contract-list-shell';
 import { ContractRenewModal } from '@/components/contracts/contract-renew-modal';
+import { TenantContractList } from '@/components/contracts/tenant-contract-list';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import { AUDIT_GATE_LABELS, BUSINESS_TYPE_LABELS, CONTRACT_STATUS_BADGES } from '@/lib/labels';
@@ -296,7 +298,7 @@ function ContractsContent() {
       endDate,
       keyword.trim(),
     ],
-    enabled: Boolean(profile && (tab === 'tenant' || tab === 'landlord')),
+    enabled: Boolean(profile && tab === 'landlord'),
     queryFn: async () =>
       (await apiRequest<ContractRow[]>(`/api/v1/contracts?${contractQueryString}&pageSize=100`)).data,
   });
@@ -334,13 +336,17 @@ function ContractsContent() {
   }, [filteredContracts, page, pageSize]);
 
   const contractTotals = useMemo(() => {
-    let rentSum = 0;
-    let depositSum = 0;
-    for (const c of filteredContracts) {
-      rentSum += Number(c.rentPrice || 0);
-      depositSum += Number(c.depositMoney || 0);
-    }
-    return { rentSum, depositSum };
+    const sum = (pick: (row: ContractRow) => string | null) =>
+      redactAggregate(
+        filteredContracts.map((row) => {
+          const amount = pick(row);
+          return {
+            amount: amount && amount !== REDACTED_MONEY ? amount : '0.00',
+            visible: amount !== REDACTED_MONEY,
+          };
+        }),
+      );
+    return { rentSum: sum((row) => row.rentPrice), depositSum: sum((row) => row.depositMoney) };
   }, [filteredContracts]);
 
   const handleExportContractsExcel = async () => {
@@ -373,7 +379,7 @@ function ContractsContent() {
 
   const { data: counts } = useQuery({
     queryKey: ['contract-counts', profile?.companyId, rentType],
-    enabled: Boolean(profile && (tab === 'tenant' || tab === 'landlord')),
+    enabled: Boolean(profile && tab === 'landlord'),
     queryFn: async () =>
       (
         await apiRequest<{
@@ -638,7 +644,7 @@ function ContractsContent() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 py-1.5">
-              {(tab === 'tenant' || tab === 'landlord') && (
+              {tab === 'landlord' && (
                 <button
                   type="button"
                   onClick={() => void handleExportContractsExcel()}
@@ -648,16 +654,12 @@ function ContractsContent() {
                   导出 Excel
                 </button>
               )}
-              {(tab === 'tenant' || tab === 'landlord') && hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE) && (
+              {tab === 'landlord' && hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE) && (
                 <button
                   type="button"
                   onClick={() => {
                     setModalError(null);
-                    if (tab === 'landlord') {
-                      setLandlordModalState({ open: true, mode: 'create' });
-                    } else {
-                      setTenantModalState({ open: true, mode: 'create' });
-                    }
+                    setLandlordModalState({ open: true, mode: 'create' });
                   }}
                   className="mw-btn-primary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium"
                 >
@@ -695,7 +697,7 @@ function ContractsContent() {
           </div>
 
           {/* QFT 2-Row Filter Bar + Status Pills */}
-          {(tab === 'tenant' || tab === 'landlord') && (
+          {tab === 'landlord' && (
             <div className="space-y-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="flex items-center gap-1">
@@ -885,64 +887,68 @@ function ContractsContent() {
             </div>
           )}
 
-          {/* TENANT / LANDLORD CONTRACT TABLE */}
-          {(() => {
-            const contractTable = (tab === 'tenant' || tab === 'landlord') ? (
+          {tab === 'tenant' && (
+            <ContractListShell rentType="TENANT_RECEIVABLE">
+              <TenantContractList
+                stores={stores ?? []}
+                canCreate={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
+                canSign={hasPermission(AUTH_CODES.CONTRACT_TREATY_SIGN)}
+                canCheckout={hasPermission(AUTH_CODES.CONTRACT_TREATY_CHECKOUT)}
+                canRenew={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
+                canEdit={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
+                onRegister={() => {
+                  setModalError(null);
+                  setTenantModalState({ open: true, mode: 'create' });
+                }}
+                onSign={(row) => void handleSign(row)}
+                onUpload={(row) => {
+                  setModalError(null);
+                  setPaperSignTarget(row);
+                }}
+                onCheckout={(row) => setCheckoutTarget(row)}
+                onExchange={(row) => setExchangeTarget(row)}
+                onRenew={(row) => openRenewModal(row)}
+                onNotice={setStatusNotice}
+                onError={setErrorMsg}
+              />
+            </ContractListShell>
+          )}
+
+          {/* LANDLORD CONTRACT TABLE */}
+          {tab === 'landlord' && (
             <div className="flex flex-1 flex-col">
               <div className="mw-saas-sheet-body max-h-[calc(100vh-330px)] overflow-auto">
                 <table className="mw-qft-table">
                   <thead>
-                    {tab === 'tenant' ? (
-                      <tr>
-                        <th>合同状态</th>
-                        <th>签字状态</th>
-                        <th>店面</th>
-                        <th>业务类型</th>
-                        <th>房源编号</th>
-                        <th>物业地址</th>
-                        <th>房号</th>
-                        <th>租客姓名 / 电话</th>
-                        <th>主体性质</th>
-                        <th>合同起止</th>
-                        <th>月租金</th>
-                        <th>押金</th>
-                        <th>合同类型</th>
-                        <th>合同性质</th>
-                        <th>业务员 / 协助人 / 管家</th>
-                        <th>申报状态</th>
-                        <th className="mw-qft-sticky-right">操作</th>
-                      </tr>
-                    ) : (
-                      <tr>
-                        <th>合同状态</th>
-                        <th>签字状态</th>
-                        <th>店面</th>
-                        <th>业务类型</th>
-                        <th>房源编号</th>
-                        <th>物业地址</th>
-                        <th>房东姓名 / 电话</th>
-                        <th>主体性质</th>
-                        <th>合同起止</th>
-                        <th>月租金</th>
-                        <th>押金</th>
-                        <th>合同类型</th>
-                        <th>合同性质</th>
-                        <th>业务员 / 协助人 / 管家</th>
-                        <th className="mw-qft-sticky-right">操作</th>
-                      </tr>
-                    )}
+                    <tr>
+                      <th>合同状态</th>
+                      <th>签字状态</th>
+                      <th>店面</th>
+                      <th>业务类型</th>
+                      <th>房源编号</th>
+                      <th>物业地址</th>
+                      <th>房东姓名 / 电话</th>
+                      <th>主体性质</th>
+                      <th>合同起止</th>
+                      <th>月租金</th>
+                      <th>押金</th>
+                      <th>合同类型</th>
+                      <th>合同性质</th>
+                      <th>业务员 / 协助人 / 管家</th>
+                      <th className="mw-qft-sticky-right">操作</th>
+                    </tr>
                   </thead>
                   <tbody>
                     {isLoading ? (
                       <tr>
-                        <td colSpan={tab === 'tenant' ? 17 : 15} className="px-4 py-10 text-center text-[#8b8fa3]">
+                        <td colSpan={15} className="px-4 py-10 text-center text-[#8b8fa3]">
                           正在加载合同列表...
                         </td>
                       </tr>
                     ) : pagedContracts.length === 0 ? (
                       <tr>
-                        <td colSpan={tab === 'tenant' ? 17 : 15} className="px-4 py-12 text-center text-[#8b8fa3]">
-                          暂无匹配的{tab === 'landlord' ? '房东' : '租客'}合同记录
+                        <td colSpan={15} className="px-4 py-12 text-center text-[#8b8fa3]">
+                          暂无匹配的房东合同记录
                         </td>
                       </tr>
                     ) : (
@@ -992,11 +998,6 @@ function ContractsContent() {
                             <td className="max-w-[180px] truncate px-3 py-2 text-[#191b2e]" title={c.propertyAddressSnapshot}>
                               {c.propertyAddressSnapshot}
                             </td>
-                            {tab === 'tenant' && (
-                              <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">
-                                {c.roomNumberSnapshot || '整套'}
-                              </td>
-                            )}
                             <td className="whitespace-nowrap px-3 py-2">
                               <div className="font-medium text-[#191b2e]">{c.counterpartyNameSnapshot}</div>
                               <div className="font-mono text-[11px] text-[#8b8fa3]">{c.counterpartyPhoneMasked}</div>
@@ -1008,14 +1009,14 @@ function ContractsContent() {
                               {c.contractStart} ~ {c.contractEnd}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums">
-                              {c.rentPrice != null ? (
+                              {c.rentPrice != null && c.rentPrice !== REDACTED_MONEY ? (
                                 `¥${c.rentPrice}`
                               ) : (
                                 <span className="text-[11px] font-normal text-[#8b8fa3]">无权查看</span>
                               )}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368] tabular-nums">
-                              {c.depositMoney != null ? (
+                              {c.depositMoney != null && c.depositMoney !== REDACTED_MONEY ? (
                                 `¥${c.depositMoney}`
                               ) : (
                                 <span className="text-[11px] text-[#8b8fa3]">无权查看</span>
@@ -1027,26 +1028,12 @@ function ContractsContent() {
                             <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
                               {c.contractNature ? CONTRACT_NATURE_LABELS[c.contractNature] || c.contractNature : '新签合同'}
                             </td>
-                            {tab === 'tenant' ? (
-                              <>
-                                <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                                  <div>{c.salesmanName || '—'}</div>
-                                  <div className="text-[11px] text-[#8b8fa3]">
-                                    协：{c.helperName || '—'} · 管：{c.housekeeperName || c.butlerName || '—'}
-                                  </div>
-                                </td>
-                                <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                                  {c.declaredStatus ? DECLARED_STATUS_LABELS[c.declaredStatus] || c.declaredStatus : '未申报'}
-                                </td>
-                              </>
-                            ) : (
-                              <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                                <div>{c.salesmanName || '—'}</div>
-                                <div className="text-[11px] text-[#8b8fa3]">
-                                  协：{c.helperName || '—'} · 管：{c.housekeeperName || c.butlerName || '—'}
-                                </div>
-                              </td>
-                            )}
+                            <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+                              <div>{c.salesmanName || '—'}</div>
+                              <div className="text-[11px] text-[#8b8fa3]">
+                                协：{c.helperName || '—'} · 管：{c.housekeeperName || c.butlerName || '—'}
+                              </div>
+                            </td>
                             <td className="mw-qft-sticky-right">
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
@@ -1119,23 +1106,16 @@ function ContractsContent() {
                       共 <strong className="font-semibold text-[#191b2e]">{filteredContracts.length}</strong> 份合同
                     </span>
                     <span className="font-mono">
-                      月租合计：<strong className="text-[#191b2e]">¥{contractTotals.rentSum.toFixed(2)}</strong>
+                      月租合计：<strong className="text-[#191b2e]">{contractTotals.rentSum === REDACTED_MONEY ? REDACTED_MONEY : `¥${contractTotals.rentSum}`}</strong>
                     </span>
                     <span className="font-mono">
-                      押金合计：<strong className="text-[#191b2e]">¥{contractTotals.depositSum.toFixed(2)}</strong>
+                      押金合计：<strong className="text-[#191b2e]">{contractTotals.depositSum === REDACTED_MONEY ? REDACTED_MONEY : `¥${contractTotals.depositSum}`}</strong>
                     </span>
                   </div>
                 }
               />
             </div>
-            ) : null;
-            if (tab === 'tenant' && contractTable) {
-              return (
-                <ContractListShell rentType="TENANT_RECEIVABLE">{contractTable}</ContractListShell>
-              );
-            }
-            return contractTable;
-          })()}
+          )}
 
           {/* ENTERPRISE TAB */}
           {tab === 'enterprise' && (
