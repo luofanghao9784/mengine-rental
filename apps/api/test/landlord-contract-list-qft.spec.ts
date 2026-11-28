@@ -374,7 +374,14 @@ describe('全房通房东合同列表', () => {
     tenantMoneyId = await registerTenant(storeA, stamp);
 
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
-      await tx.room.updateMany({ where: { housingId: { in: createdHousingIds } }, data: { salesmanMemberId: r4MemberId } });
+      await tx.contractTreaty.update({
+        where: { id: landlordId },
+        data: { salesmanMemberId: r4MemberId, creatorMemberId: r4MemberId },
+      });
+      await tx.room.updateMany({
+        where: { housingId: primary.housingId },
+        data: { salesmanMemberId: r4MemberId },
+      });
       const sameDate = new Date('2026-11-20T08:00:00.000Z');
       await tx.contractTreaty.updateMany({
         where: { id: { in: [landlordId, landlordId2] } },
@@ -460,9 +467,8 @@ describe('全房通房东合同列表', () => {
     const res = await list(adminToken, 'LANDLORD_PAYABLE', { tabStatus: '合约中' });
     expectOk(res, 200);
     expect(res.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
-    const moved = await list(adminToken, 'LANDLORD_PAYABLE', { tabStatus: '将搬入' as string });
-    expectOk(moved, 200);
-    expect(moved.json.data).toEqual([]);
+    const moved = await list(adminToken, 'LANDLORD_PAYABLE', { tabStatus: '将搬入' });
+    expect(moved.status).toBe(400);
   });
 
   it('综合查询：无电话权限时完整电话不得命中', async () => {
