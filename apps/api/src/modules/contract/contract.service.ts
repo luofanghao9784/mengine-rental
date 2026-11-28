@@ -20,6 +20,7 @@ import {
   resolveFieldVisible,
   hmacBlindIndex,
   REDACTED_MONEY,
+  REDACTED_PHONE,
   redactMoney,
   resolveContractRowActions,
   maskBankAccount,
@@ -323,8 +324,11 @@ function contractListOrder(
   tenant: TenantContext,
   coreCtx: ContractCoreFieldContext,
   filters: ContractListQuery,
-): Prisma.ContractTreatyOrderByWithRelationInput {
-  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') return { createdAt: 'desc' };
+): Prisma.ContractTreatyOrderByWithRelationInput | Prisma.ContractTreatyOrderByWithRelationInput[] {
+  const stableTail: Prisma.ContractTreatyOrderByWithRelationInput = { id: 'desc' };
+  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') {
+    return [{ createdAt: 'desc' }, stableTail];
+  }
   if (!tenant.isSuperManager) {
     const perms = evaluateFieldPermissions(tenant);
     const landlord = filters.rentType === 'LANDLORD_PAYABLE';
@@ -338,9 +342,9 @@ function contractListOrder(
         isButler: false,
       }),
     ));
-    if (!everyRowVisible) return { createdAt: 'desc' };
+    if (!everyRowVisible) return [{ createdAt: 'desc' }, stableTail];
   }
-  return { contractEnd: filters.expireSort };
+  return [{ contractEnd: filters.expireSort }, stableTail];
 }
 
 /**
@@ -770,7 +774,7 @@ export class ContractService {
       roomNumberSnapshot: c.roomNumberSnapshot,
       tenantNature: c.counterpartyNature ?? 'PERSONAL',
       counterpartyNameSnapshot: canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot),
-      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : maskPhone(c.counterpartyPhoneMasked),
+      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE,
       otherPhoneMasked: canSeePhone ? (c.otherPhoneMasked ?? null) : null,
       idAddress: canSeeAddress ? (c.idAddress ?? null) : null,
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
@@ -966,7 +970,7 @@ export class ContractService {
             canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'endDate', selfMatch));
 
         const personName = canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot);
-        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : '***********';
+        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE;
         const rentPriceVal = canSeePrice ? toMoneyStr(c.rentPrice) : REDACTED_MONEY;
         const depositMoneyVal = canSeeDeposit ? toMoneyStr(c.depositMoney) : REDACTED_MONEY;
         const period =

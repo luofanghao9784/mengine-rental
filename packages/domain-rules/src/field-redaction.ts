@@ -5,6 +5,7 @@ import { toMoneyStr, type DecimalInput } from './money';
 import { REDACTED_MONEY } from './redacted-money';
 
 export { REDACTED_MONEY, redactAggregate } from './redacted-money';
+export { REDACTED_PHONE } from './redacted-phone';
 
 export type RedactionParty = 'TENANT' | 'LANDLORD';
 

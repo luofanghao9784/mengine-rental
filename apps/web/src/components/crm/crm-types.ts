@@ -46,3 +46,43 @@ export interface ReserveHousingRow {
   followUpLogs?: FollowUpLogEntry[];
   createdAt?: string;
 }
+
+export interface ReserveCustomerRow {
+  id: string;
+  storeId: string;
+  storeName: string;
+  groupId?: string | null;
+  demandKind?: 'RENT' | 'BUY' | string;
+  contactType?: 'PHONE' | 'WECHAT' | 'QQ' | string | null;
+  dataSource?: string | null;
+  createdByMemberId?: string | null;
+  createdByName?: string | null;
+  clientSurname: string;
+  salutation: string | null;
+  phoneMasked: string | null;
+  seekRentAddress: string | null;
+  businessType: string | null;
+  rentScope?: 'WHOLE' | 'JOINT' | 'ANY' | 'CENTRALIZED' | string;
+  rentTypeLabel?: string | null;
+  demandTypeCode?: string | null;
+  layoutRooms?: string | null;
+  layoutLabel?: string | null;
+  purposeCode?: string | null;
+  purposeLabel?: string | null;
+  sourceChannelCode?: string | null;
+  sourceChannelLabel?: string | null;
+  minArea?: string | null;
+  maxArea?: string | null;
+  minMoney: string | null;
+  maxMoney: string | null;
+  urgencyLevel: string | null;
+  clientState: string;
+  publicOrPrivate: number;
+  salesmanMemberId?: string | null;
+  salesmanName?: string | null;
+  followerMemberId?: string | null;
+  followUpAt: string | null;
+  followUpCount?: number;
+  followUpLogs?: FollowUpLogEntry[];
+  createdAt?: string;
+}

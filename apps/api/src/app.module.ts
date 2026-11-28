@@ -8,6 +8,8 @@ import { ContractController } from './modules/contract/contract.controller';
 import { ContractService } from './modules/contract/contract.service';
 import { CrmController } from './modules/crm/crm.controller';
 import { CrmService } from './modules/crm/crm.service';
+import { ArrearsController } from './modules/finance/arrears.controller';
+import { ArrearsService } from './modules/finance/arrears.service';
 import { FinanceController } from './modules/finance/finance.controller';
 import { FinanceExcelService } from './modules/finance/finance-excel.service';
 import { FinanceService } from './modules/finance/finance.service';
@@ -46,6 +48,7 @@ import { RoomMediaService } from './modules/property/room-media.service';
     MarketingBusinessController,
     LeaseExtensionsController,
     LeasingSubmenusController,
+    ArrearsController,
   ],
   providers: [
     TenantPrismaService,
@@ -65,6 +68,7 @@ import { RoomMediaService } from './modules/property/room-media.service';
     QftLeaseExtensionsService,
     LeasingSubmenusService,
     WorkbenchService,
+    ArrearsService,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: RbacGuard },
     { provide: APP_INTERCEPTOR, useClass: ResponseEnvelopeInterceptor },

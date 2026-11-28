@@ -226,7 +226,7 @@ describe('B2 批量修改业务员：房源与客源各打各的接口', () => {
   });
 
   const tabSource = readFileSync(path.join(__dirname, 'reserve-housing-tab.tsx'), 'utf8');
-  const pageSource = readFileSync(path.join(__dirname, '../../app/crm/page.tsx'), 'utf8');
+  const customerTabSource = readFileSync(path.join(__dirname, 'reserve-customer-tab.tsx'), 'utf8');
 
   it('房源 tab 只提交房源接口，且不看当前页签变量', () => {
     expect(tabSource.includes('/api/v1/crm/reserve-housings/batch-salesman')).toBe(true);
@@ -240,27 +240,28 @@ describe('B2 批量修改业务员：房源与客源各打各的接口', () => {
     expect(submitFn.includes('reserve-customers')).toBe(false);
   });
 
-  it('page 里的批量弹窗只服务储备客源', () => {
-    const pageSubmitFn = pageSource.slice(
-      pageSource.indexOf('const handleSubmitBatchSalesman'),
-      pageSource.indexOf('const activeCustomerForMenu'),
-    );
-    expect(pageSubmitFn.includes('/api/v1/crm/reserve-customers/batch-salesman')).toBe(true);
-    expect(pageSubmitFn.includes('reserve-housings')).toBe(false);
-    expect(pageSubmitFn.includes("tab === 'housings'")).toBe(false);
-    expect(pageSource.includes('批量修改储备客源业务员')).toBe(true);
+  it('批量改业务员：客源逻辑在 reserve-customer-tab，不在 page 内联', () => {
+    expect(customerTabSource.includes('RESERVE_CUSTOMER_BATCH_SALESMAN_ENDPOINT')).toBe(true);
+    expect(customerTabSource.includes('reserve-housings/batch-salesman')).toBe(false);
+    const pageSource = readFileSync(path.join(__dirname, '../../app/crm/page.tsx'), 'utf8');
+    expect(pageSource.includes('reserve-customers/batch-salesman')).toBe(false);
+    expect(pageSource.includes('批量修改储备客源业务员')).toBe(false);
+    expect(customerTabSource.includes('批量修改储备客源业务员')).toBe(true);
+    expect(customerTabSource.includes("targetType: 'RESERVE_CUSTOMER'")).toBe(true);
+    expect(pageSource.includes('<ReserveCustomerTab')).toBe(true);
   });
+
 });
 
-describe('储备房源搬家等价性：储备客源视图仍从 page.tsx 渲染', () => {
+describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗', () => {
   const pageSource = readFileSync(path.join(__dirname, '../../app/crm/page.tsx'), 'utf8');
 
-  it('page.tsx 保留储备客源视图与两个页签', () => {
+  it('page.tsx 保留两个 CRM 页签切换', () => {
     expect(pageSource.includes("tab === 'customers'")).toBe(true);
     expect(pageSource.includes('储备客源')).toBe(true);
-    expect(pageSource.includes('录入求租')).toBe(true);
     expect(pageSource.includes("switchTab('housings')")).toBe(true);
     expect(pageSource.includes("switchTab('customers')")).toBe(true);
+    expect(pageSource.includes('reserve-customer')).toBe(true);
   });
 
   it('page.tsx 不再内联储备房源的表格与录入弹窗', () => {
@@ -269,9 +270,12 @@ describe('储备房源搬家等价性：储备客源视图仍从 page.tsx 渲染
     expect(pageSource.includes('RESERVE_HOUSING_COLUMN_LABELS')).toBe(false);
   });
 
-  it('page.tsx 用抽出的储备房源组件接线', () => {
+  it('page.tsx 用抽出的储备房源/客源组件接线', () => {
     expect(pageSource.includes('<ReserveHousingTab')).toBe(true);
+    expect(pageSource.includes('<ReserveCustomerTab')).toBe(true);
     expect(pageSource.includes('tabButtons={tabButtons}')).toBe(true);
     expect(pageSource.includes("from '@/components/crm/reserve-housing-tab'")).toBe(true);
+    expect(pageSource.includes("from '@/components/crm/reserve-customer-tab'")).toBe(true);
+    expect(pageSource.includes('录入求租')).toBe(false);
   });
 });
