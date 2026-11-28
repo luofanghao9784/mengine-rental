@@ -1,6 +1,21 @@
 import { z } from 'zod';
-import { BusinessTypeSchema, decimalMoneySchema, uuidSchema } from './schemas';
 import { isReserveCustomerForbiddenStorageValue } from './reserve-customer-display';
+import { BusinessTypeSchema, decimalMoneySchema, uuidSchema } from './schemas';
+
+function rejectForbiddenReserveCustomerStorage(
+  entries: ReadonlyArray<readonly [string, string | null | undefined]>,
+  ctx: z.RefinementCtx,
+) {
+  for (const [path, value] of entries) {
+    if (value != null && value !== '' && isReserveCustomerForbiddenStorageValue(value)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '不得写入展示占位文案',
+        path: [path],
+      });
+    }
+  }
+}
 
 /** 求租 / 求购 tab 过滤 */
 export const RESERVE_CUSTOMER_DEMAND_KIND_VALUES = ['RENT', 'BUY'] as const;
@@ -95,7 +110,19 @@ const legacyCreateReserveCustomerSchema = z.object({
   maxMoney: decimalMoneySchema.nullable().optional(),
   urgencyLevel: z.string().max(32).nullable().optional(),
   publicOrPrivate: z.union([z.literal(1), z.literal(2)]).default(1),
-}).strict();
+})
+  .strict()
+  .superRefine((data, ctx) => {
+    rejectForbiddenReserveCustomerStorage(
+      [
+        ['purposeCode', data.purposeCode],
+        ['sourceChannelCode', data.sourceChannelCode],
+        ['demandTypeCode', data.demandTypeCode],
+        ['seekRentAddress', data.seekRentAddress],
+      ],
+      ctx,
+    );
+  });
 
 const qftCreateReserveCustomerSchema = z
   .object({
@@ -136,6 +163,16 @@ const qftCreateReserveCustomerSchema = z
     if (minM > maxM) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: '价格下限不能大于上限', path: ['minMoney'] });
     }
+    rejectForbiddenReserveCustomerStorage(
+      [
+        ['purposeCode', data.purposeCode],
+        ['sourceChannelCode', data.sourceChannelCode],
+        ['layoutRooms', data.layoutRooms],
+        ['dataSource', data.dataSource],
+        ['seekRentAddress', data.seekRentAddress],
+      ],
+      ctx,
+    );
   });
 
 /** 录入：带 rentScope 走全房通表单；否则走搬家前旧口径（等价测试锁死旧形状）。 */
@@ -166,19 +203,16 @@ export const UpdateReserveCustomerRequestSchema = z
     followUpNote: z.string().max(1000).optional(),
   })
   .superRefine((data, ctx) => {
-    for (const [path, value] of [
-      ['purposeCode', data.purposeCode],
-      ['sourceChannelCode', data.sourceChannelCode],
-      ['layoutRooms', data.layoutRooms],
-    ] as const) {
-      if (value != null && value !== '' && isReserveCustomerForbiddenStorageValue(value)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: '不得写入展示占位文案',
-          path: [path],
-        });
-      }
-    }
+    rejectForbiddenReserveCustomerStorage(
+      [
+        ['purposeCode', data.purposeCode],
+        ['sourceChannelCode', data.sourceChannelCode],
+        ['layoutRooms', data.layoutRooms],
+        ['dataSource', data.dataSource],
+        ['seekRentAddress', data.seekRentAddress],
+      ],
+      ctx,
+    );
     if (data.rentScope === 'CENTRALIZED') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

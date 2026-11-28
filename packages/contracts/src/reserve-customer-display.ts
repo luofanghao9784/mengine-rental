@@ -69,6 +69,20 @@ export function isReserveCustomerForbiddenStorageValue(value: string | null | un
   return false;
 }
 
+export interface ReserveCustomerStorageFieldRef {
+  path: string;
+  value: string | null | undefined;
+}
+
+/** 筛出不得入库的占位/展示文案字段（create/update 共用）。 */
+export function findForbiddenReserveCustomerStorageFields(
+  fields: readonly ReserveCustomerStorageFieldRef[],
+): ReserveCustomerStorageFieldRef[] {
+  return fields.filter(
+    (f) => f.value != null && f.value !== '' && isReserveCustomerForbiddenStorageValue(f.value),
+  );
+}
+
 export function formatReserveCustomerLayoutLabel(
   demandTypeCode: string | null | undefined,
   layoutRoomsFromQft: string | null | undefined,

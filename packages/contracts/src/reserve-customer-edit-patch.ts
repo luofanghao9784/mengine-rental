@@ -3,11 +3,6 @@ import {
   isLegacyDemandTypeCode,
   RESERVE_CUSTOMER_SOURCE_ALL_LABEL,
 } from './reserve-customer-display';
-import {
-  RESERVE_CUSTOMER_PURPOSE_OPTIONS,
-  RESERVE_CUSTOMER_SOURCE_OPTIONS,
-} from './schemas-reserve-customer';
-
 /** 储备客源录入/编辑弹窗字段快照；编辑保存时与打开时的 baseline 做 diff。 */
 export interface ReserveCustomerQftFormSnapshot {
   storeId: string;
@@ -71,15 +66,9 @@ function rentScopeFromRow(row: ReserveCustomerEditRowInput): ReserveCustomerQftF
 
 /** 编辑弹窗打开时的 baseline（与表单控件值一致，用途/来源存库内原始码，不含展示文案）。 */
 export function reserveCustomerRowToEditFormSnapshot(row: ReserveCustomerEditRowInput): ReserveCustomerQftFormSnapshot {
-  let sourceChannelCode = RESERVE_CUSTOMER_SOURCE_ALL_LABEL;
-  if (row.sourceChannelCode) {
-    const raw = row.sourceChannelCode;
-    if ((RESERVE_CUSTOMER_SOURCE_OPTIONS as readonly string[]).includes(raw)) {
-      sourceChannelCode = raw;
-    } else {
-      sourceChannelCode = raw;
-    }
-  }
+  const sourceChannelCode = row.sourceChannelCode
+    ? row.sourceChannelCode
+    : RESERVE_CUSTOMER_SOURCE_ALL_LABEL;
   const layoutRooms = isLegacyDemandTypeCode(row.demandTypeCode)
     ? formatReserveCustomerLayoutLabel(row.demandTypeCode, row.layoutRooms)
     : (row.layoutRooms ?? '');
@@ -105,12 +94,22 @@ export function reserveCustomerRowToEditFormSnapshot(row: ReserveCustomerEditRow
   };
 }
 
+/** 与 web `normalizeMoneyInput` 同口径：合法则补全两位小数，非法原样返回供后端 400。 */
+export function normalizeMoneyInputForPatch(raw: string, fallback = '0.00'): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^-?\d+(\.\d{1,2})?$/.test(trimmed)) return trimmed;
+  const neg = trimmed.startsWith('-');
+  const unsigned = neg ? trimmed.slice(1) : trimmed;
+  const [intPart, fracPart = ''] = unsigned.split('.');
+  const cleanInt = String(BigInt(intPart));
+  const cleanFrac = fracPart.padEnd(2, '0');
+  if (cleanInt === '0' && cleanFrac === '00') return fallback;
+  return `${neg ? '-' : ''}${cleanInt}.${cleanFrac}`;
+}
+
 function moneyForPatch(value: string): string | null {
-  const t = value.trim();
-  if (!t) return null;
-  const n = Number(t);
-  if (!Number.isFinite(n)) return t;
-  return n.toFixed(2);
+  return normalizeMoneyInputForPatch(value);
 }
 
 /**
@@ -174,8 +173,4 @@ export function buildReserveCustomerEditPatch(
   if (phone) body.phone = phone;
 
   return body;
-}
-
-export function isUnknownReserveCustomerPurposeCode(code: string): boolean {
-  return Boolean(code) && !(RESERVE_CUSTOMER_PURPOSE_OPTIONS as readonly string[]).includes(code);
 }

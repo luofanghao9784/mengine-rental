@@ -37,6 +37,8 @@ export interface ReserveCustomerFormModalProps {
   open: boolean;
   mode: 'create' | 'edit';
   form: ReserveCustomerQftFormValues;
+  /** 编辑打开时的求租类型 baseline；集中（旧口径）选项仅当 baseline 为 CENTRALIZED 时出现（N15）。 */
+  editBaselineRentScope?: ReserveCustomerQftFormValues['rentScope'];
   onFormChange: (next: ReserveCustomerQftFormValues) => void;
   stores: Array<{ id: string; storeName: string }>;
   groups: Array<{ id: string; groupName: string }>;
@@ -52,6 +54,7 @@ export function ReserveCustomerFormModal({
   open,
   mode,
   form,
+  editBaselineRentScope,
   onFormChange,
   stores,
   groups,
@@ -70,7 +73,7 @@ export function ReserveCustomerFormModal({
     ? RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS
     : [
         ...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS,
-        ...(form.rentScope === 'CENTRALIZED'
+        ...(editBaselineRentScope === 'CENTRALIZED'
           ? [{ value: 'CENTRALIZED' as const, label: '集中（旧口径）' }]
           : []),
       ];

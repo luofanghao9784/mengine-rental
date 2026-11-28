@@ -887,6 +887,7 @@ export function ReserveCustomerTab({
           open={formOpen}
           mode={formMode}
           form={formState}
+          editBaselineRentScope={editFormBaseline?.rentScope}
           onFormChange={setFormState}
           stores={stores ?? []}
           groups={groups ?? []}

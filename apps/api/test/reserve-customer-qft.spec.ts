@@ -10,6 +10,7 @@ import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import {
   RESERVE_CUSTOMER_EXPORT_HEADERS,
   RESERVE_CUSTOMER_PENDING_COLLECT_LABEL,
+  RESERVE_CUSTOMER_SOURCE_ALL_LABEL,
   buildReserveCustomerEditPatch,
   reserveCustomerRowToEditFormSnapshot,
 } from '@mengine/contracts';
@@ -262,6 +263,27 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     const res = await req('GET', `/api/v1/crm/reserve-customers?pageSize=100${query ? `&${query}` : ''}`, { token });
     expect(res.status).toBe(200);
     return res.json.data as CustomerRow[];
+  }
+
+  function listRowToEditSnapshot(row: CustomerRow) {
+    return reserveCustomerRowToEditFormSnapshot({
+      storeId: row.storeId,
+      salesmanMemberId: row.salesmanMemberId,
+      sourceChannelCode: row.sourceChannelCode,
+      clientSurname: row.clientSurname,
+      contactType: row.contactType,
+      businessType: row.businessType,
+      rentScope: row.rentScope,
+      demandTypeCode: row.demandTypeCode,
+      layoutRooms: row.layoutRooms,
+      purposeCode: row.purposeCode,
+      minArea: row.minArea,
+      maxArea: row.maxArea,
+      minMoney: row.minMoney,
+      maxMoney: row.maxMoney,
+      urgencyLevel: row.urgencyLevel,
+      seekRentAddress: row.seekRentAddress,
+    });
   }
 
   function sheetRows(raw: Buffer): Array<Array<string | number>> {
@@ -701,21 +723,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(listed.layoutLabel).toBe('合租求租（旧口径）');
 
     const listedRow = (await listCustomers(adminToken)).find((r) => r.id === created.json.data.id)!;
-    const baseline = reserveCustomerRowToEditFormSnapshot({
-      storeId: listedRow.storeId,
-      clientSurname: listedRow.clientSurname ?? `测试-勿用 B1-${tag}`,
-      contactType: listedRow.contactType,
-      businessType: listedRow.businessType,
-      rentScope: listedRow.rentScope,
-      demandTypeCode: listedRow.demandTypeCode,
-      layoutRooms: listedRow.layoutRooms,
-      purposeCode: listedRow.purposeCode,
-      sourceChannelCode: listedRow.sourceChannelCode,
-      minMoney: listedRow.minMoney,
-      maxMoney: listedRow.maxMoney,
-      urgencyLevel: listedRow.urgencyLevel,
-      seekRentAddress: listedRow.seekRentAddress,
-    });
+    const baseline = listRowToEditSnapshot(listedRow);
     const patchOnly = await req('PATCH', `/api/v1/crm/reserve-customers/${created.json.data.id}`, {
       token: adminToken,
       body: buildReserveCustomerEditPatch({ ...baseline, urgencyLevel: 'LOW' }, baseline),
@@ -752,18 +760,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
       });
     });
     let row = (await listCustomers(adminToken)).find((r) => r.id === nullPurpose.json.data.id)!;
-    const baseNull = reserveCustomerRowToEditFormSnapshot({
-      storeId: row.storeId,
-      clientSurname: row.clientSurname,
-      businessType: row.businessType,
-      rentScope: row.rentScope,
-      demandTypeCode: row.demandTypeCode,
-      layoutRooms: row.layoutRooms,
-      purposeCode: null,
-      minMoney: row.minMoney,
-      maxMoney: row.maxMoney,
-      urgencyLevel: row.urgencyLevel,
-    });
+    const baseNull = listRowToEditSnapshot({ ...row, purposeCode: null });
     const patchNull = await req('PATCH', `/api/v1/crm/reserve-customers/${row.id}`, {
       token: adminToken,
       body: buildReserveCustomerEditPatch({ ...baseNull, urgencyLevel: 'LOW' }, baseNull),
@@ -789,18 +786,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(xyz.status).toBe(201);
     createdCustomerIds.push(xyz.json.data.id);
     row = (await listCustomers(adminToken)).find((r) => r.id === xyz.json.data.id)!;
-    const baseXyz = reserveCustomerRowToEditFormSnapshot({
-      storeId: row.storeId,
-      clientSurname: row.clientSurname,
-      businessType: row.businessType,
-      rentScope: row.rentScope,
-      demandTypeCode: row.demandTypeCode,
-      layoutRooms: row.layoutRooms,
-      purposeCode: 'lease_xyz',
-      minMoney: row.minMoney,
-      maxMoney: row.maxMoney,
-      urgencyLevel: row.urgencyLevel,
-    });
+    const baseXyz = listRowToEditSnapshot(row);
     const patchXyz = await req('PATCH', `/api/v1/crm/reserve-customers/${row.id}`, {
       token: adminToken,
       body: buildReserveCustomerEditPatch({ ...baseXyz, urgencyLevel: 'MEDIUM' }, baseXyz),
@@ -856,23 +842,91 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(created2.status).toBe(201);
     createdCustomerIds.push(created2.json.data.id);
     const row2 = (await listCustomers(adminToken)).find((r) => r.id === created2.json.data.id)!;
-    const base2 = reserveCustomerRowToEditFormSnapshot({
-      storeId: row2.storeId,
-      clientSurname: row2.clientSurname,
-      businessType: row2.businessType,
-      rentScope: row2.rentScope,
-      demandTypeCode: row2.demandTypeCode,
-      layoutRooms: row2.layoutRooms,
-      minMoney: row2.minMoney,
-      maxMoney: row2.maxMoney,
-      urgencyLevel: row2.urgencyLevel,
-    });
+    const base2 = listRowToEditSnapshot(row2);
     const layoutPatch = await req('PATCH', `/api/v1/crm/reserve-customers/${row2.id}`, {
       token: adminToken,
       body: buildReserveCustomerEditPatch({ ...base2, layoutRooms: '2室' }, base2),
     });
     expect(layoutPatch.status).toBe(200);
     expect((await rawRow(row2.id)).demandTypeCode).toBe('2室');
+  });
+
+  it('B7 录入与编辑拒绝占位文案；新行不得改为集中；来源 PATCH 落库（MF7b/MF11）', async () => {
+    const qftPurpose = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: qftBody({ purposeCode: RESERVE_CUSTOMER_PENDING_COLLECT_LABEL }),
+    });
+    expect(qftPurpose.status).toBe(400);
+
+    const qftSource = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: qftBody({ sourceChannelCode: RESERVE_CUSTOMER_SOURCE_ALL_LABEL }),
+    });
+    expect(qftSource.status).toBe(400);
+
+    const qftLayout = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: qftBody({ layoutRooms: '合租求租（旧口径）' }),
+    });
+    expect(qftLayout.status).toBe(400);
+
+    const qftAddr = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: qftBody({ seekRentAddress: RESERVE_CUSTOMER_PENDING_COLLECT_LABEL }),
+    });
+    expect(qftAddr.status).toBe(400);
+
+    const legacyLayout = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        clientSurname: `测试-勿用 B7-legacy-${tag}`,
+        phone: newPhone(),
+        businessType: 'WHOLE',
+        demandTypeCode: '合租求租（旧口径）',
+        minMoney: '1000.00',
+        maxMoney: '2000.00',
+        publicOrPrivate: 1,
+      },
+    });
+    expect(legacyLayout.status).toBe(400);
+
+    const legacyPurpose = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        clientSurname: `测试-勿用 B7-legacy-p-${tag}`,
+        phone: newPhone(),
+        businessType: 'WHOLE',
+        demandTypeCode: '2室',
+        purposeCode: RESERVE_CUSTOMER_PENDING_COLLECT_LABEL,
+        minMoney: '1000.00',
+        maxMoney: '2000.00',
+        publicOrPrivate: 1,
+      },
+    });
+    expect(legacyPurpose.status).toBe(400);
+
+    const fresh = await createCustomer(adminToken, { clientSurname: `测试-勿用 B7-whole-${tag}` });
+    const centralizedBt = await req('PATCH', `/api/v1/crm/reserve-customers/${fresh.id}`, {
+      token: adminToken,
+      body: { businessType: 'CENTRALIZED' },
+    });
+    expect(centralizedBt.status).toBe(400);
+    expect((await rawRow(fresh.id)).businessType).toBe('WHOLE');
+
+    const centralizedRs = await req('PATCH', `/api/v1/crm/reserve-customers/${fresh.id}`, {
+      token: adminToken,
+      body: { rentScope: 'CENTRALIZED' },
+    });
+    expect(centralizedRs.status).toBe(400);
+
+    const srcPatch = await req('PATCH', `/api/v1/crm/reserve-customers/${fresh.id}`, {
+      token: adminToken,
+      body: { sourceChannelCode: '闲鱼' },
+    });
+    expect(srcPatch.status).toBe(200);
+    expect((await rawRow(fresh.id)).sourceChannelCode).toBe('闲鱼');
   });
 
   it('B3 导出客户来源与用途中文与列表一致（旧英文码）', async () => {

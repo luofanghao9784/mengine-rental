@@ -9,6 +9,7 @@ import {
   formatReserveCustomerPurposeLabel,
   formatReserveCustomerRentTypeLabel,
   formatReserveCustomerSourceLabel,
+  findForbiddenReserveCustomerStorageFields,
   type CreateReserveCustomerRequest,
   type ReserveHousingQftFields,
   type UpdateReserveCustomerRequest,
@@ -1089,6 +1090,55 @@ export class CrmService {
     }
   }
 
+  private throwIfForbiddenReserveCustomerStorage(
+    fields: ReadonlyArray<{ path: string; value: string | null | undefined }>,
+  ): void {
+    if (findForbiddenReserveCustomerStorageFields(fields).length > 0) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '不得写入展示占位文案',
+      );
+    }
+  }
+
+  private assertReserveCustomerCreateStorage(
+    input: CreateReserveCustomerRequest,
+    qft: Extract<CreateReserveCustomerRequest, { rentScope: string }> | null,
+    legacy: Extract<CreateReserveCustomerRequest, { businessType?: string | null }> | null,
+  ): void {
+    this.throwIfForbiddenReserveCustomerStorage([
+      { path: 'purposeCode', value: input.purposeCode },
+      { path: 'sourceChannelCode', value: input.sourceChannelCode },
+      { path: 'seekRentAddress', value: input.seekRentAddress },
+      { path: 'layoutRooms', value: qft?.layoutRooms },
+      { path: 'demandTypeCode', value: legacy?.demandTypeCode },
+      { path: 'dataSource', value: qft?.dataSource },
+    ]);
+  }
+
+  private assertReserveCustomerUpdateStorage(
+    input: UpdateReserveCustomerRequest,
+    existingBusinessType: string | null,
+  ): void {
+    this.throwIfForbiddenReserveCustomerStorage([
+      { path: 'purposeCode', value: input.purposeCode },
+      { path: 'sourceChannelCode', value: input.sourceChannelCode },
+      { path: 'layoutRooms', value: input.layoutRooms ?? undefined },
+      { path: 'dataSource', value: input.dataSource },
+      { path: 'seekRentAddress', value: input.seekRentAddress },
+    ]);
+    const wantsCentralized =
+      input.businessType === 'CENTRALIZED' || input.rentScope === 'CENTRALIZED';
+    if (wantsCentralized && existingBusinessType !== 'CENTRALIZED') {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '新编辑不得将求租类型设为集中（旧口径）',
+      );
+    }
+  }
+
   async createReserveCustomer(tenant: TenantContext, input: CreateReserveCustomerRequest) {
     this.assertNoReserveCustomerMaskedWriteBack(input);
     const qft = 'rentScope' in input ? input : null;
@@ -1102,6 +1152,7 @@ export class CrmService {
     }
     const businessType = qft ? (qft.rentScope === 'ANY' ? null : qft.rentScope) : legacy?.businessType ?? null;
     const demandTypeCode = qft ? qft.layoutRooms : legacy?.demandTypeCode ?? null;
+    this.assertReserveCustomerCreateStorage(input, qft, legacy);
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
@@ -1230,6 +1281,7 @@ export class CrmService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve customer not found');
       }
       await this.assertReserveCustomerInScope(tx, tenant, existing.id);
+      this.assertReserveCustomerUpdateStorage(input, existing.businessType);
 
       const nextMinArea = input.minArea !== undefined ? input.minArea : existing.minArea?.toString() ?? null;
       const nextMaxArea = input.maxArea !== undefined ? input.maxArea : existing.maxArea?.toString() ?? null;
