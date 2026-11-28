@@ -592,7 +592,8 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const xuhuiList = await req('GET', `/api/v1/finance/bills?keyword=${keyword}`, { token: storeXuhuiToken });
     expect(xuhuiList.status).toBe(200);
     expect(xuhuiList.json.meta.pagination.total).toBe(1);
-    expect(xuhuiList.json.data[0]?.billCode).toContain('XUHUI');
+    expect(xuhuiList.json.data).toHaveLength(1);
+    expect(xuhuiList.json.data[0]?.billCode).toBe(`${BATCH_TAG}-XUHUI-1`);
 
     const xuhuiSummary = await req('GET', `/api/v1/finance/bills/balance-summary?keyword=${keyword}`, {
       token: storeXuhuiToken,
@@ -610,7 +611,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const pudongList = await req('GET', `/api/v1/finance/bills?keyword=${keyword}`, { token: storePudongScopeToken });
     expect(pudongList.json.meta.pagination.total).toBe(155);
     const codes = pudongList.json.data.map((b: { billCode: string }) => b.billCode);
-    expect(codes.some((c: string) => c.includes('XUHUI'))).toBe(false);
+    expect(codes.every((c: string) => !c.includes('XUHUI'))).toBe(true);
   });
 
   it('清单2 R6无金额权限时列表行金额与汇总均为遮蔽值', async () => {
@@ -653,8 +654,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(list.status).toBe(200);
     expect(list.json.data).toHaveLength(2);
     const amounts = list.json.data.map((b: { receivableAmount: string }) => b.receivableAmount);
-    expect(amounts).toContain('100.00');
-    expect(amounts).toContain(REDACTED_MONEY);
+    expect([...amounts].sort()).toEqual(['100.00', REDACTED_MONEY].sort());
     const summary = await req('GET', `/api/v1/finance/bills/balance-summary?${qs}`, { token: r3PartialToken });
     expect(summary.json.data.income.receivable).toBe(REDACTED_MONEY);
     expect(summary.json.data.income.received).toBe(REDACTED_MONEY);

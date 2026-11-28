@@ -329,26 +329,26 @@ describe('财务页拆标签后的共享状态', () => {
 
   it('账单和流水仍共用分页：切标签回到第 1 页，页大小和关键字保持，空态文案不变', async () => {
     await mount();
+    await clickText(host, '30条/页');
+    await clickText(document.body, '20条/页');
+    await settle();
     expect(host.textContent).toContain('共 21 笔未结');
     expect(host.textContent).toContain('¥210.00');
     expect(host.textContent).toContain('1-3天: 21');
     expect(host.textContent).toContain('AR-01');
-    expect(host.textContent).not.toContain('AR-22');
-    expect(host.textContent?.includes('测试-勿用 他公司')).toBe(false);
+    expect(host.textContent).not.toContain('AR-21');
+    expect(host.textContent).not.toContain('测试-勿用 他公司');
     expect([...new Set(paths().filter((path) => path.startsWith('/api/v1/finance/arrears')))]).toEqual([
       '/api/v1/finance/arrears',
     ]);
 
-    await clickText(host, '30条/页');
-    await clickText(document.body, '10条/页');
-    await settle();
     await clickLabel(host, '下一页');
     expect(host.textContent).toContain('第 2 页/共 21 条');
-    expect(host.textContent).toContain('AR-11');
+    expect(host.textContent).toContain('AR-21');
     expect(host.textContent).not.toContain('AR-01');
 
     await goto('bills');
-    await clickText(host, '10条/页');
+    await clickText(host, '20条/页');
     await clickText(document.body, '30条/页');
     await settle();
     expect(host.textContent?.includes('第 1 页/共 35 条')).toBe(true);
@@ -365,7 +365,7 @@ describe('财务页拆标签后的共享状态', () => {
 
     await goto('flows');
     await settle();
-    expect(host.textContent).toContain('第 1 页/共 40 条');
+    expect(host.textContent?.includes('第 1 页/共 40 条')).toBe(true);
     expect(
       host.querySelector('input[aria-label="选择流水 测试-勿用 FLOW-01"]'),
     ).toBeTruthy();
@@ -405,7 +405,7 @@ describe('财务页拆标签后的共享状态', () => {
     await goto('flows');
     await settle();
     expect(buttonByText(host, '50条/页')).toBeInstanceOf(HTMLButtonElement);
-    expect(host.textContent).toContain('第 1 页/共 40 条');
+    expect(host.textContent?.includes('第 1 页/共 40 条')).toBe(true);
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=50')).toBe(true);
   });
 
@@ -414,7 +414,7 @@ describe('财务页拆标签后的共享状态', () => {
     await goto('flows');
     await settle();
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=30')).toBe(true);
-    expect(host.textContent).toContain('第 1 页/共 40 条');
+    expect(host.textContent?.includes('第 1 页/共 40 条')).toBe(true);
     await clickLabel(host, '下一页');
     await settle();
     expect(paths().some((path) => path === '/api/v1/finance/flows?page=2&pageSize=30')).toBe(true);
@@ -427,9 +427,9 @@ describe('财务页拆标签后的共享状态', () => {
     await clickText(host, '展开收支余额统计');
     await settle();
     expect(paths().some((path) => path.startsWith('/api/v1/finance/flows/summary?'))).toBe(true);
-    expect(host.textContent).toContain('收入流水合计：¥400.00');
-    expect(host.textContent).toContain('净流入额：¥400.00');
-    expect(host.textContent).toContain('总笔数：40');
+    expect(host.textContent?.includes('收入流水合计：¥400.00')).toBe(true);
+    expect(host.textContent?.includes('净流入额：¥400.00')).toBe(true);
+    expect(host.textContent?.includes('总笔数：40')).toBe(true);
   });
 
   it('流水合计遮蔽时不出现 NaN', async () => {
@@ -470,8 +470,8 @@ describe('财务页拆标签后的共享状态', () => {
     await settle();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(host.textContent).toContain('净流入额：¥***');
-    expect(host.textContent).not.toContain('NaN');
+    expect(host.textContent?.includes('净流入额：¥***')).toBe(true);
+    expect(host.textContent?.includes('NaN')).toBe(false);
   });
 
   it('欠款、计划和代付的子筛选在切走后保留，页面重置仍清掉代付筛选', async () => {
