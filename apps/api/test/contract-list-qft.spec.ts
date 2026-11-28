@@ -865,7 +865,8 @@ describe('全房通租客合同列表', () => {
     const existing = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.businessRuleConfig.findUnique({ where: coreWhere, select: { rulePayload: true } }),
     );
-    expect(existing?.rulePayload).toBeTruthy();
+    const savedPayload = existing?.rulePayload;
+    expect(savedPayload !== null && typeof savedPayload === 'object' && !Array.isArray(savedPayload)).toBe(true);
     const previous = existing?.rulePayload;
     const payload = JSON.parse(JSON.stringify(previous)) as Record<string, { tenantFields?: Record<string, boolean>; salesmanSelfBypass?: boolean }>;
     for (const biz of ['WHOLE', 'JOINT', 'CENTRALIZED']) {

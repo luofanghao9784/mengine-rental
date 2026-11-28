@@ -360,7 +360,8 @@ describe('合同弹窗搬家后的请求等价', () => {
     await clickText(host, '原条件迁移房间并重设门锁');
     await settle();
     expect(postCalls('/exchange')).toEqual([]);
-    expect(host.textContent).toContain('金额不可见，请填写新租金和新押金');
+    const blocked = Array.from(host.querySelectorAll('div')).find((el) => el.textContent?.trim() === '金额不可见，请填写新租金和新押金');
+    expect(blocked?.textContent?.trim()).toBe('金额不可见，请填写新租金和新押金');
 
     await clickText(host, '重签新租金合同');
     await setInputValue(inputByLabel(host, '新月租'), '1600.00');
