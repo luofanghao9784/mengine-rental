@@ -761,8 +761,8 @@ function allocateAnnualAmountToStages(
   return perStage;
 }
 
-/** Integer costMethod, including numeric strings such as "1". Non-integers are ignored. */
-function readFeeCostMethod(raw: unknown): number | null {
+/** 整数 costMethod；纯整数字符串如 "1" 可解析；非整数（含 "1.0"）返回 null，正算与回推共用。 */
+export function readFeeCostMethod(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isInteger(raw)) return raw;
   if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) {
     const parsed = Number(raw.trim());

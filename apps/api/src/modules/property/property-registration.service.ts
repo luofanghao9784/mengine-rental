@@ -28,6 +28,7 @@ import {
   displayLandlordRentStageAmounts,
   grossRentFromLegacyNetPayable,
   LANDLORD_RENT_STAGE_AMOUNT_KIND_GROSS,
+  readFeeCostMethod,
   landlordPayableStageAdjustments,
   toDecimal,
   type LandlordPayableAdjustmentTerms,
@@ -87,8 +88,8 @@ function coerceLandlordOtherFees(raw: unknown): LandlordPayableAdjustmentTerms['
   for (const item of raw) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const row = item as Record<string, unknown>;
-    const costMethod = typeof row.costMethod === 'number' ? row.costMethod : Number(row.costMethod);
-    if (!Number.isFinite(costMethod)) continue;
+    const costMethod = readFeeCostMethod(row.costMethod);
+    if (costMethod === null) continue;
     fees.push({
       costName: typeof row.costName === 'string' ? row.costName : '',
       costMethod,

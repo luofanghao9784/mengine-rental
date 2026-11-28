@@ -2013,6 +2013,14 @@ export class ContractService {
         '缺少修改/完善租客合同的权限',
       );
 
+      if (existing.rentType !== 'TENANT_RECEIVABLE') {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '该接口仅用于租客合同，房东合同请通过房东登记修改',
+        );
+      }
+
       if (existing.contractStatus === 'SETTLED_CLOSED' || existing.contractStatus === 'TERMINATED') {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
