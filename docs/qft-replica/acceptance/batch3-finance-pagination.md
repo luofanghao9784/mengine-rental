@@ -57,6 +57,7 @@
 5. 单条抵与服务费：`couponMoney 3.00 + discountMoney 2.00` → 抵 `5.00`；`serviceFeeAmount 15.00` → 技术服务费 `15.00`（`清单1d`）。
 6. 流水 62 条（60 批量 + 2 条 FLOW-PARTIAL）：`total=62`，收入 `16000.00`，支出 `9500.00`，余额 `6500.00`。
 7. 登记假合同 → 部分收款 → 账单实收 / 待收与流水、汇总三处一致（`清单8`）。
+8. API 聚合测试 `apps/api/test/finance-pagination-aggregate.spec.ts` 共 **15** 例，覆盖清单 1d / 1e / 2b / 3 / 3b。
 
 PR 描述须包含 CI 要求的八个 `##` 小节（见 `docs/qft-replica/ci-guards.md` 的 PR 描述一节）。PR #31 描述须含清单 **1d/1e/2b/3b**、变异映射、导出已知缺口与 blast-radius（与 head 手算 158 账单 / 62 流水一致）。
 
