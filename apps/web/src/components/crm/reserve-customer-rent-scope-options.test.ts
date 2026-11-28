@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildReserveCustomerRentScopeOptions } from './reserve-customer-columns';
 
+/** B9：选项列表纯函数单测（MF6 探针改 true → 至少 2 条变红）。 */
 describe('buildReserveCustomerRentScopeOptions（B9 / N15 / N20 / MF6）', () => {
   it('录入弹窗只有整租 / 合租 / 不限', () => {
     const opts = buildReserveCustomerRentScopeOptions('create');
