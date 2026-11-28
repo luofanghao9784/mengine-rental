@@ -196,6 +196,11 @@ import {
   redactCheckoutPreviewForActor,
   resolveCheckoutSettlementDirection,
 } from './checkout-finalizer';
+import {
+  redactTenantCheckoutSettlementForActor,
+  resolveTenantV2CheckoutSettlement,
+  type TenantCheckoutRuntimeParams,
+} from './tenant-checkout-runtime';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
 import {
   canManageContractSettings,
@@ -3275,7 +3280,17 @@ export class ContractService {
     return this.getContractDetail(tenant, contractId);
   }
 
-  async previewCheckout(tenant: TenantContext, contractId: string, actualCheckoutDate: string) {
+  async previewCheckout(
+    tenant: TenantContext,
+    contractId: string,
+    actualCheckoutDate: string,
+    options?: {
+      checkoutNature?: 'NORMAL' | 'BREACH' | 'NO_DEAL';
+      penaltyAmount?: string;
+      prepaidElectricity?: { quantity: string; unitPrice: string } | null;
+      energyDeductTotal?: string;
+    },
+  ) {
     const companyId = tenant.companyId;
     return this.prisma.withTenant(companyId, async (tx) => {
       const c = await tx.contractTreaty.findFirst({ where: { id: contractId, deletedAt: null } });
@@ -3287,32 +3302,58 @@ export class ContractService {
       const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, actualCheckoutDate);
       const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
-      const preview = calculateCheckoutPreview({
-        depositMoney: await computeCheckoutDeposit(tx, c),
-        monthlyRent: toMoneyStr(c.rentPrice),
-        contractStart: c.contractStart.toISOString().slice(0, 10),
+      const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
+      const runtimeParams: TenantCheckoutRuntimeParams = {
+        contractId: c.id,
         actualCheckoutDate,
-        unpaidBillDebtSum: debtSum,
-      });
+        checkoutTypeCode: 'preview',
+        checkoutNature: options?.checkoutNature,
+        penaltyAmount: options?.penaltyAmount,
+        prepaidElectricity: options?.prepaidElectricity ?? null,
+        energyDeductTotal: options?.energyDeductTotal,
+      };
+
+      const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams) : null;
+      const preview = tenantV2Resolved
+        ? tenantV2Resolved.preview
+        : calculateCheckoutPreview({
+            depositMoney: await computeCheckoutDeposit(tx, c),
+            monthlyRent: toMoneyStr(c.rentPrice),
+            contractStart: c.contractStart.toISOString().slice(0, 10),
+            actualCheckoutDate,
+            unpaidBillDebtSum: debtSum,
+          });
+      const tenantV2Settlement = tenantV2Resolved?.settlement ?? null;
       const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
       const coreCtx = await loadContractCoreFieldContext(tx, companyId, tenant.positionId);
+      const actor = {
+        isSuperManager: tenant.isSuperManager,
+        fieldFlags: evaluateFieldPermissions(tenant),
+        companyCoreConfig: coreCtx.companyCoreConfig,
+        positionCorePerms: coreCtx.positionCorePerms,
+      };
+      const selfMatch = {
+        isCreator: c.creatorMemberId === tenant.memberId,
+        isSalesman: c.salesmanMemberId === tenant.memberId,
+        isButler: c.housekeeperMemberId === tenant.memberId,
+      };
       const redacted = redactCheckoutPreviewForActor({
-        actor: {
-          isSuperManager: tenant.isSuperManager,
-          fieldFlags: evaluateFieldPermissions(tenant),
-          companyCoreConfig: coreCtx.companyCoreConfig,
-          positionCorePerms: coreCtx.positionCorePerms,
-        },
+        actor,
         rentType: c.rentType,
         businessType: c.businessType,
-        selfMatch: {
-          isCreator: c.creatorMemberId === tenant.memberId,
-          isSalesman: c.salesmanMemberId === tenant.memberId,
-          isButler: c.housekeeperMemberId === tenant.memberId,
-        },
+        selfMatch,
         preview,
         unpaidBills,
       });
+      const v2SettlementView =
+        tenantV2Settlement != null
+          ? redactTenantCheckoutSettlementForActor({
+              actor,
+              businessType: c.businessType,
+              selfMatch,
+              settlement: tenantV2Settlement,
+            })
+          : null;
 
       const [latestWechat, gateConfig] = await Promise.all([
         tx.checkoutSubleaseRequest.findFirst({
@@ -3335,7 +3376,7 @@ export class ContractService {
       const checkoutAuditRequired =
         c.rentType === 'TENANT_RECEIVABLE' ? Boolean(gatePayload.tenantCheckout) : Boolean(gatePayload.landlordCheckout);
 
-      return {
+      const base = {
         contractId: c.id,
         ...redacted.preview,
         settlementDirection: settlement.settlementDirection,
@@ -3354,6 +3395,18 @@ export class ContractService {
           : null,
         checkoutAuditRequired,
       };
+      if (!isTenantV2) return base;
+      return {
+        ...base,
+        lifecycleVersion: c.lifecycleVersion,
+        contractEnd: c.contractEnd.toISOString().slice(0, 10),
+        propertyAddress: `${c.propertyAddressSnapshot}${c.roomNumberSnapshot ? ` ${c.roomNumberSnapshot}` : ''}`,
+        settlement: v2SettlementView,
+        checkoutNature: options?.checkoutNature ?? 'NORMAL',
+        canConfirmCheckout: v2SettlementView?.moneyVisible !== false,
+        splitFeeNotice:
+          '租客退房"其他费"已按具体费用拆分。',
+      };
     });
   }
 
@@ -3369,8 +3422,28 @@ export class ContractService {
       adjustments?: Array<CheckoutAdjustmentItem & { feeSubjectId?: string }>;
       bypassApprovalGate?: boolean;
       version: number;
+      checkoutNature?: 'NORMAL' | 'BREACH' | 'NO_DEAL';
+      penaltyAmount?: string;
+      prepaidElectricity?: { quantity: string; unitPrice: string } | null;
+      energyDeductTotal?: string;
+      settlementRefundLines?: TenantCheckoutRuntimeParams['settlementRefundLines'];
+      settlementDeductLines?: TenantCheckoutRuntimeParams['settlementDeductLines'];
+      checkoutRemark?: string | null;
     },
   ) {
+    const assertCheckoutMoney = (value: string | undefined, label: string) => {
+      if (value == null) return;
+      if (value === REDACTED_MONEY || value.includes('*')) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${label}不可为掩码占位`);
+      }
+    };
+    assertCheckoutMoney(input.penaltyAmount, '违约金');
+    assertCheckoutMoney(input.energyDeductTotal, '能源费');
+    for (const line of [...(input.settlementRefundLines ?? []), ...(input.settlementDeductLines ?? [])]) {
+      assertCheckoutMoney(line.amount, line.feeName);
+    }
+    assertNoMaskedValue(input.refundAccountNo ?? undefined, '退款银行卡号');
+
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const c = await tx.contractTreaty.findFirst({ where: { id: contractId, deletedAt: null } });
       if (!c) {
@@ -3389,6 +3462,50 @@ export class ContractService {
       }
       if (c.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
+      }
+
+      const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
+      if (isTenantV2) {
+        const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
+        const moneyVisible = resolveFieldVisible(
+          {
+            isSuperManager: tenant.isSuperManager,
+            fieldFlags: evaluateFieldPermissions(tenant),
+            companyCoreConfig: coreCtx.companyCoreConfig,
+            positionCorePerms: coreCtx.positionCorePerms,
+          },
+          {
+            party: 'TENANT',
+            businessType: c.businessType,
+            field: 'deposit',
+            selfMatch: {
+              isCreator: c.creatorMemberId === tenant.memberId,
+              isSalesman: c.salesmanMemberId === tenant.memberId,
+              isButler: c.housekeeperMemberId === tenant.memberId,
+            },
+          },
+        );
+        const rentVisible = resolveFieldVisible(
+          {
+            isSuperManager: tenant.isSuperManager,
+            fieldFlags: evaluateFieldPermissions(tenant),
+            companyCoreConfig: coreCtx.companyCoreConfig,
+            positionCorePerms: coreCtx.positionCorePerms,
+          },
+          {
+            party: 'TENANT',
+            businessType: c.businessType,
+            field: 'rent',
+            selfMatch: {
+              isCreator: c.creatorMemberId === tenant.memberId,
+              isSalesman: c.salesmanMemberId === tenant.memberId,
+              isButler: c.housekeeperMemberId === tenant.memberId,
+            },
+          },
+        );
+        if (!moneyVisible || !rentVisible) {
+          throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '无金额权限不可确认退房');
+        }
       }
 
       const gateConfig = await tx.businessRuleConfig.findUnique({
@@ -3413,14 +3530,29 @@ export class ContractService {
         }
         const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate);
         const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
-        const preview = calculateCheckoutPreview({
-          depositMoney: await computeCheckoutDeposit(tx, c),
-          monthlyRent: toMoneyStr(c.rentPrice),
-          contractStart: c.contractStart.toISOString().slice(0, 10),
+        const runtimeParams: TenantCheckoutRuntimeParams = {
+          contractId: c.id,
           actualCheckoutDate: input.actualCheckoutDate,
-          unpaidBillDebtSum: debtSum,
-          extraAdjustments: input.adjustments,
-        });
+          checkoutTypeCode: input.checkoutTypeCode,
+          adjustments: input.adjustments,
+          checkoutNature: input.checkoutNature,
+          penaltyAmount: input.penaltyAmount,
+          prepaidElectricity: input.prepaidElectricity ?? null,
+          energyDeductTotal: input.energyDeductTotal,
+          settlementRefundLines: input.settlementRefundLines,
+          settlementDeductLines: input.settlementDeductLines,
+          checkoutRemark: input.checkoutRemark,
+        };
+        const preview = isTenantV2
+          ? (await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams)).preview
+          : calculateCheckoutPreview({
+              depositMoney: await computeCheckoutDeposit(tx, c),
+              monthlyRent: toMoneyStr(c.rentPrice),
+              contractStart: c.contractStart.toISOString().slice(0, 10),
+              actualCheckoutDate: input.actualCheckoutDate,
+              unpaidBillDebtSum: debtSum,
+              extraAdjustments: input.adjustments,
+            });
 
         await tx.contractTreaty.update({
           where: { id: c.id, version: c.version },
@@ -3474,6 +3606,13 @@ export class ContractService {
         refundBankName: input.refundBankName,
         refundAccountNo: input.refundAccountNo,
         expectedVersion: input.version,
+        checkoutNature: input.checkoutNature,
+        penaltyAmount: input.penaltyAmount,
+        prepaidElectricity: input.prepaidElectricity ?? null,
+        energyDeductTotal: input.energyDeductTotal,
+        settlementRefundLines: input.settlementRefundLines,
+        settlementDeductLines: input.settlementDeductLines,
+        checkoutRemark: input.checkoutRemark,
       });
     });
 

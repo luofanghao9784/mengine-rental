@@ -401,6 +401,26 @@ export const RenewContractRequestSchema = z.object({
   freeRentDays: z.number().int().min(0).default(0),
   version: z.number().int().min(1),
 });
+export const TenantCheckoutSettlementLineSchema = z.object({
+  key: z.string().max(64).optional(),
+  feeName: z.string().min(1).max(120),
+  amount: decimalMoneySchema,
+  periodLabel: z.string().max(120).nullable().optional(),
+  comment: z.string().max(255).optional(),
+  manuallyEdited: z.boolean().optional(),
+  level1Code: z.string().max(16).nullable().optional(),
+  level2Code: z.string().max(64).nullable().optional(),
+});
+
+export const CheckoutPreviewQuerySchema = z.object({
+  actualCheckoutDate: dateStringSchema.optional(),
+  checkoutNature: z.enum(['NORMAL', 'BREACH', 'NO_DEAL']).optional(),
+  penaltyAmount: decimalMoneySchema.optional(),
+  prepaidElectricityQuantity: decimalMoneySchema.optional(),
+  prepaidElectricityUnitPrice: decimalMoneySchema.optional(),
+  energyDeductTotal: decimalMoneySchema.optional(),
+});
+
 export const ExecuteCheckoutRequestSchema = z.object({
   actualCheckoutDate: dateStringSchema,
   checkoutTypeCode: z.string().min(1).max(64),
@@ -419,6 +439,19 @@ export const ExecuteCheckoutRequestSchema = z.object({
     .default([]),
   bypassApprovalGate: z.boolean().default(false),
   version: z.number().int().min(1),
+  checkoutNature: z.enum(['NORMAL', 'BREACH', 'NO_DEAL']).optional(),
+  penaltyAmount: decimalMoneySchema.optional(),
+  prepaidElectricity: z
+    .object({
+      quantity: decimalMoneySchema,
+      unitPrice: decimalMoneySchema,
+    })
+    .nullable()
+    .optional(),
+  energyDeductTotal: decimalMoneySchema.optional(),
+  settlementRefundLines: z.array(TenantCheckoutSettlementLineSchema).optional(),
+  settlementDeductLines: z.array(TenantCheckoutSettlementLineSchema).optional(),
+  checkoutRemark: z.string().max(500).optional(),
 });
 export const CreateContractTemplateRequestSchema = z.object({
   templateName: z.string().min(1).max(160),
