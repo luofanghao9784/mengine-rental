@@ -265,7 +265,7 @@ describe('缴费方式解析：全额支付与不规则分期', () => {
     expect(visible).toBe(preview);
   });
 
-  it('下拉全额支付的值是 0，登记弹窗提交仍把非不规则夹成至少 1', () => {
+  it('下拉全额支付的值是 0，登记弹窗提交不再把非不规则夹成至少 1', () => {
     const labels = readFileSync(
       path.join(REPO_ROOT, 'apps/web/src/components/property/property-labels.ts'),
       'utf8',
@@ -275,7 +275,7 @@ describe('缴费方式解析：全额支付与不规则分期', () => {
       'utf8',
     );
     expect(labels.includes("{ value: 0, label: '全额支付' }")).toBe(true);
-    expect(modal.includes('paymentMethod: isIrregular ? -1 : Math.max(1, paymentMethod)')).toBe(true);
+    expect(modal.includes('paymentMethod: isIrregular ? -1 : Math.max(1, paymentMethod)')).toBe(false);
   });
 
   it('续约与微信登记不调用本次缴费方式解析', () => {
