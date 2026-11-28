@@ -6,6 +6,7 @@ import {
   BatchVerifyPropertiesSchema,
   CompletePatrolTaskSchema,
   CreateHotelOrderSchema,
+  CreatePatrolPlanSchema,
   CreatePatrolTaskSchema,
   FilePropertyVerifySchema,
   GeneratePatrolTasksSchema,
@@ -52,7 +53,7 @@ export class LeaseExtensionsController {
   // 1. 巡房管理
   // ============================================================================
   @Get('patrol/overview')
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission('lease:patrol:view')
   getPatrolOverview(
     @CurrentTenant() tenant: TenantContext,
     @Query('status') status?: string,
@@ -64,6 +65,10 @@ export class LeaseExtensionsController {
     @Query('resultStatus') resultStatus?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
+    @Query('statusGroup') statusGroup?: string,
+    @Query('butlerCountId', new ParseOptionalUuidPipe('butlerCountId')) butlerCountId?: string,
+    @Query('countIncludeFrozen') countIncludeFrozen?: string,
+    @Query('countStoreId', new ParseOptionalUuidPipe('countStoreId')) countStoreId?: string,
   ) {
     return this.service.listPatrolOverview(tenant, {
       status,
@@ -75,20 +80,46 @@ export class LeaseExtensionsController {
       resultStatus,
       startDate,
       endDate,
+      statusGroup,
+      butlerCountId,
+      countIncludeFrozen: countIncludeFrozen === 'true',
+      countStoreId,
     });
   }
 
   @Get('patrol/tasks/export')
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission('lease:patrol:view')
   async exportPatrolTasks(
     @CurrentTenant() tenant: TenantContext,
     @Res() reply: FastifyReply,
     @Query('status') status?: string,
     @Query('keyword') keyword?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('resultStatus') resultStatus?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('statusGroup') statusGroup?: string,
   ) {
-    const buffer = await this.service.exportPatrolTasksXlsx(tenant, { status, keyword, storeId });
+    const buffer = await this.service.exportPatrolTasksXlsx(tenant, {
+      status,
+      keyword,
+      storeId,
+      resultStatus,
+      startDate,
+      endDate,
+      statusGroup,
+    });
     sendExcelReply(reply, `巡房任务台账_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
+  }
+
+  @Post('patrol/plans')
+  @RequirePermission('lease:patrol:operate')
+  createPatrolPlan(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(CreatePatrolPlanSchema))
+    body: ReturnType<typeof CreatePatrolPlanSchema.parse>,
+  ) {
+    return this.service.createPatrolPlan(tenant, body);
   }
 
   @Post('patrol/rules')

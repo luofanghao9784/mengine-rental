@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, PATROL_HOLIDAY_FILTER_MODE, PATROL_UNSET_BUTLER_INSPECTOR } from '@mengine/contracts';
+import type { CreatePatrolPlanInput } from '@mengine/contracts';
 import { encryptPii, maskPhone, toDecimal, toMoneyStr } from '@mengine/domain-rules';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import {
   assertHousingOperationalInScope,
   assertRoomOperationalInScope,
@@ -22,6 +23,72 @@ const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 
 function toShanghaiDateStr(d: Date): string {
   return new Date(d.getTime() + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+const HOUSING_VIEW_PERMISSION = 'lease:housing:view';
+/** 创建计划弹窗一次最多下发的候选房源数。超过时返回 planRoomsTruncated，界面提示缩小范围，不静默截断。 */
+export const PATROL_PLAN_ROOM_LIMIT = 500;
+const NO_LINKED_WORK_ORDER = '-';
+
+/** 候选房源超过上限时截断并给出标记，调用方据此在界面提示，不静默丢数据。 */
+export function splitPatrolPlanRooms<T>(rooms: T[]): { rooms: T[]; truncated: boolean } {
+  if (rooms.length <= PATROL_PLAN_ROOM_LIMIT) return { rooms, truncated: false };
+  return { rooms: rooms.slice(0, PATROL_PLAN_ROOM_LIMIT), truncated: true };
+}
+const LINKED_WORK_ORDER_STATUS_LABELS: Record<string, string> = {
+  PRE_AUDIT_PENDING: '待客服审核',
+  SUBMITTED: '待派单',
+  DISPATCHED: '已派工待接单',
+  IN_PROGRESS: '上门维修中',
+  COMPLETED_WAIT_CONFIRM: '待交差验收',
+  POSTED_TO_FINANCE: '已财务入账',
+  CLOSED_ARCHIVED: '已回访归档',
+  CANCELLED: '已取消',
+};
+
+type PatrolTx = Parameters<Parameters<TenantPrismaService['withTenant']>[1]>[0];
+
+/** 待与全房通核对：周末按 UTC 日历判断，避免把日期字符串再转成本地时区。 */
+export function isPatrolPlanWeekend(isoDate: string): boolean {
+  const day = new Date(`${isoDate}T00:00:00Z`).getUTCDay();
+  return day === 0 || day === 6;
+}
+
+/** 展开计划日期。skipHolidays 为真时只丢掉周末，法定节假日保留。 */
+export function expandPatrolPlanDates(start: string, end: string, skipHolidays: boolean): string[] {
+  const dates: string[] = [];
+  const cursor = new Date(`${start}T00:00:00Z`);
+  const last = new Date(`${end}T00:00:00Z`);
+  while (cursor.getTime() <= last.getTime()) {
+    const iso = cursor.toISOString().slice(0, 10);
+    const dropWeekend = skipHolidays && PATROL_HOLIDAY_FILTER_MODE === 'WEEKEND_ONLY' && isPatrolPlanWeekend(iso);
+    if (!dropWeekend) dates.push(iso);
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+function canViewPatrolHousing(tenant: TenantContext): boolean {
+  return tenant.isSuperManager || tenant.authCodes.includes(HOUSING_VIEW_PERMISSION);
+}
+
+function isPatrolPersonScope(tenant: TenantContext): boolean {
+  return tenant.dataRange === 'SELF' || tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED';
+}
+
+function linkedWorkOrderLabel(status: string): string {
+  return LINKED_WORK_ORDER_STATUS_LABELS[status] ?? status;
+}
+
+function countRoomsByBusiness(rooms: Array<{ businessType: string }>) {
+  const counts = { CENTRALIZED: 0, JOINT: 0, WHOLE: 0, total: 0 };
+  for (const room of rooms) {
+    if (room.businessType === 'CENTRALIZED' || room.businessType === 'JOINT' || room.businessType === 'WHOLE') {
+      counts[room.businessType] += 1;
+    }
+    counts.total += 1;
+  }
+  return counts;
 }
 
 const VERIFY_STATUS_CODE_MAP: Record<string, number> = {
@@ -72,6 +139,10 @@ export class QftLeaseExtensionsService {
       resultStatus?: string;
       startDate?: string;
       endDate?: string;
+      statusGroup?: string;
+      butlerCountId?: string;
+      countIncludeFrozen?: boolean;
+      countStoreId?: string;
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
@@ -80,10 +151,27 @@ export class QftLeaseExtensionsService {
       const scopedRoomWhere: Prisma.RoomWhereInput = {
         AND: [storeWhere, buildPrimaryRoomOperationalScopeWhere(tenant), { deletedAt: null }],
       };
-      const scopedRoomIds =
-        !isUnrestrictedScope(tenant) && tenant.dataRange === 'SELF'
-          ? (await tx.room.findMany({ where: scopedRoomWhere, select: { id: true } })).map((r) => r.id)
-          : null;
+      const personScope = !isUnrestrictedScope(tenant) && isPatrolPersonScope(tenant);
+      const managedRoomIds = personScope
+        ? (
+            await tx.room.findMany({
+              where: {
+                AND: [
+                  storeWhere,
+                  { deletedAt: null },
+                  {
+                    OR: [
+                      { butlerMemberId: tenant.memberId },
+                      { roomButlerMemberId: tenant.memberId },
+                      { housing: { butlerMemberId: tenant.memberId } },
+                    ],
+                  },
+                ],
+              },
+              select: { id: true },
+            })
+          ).map((r) => r.id)
+        : null;
 
       const ruleScopeWhere: Prisma.PatrolRuleWhereInput = isUnrestrictedScope(tenant)
         ? {}
@@ -96,16 +184,16 @@ export class QftLeaseExtensionsService {
 
       const taskScopeWhere: Prisma.PatrolTaskWhereInput = isUnrestrictedScope(tenant)
         ? {}
-        : tenant.dataRange === 'SELF'
+        : personScope
           ? {
               OR: [
                 { butlerMemberId: tenant.memberId },
-                ...(scopedRoomIds && scopedRoomIds.length > 0 ? [{ roomId: { in: scopedRoomIds } }] : []),
+                ...(managedRoomIds && managedRoomIds.length > 0 ? [{ roomId: { in: managedRoomIds } }] : []),
               ],
             }
           : { storeId: { in: allowedStoreIds ?? [] } };
 
-      const [rules, tasks, rooms, stores] = await Promise.all([
+      const [rules, tasks, rooms, stores, candidateButlers] = await Promise.all([
         tx.patrolRule.findMany({
           where: { AND: [storeWhere, ruleScopeWhere] },
           include: { butler: { select: { displayName: true } } },
@@ -118,9 +206,19 @@ export class QftLeaseExtensionsService {
         }),
         tx.room.findMany({
           where: scopedRoomWhere,
-          include: { housing: { select: { doorNumber: true, community: { select: { communityName: true } } } } },
+          include: {
+            store: { select: { storeName: true } },
+            housing: {
+              select: {
+                doorNumber: true,
+                houseCode: true,
+                butlerMemberId: true,
+                community: { select: { communityName: true } },
+              },
+            },
+          },
           orderBy: [{ houseCode: 'asc' }, { roomNumber: 'asc' }],
-          take: 100,
+          take: PATROL_PLAN_ROOM_LIMIT + 1,
         }),
         tx.storeFront.findMany({
           where: {
@@ -131,9 +229,32 @@ export class QftLeaseExtensionsService {
           },
           orderBy: [{ createdAt: 'asc' }],
         }),
+        tx.companyMember.findMany({
+          where: {
+            employmentStatus: 'ACTIVE',
+            ...(storeWhere.storeId
+              ? { storeId: storeWhere.storeId }
+              : !isUnrestrictedScope(tenant)
+                ? { storeId: { in: allowedStoreIds ?? [] } }
+                : {}),
+          },
+          select: { id: true, displayName: true, storeId: true, store: { select: { storeName: true } } },
+          orderBy: [{ displayName: 'asc' }],
+          take: 200,
+        }),
       ]);
 
       const ruleMap = new Map(rules.map((r) => [r.id, r]));
+      const missingRuleIds = [
+        ...new Set(tasks.flatMap((task) => (task.ruleId && !ruleMap.has(task.ruleId) ? [task.ruleId] : []))),
+      ];
+      if (missingRuleIds.length > 0) {
+        const extraRules = await tx.patrolRule.findMany({
+          where: { id: { in: missingRuleIds } },
+          include: { butler: { select: { displayName: true } } },
+        });
+        for (const rule of extraRules) ruleMap.set(rule.id, rule);
+      }
       const todayStr = toShanghaiDateStr(new Date());
 
       let waitForTotal = 0;
@@ -175,6 +296,9 @@ export class QftLeaseExtensionsService {
 
       const kw = query.keyword?.trim().toLowerCase() ?? '';
       const filteredTasks = tasks.filter((t) => {
+        if (query.statusGroup === 'PENDING' && t.status !== 'PENDING') return false;
+        if (query.statusGroup === 'DONE' && t.status !== 'COMPLETED' && t.status !== 'ISSUE_FOUND') return false;
+        if (query.statusGroup === 'CANCELLED' && t.status !== 'CANCELLED') return false;
         if (query.status && t.status !== query.status) return false;
         if (query.butlerMemberId && t.butlerMemberId !== query.butlerMemberId) return false;
         if (query.storeId && t.storeId !== query.storeId) return false;
@@ -198,24 +322,115 @@ export class QftLeaseExtensionsService {
         return true;
       });
 
+      const housingVisible = canViewPatrolHousing(tenant);
+      const detailRoomIds = housingVisible
+        ? [...new Set(filteredTasks.flatMap((t) => (t.roomId ? [t.roomId] : [])))]
+        : [];
+      const [detailRooms, linkedOrders] = housingVisible
+        ? await Promise.all([
+            detailRoomIds.length === 0
+              ? Promise.resolve([])
+              : tx.room.findMany({
+                  where: { id: { in: detailRoomIds } },
+                  include: {
+                    housing: {
+                      select: {
+                        doorNumber: true,
+                        houseCode: true,
+                        community: { select: { communityName: true } },
+                      },
+                    },
+                  },
+                }),
+            detailRoomIds.length === 0
+              ? Promise.resolve([])
+              : tx.repairWorkOrder.findMany({
+                  where: { roomId: { in: detailRoomIds }, deletedAt: null, kind: { in: ['REPAIR', 'CLEANING'] } },
+                  orderBy: [{ createdAt: 'desc' }],
+                  select: { id: true, roomId: true, kind: true, orderStatus: true },
+                }),
+          ])
+        : [[], []];
+      const detailByRoom = new Map(detailRooms.map((room) => [room.id, room]));
+      const latestRepair = new Map<string, (typeof linkedOrders)[number]>();
+      const latestCleaning = new Map<string, (typeof linkedOrders)[number]>();
+      for (const order of linkedOrders) {
+        if (order.kind === 'REPAIR' && !latestRepair.has(order.roomId)) latestRepair.set(order.roomId, order);
+        if (order.kind === 'CLEANING' && !latestCleaning.has(order.roomId)) latestCleaning.set(order.roomId, order);
+      }
+
+      let butlerRoomCounts: ReturnType<typeof countRoomsByBusiness> | null = null;
+      if (housingVisible && query.butlerCountId) {
+        const counted = await this.selectPatrolPlanRooms(tx, tenant, {
+          planMode: 'BY_BUTLER',
+          patrolType: 'ALL',
+          includeFrozen: query.countIncludeFrozen === true,
+          storeId: query.countStoreId ?? null,
+          butlerMemberId: query.butlerCountId,
+        });
+        butlerRoomCounts = countRoomsByBusiness(counted);
+      }
+
+      const summary = housingVisible
+        ? {
+            activeRulesCount: rules.filter((r) => r.isActive).length,
+            totalTasks: tasks.length,
+            pendingCount: waitForTotal,
+            issueFoundCount: tasks.filter((t) => t.status === 'ISSUE_FOUND').length,
+            completedCount: tasks.filter((t) => t.status === 'COMPLETED').length,
+            convertedRepairCount: tasks.filter((t) => Boolean(t.convertedWorkOrderId)).length,
+            waitForTotal,
+            waitForOverTimeTotal,
+            waitForNormalTotal,
+            doneTotal,
+            doneOverTimeTotal,
+            doneNormalTotal,
+            cancelTotal,
+            cancelManualTotal,
+            cancelAutomaticTotal,
+          }
+        : {
+            activeRulesCount: rules.filter((r) => r.isActive).length,
+            totalTasks: 0,
+            pendingCount: 0,
+            issueFoundCount: 0,
+            completedCount: 0,
+            convertedRepairCount: 0,
+            waitForTotal: 0,
+            waitForOverTimeTotal: 0,
+            waitForNormalTotal: 0,
+            doneTotal: 0,
+            doneOverTimeTotal: 0,
+            doneNormalTotal: 0,
+            cancelTotal: 0,
+            cancelManualTotal: 0,
+            cancelAutomaticTotal: 0,
+          };
+
+      const roomPage = splitPatrolPlanRooms(rooms);
+      const planRoomsTruncated = housingVisible && roomPage.truncated;
+      const planRooms = housingVisible
+        ? roomPage.rooms.map((r) => ({
+            id: r.id,
+            housingId: r.housingId,
+            storeId: r.storeId,
+            storeName: r.store.storeName,
+            businessType: r.businessType,
+            houseCode: r.houseCode,
+            doorNumber: r.housing.doorNumber,
+            floorNumber: r.floorNumber,
+            roomNumber: r.roomNumber,
+            isFrozen: r.isFrozen,
+            communityName: r.housing.community.communityName,
+            butlerMemberId: r.butlerMemberId,
+            roomButlerMemberId: r.roomButlerMemberId,
+            housingButlerMemberId: r.housing.butlerMemberId,
+            label: `${r.housing.community.communityName} ${r.housing.doorNumber} · ${r.roomNumber}`,
+          }))
+        : [];
+
       return {
-        summary: {
-          activeRulesCount: rules.filter((r) => r.isActive).length,
-          totalTasks: tasks.length,
-          pendingCount: waitForTotal,
-          issueFoundCount: tasks.filter((t) => t.status === 'ISSUE_FOUND').length,
-          completedCount: tasks.filter((t) => t.status === 'COMPLETED').length,
-          convertedRepairCount: tasks.filter((t) => Boolean(t.convertedWorkOrderId)).length,
-          waitForTotal,
-          waitForOverTimeTotal,
-          waitForNormalTotal,
-          doneTotal,
-          doneOverTimeTotal,
-          doneNormalTotal,
-          cancelTotal,
-          cancelManualTotal,
-          cancelAutomaticTotal,
-        },
+        summary,
         rules: rules.map((r) => ({
           id: r.id,
           ruleName: r.ruleName,
@@ -229,48 +444,84 @@ export class QftLeaseExtensionsService {
           checklistItems: Array.isArray(r.checklistItems) ? r.checklistItems : [],
           assigneeName: r.assigneeName,
           isActive: r.isActive,
+          planMode: r.planMode,
+          includeFrozen: r.includeFrozen,
+          skipHolidays: r.skipHolidays,
+          planStartDate: r.planStartDate ? r.planStartDate.toISOString().slice(0, 10) : null,
+          planEndDate: r.planEndDate ? r.planEndDate.toISOString().slice(0, 10) : null,
+          planTimeStart: r.planTimeStart,
+          planTimeEnd: r.planTimeEnd,
+          overdueRemind: r.overdueRemind,
+          abnormalRemind: r.abnormalRemind,
+          itemConfig: r.itemConfig,
           createdAt: r.createdAt.toISOString(),
         })),
-        tasks: filteredTasks.map((t) => {
-          const schedStr = t.scheduledDate.toISOString().slice(0, 10);
-          const isOvertime =
-            t.status === 'PENDING'
-              ? schedStr < todayStr
-              : t.status === 'COMPLETED' || t.status === 'ISSUE_FOUND'
-                ? (t.completedAt ? toShanghaiDateStr(t.completedAt) : todayStr) > schedStr
-                : false;
-          return {
-            id: t.id,
-            taskNo: t.taskNo,
-            ruleId: t.ruleId,
-            housingId: t.housingId,
-            roomId: t.roomId,
-            roomAddress: t.roomAddress,
-            storeId: t.storeId,
-            storeName: t.storeName,
-            inspectorName: t.inspectorName,
-            butlerMemberId: t.butlerMemberId,
-            butlerName: t.butler?.displayName ?? null,
-            triggerMode: t.triggerMode,
-            resultStatus: t.resultStatus,
-            isOvertime,
-            scheduledDate: schedStr,
-            completedAt: t.completedAt ? t.completedAt.toISOString() : null,
-            status: t.status,
-            score: t.score,
-            checkResults: Array.isArray(t.checkResults) ? t.checkResults : [],
-            issueSummary: t.issueSummary,
-            convertedWorkOrderId: t.convertedWorkOrderId,
-            remark: t.remark,
-          };
-        }),
-        candidateRooms: rooms.map((r) => ({
+        tasks: housingVisible
+          ? filteredTasks.map((t) => {
+              const schedStr = t.scheduledDate.toISOString().slice(0, 10);
+              const isOvertime =
+                t.status === 'PENDING'
+                  ? schedStr < todayStr
+                  : t.status === 'COMPLETED' || t.status === 'ISSUE_FOUND'
+                    ? (t.completedAt ? toShanghaiDateStr(t.completedAt) : todayStr) > schedStr
+                    : false;
+              const detail = t.roomId ? detailByRoom.get(t.roomId) : undefined;
+              const converted = t.convertedWorkOrderId
+                ? linkedOrders.find((order) => order.id === t.convertedWorkOrderId)
+                : undefined;
+              const repairOrder =
+                converted?.kind === 'REPAIR' ? converted : t.roomId ? latestRepair.get(t.roomId) : undefined;
+              const cleaningOrder = t.roomId ? latestCleaning.get(t.roomId) : undefined;
+              return {
+                id: t.id,
+                taskNo: t.taskNo,
+                ruleId: t.ruleId,
+                housingId: t.housingId,
+                roomId: t.roomId,
+                roomAddress: t.roomAddress,
+                houseCode: detail?.houseCode ?? detail?.housing.houseCode ?? null,
+                propertyAddress: detail?.housing.community.communityName ?? null,
+                doorNumber: detail?.housing.doorNumber ?? null,
+                planName: t.ruleId ? (ruleMap.get(t.ruleId)?.ruleName ?? null) : null,
+                storeId: t.storeId,
+                storeName: t.storeName,
+                inspectorName: t.inspectorName,
+                butlerMemberId: t.butlerMemberId,
+                butlerName: t.butler?.displayName ?? null,
+                triggerMode: t.triggerMode,
+                resultStatus: t.resultStatus,
+                isOvertime,
+                scheduledDate: schedStr,
+                completedAt: t.completedAt ? t.completedAt.toISOString() : null,
+                status: t.status,
+                score: t.score,
+                checkResults: Array.isArray(t.checkResults) ? t.checkResults : [],
+                issueSummary: t.issueSummary,
+                convertedWorkOrderId: t.convertedWorkOrderId,
+                repairStatus: repairOrder ? linkedWorkOrderLabel(repairOrder.orderStatus) : NO_LINKED_WORK_ORDER,
+                cleaningStatus: cleaningOrder ? linkedWorkOrderLabel(cleaningOrder.orderStatus) : NO_LINKED_WORK_ORDER,
+                remark: t.remark,
+              };
+            })
+          : [],
+        candidateRooms: planRooms.map((r) => ({
           id: r.id,
           housingId: r.housingId,
           storeId: r.storeId,
-          label: `${r.housing.community.communityName} ${r.housing.doorNumber} · ${r.roomNumber}`,
+          label: r.label,
           businessType: r.businessType,
         })),
+        planRooms,
+        planRoomsTruncated,
+        candidateButlers: housingVisible
+          ? candidateButlers.map((m) => ({
+              id: m.id,
+              displayName: m.displayName,
+              storeId: m.storeId,
+              storeName: m.store.storeName,
+            }))
+          : [],
+        butlerRoomCounts,
         stores: stores.map((s) => ({ id: s.id, storeName: s.storeName })),
       };
     });
@@ -289,6 +540,14 @@ export class QftLeaseExtensionsService {
       checklistItems: Array<{ itemName: string; required: boolean }>;
       assigneeName: string;
       isActive: boolean;
+      planMode?: string | null;
+      includeFrozen?: boolean;
+      skipHolidays?: boolean;
+      planTimeStart?: string | null;
+      planTimeEnd?: string | null;
+      overdueRemind?: string | null;
+      abnormalRemind?: string | null;
+      itemConfig?: Prisma.InputJsonValue | null;
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
@@ -334,6 +593,14 @@ export class QftLeaseExtensionsService {
             checklistItems: input.checklistItems as Prisma.InputJsonValue,
             assigneeName: input.assigneeName.trim(),
             isActive: input.isActive,
+            ...(input.planMode !== undefined ? { planMode: input.planMode } : {}),
+            ...(input.includeFrozen !== undefined ? { includeFrozen: input.includeFrozen } : {}),
+            ...(input.skipHolidays !== undefined ? { skipHolidays: input.skipHolidays } : {}),
+            ...(input.planTimeStart !== undefined ? { planTimeStart: input.planTimeStart } : {}),
+            ...(input.planTimeEnd !== undefined ? { planTimeEnd: input.planTimeEnd } : {}),
+            ...(input.overdueRemind !== undefined ? { overdueRemind: input.overdueRemind } : {}),
+            ...(input.abnormalRemind !== undefined ? { abnormalRemind: input.abnormalRemind } : {}),
+            ...(input.itemConfig !== undefined ? { itemConfig: input.itemConfig ?? Prisma.JsonNull } : {}),
           },
         });
         await appendAuditLog(tx, {
@@ -366,6 +633,14 @@ export class QftLeaseExtensionsService {
           checklistItems: input.checklistItems as Prisma.InputJsonValue,
           assigneeName: input.assigneeName.trim(),
           isActive: input.isActive,
+          ...(input.planMode !== undefined ? { planMode: input.planMode } : {}),
+          ...(input.includeFrozen !== undefined ? { includeFrozen: input.includeFrozen } : {}),
+          ...(input.skipHolidays !== undefined ? { skipHolidays: input.skipHolidays } : {}),
+          ...(input.planTimeStart !== undefined ? { planTimeStart: input.planTimeStart } : {}),
+          ...(input.planTimeEnd !== undefined ? { planTimeEnd: input.planTimeEnd } : {}),
+          ...(input.overdueRemind !== undefined ? { overdueRemind: input.overdueRemind } : {}),
+          ...(input.abnormalRemind !== undefined ? { abnormalRemind: input.abnormalRemind } : {}),
+          ...(input.itemConfig !== undefined ? { itemConfig: input.itemConfig ?? Prisma.JsonNull } : {}),
         },
       });
       await appendAuditLog(tx, {
@@ -410,6 +685,17 @@ export class QftLeaseExtensionsService {
         assertStoreIdInTenantScope(tenant, rule.storeId, '巡房规则不存在');
       }
 
+      // planMode 为空是旧规则：不看 includeFrozen / skipHolidays，生成结果与加列前一致。
+      const legacyPlan = rule.planMode == null;
+      if (
+        !legacyPlan &&
+        rule.skipHolidays &&
+        PATROL_HOLIDAY_FILTER_MODE === 'WEEKEND_ONLY' &&
+        isPatrolPlanWeekend(input.scheduledDate)
+      ) {
+        return { createdCount: 0, taskIds: [] as string[] };
+      }
+
       const modeFilter: Prisma.RoomWhereInput = {};
       if (rule.ruleMode === 'VACANT') {
         modeFilter.leaseState = 'VACANT';
@@ -433,6 +719,7 @@ export class QftLeaseExtensionsService {
               deletedAt: null,
               ...(rule.businessType !== 'ALL' ? { businessType: rule.businessType as Prisma.EnumBusinessTypeFilter } : {}),
               ...(rule.storeId ? { storeId: rule.storeId } : {}),
+              ...(!legacyPlan && !rule.includeFrozen ? { isFrozen: false } : {}),
             },
             modeFilter,
           ],
@@ -484,6 +771,310 @@ export class QftLeaseExtensionsService {
       }
 
       return { createdCount: createdIds.length, taskIds: createdIds };
+    });
+  }
+
+  private async selectPatrolPlanRooms(
+    tx: PatrolTx,
+    tenant: TenantContext,
+    input: {
+      planMode: 'BY_HOUSING' | 'BY_BUTLER';
+      businessType?: 'JOINT' | 'WHOLE' | 'CENTRALIZED';
+      patrolType: 'CUSTOM' | 'ALL';
+      roomIds?: string[];
+      housingId?: string | null;
+      floorNumber?: number | null;
+      doorNumber?: string | null;
+      includeFrozen: boolean;
+      storeId?: string | null;
+      butlerMemberId?: string;
+    },
+  ) {
+    if (input.planMode === 'BY_BUTLER') {
+      if (!input.butlerMemberId) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '按管家创建必须选择巡房管家');
+      }
+      const butler = await tx.companyMember.findFirst({
+        where: { id: input.butlerMemberId },
+        select: { id: true, storeId: true, displayName: true },
+      });
+      if (!butler) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房管家不存在');
+      }
+      assertStoreIdInTenantScope(tenant, butler.storeId, '巡房管家不存在');
+    }
+
+    if (input.storeId) {
+      assertStoreIdInTenantScope(tenant, input.storeId, '关联门店不存在');
+      const store = await tx.storeFront.findFirst({
+        where: { id: input.storeId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!store) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联门店不存在');
+      }
+    }
+
+    if (input.planMode === 'BY_HOUSING' && input.patrolType === 'CUSTOM') {
+      for (const roomId of input.roomIds ?? []) {
+        await assertRoomOperationalInScope(tx, tenant, roomId, '房源不存在');
+        const room = await tx.room.findFirst({
+          where: { id: roomId, deletedAt: null },
+          select: { id: true, businessType: true, storeId: true },
+        });
+        if (!room) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房源不存在');
+        }
+        if (input.businessType && room.businessType !== input.businessType) {
+          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选房源的业务类型与计划不一致');
+        }
+        if (input.storeId && room.storeId !== input.storeId) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房源不存在');
+        }
+      }
+    }
+
+    const storeWhere = workStoreWhere(tenant, input.storeId ?? undefined);
+    return tx.room.findMany({
+      where: {
+        AND: [
+          buildPrimaryRoomOperationalScopeWhere(tenant),
+          storeWhere,
+          { deletedAt: null },
+          ...(input.businessType ? [{ businessType: input.businessType }] : []),
+          ...(!input.includeFrozen ? [{ isFrozen: false }] : []),
+          ...(input.housingId ? [{ housingId: input.housingId }] : []),
+          ...(input.floorNumber != null ? [{ floorNumber: input.floorNumber }] : []),
+          ...(input.doorNumber ? [{ housing: { doorNumber: input.doorNumber } }] : []),
+          ...(input.planMode === 'BY_HOUSING' && input.patrolType === 'CUSTOM' ? [{ id: { in: input.roomIds ?? [] } }] : []),
+          ...(input.planMode === 'BY_BUTLER'
+            ? [
+                {
+                  OR: [
+                    { butlerMemberId: input.butlerMemberId },
+                    { roomButlerMemberId: input.butlerMemberId },
+                    { housing: { butlerMemberId: input.butlerMemberId } },
+                  ],
+                },
+              ]
+            : []),
+        ],
+      },
+      include: {
+        store: { select: { storeName: true } },
+        housing: {
+          select: {
+            id: true,
+            doorNumber: true,
+            houseCode: true,
+            butlerMemberId: true,
+            community: { select: { communityName: true } },
+          },
+        },
+      },
+      orderBy: [{ houseCode: 'asc' }, { roomNumber: 'asc' }],
+    });
+  }
+
+  async createPatrolPlan(tenant: TenantContext, input: CreatePatrolPlanInput) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const dates = expandPatrolPlanDates(input.dateStart, input.dateEnd, input.skipHolidays);
+      const rooms = await this.selectPatrolPlanRooms(tx, tenant, {
+        planMode: input.planMode,
+        businessType: input.planMode === 'BY_HOUSING' ? input.businessType : undefined,
+        patrolType: input.patrolType,
+        roomIds: input.roomIds,
+        housingId: input.housingId,
+        floorNumber: input.floorNumber,
+        doorNumber: input.doorNumber,
+        includeFrozen: input.includeFrozen,
+        storeId: input.storeId,
+        butlerMemberId: input.butlerMemberId,
+      });
+      const roomCounts = countRoomsByBusiness(rooms);
+      if (dates.length === 0) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '勾选「过滤节假日」后，所选日期区间没有可巡房的工作日，请调整计划巡房日期',
+        );
+      }
+      if (roomCounts.total === 0) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '所选范围内没有可巡房的房源，请调整房源范围或改为包含冻结房源',
+        );
+      }
+      if (roomCounts.total * dates.length > 2000) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '一次生成的巡房任务过多');
+      }
+
+      let inspectorMember: { id: string; displayName: string; storeId: string } | null = null;
+      if (input.planMode === 'BY_HOUSING' && input.inspectorSource === 'CUSTOM' && input.inspectorMemberId) {
+        inspectorMember = await tx.companyMember.findFirst({
+          where: { id: input.inspectorMemberId },
+          select: { id: true, displayName: true, storeId: true },
+        });
+        if (!inspectorMember) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房人不存在');
+        }
+        assertStoreIdInTenantScope(tenant, inspectorMember.storeId, '巡房人不存在');
+      }
+
+      let planButler: { id: string; displayName: string } | null = null;
+      if (input.planMode === 'BY_BUTLER' && input.butlerMemberId) {
+        planButler = await tx.companyMember.findFirst({
+          where: { id: input.butlerMemberId },
+          select: { id: true, displayName: true },
+        });
+      }
+
+      const butlerIds = [
+        ...new Set(
+          rooms.flatMap((room) =>
+            [room.roomButlerMemberId, room.butlerMemberId, room.housing.butlerMemberId].filter(
+              (id): id is string => Boolean(id),
+            ),
+          ),
+        ),
+      ];
+      const butlerNames = new Map(
+        (
+          butlerIds.length === 0
+            ? []
+            : await tx.companyMember.findMany({
+                where: { id: { in: butlerIds } },
+                select: { id: true, displayName: true },
+              })
+        ).map((member) => [member.id, member.displayName]),
+      );
+
+      // 未点选店面时：工作范围只有一个门店就记在该店，否则记为全部门店。
+      const workStoreFilter = workStoreWhere(tenant);
+      const singleWorkStoreId = typeof workStoreFilter.storeId === 'string' ? workStoreFilter.storeId : null;
+      const effectiveStoreId = input.storeId ?? singleWorkStoreId;
+      if (effectiveStoreId) {
+        assertStoreIdInTenantScope(tenant, effectiveStoreId, '关联门店不存在');
+      } else if (!isUnrestrictedScope(tenant)) {
+        throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '当前数据权限不允许创建全公司通用巡房计划');
+      }
+      const store = effectiveStoreId
+        ? await tx.storeFront.findFirst({
+            where: { id: effectiveStoreId, deletedAt: null },
+            select: { id: true, storeName: true },
+          })
+        : null;
+      if (effectiveStoreId && !store) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联门店不存在');
+      }
+      const ruleName =
+        input.ruleName?.trim() ||
+        (input.planMode === 'BY_BUTLER'
+          ? `按管家巡房 ${input.dateStart}至${input.dateEnd}`
+          : `按房源巡房 ${input.dateStart}至${input.dateEnd}`);
+      const assigneeName =
+        input.planMode === 'BY_BUTLER'
+          ? (planButler?.displayName ?? PATROL_UNSET_BUTLER_INSPECTOR)
+          : input.inspectorSource === 'HOUSING_BUTLER'
+            ? '房源管家'
+            : (inspectorMember?.displayName ?? PATROL_UNSET_BUTLER_INSPECTOR);
+
+      const rule = await tx.patrolRule.create({
+        data: {
+          companyId: tenant.companyId,
+          ruleName,
+          businessType: input.planMode === 'BY_HOUSING' ? (input.businessType ?? 'CENTRALIZED') : 'ALL',
+          storeId: store?.id ?? null,
+          storeName: store?.storeName ?? '全部门店',
+          cycleType: 'MONTHLY',
+          ruleMode: 'CUSTOM',
+          planMode: input.planMode,
+          includeFrozen: input.includeFrozen,
+          skipHolidays: input.skipHolidays,
+          planStartDate: new Date(`${input.dateStart}T00:00:00Z`),
+          planEndDate: new Date(`${input.dateEnd}T00:00:00Z`),
+          planTimeStart: input.planTimeStart,
+          planTimeEnd: input.planTimeEnd,
+          overdueRemind: input.overdueRemind,
+          abnormalRemind: input.abnormalRemind,
+          itemConfig: input.itemConfig as Prisma.InputJsonValue,
+          checklistItems: input.itemConfig.checklistItems as Prisma.InputJsonValue,
+          assigneeName,
+          butlerMemberId:
+            input.planMode === 'BY_BUTLER' ? (input.butlerMemberId ?? null) : (inspectorMember?.id ?? null),
+          isActive: true,
+        },
+      });
+
+      const taskIds: string[] = [];
+      for (const date of dates) {
+        for (const room of rooms) {
+          const housingButlerId = room.roomButlerMemberId ?? room.butlerMemberId ?? room.housing.butlerMemberId ?? null;
+          const taskButlerId =
+            input.planMode === 'BY_BUTLER'
+              ? (input.butlerMemberId ?? null)
+              : input.inspectorSource === 'HOUSING_BUTLER'
+                ? housingButlerId
+                : (inspectorMember?.id ?? null);
+          const inspectorName =
+            input.planMode === 'BY_BUTLER'
+              ? (planButler?.displayName ?? PATROL_UNSET_BUTLER_INSPECTOR)
+              : input.inspectorSource === 'HOUSING_BUTLER'
+                ? (housingButlerId ? butlerNames.get(housingButlerId) : undefined) ?? PATROL_UNSET_BUTLER_INSPECTOR
+                : (inspectorMember?.displayName ?? PATROL_UNSET_BUTLER_INSPECTOR);
+          const taskNo = `XF-${new Date().toISOString().slice(2, 7).replace('-', '')}-${randomUUID().slice(0, 6).toUpperCase()}`;
+          const created = await tx.patrolTask.create({
+            data: {
+              companyId: tenant.companyId,
+              taskNo,
+              ruleId: rule.id,
+              housingId: room.housingId,
+              roomId: room.id,
+              roomAddress: `${room.housing.community.communityName} ${room.housing.doorNumber} · ${room.roomNumber}`,
+              storeId: room.storeId,
+              storeName: room.store.storeName,
+              inspectorName,
+              butlerMemberId: taskButlerId,
+              triggerMode: 'RULE',
+              resultStatus: 'NOT_STARTED',
+              scheduledDate: new Date(date),
+              status: 'PENDING',
+              score: 100,
+              remark: `由巡房计划【${rule.ruleName}】自动派发`,
+            },
+          });
+          taskIds.push(created.id);
+        }
+      }
+
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'PatrolRule',
+        entityId: rule.id,
+        actionCode: 'PATROL_PLAN_CREATED',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        afterState: {
+          ruleName: rule.ruleName,
+          planMode: rule.planMode,
+          createdCount: taskIds.length,
+          overdueRemind: rule.overdueRemind,
+          abnormalRemind: rule.abnormalRemind,
+          remindersNotDispatched: true,
+        },
+      });
+
+      return {
+        id: rule.id,
+        ruleName: rule.ruleName,
+        planMode: rule.planMode,
+        createdCount: taskIds.length,
+        taskIds,
+        roomCounts,
+        dates,
+        remindersDisconnected: true,
+      };
     });
   }
 

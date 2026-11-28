@@ -684,30 +684,6 @@ export const BatchRemindBillsRequestSchema = z.object({
 });
 
 // CRM: Reserve Housings & Reserve Customers
-export const CreateReserveHousingRequestSchema = z.object({
-  storeId: uuidSchema.optional(),
-  groupId: uuidSchema.nullable().optional(),
-  businessType: BusinessTypeSchema,
-  plateType: z.enum(['PRIVATE', 'PUBLIC']).default('PRIVATE'),
-  propertyAddress: z.string().min(2).max(255),
-  ownerSurname: z.string().max(64).nullable().optional(),
-  ownerPhone: z.string().max(32).nullable().optional(),
-  sourceChannelCode: z.string().max(64).nullable().optional(),
-  renovationState: z.string().max(64).nullable().optional(),
-  expectedPrice: decimalMoneySchema.nullable().optional(),
-});
-export const UpdateReserveHousingRequestSchema = z.object({
-  businessType: BusinessTypeSchema.optional(),
-  propertyAddress: z.string().min(2).max(255).optional(),
-  ownerSurname: z.string().max(64).nullable().optional(),
-  ownerPhone: z.string().max(32).nullable().optional(),
-  sourceChannelCode: z.string().max(64).nullable().optional(),
-  renovationState: z.string().max(64).nullable().optional(),
-  expectedPrice: decimalMoneySchema.nullable().optional(),
-  plateType: z.enum(['PRIVATE', 'PUBLIC']).optional(),
-  followUpNow: z.boolean().optional(),
-  followUpNote: z.string().max(1000).optional(),
-});
 export const ConvertReserveHousingRequestSchema = z.object({
   communityId: uuidSchema,
   doorNumber: z.string().min(1).max(64),
