@@ -11,6 +11,7 @@ export function StampSettingDialog({
   personMemberIds,
   onClose,
   onSave,
+  error,
 }: {
   open: boolean;
   templateName: string;
@@ -18,6 +19,7 @@ export function StampSettingDialog({
   personMemberIds: string[];
   onClose: () => void;
   onSave: (input: { stampPersonOnly: boolean; personMemberIds: string[] }) => void;
+  error?: string | null;
 }) {
   const [enabled, setEnabled] = useState(stampPersonOnly);
 
@@ -44,6 +46,7 @@ export function StampSettingDialog({
         <p className="text-[12px] leading-5 text-[#526077]">{STAMP_PERSON_HINT}</p>
         <p className="text-[12px] text-[#647189]">已设置盖章人 {personMemberIds.length} 人。盖章人选择待采集。</p>
         <p className="text-[12px] font-medium text-[#a43e42]">未接入</p>
+        {error ? <p className="text-[12px] text-[#a43e42]">{error}</p> : null}
         <div className="flex justify-end gap-2">
           <button type="button" className="mw-btn-secondary px-3.5 py-2 text-[12px]" onClick={onClose}>关闭</button>
           <button

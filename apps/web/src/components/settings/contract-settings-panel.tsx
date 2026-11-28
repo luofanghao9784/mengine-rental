@@ -313,6 +313,7 @@ export function ContractSettingsPanel() {
         templateName={stampTarget?.templateName || ''}
         stampPersonOnly={stampTarget?.stampPersonOnly || false}
         personMemberIds={stampTarget?.stampConfig?.personMemberIds || []}
+        error={error}
         onClose={() => setStampTarget(null)}
         onSave={(input) => {
           if (!stampTarget) return;
@@ -328,6 +329,7 @@ export function ContractSettingsPanel() {
       {moreTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
           <div className="w-full max-w-xs space-y-2 rounded-[16px] bg-white p-4 shadow-2xl">
+            {error ? <p className="text-[12px] text-[#a43e42]">{error}</p> : null}
             <button
               type="button"
               className="mw-btn-secondary w-full px-3 py-2 text-[12px]"

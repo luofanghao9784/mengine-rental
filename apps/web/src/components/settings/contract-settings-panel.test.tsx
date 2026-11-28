@@ -200,4 +200,60 @@ describe('合同设置面板', () => {
     expect(container!.textContent).toContain('电子合同签署份数');
     expect(container!.textContent).toContain('已用 2');
   });
+
+  it('盖章设置和停用失败时在当前弹层显示错误', async () => {
+    const denied = '模板适用范围超出当前工作范围，不能修改';
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string }) => {
+      if (init?.method === 'PUT' || init?.method === 'PATCH') {
+        throw new Error(denied);
+      }
+      if (String(path).startsWith('/api/v1/contract-templates')) {
+        return {
+          data: [{
+            id: 'tpl-1',
+            templateName: '测试-勿用 标准模板',
+            categoryLabel: '电子合同',
+            applicableStoreLabel: '全部',
+            houseTypeCode: null,
+            contractKind: 'STANDARD',
+            contractKindLabel: '标准',
+            legalSubjectName: '示例公司A',
+            businessType: 'WHOLE',
+            rentType: 'TENANT_RECEIVABLE',
+            contractType: 'STANDARD_ELECTRONIC',
+            trustType: null,
+            templateContentHtml: '<p>承租人</p>',
+            stampPersonOnly: false,
+            stampConfig: { personMemberIds: [] },
+            isActive: true,
+          }],
+        };
+      }
+      return { data: [] };
+    });
+    ({ container, root } = renderPanel());
+    await settle();
+    await act(async () => {
+      buttonByText(container!, '盖章设置')?.click();
+    });
+    await act(async () => {
+      buttonByText(container!, '保存')?.click();
+    });
+    await settle();
+    expect(container!.textContent).toContain(denied);
+    await act(async () => {
+      buttonByText(container!, '关闭')?.click();
+    });
+    await act(async () => {
+      buttonByText(container!, '更多')?.click();
+    });
+    await act(async () => {
+      buttonByText(container!, '停用')?.click();
+    });
+    await settle();
+    const menu = Array.from(container!.querySelectorAll('div')).find((node) => node.textContent?.includes('停用') && node.textContent?.includes(denied));
+    expect(menu?.textContent).toContain(denied);
+    expect(apiRequest.mock.calls.some((call) => call[1]?.method === 'PUT')).toBe(true);
+    expect(apiRequest.mock.calls.some((call) => call[1]?.method === 'PATCH' && call[1]?.body?.isActive === false)).toBe(true);
+  });
 });

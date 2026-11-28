@@ -146,6 +146,8 @@ describe('审批设置弹窗', () => {
       tenantCheckout: false,
       landlordCheckout: false,
     });
+    expect(onSaved).toHaveBeenNthCalledWith(1, '已保存租前租后审核开关');
+    expect(onSaved).toHaveBeenNthCalledWith(2, '已保存退房审核设置');
     expect(approvalGateSaveBody('COUPON', GATES)).toBeNull();
     expect(approvalGateSaveBody('DELIVERY', GATES)).toBeNull();
     expect(approvalGateSaveBody('EARNEST', GATES)).toBeNull();
@@ -166,8 +168,49 @@ describe('审批设置弹窗', () => {
     });
     expect(buttonByText(container, '整租合租类').getAttribute('aria-pressed')).toBe('true');
     act(() => {
-      buttonByText(container!, '集中类').click();
+      buttonByText(container!, '集中类（待采集）').click();
     });
-    expect(buttonByText(container, '集中类').getAttribute('aria-pressed')).toBe('true');
+    expect(buttonByText(container, '集中类（待采集）').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('读取成功之前和读取失败时不能保存', async () => {
+    let release: (value: { data: typeof GATES }) => void = () => undefined;
+    apiRequest.mockImplementation(() => new Promise((resolve) => {
+      release = resolve;
+    }));
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root?.render(<ApprovalSettingsDialog open onClose={() => undefined} onSaved={() => undefined} />);
+    });
+    const saveWhileLoading = buttonByText(container, '保存');
+    expect(saveWhileLoading.disabled).toBe(true);
+    await act(async () => {
+      saveWhileLoading.click();
+    });
+    expect(apiRequest.mock.calls.filter((call) => call[1]?.method === 'PATCH')).toHaveLength(0);
+    await act(async () => {
+      release({ data: GATES });
+    });
+    await settle();
+    expect(buttonByText(container, '保存').disabled).toBe(false);
+
+    act(() => {
+      root?.render(null);
+    });
+    apiRequest.mockReset();
+    apiRequest.mockRejectedValue(new Error('读取审批开关失败'));
+    act(() => {
+      root?.render(<ApprovalSettingsDialog open onClose={() => undefined} onSaved={() => undefined} />);
+    });
+    await settle();
+    const saveAfterFailure = buttonByText(container!, '保存');
+    expect(saveAfterFailure.disabled).toBe(true);
+    expect(container!.textContent).toContain('读取审批开关失败');
+    await act(async () => {
+      saveAfterFailure.click();
+    });
+    expect(apiRequest.mock.calls.filter((call) => call[1]?.method === 'PATCH')).toHaveLength(0);
   });
 });

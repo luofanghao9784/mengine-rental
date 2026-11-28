@@ -288,6 +288,21 @@ describe('合同设置与审批开关', () => {
     return loaded.payload;
   }
 
+  async function readTemplateSnapshot(templateId: string): Promise<string> {
+    return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const row = await tx.contractTemplate.findFirst({
+        where: { id: templateId },
+        select: {
+          templateName: true,
+          isActive: true,
+          applicableStoreIds: true,
+          stampPersonOnly: true,
+        },
+      });
+      return stable(row);
+    });
+  }
+
   async function createTemplate(token: string, body: Record<string, unknown>) {
     const created = await req('POST', '/api/v1/contract-templates', { token, body });
     const createdId = (created.json.data as { id?: string } | undefined)?.id;
@@ -745,6 +760,60 @@ describe('合同设置与审批开关', () => {
     }));
     expect(own.status).toBe(201);
     expect(own.json.data?.applicableStoreIds).toEqual([DEMO_IDS.storePudong]);
+  });
+
+  it('清单3b 本店设置员不能改全部店面或含他店的模板', async () => {
+    const globalName = `测试-勿用 全局${seq}`;
+    const twoStoreName = `测试-勿用 两店${seq}`;
+    const ownName = `测试-勿用 浦东原名${seq}`;
+    const globalTemplate = await createTemplate(adminToken, templateBody(globalName));
+    const twoStore = await createTemplate(adminToken, templateBody(twoStoreName, {
+      applicableStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+    }));
+    const ownOnly = await createTemplate(adminToken, templateBody(ownName, {
+      applicableStoreIds: [DEMO_IDS.storePudong],
+    }));
+    expect(globalTemplate.status).toBe(201);
+    expect(twoStore.status).toBe(201);
+    expect(ownOnly.status).toBe(201);
+    const globalId = globalTemplate.json.data?.id as string;
+    const twoStoreId = twoStore.json.data?.id as string;
+    const beforeGlobal = await readTemplateSnapshot(globalId);
+    const beforeTwoStore = await readTemplateSnapshot(twoStoreId);
+
+    const narrowTwoStore = await req('PATCH', `/api/v1/contract-templates/${twoStoreId}`, {
+      token: storeRulesToken,
+      body: { applicableStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const narrowGlobal = await req('PATCH', `/api/v1/contract-templates/${globalId}`, {
+      token: storeRulesToken,
+      body: { applicableStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const renameDisableGlobal = await req('PATCH', `/api/v1/contract-templates/${globalId}`, {
+      token: storeRulesToken,
+      body: { templateName: '测试-勿用 越权改名', isActive: false },
+    });
+    const stampGlobal = await req('PUT', `/api/v1/contract-templates/${globalId}/stamp`, {
+      token: storeRulesToken,
+      body: { stampPersonOnly: true, personMemberIds: [] },
+    });
+    for (const result of [narrowTwoStore, narrowGlobal, renameDisableGlobal, stampGlobal]) {
+      expect(result.status).toBe(403);
+      expect(result.json.error?.message).toBe('模板适用范围超出当前工作范围，不能修改');
+    }
+    expect(await readTemplateSnapshot(globalId)).toBe(beforeGlobal);
+    expect(await readTemplateSnapshot(twoStoreId)).toBe(beforeTwoStore);
+
+    const seenByXuhui = namesOf(await listTemplates(otherStoreToken));
+    expect(seenByXuhui.includes(globalName)).toBe(true);
+    expect(seenByXuhui.includes(twoStoreName)).toBe(true);
+
+    const renamedOwn = await req('PATCH', `/api/v1/contract-templates/${ownOnly.json.data?.id}`, {
+      token: storeRulesToken,
+      body: { templateName: '测试-勿用 浦东已改' },
+    });
+    expect(renamedOwn.status).toBe(200);
+    expect(renamedOwn.json.data?.templateName).toBe('测试-勿用 浦东已改');
   });
 
   it('清单8 保存开关写入审计且日志没有敏感值', async () => {

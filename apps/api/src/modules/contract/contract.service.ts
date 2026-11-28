@@ -192,6 +192,7 @@ import {
   contractTypesForMedium,
   gateDialogBooleans,
   mergeContractGatePayload,
+  parseJsonIdList,
   projectContractTemplate,
   readStampPersonIds,
   STAMP_CHANNEL_NOT_CONNECTED,
@@ -3431,6 +3432,7 @@ export class ContractService {
     this.assertCanManageContractSettings(tenant);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      this.assertTemplateOwnedByWorkScope(tenant, existing.applicableStoreIds);
       const data: Prisma.ContractTemplateUpdateInput = {};
       if (input.templateName !== undefined) data.templateName = input.templateName;
       if (input.businessType !== undefined) data.businessType = input.businessType;
@@ -3478,6 +3480,7 @@ export class ContractService {
     this.assertCanManageContractSettings(tenant);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await this.findVisibleTemplate(tx, tenant, templateId);
+      this.assertTemplateOwnedByWorkScope(tenant, existing.applicableStoreIds);
       const personMemberIds = Array.from(new Set(input.personMemberIds));
       if (personMemberIds.length > 0) {
         const members = await tx.companyMember.findMany({
@@ -3623,6 +3626,19 @@ export class ContractService {
       });
       return gateDialogBooleans(after);
     });
+  }
+
+  private assertTemplateOwnedByWorkScope(tenant: TenantContext, applicableStoreIds: unknown) {
+    const allowed = resolveAllowedStoreIds(tenant);
+    if (allowed === null) return;
+    const ids = parseJsonIdList(applicableStoreIds);
+    if (ids.length === 0 || ids.some((id) => !allowed.includes(id))) {
+      throw new DomainHttpException(
+        HttpStatus.FORBIDDEN,
+        ERROR_CODES.FORBIDDEN,
+        '模板适用范围超出当前工作范围，不能修改',
+      );
+    }
   }
 
   private assertCanManageContractSettings(tenant: TenantContext) {

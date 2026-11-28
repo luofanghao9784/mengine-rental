@@ -11,6 +11,7 @@ import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
 import { ApplicationsTab } from '@/components/approvals/applications-tab';
+import { BatchApproveButton } from '@/components/settings/batch-approve-button';
 import { ApprovalBusinessClassTabs, ApprovalSettingsDialog, type ApprovalBusinessClass } from '@/components/settings/approval-settings-dialog';
 import { apiRequest } from '@/lib/api';
 import {
@@ -302,17 +303,6 @@ function ApprovalsContent() {
     }
   };
 
-  const handleBatchApprove = async () => {
-    const targets = pagedApprovals.filter((row) => row.auditStatus === 'PENDING' || row.auditStatus === 'IN_REVIEW');
-    if (targets.length === 0) {
-      setStatusNotice('当前没有可批量通过的审批');
-      return;
-    }
-    for (const row of targets) {
-      await handleDecision(row, 'APPROVE');
-    }
-  };
-
   const handleAckAlert = async (id: string) => {
     await apiRequest(`/api/v1/audit-alerts/${id}/acknowledge`, { method: 'POST' });
     await Promise.all([
@@ -354,15 +344,7 @@ function ApprovalsContent() {
             </div>
 
             <div className="flex items-center gap-2 py-1.5">
-              {hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && (
-                <button
-                  type="button"
-                  onClick={() => void handleBatchApprove()}
-                  className="mw-btn-secondary inline-flex h-[32px] items-center gap-1.5 px-3 text-[12px] font-medium"
-                >
-                  批量审批
-                </button>
-              )}
+              {hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && <BatchApproveButton />}
               {hasPermission(AUTH_CODES.SYSTEM_RULES_MANAGE) && (
                 <button
                   type="button"
@@ -396,7 +378,7 @@ function ApprovalsContent() {
               <div className="border-b border-[#e5eaf2] bg-white px-4">
                 <ApprovalBusinessClassTabs value={businessClass} onChange={setBusinessClass} />
               </div>
-              {/* 集中类其余菜单待与全房通核对，内部约定与整租合租类显示同一组场景。 */}
+              {/* 集中类是否按业态过滤待采集。当前与整租合租类显示同一组场景，标签上标明待采集。 */}
               <div className="flex min-h-0 flex-1 flex-col md:flex-row">
               <aside className="w-full shrink-0 space-y-0.5 border-b border-[#e5eaf2] bg-[#fafbfd] p-2 md:w-[172px] md:border-b-0 md:border-r">
                 {QFT_10_SCENES.map((sc) => {
@@ -868,9 +850,9 @@ function ApprovalsContent() {
         <ApprovalSettingsDialog
           open={gateModalOpen}
           onClose={() => setGateModalOpen(false)}
-          onSaved={() => {
+          onSaved={(summary) => {
             setGateModalOpen(false);
-            setStatusNotice('已保存企业级 10 场景审批闸口开关配置');
+            setStatusNotice(summary);
           }}
         />
 

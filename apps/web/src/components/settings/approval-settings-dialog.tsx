@@ -5,7 +5,7 @@ import { apiRequest } from '@/lib/api';
 
 export const APPROVAL_BUSINESS_CLASSES = [
   { id: 'WHOLE_JOINT', label: '整租合租类' },
-  { id: 'CENTRALIZED', label: '集中类' },
+  { id: 'CENTRALIZED', label: '集中类（待采集）' },
 ] as const;
 
 export type ApprovalBusinessClass = (typeof APPROVAL_BUSINESS_CLASSES)[number]['id'];
@@ -120,12 +120,13 @@ export function ApprovalSettingsDialog({
 }: {
   open: boolean;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (summary: string) => void;
 }) {
   const [mainTab, setMainTab] = useState<MainTabId>('OPENING');
   const [subTab, setSubTab] = useState<SubTabId>('BEFORE_AFTER');
   const [values, setValues] = useState<ContractGateValues>(EMPTY_GATES);
   const [error, setError] = useState<string | null>(null);
+  const [gatesReady, setGatesReady] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -133,12 +134,17 @@ export function ApprovalSettingsDialog({
     setMainTab('OPENING');
     setSubTab('BEFORE_AFTER');
     setError(null);
+    setGatesReady(false);
     void apiRequest<ContractGateValues>('/api/v1/contract-gates')
       .then((res) => {
-        if (!cancelled) setValues({ ...EMPTY_GATES, ...res.data });
+        if (cancelled) return;
+        setValues({ ...EMPTY_GATES, ...res.data });
+        setGatesReady(true);
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
+        if (cancelled) return;
+        setGatesReady(false);
+        setError(err.message);
       });
     return () => {
       cancelled = true;
@@ -151,14 +157,16 @@ export function ApprovalSettingsDialog({
   const subWired = APPROVAL_SETTINGS_SUB_TABS.find((item) => item.id === subTab)?.wired === true;
   const switches = subTab === 'CHECKOUT' ? GATE_SWITCHES.CHECKOUT : subTab === 'BEFORE_AFTER' ? GATE_SWITCHES.BEFORE_AFTER : [];
 
+  const canSave = gatesReady && mainWired && subWired;
+
   const save = async () => {
-    if (!mainWired || !subWired) return;
+    if (!canSave) return;
     const body = approvalGateSaveBody(subTab, values);
     if (!body) return;
     setError(null);
     try {
       await apiRequest('/api/v1/contract-gates', { method: 'PATCH', body });
-      onSaved();
+      onSaved(subTab === 'CHECKOUT' ? '已保存退房审核设置' : '已保存租前租后审核开关');
     } catch (err) {
       setError((err as Error).message);
     }
@@ -199,8 +207,8 @@ export function ApprovalSettingsDialog({
                 {subTab === 'BEFORE_AFTER' && (
                   <>
                     <p className="text-[12px] leading-5 text-[#526077]">{BEFORE_AUDIT_HINT}</p>
-                    <p className="text-[12px] text-[#647189]">各店店长审核</p>
-                    <p className="text-[12px] text-[#647189]">在权限中授权指定人员审核</p>
+                    <p className="text-[12px] text-[#647189]">各店店长审核（待接入）</p>
+                    <p className="text-[12px] text-[#647189]">在权限中授权指定人员审核（待接入）</p>
                     <label className="flex items-center gap-2 text-[12px] text-[#647189]">
                       <input type="checkbox" disabled aria-label="开启发送待办" />
                       开启发送待办
@@ -233,7 +241,7 @@ export function ApprovalSettingsDialog({
         {error && <p className="text-[12px] text-[#a43e42]">{error}</p>}
         <div className="flex justify-end gap-2">
           <button type="button" className="mw-btn-secondary px-3.5 py-2 text-[12px]" onClick={onClose}>关闭</button>
-          <button type="button" className="mw-btn-primary px-4 py-2 text-[12px]" onClick={() => void save()}>保存</button>
+          <button type="button" className="mw-btn-primary px-4 py-2 text-[12px]" disabled={!canSave} onClick={() => void save()}>保存</button>
         </div>
       </div>
     </div>
