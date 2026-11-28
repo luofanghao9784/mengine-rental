@@ -2,12 +2,9 @@ import type { CoreBizType, CoreField3BizMatrix } from '@mengine/contracts';
 import { maskBankAccount, maskPersonName, maskPhone } from './crypto';
 import { evaluateCoreFieldEffectiveAccess } from './data-scope';
 import { toDecimal, toMoneyStr, type DecimalInput } from './money';
+import { REDACTED_MONEY } from './redaction-constants';
 
-/**
- * 金额不可见时的唯一占位。接口返回这个字符串，不返回 null，也不返回 0。
- * 新增脱敏必须引用本常量，不要再手写星号字面量。
- */
-export const REDACTED_MONEY = '***';
+export { REDACTED_MONEY };
 
 export type RedactionParty = 'TENANT' | 'LANDLORD';
 

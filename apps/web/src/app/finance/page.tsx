@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
-import { REDACTED_MONEY } from '@mengine/domain-rules';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redaction-constants';
 import { AppShell } from '@/components/app-shell';
 import { ArrearsTabPanel, ArrearsTabRoot, ArrearsTabSubTabs, ArrearsTabToolbar } from '@/components/finance/arrears-tab';
 import { PlanTabPanel, PlanTabRoot, PlanTabSubTabs, PlanTabToolbar } from '@/components/finance/plan-tab';
