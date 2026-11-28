@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Plus } from 'lucide-react';
 import { QftPagination } from '@/components/qft-pagination';
 import { MwSelect } from '@/components/mw-select';
+import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -548,6 +549,7 @@ export function PlanTabPanel() {
       <QftPagination
         page={page}
         pageSize={pageSize}
+        pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
         total={total}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
