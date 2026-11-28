@@ -401,7 +401,7 @@ function FinanceContent() {
     queryFn: async () => apiRequest<BillRow[]>(`/api/v1/finance/bills?${billListQueryString}`),
   });
 
-  const bills = billsRes?.data ?? [];
+  const bills = useMemo(() => billsRes?.data ?? [], [billsRes?.data]);
   const billsTotal = billsRes?.meta?.pagination?.total ?? bills.length;
 
   const { data: billDetail } = useQuery({

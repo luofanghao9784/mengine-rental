@@ -31,7 +31,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
   let betaAdminToken = '';
   let r6Token = '';
   let feeSubjectRecvId = '';
-  let feeSubjectPayId = '';
+  let _feeSubjectPayId = '';
   let storePudong = '';
   let storeXuhui = '';
   const createdBillIds: string[] = [];
@@ -86,7 +86,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       const recv = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'RECEIVABLE' } });
       const pay = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'PAYABLE' } });
       feeSubjectRecvId = recv.id;
-      feeSubjectPayId = pay.id;
+      _feeSubjectPayId = pay.id;
       storePudong = DEMO_IDS.storePudong;
       storeXuhui = DEMO_IDS.storeXuhui;
 
@@ -392,7 +392,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
         tradeDirection: 'RECEIVABLE',
         sourceType: 'MANUAL_ENTRY',
         counterpartyType: 'OTHER',
-        counterpartyName: '测试-勿用 流程核对',
+        counterpartyName: `${tag} 流程核对`,
         propertyAddressSnapshot: '测试-勿用 小区A',
         tradeDate: '2035-08-01',
         settleImmediately: false,

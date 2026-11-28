@@ -348,10 +348,12 @@ export class FinanceService {
       );
 
     const offsetOf = (b: (typeof bills)[number]) => {
-      const offset = (b.items || []).reduce(
-        (sum, it) => sum.plus(it.couponMoney).plus(it.discountMoney),
-        toDecimal(0),
-      );
+      const offset = (b.items || []).reduce((sum, it) => {
+        const line = it as { couponMoney?: { toString(): string }; discountMoney?: { toString(): string } };
+        return sum
+          .plus(toDecimal(line.couponMoney ?? 0))
+          .plus(toDecimal(line.discountMoney ?? 0));
+      }, toDecimal(0));
       return toMoneyStr(offset);
     };
 
