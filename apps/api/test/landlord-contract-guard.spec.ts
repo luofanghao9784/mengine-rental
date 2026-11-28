@@ -220,7 +220,7 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       body: { depositMoney: '99999.00', remark: '测试-勿用 越权' },
     });
     expect(res.status).toBe(400);
-    expect(res.json.error?.message).toContain('该接口仅用于租客合同');
+    expect(res.json.error?.message).toBe('该接口仅用于租客合同，房东合同请通过房东登记修改');
     const text = JSON.stringify(res.json);
     expect(text.includes('99999')).toEqual(false);
     expect(text.includes(LANDLORD_SEED_DEPOSIT)).toEqual(false);
