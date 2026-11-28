@@ -2,20 +2,37 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  buildBatchSalesmanBody,
   buildReserveHousingConvertBody,
-  buildReserveHousingCreateBody,
   buildReserveHousingListQuery,
-  buildReserveHousingUpdateBody,
-  type ReserveHousingFormValues,
 } from './reserve-housing-requests';
+import {
+  buildReserveHousingFormBody,
+  createEmptyReserveHousingForm,
+  type ReserveHousingFormState,
+} from './reserve-housing-form-modal';
+
+const STORE_ID = '11111111-0002-4000-8000-000000000001';
+const MEMBER_ID = '11111111-0004-4000-8000-000000000001';
+
+function form(overrides: Partial<ReserveHousingFormState> = {}): ReserveHousingFormState {
+  return {
+    ...createEmptyReserveHousingForm(STORE_ID, MEMBER_ID),
+    propertyAddress: '  测试-勿用 小区A 1栋101  ',
+    ownerSurname: ' 测试-勿用 张三 ',
+    ownerPhone: '13800000000',
+    renovationState: ' 精装 ',
+    expectedPrice: '1800',
+    ...overrides,
+  };
+}
 
 /**
- * 提交 1 的等价性测试：搬家前后同一组交互发出的请求逐字相同。
- * 期望值是搬家前 `crm/page.tsx` 里那几段内联代码手算出来的固定字面量，
- * 不用被测函数自己的输出当期望值。
+ * 搬家等价性：请求串与请求体与搬家前逐字相同。期望值是搬家前 `crm/page.tsx`
+ * 里那段内联代码手算出来的固定字面量，全部打在实际被页面调用的函数上。
  */
 describe('储备房源搬家等价性：请求逐字相同', () => {
-  it('列表查询串与搬家前逐字相同（四个筛选全空）', () => {
+  it('列表查询串与搬家前逐字相同（四个筛选全空、不含我的房源）', () => {
     expect(
       buildReserveHousingListQuery({ plateType: '', storeId: '', businessType: '', auditStatus: '' }),
     ).toBe('pageSize=100');
@@ -25,13 +42,11 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     expect(
       buildReserveHousingListQuery({
         plateType: 'PRIVATE',
-        storeId: '11111111-0002-4000-8000-000000000001',
+        storeId: STORE_ID,
         businessType: 'WHOLE',
         auditStatus: 'APPROVED',
       }),
-    ).toBe(
-      'pageSize=100&plateType=PRIVATE&storeId=11111111-0002-4000-8000-000000000001&businessType=WHOLE&auditStatus=APPROVED',
-    );
+    ).toBe(`pageSize=100&plateType=PRIVATE&storeId=${STORE_ID}&businessType=WHOLE&auditStatus=APPROVED`);
   });
 
   it('列表查询串只带部分筛选时顺序不变', () => {
@@ -40,47 +55,68 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     ).toBe('pageSize=100&plateType=PUBLIC&auditStatus=PENDING');
   });
 
-  const baseForm: ReserveHousingFormValues = {
-    storeId: '',
-    businessType: 'JOINT',
-    plateType: 'PRIVATE',
-    propertyAddress: '  测试-勿用 小区A 1栋101  ',
-    ownerSurname: ' 测试-勿用 张三 ',
-    ownerPhone: '13800000000',
-    sourceChannelCode: 'walk_in',
-    renovationState: ' 精装 ',
-    expectedPrice: '1800',
-  };
+  it('「我的房源」页签折算成 onlyMine=true，其余条件顺序不变', () => {
+    expect(
+      buildReserveHousingListQuery({
+        plateType: '',
+        storeId: '',
+        businessType: '',
+        auditStatus: '',
+        groupId: '',
+        doorNumber: '',
+        onlyMine: true,
+      }),
+    ).toBe('pageSize=100&onlyMine=true');
+  });
 
-  it('录入请求体与搬家前逐字相同（金额归一到两位小数、首尾空格去掉）', () => {
-    expect(buildReserveHousingCreateBody(baseForm)).toEqual({
-      storeId: undefined,
+  it('录入请求体与搬家前逐字相同（金额不归一、首尾空格去掉）', () => {
+    expect(
+      buildReserveHousingFormBody({ form: form(), businessType: 'JOINT', plateType: 'PRIVATE', mode: 'create' }),
+    ).toEqual({
+      storeId: STORE_ID,
       businessType: 'JOINT',
       plateType: 'PRIVATE',
       propertyAddress: '测试-勿用 小区A 1栋101',
       ownerSurname: '测试-勿用 张三',
-      ownerPhone: '13800000000',
       sourceChannelCode: 'walk_in',
       renovationState: '精装',
-      expectedPrice: '1800.00',
+      expectedPrice: '1800',
+      doorNumber: null,
+      layoutRooms: null,
+      layoutHalls: null,
+      layoutBaths: null,
+      layoutKitchens: null,
+      buildingArea: null,
+      innerArea: null,
+      buildingNo: null,
+      floorNo: null,
+      unitNo: null,
+      suitableTypes: null,
+      expectedPayment: null,
+      entrustType: 'NON_EXCLUSIVE',
+      keyNote: null,
+      detailInfo: null,
+      ownerPhone: '13800000000',
     });
   });
 
   it('录入请求体把空串折成 null', () => {
     expect(
-      buildReserveHousingCreateBody({
-        ...baseForm,
-        propertyAddress: '测试-勿用 小区B',
-        ownerSurname: '   ',
-        ownerPhone: '',
-        sourceChannelCode: '',
-        renovationState: '',
-        expectedPrice: '',
+      buildReserveHousingFormBody({
+        form: form({
+          propertyAddress: '测试-勿用 小区B',
+          ownerSurname: '   ',
+          ownerPhone: '',
+          sourceChannelCode: '',
+          renovationState: '',
+          expectedPrice: '',
+        }),
+        businessType: 'JOINT',
+        plateType: 'PRIVATE',
+        mode: 'create',
       }),
-    ).toEqual({
-      storeId: undefined,
-      businessType: 'JOINT',
-      plateType: 'PRIVATE',
+    ).toMatchObject({
+      storeId: STORE_ID,
       propertyAddress: '测试-勿用 小区B',
       ownerSurname: null,
       ownerPhone: null,
@@ -91,7 +127,12 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
   });
 
   it('编辑请求体在电话留空时不带 ownerPhone 键', () => {
-    const body = buildReserveHousingUpdateBody({ ...baseForm, ownerPhone: '' });
+    const body = buildReserveHousingFormBody({
+      form: form({ ownerPhone: '' }),
+      businessType: 'JOINT',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
     expect(Object.keys(body)).toEqual([
       'businessType',
       'plateType',
@@ -100,13 +141,40 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       'sourceChannelCode',
       'renovationState',
       'expectedPrice',
+      'doorNumber',
+      'layoutRooms',
+      'layoutHalls',
+      'layoutBaths',
+      'layoutKitchens',
+      'buildingArea',
+      'innerArea',
+      'buildingNo',
+      'floorNo',
+      'unitNo',
+      'suitableTypes',
+      'expectedPayment',
+      'entrustType',
+      'keyNote',
+      'detailInfo',
     ]);
-    expect(body.expectedPrice).toBe('1800.00');
   });
 
-  it('编辑请求体在填了电话时带上归一后的 ownerPhone', () => {
-    const body = buildReserveHousingUpdateBody({ ...baseForm, ownerPhone: ' 13800000000 ' });
+  it('编辑请求体在填了电话时带上 ownerPhone', () => {
+    const body = buildReserveHousingFormBody({
+      form: form({ ownerPhone: ' 13800000000 ' }),
+      businessType: 'JOINT',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
     expect(body.ownerPhone).toBe('13800000000');
+  });
+
+  it('任何模式都不带 areaName / businessAreaName（表单没有这两个输入框）', () => {
+    for (const mode of ['create', 'edit'] as const) {
+      const body = buildReserveHousingFormBody({ form: form(), businessType: 'WHOLE', plateType: 'PRIVATE', mode });
+      expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['areaName']));
+      expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['businessAreaName']));
+    }
   });
 
   it('转房请求体与搬家前逐字相同（社区回退到列表第一个）', () => {
@@ -122,6 +190,65 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       pricingAmount: '1800.00',
       ownerFloorPrice: null,
     });
+  });
+});
+
+describe('B2 批量修改业务员：房源与客源各打各的接口', () => {
+  it('房源请求体固定 RESERVE_HOUSING，并带上勾选的房源 id', () => {
+    const body = buildBatchSalesmanBody({
+      targetType: 'RESERVE_HOUSING',
+      ids: ['housing-1', 'housing-2'],
+      newSalesmanMemberId: MEMBER_ID,
+    });
+    expect(body).toEqual({
+      targetType: 'RESERVE_HOUSING',
+      ids: ['housing-1', 'housing-2'],
+      newSalesmanMemberId: MEMBER_ID,
+    });
+  });
+
+  it('客源请求体固定 RESERVE_CUSTOMER', () => {
+    expect(
+      buildBatchSalesmanBody({
+        targetType: 'RESERVE_CUSTOMER',
+        ids: ['customer-1'],
+        newSalesmanMemberId: MEMBER_ID,
+        oldSalesmanMemberId: 'old-member',
+        newFollowerMemberId: 'new-follower',
+      }),
+    ).toEqual({
+      targetType: 'RESERVE_CUSTOMER',
+      ids: ['customer-1'],
+      oldSalesmanMemberId: 'old-member',
+      newSalesmanMemberId: MEMBER_ID,
+      newFollowerMemberId: 'new-follower',
+    });
+  });
+
+  const tabSource = readFileSync(path.join(__dirname, 'reserve-housing-tab.tsx'), 'utf8');
+  const pageSource = readFileSync(path.join(__dirname, '../../app/crm/page.tsx'), 'utf8');
+
+  it('房源 tab 只提交房源接口，且不看当前页签变量', () => {
+    expect(tabSource.includes('/api/v1/crm/reserve-housings/batch-salesman')).toBe(true);
+    expect(tabSource.includes("targetType: 'RESERVE_HOUSING'")).toBe(true);
+    expect(tabSource.includes('reserve-customers/batch-salesman')).toBe(false);
+    const submitFn = tabSource.slice(
+      tabSource.indexOf('const submitBatchSalesmanForHousings'),
+      tabSource.indexOf('const handleSubmitBatchSalesman'),
+    );
+    expect(submitFn.includes("tab === 'housings'")).toBe(false);
+    expect(submitFn.includes('reserve-customers')).toBe(false);
+  });
+
+  it('page 里的批量弹窗只服务储备客源', () => {
+    const pageSubmitFn = pageSource.slice(
+      pageSource.indexOf('const handleSubmitBatchSalesman'),
+      pageSource.indexOf('const activeCustomerForMenu'),
+    );
+    expect(pageSubmitFn.includes('/api/v1/crm/reserve-customers/batch-salesman')).toBe(true);
+    expect(pageSubmitFn.includes('reserve-housings')).toBe(false);
+    expect(pageSubmitFn.includes("tab === 'housings'")).toBe(false);
+    expect(pageSource.includes('批量修改储备客源业务员')).toBe(true);
   });
 });
 

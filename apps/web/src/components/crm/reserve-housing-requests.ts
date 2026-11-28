@@ -26,46 +26,23 @@ export function buildReserveHousingListQuery(input: ReserveHousingListQueryInput
   return p.toString();
 }
 
-export interface ReserveHousingFormValues {
-  storeId?: string;
-  businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
-  plateType: 'PRIVATE' | 'PUBLIC';
-  propertyAddress: string;
-  ownerSurname: string;
-  ownerPhone: string;
-  sourceChannelCode: string;
-  renovationState: string;
-  expectedPrice: string;
-}
-
-/** 录入储备房源的请求体。空值统一折成 null，金额先归一成两位小数。 */
-export function buildReserveHousingCreateBody(form: ReserveHousingFormValues): Record<string, unknown> {
+/**
+ * 批量修改业务员的请求体。房源页签与客源页签各自调用，targetType 只由调用方决定，
+ * 不看当前页签，避免搬错对象。
+ */
+export function buildBatchSalesmanBody(input: {
+  targetType: 'RESERVE_HOUSING' | 'RESERVE_CUSTOMER';
+  ids: string[];
+  newSalesmanMemberId: string;
+  newFollowerMemberId?: string;
+  oldSalesmanMemberId?: string;
+}): Record<string, unknown> {
   return {
-    storeId: form.storeId || undefined,
-    businessType: form.businessType,
-    plateType: form.plateType,
-    propertyAddress: form.propertyAddress.trim(),
-    ownerSurname: form.ownerSurname.trim() || null,
-    ownerPhone: form.ownerPhone.trim() || null,
-    sourceChannelCode: form.sourceChannelCode || null,
-    renovationState: form.renovationState.trim() || null,
-    expectedPrice: form.expectedPrice.trim() ? normalizeMoneyInput(form.expectedPrice) : null,
-  };
-}
-
-/** 编辑储备房源的请求体：电话留空表示不改，不传 ownerPhone。 */
-export function buildReserveHousingUpdateBody(
-  form: Omit<ReserveHousingFormValues, 'storeId'>,
-): Record<string, unknown> {
-  return {
-    businessType: form.businessType,
-    plateType: form.plateType,
-    propertyAddress: form.propertyAddress.trim(),
-    ownerSurname: form.ownerSurname.trim() || null,
-    ...(form.ownerPhone.trim() ? { ownerPhone: form.ownerPhone.trim() } : {}),
-    sourceChannelCode: form.sourceChannelCode || null,
-    renovationState: form.renovationState.trim() || null,
-    expectedPrice: form.expectedPrice.trim() ? normalizeMoneyInput(form.expectedPrice) : null,
+    targetType: input.targetType,
+    ids: input.ids,
+    ...(input.oldSalesmanMemberId ? { oldSalesmanMemberId: input.oldSalesmanMemberId } : {}),
+    newSalesmanMemberId: input.newSalesmanMemberId,
+    ...(input.newFollowerMemberId ? { newFollowerMemberId: input.newFollowerMemberId } : {}),
   };
 }
 

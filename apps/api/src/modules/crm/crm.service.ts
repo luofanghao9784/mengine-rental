@@ -205,20 +205,67 @@ export class CrmService {
     ];
   }
 
+  /**
+   * 业主底价可见性里与行无关的那部分：字段开关 + 公司 / 职位核心字段配置。
+   * 列表与导出会一次查询处理多行，所以先取一次，行级只比较业务员 / 跟进人。
+   *
+   * `isCreator` 固定为 false：创建人绕过对本字段是否生效需要老板确认口径，
+   * 在确认之前不放开，避免和现有「房东价格」判断不一致。
+   */
+  private async loadReserveHousingPriceContext(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+  ): Promise<{ enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> }> {
+    const perms = evaluateFieldPermissions(tenant);
+    if (perms[RESERVE_HOUSING_PRICE_FLAG] !== true) {
+      return { enabled: false, coreCtx: { companyCoreConfig: {} as never, positionCorePerms: {} as never } };
+    }
+    const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+    return { enabled: true, coreCtx };
+  }
+
+  /** 行级判定：用已加载的上下文，只比较业务员 / 跟进人，不再查库。 */
+  private isReserveHousingPriceVisibleForRow(
+    tenant: TenantContext,
+    ctx: { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> },
+    row: { businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT'; salesmanMemberId: string | null; followerMemberId: string | null },
+  ): boolean {
+    if (tenant.isSuperManager) return true;
+    if (!ctx.enabled) return false;
+    return canAccessCoreField(tenant, ctx.coreCtx, row.businessType, 'LANDLORD', RESERVE_HOUSING_PRICE_CORE_KEY, {
+      isCreator: false,
+      isSalesman: row.salesmanMemberId === tenant.memberId,
+      isButler: row.followerMemberId === tenant.memberId,
+    });
+  }
+
   /** 业主底价可见性：房东价格开关 + 核心字段 purchasePrice，超管直接可见。 */
   private async resolveReserveHousingPriceVisible(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
     row: { businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT'; salesmanMemberId: string | null; followerMemberId: string | null },
   ): Promise<boolean> {
-    const perms = evaluateFieldPermissions(tenant);
-    if (perms[RESERVE_HOUSING_PRICE_FLAG] !== true) return false;
-    const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
-    return canAccessCoreField(tenant, coreCtx, row.businessType, 'LANDLORD', RESERVE_HOUSING_PRICE_CORE_KEY, {
-      isCreator: false,
-      isSalesman: row.salesmanMemberId === tenant.memberId,
-      isButler: row.followerMemberId === tenant.memberId,
-    });
+    const ctx = await this.loadReserveHousingPriceContext(tx, tenant);
+    return this.isReserveHousingPriceVisibleForRow(tenant, ctx, row);
+  }
+
+  /**
+   * B1 兜底：看不到业主底价的人不能改这个字段（带 null 也算改）。
+   * 前端在占位回显时已经不传该键；这里再拦一次，防止直接调接口把真值清掉或改掉。
+   */
+  private assertCanWriteReserveHousingPrice(
+    tenant: TenantContext,
+    priceVisible: boolean,
+    input: { expectedPrice?: string | null },
+  ): void {
+    if (tenant.isSuperManager) return;
+    if (input.expectedPrice === undefined) return;
+    if (priceVisible) return;
+    throw new DomainHttpException(
+      HttpStatus.FORBIDDEN,
+      ERROR_CODES.FORBIDDEN,
+      '无权修改业主底价：当前角色看不到该字段，请留空以沿用原值',
+    );
   }
 
   /** 行级脱敏后的业主底价。不可见时返回 '***'，可见且为空时返回 null。 */
@@ -363,8 +410,10 @@ export class CrmService {
         tx.reserveHousing.count({ where }),
       ]);
 
-      const rows = await Promise.all(
-        items.map(async (r) => this.serializeReserveHousingRow(r, await this.resolveReserveHousingPriceVisible(tx, tenant, r))),
+      // 权限上下文与行无关，整页只查一次，行级只比较业务员 / 跟进人。
+      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      const rows = items.map((r) =>
+        this.serializeReserveHousingRow(r, this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, r)),
       );
 
       return { items: rows, total };
@@ -428,9 +477,11 @@ export class CrmService {
         : [];
       const memberName = new Map(members.map((m) => [m.id, m.displayName]));
 
+      // 同列表：整份导出的权限上下文只查一次。
+      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
       const matrix: Array<Array<string | number>> = [];
       for (const r of rows) {
-        const priceVisible = await this.resolveReserveHousingPriceVisible(tx, tenant, r);
+        const priceVisible = this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, r);
         matrix.push([
           r.store.storeName,
           r.areaName ?? '',
@@ -587,6 +638,11 @@ export class CrmService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve housing not found');
       }
       await this.assertReserveHousingInScope(tx, tenant, existing.id);
+      this.assertCanWriteReserveHousingPrice(
+        tenant,
+        await this.resolveReserveHousingPriceVisible(tx, tenant, existing),
+        input,
+      );
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
       const qftData = this.buildReserveHousingQftData(input);
 
@@ -696,6 +752,13 @@ export class CrmService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve housing not found');
       }
       await this.assertReserveHousingInScope(tx, tenant, reserve.id);
+      // 转房会写正式房源的房东底价：看不到底价的人不能自带一个值覆盖真值。
+      // 转房的 null 表示「沿用储备房源原值」，不是写空，所以只有非空自带值才拦。
+      this.assertCanWriteReserveHousingPrice(
+        tenant,
+        await this.resolveReserveHousingPriceVisible(tx, tenant, reserve),
+        { expectedPrice: input.ownerFloorPrice ?? undefined },
+      );
       if (reserve.auditStatus !== 'APPROVED') {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,

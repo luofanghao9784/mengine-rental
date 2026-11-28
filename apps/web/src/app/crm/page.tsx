@@ -133,8 +133,6 @@ function CrmContent() {
     urgencyLevel: 'HIGH',
     publicOrPrivate: 1 as 1 | 2,
   });
-  /** 储备房源勾选状态由本页持有，供批量修改业务员弹窗复用。 */
-  const [selectedHousingIds, setSelectedHousingIds] = useState<string[]>([]);
   const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
   const [batchSalesmanOpen, setBatchSalesmanOpen] = useState(false);
   const [batchSalesmanSaving, setBatchSalesmanSaving] = useState(false);
@@ -592,9 +590,6 @@ function CrmContent() {
           <ReserveHousingTab
             tabButtons={tabButtons}
             canBatchSalesman={canBatchHousingSalesman}
-            selectedIds={selectedHousingIds}
-            onSelectedIdsChange={setSelectedHousingIds}
-            onOpenBatchSalesman={openBatchSalesmanModal}
             onOpenProtectSettings={() => {
               setModalError(null);
               setProtectModalOpen(true);
@@ -1574,9 +1569,7 @@ function CrmContent() {
             className="w-full max-w-md space-y-3 rounded-[16px] border border-[#dce4ec] bg-white p-6 text-[12.5px] shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2">
-              <h3 className="text-[15.5px] font-semibold text-[#191b2e]">
-                批量修改{tab === 'housings' ? '储备房源' : '储备客源'}业务员
-              </h3>
+              <h3 className="text-[15.5px] font-semibold text-[#191b2e]">批量修改储备客源业务员</h3>
               <button type="button" onClick={() => setBatchSalesmanOpen(false)} className="rounded p-1 text-[#8b8fa3]">
                 <X className="h-4 w-4" />
               </button>
@@ -1589,7 +1582,7 @@ function CrmContent() {
             )}
 
             <div className="rounded-[10px] border border-[#bfd6ff] bg-[#e4eeff]/50 px-3 py-2 text-[12px] text-[#185bb1] tabular-nums">
-              当前已勾选 <strong>{tab === 'housings' ? selectedHousingIds.length : selectedCustomerIds.length}</strong>{' '}
+              当前已勾选 <strong>{selectedCustomerIds.length}</strong>{' '}
               条记录；若未勾选则自动选中当前列表中所选「原业务员」的全部线索。
             </div>
 

@@ -16,11 +16,11 @@
 
 | # | 项 | 全房通表现 | 依据 | 本 PR |
 | --- | --- | --- | --- | --- |
-| 1 | URL | `renting/reserved-house` | spec:236 | 保持 `/crm?tab=reserve-housing`（路径沿用），页签标题「储备房源」 |
-| 2 | 顶部 tab / 主按钮 | 全部房源 \| 我的房源；绿色「+ 录入房源」 | spec:237 | 已实现。「我的房源」= 业务员或跟进人是当前用户 |
+| 1 | URL | `renting/reserved-house` | spec:236 | 保持现有路径 `/crm?tab=housings`（`?tab=customers` 为储备客源），页签标题「储备房源」。没有新造 `reserve-housing` 路由 |
+| 2 | 顶部 tab / 主按钮 | 全部房源 \| 我的房源；绿色「+ 录入房源」 | spec:237 | 已实现两个页签（`role=tablist`，默认「全部房源」）。「我的房源」= 业务员或跟进人是当前用户，折算成 `onlyMine=true` |
 | 3 | 工具：偏好设置 | 右上工具按钮 | spec:238 | 已实现按钮与弹窗（沿用现有保护规则表单）；按钮内容待采集 |
-| 4 | 工具：列表自定义 | 右上工具按钮 | spec:238 | 待采集。按钮显示「未接入」，不编造列显隐配置 |
-| 5 | 工具：操作日志 | 右上工具按钮 | spec:238 | 已实现：读现有审计日志（`GET /api/v1/crm/reserve-housings/operation-logs`），只返回本模块实体 |
+| 4 | 工具：列表自定义 | 右上工具按钮 | spec:238 | 待采集。按钮可见并标「待采集」，点开只给占位说明，不编造列显隐配置 |
+| 5 | 工具：操作日志 | 右上工具按钮 | spec:238 | 部分实现：读现有审计日志（`GET /api/v1/crm/reserve-housings/operation-logs`）。目前只有批量转业务员写 `CRM_RESERVE_HOUSING` 前缀，录入 / 编辑 / 删除 / 转房不写审计，因此日志基本为空；是否补审计留给后续 PR |
 | 6 | 工具：使用说明 | 右上工具按钮 | spec:238 | 待采集。按钮可见，点开是占位说明 |
 | 7 | 工具：导出房源 | 绿色「导出房源」 | spec:238 | 已实现：Excel（xlsx），与列表同口径、同遮蔽 |
 | 8 | 筛选：店面 | 店面下拉 | spec:239 | 已实现，选项不超过当前工作范围 ∩ 可访问门店；越界传 `storeId` 返回 403 |
@@ -85,6 +85,12 @@
 - 汇总类金额只要有一行被遮蔽，整个汇总也是 `'***'`。
 - 新增脱敏一律调用 `packages/domain-rules/src/field-redaction.ts` 的共用函数，不新写星号字面量。
 
+业主底价写入的两条服务端口径（第一轮审核 B1 / B3 后定稿）：
+
+1. **录入可以填价**：`createReserveHousing` 不校验底价可见性 —— 看不到底价的人（R4 / R6 这类）在现场录入时仍可填业主报价。这是沿用全房通「先录线索、后审权限」的行为，本 PR 明确保留。
+2. **改价必须能看见**：`updateReserveHousing` 与 `convertReserveHousing` 在写底价前先判定当前用户对该行的 `resolveReserveHousingPriceVisible`。判定为 false 时，入参里只要出现 `expectedPrice`（含 `null`，含转房的 `ownerFloorPrice`）一律 **403**，数据库不变；不传该键则跳过，其余字段照常更新。选 403 而不是「忽略并提示」，是因为静默忽略会让调用方以为改成功了。
+3. 前端配合：编辑回显到占位符时请求体不带 `expectedPrice`，转房时房东底价留空并提示「无权查看，留空沿用原底价」，由服务端回退到储备房源原值。
+
 | # | 角色 | 应看到 / 应能做 | 不应看到 / 不应能做 | 对应测试 |
 | --- | --- | --- | --- | --- |
 | 1 | R1 超管 | 全部房源、全部列、录入 / 编辑 / 导出 | — | `apps/api/test/reserve-housing-qft.spec.ts`「清单1 R1超管可见全部列与业主底价原值」；`apps/web/src/components/crm/reserve-housing-tab.test.tsx`「清单1 R1超管行渲染业主底价金额」 |
@@ -113,10 +119,13 @@
 | R1 超管 | `1800.00` | `1800.00` | `1800.00` | `1800.00` |
 | R6 只读无金额 | `'***'` | `'***'` | `'***'` | 不出现转房按钮（无写权限） |
 | R6 编辑（无写权限，403） | 保持 `1800.00` | — | `1800.00` | — |
+| R4 有写权限但看不到底价 | `'***'` | `'***'`（输入框留空） | `'***'` | 房东底价留空，正式房源沿用 `1800.00` |
 
 - R6 只有页面权限、没有写权限，编辑返回 403；底价保持 `1800.00`，不会被改成 `'***'`。
 - 编辑时提交 `expectedPrice: '***'` → 400，库里仍是 `1800.00`。
 - 转房预填取自同一份 `expectedPrice`，因此四处同源；测试断言转房弹窗初始值等于列表值。
+- 底价被遮蔽时前端不预填任何金额：`5000.00` / `4000.00` 这两个无来源默认值只在「底价为空的旧数据」下出现过，属于 `main` 遗留，本 PR 已删除，遮蔽分支不再使用（B3）。
+- 看不到底价的人自带 `ownerFloorPrice` 转房 → 403；不传则服务端回退到储备房源原值（`crm.service.ts` 的 `input.ownerFloorPrice ?? reserve.expectedPrice`）。
 
 全房通侧（待采集）：采集账号没有数据，需人工在全房通录一套「测试-勿用」假房源，核对列显示格式与「保存并下一步」行为后补进本表。
 
@@ -142,7 +151,19 @@
 | 14 | 「业主底价」表头原文是否被截断 | spec:240 | `RESERVE_HOUSING_PRICE_COLUMN_LABEL_PENDING` | 写「业主底价」 |
 | 15 | 转房时新列是否要带入正式房源 | spec:240；scope 限制 | 仅读取 `expectedPrice`，不写新列 | 转房逻辑不在本 PR 范围 |
 
-## 5. blast-radius 关注点
+## 5. 批量修改业务员（第一轮审核 B2）
+
+房源与客源的批量弹窗各自独立，互不看当前页签变量：
+
+| 页签 | 勾选状态 | 接口 | 请求体 targetType | 成功提示 |
+| --- | --- | --- | --- | --- |
+| 储备房源 | `selectedIds`（tab 自己持有） | `POST /api/v1/crm/reserve-housings/batch-salesman` | `RESERVE_HOUSING` | 已转移 N 条储备房源 |
+| 储备客源 | `selectedCustomerIds`（`page.tsx`） | `POST /api/v1/crm/reserve-customers/batch-salesman` | `RESERVE_CUSTOMER` | 已转移 N 条储备客源 |
+
+搬家提交曾把房源提交处理写死成客源接口（B2），回归用例在
+`reserve-housing-move.equivalence.test.tsx` 的「B2 批量修改业务员：房源与客源各打各的接口」一节。
+
+## 6. blast-radius 关注点
 
 1. **迁移只加可空列。** `ReserveHousing` 现有读写点：`convertReserveHousing`、`governance.service.ts` 的审批执行、`qft-admin-wechat.service.ts` 的微信加入申请建档、`workbench.service.ts` 的统计。这些位置都没有 `select` 白名单以外的列依赖，新增可空列不会改变其输出；用测试证明。
 2. **`updateReserveHousing` 不把未传字段写成 `null`。** 现有实现用展开条件写入，本 PR 保持这一模式；用测试断言「只改地址后底价、新列、电话都不变」。

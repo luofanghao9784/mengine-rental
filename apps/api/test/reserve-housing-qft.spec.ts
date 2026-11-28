@@ -85,6 +85,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
   const createdUserIds: string[] = [];
   const createdMemberIds: string[] = [];
   const createdReserveHousingIds: string[] = [];
+  const createdHousingIds: string[] = [];
   const createdGroupIds: string[] = [];
   const createdApprovalIds: string[] = [];
   const tag = randomUUID().slice(0, 8);
@@ -314,6 +315,11 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     for (const id of createdApprovalIds) {
       await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
         await tx.approvalInstance.deleteMany({ where: { id } });
+      });
+    }
+    for (const id of createdHousingIds) {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.housing.updateMany({ where: { id }, data: { deletedAt: new Date() } });
       });
     }
     for (const id of createdReserveHousingIds) {
@@ -923,5 +929,220 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(after.status).toBe(200);
     expect(after.json.data.auditStatus).toBe('APPROVED');
     expect(after.json.data.expectedPrice).toBe('1800.00');
+  });
+  /**
+   * B1：无金额权限的角色用「前端同形请求体」编辑时，不得清掉业主底价，也不得清掉
+   * 表单里没有输入框的区域 / 商圈。前端在占位回显时已经不传 expectedPrice，
+   * 这里模拟最坏情况：请求体照旧只带改过的字段。
+   */
+  it('B1 R4 / R6 用前端同形请求体编辑后，底价与区域保持原值', async () => {
+    // R4 是 SELF 数据范围，只能看到自己名下（业务员 / 跟进人）的私盘，所以这条由 R4 录入；
+    // R6 是 STORE 范围，能看到同店的这条。两人都看不到业主底价。
+    const created = await createReserveHousing(r4SelfToken, {
+      propertyAddress: `测试-勿用 小区T B1 ${tag}`,
+      areaName: '测试-勿用 区域A',
+      businessAreaName: '测试-勿用 商圈A',
+      expectedPrice: '1800',
+    });
+
+    // 前端编辑请求体：只有表单里有输入框、且用户改过的字段（不带 expectedPrice / areaName）。
+    const frontendShapedBody = {
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      propertyAddress: `测试-勿用 小区T B1 改过地址 ${tag}`,
+      ownerSurname: '测试-勿用 张三',
+      sourceChannelCode: 'walk_in',
+      renovationState: '简装',
+      doorNumber: `B1-${tag}`,
+      layoutRooms: 2,
+      layoutHalls: 1,
+      layoutBaths: 1,
+      layoutKitchens: 1,
+      buildingArea: null,
+      innerArea: null,
+      buildingNo: null,
+      floorNo: null,
+      unitNo: null,
+      suitableTypes: null,
+      expectedPayment: null,
+      entrustType: null,
+      keyNote: null,
+      detailInfo: null,
+    };
+
+    // R4 有 lease:housing:write，能改自己名下的行；R6 只有查看权限，编辑直接 403。
+    for (const [token, label, expectedStatus] of [
+      [r4SelfToken, 'R4', 200],
+      [r6NoAmountToken, 'R6', 403],
+    ] as const) {
+      const patch = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token,
+        body: frontendShapedBody,
+      });
+      expect(patch.status, `${label} 编辑状态`).toBe(expectedStatus);
+
+      const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+      );
+      expect(raw.expectedPrice?.toString(), `${label} 编辑后底价不应被清空`).toBe('1800');
+      expect(raw.areaName, `${label} 编辑后区域不应被清空`).toBe('测试-勿用 区域A');
+      expect(raw.businessAreaName, `${label} 编辑后商圈不应被清空`).toBe('测试-勿用 商圈A');
+    }
+  });
+
+  it('B1 无金额权限的角色直接 PATCH 新底价 → 403，库不变', async () => {
+    const created = await createReserveHousing(r4SelfToken, {
+      propertyAddress: `测试-勿用 小区U 盲写 ${tag}`,
+      expectedPrice: '1800',
+    });
+
+    for (const [token, label] of [
+      [r4SelfToken, 'R4'],
+      [r6NoAmountToken, 'R6'],
+    ] as const) {
+      const blindWrite = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token,
+        body: { expectedPrice: '99999.00' },
+      });
+      expect(blindWrite.status, `${label} 直写底价必须 403`).toBe(403);
+
+      // 带 null 也算改价：同样拒绝，避免把真值清空。
+      const nullWrite = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token,
+        body: { expectedPrice: null },
+      });
+      expect(nullWrite.status, `${label} 用 null 清空底价必须 403`).toBe(403);
+    }
+
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    expect(raw.expectedPrice?.toString()).toBe('1800');
+  });
+
+  it('B1 有权看价的 R1 / R3 可以改底价，也可以主动清空', async () => {
+    const created = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区V 有权改价 ${tag}`,
+      expectedPrice: '1800',
+    });
+
+    const r1Change = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+      token: adminToken,
+      body: { expectedPrice: '1900' },
+    });
+    expect(r1Change.status).toBe(200);
+    let raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    expect(raw.expectedPrice?.toString()).toBe('1900');
+
+    const r3Change = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+      token: r3StoreMgrToken,
+      body: { expectedPrice: '2000' },
+    });
+    // R3 是徐汇店长，浦东这行不在其范围：404 而不是 403，仍是「写不了」。
+    expect(r3Change.status).toBe(404);
+
+    const xuhuiOwn = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 小区W 徐汇改价 ${tag}`,
+      expectedPrice: '1800',
+    });
+    const r3OwnChange = await req('PATCH', `/api/v1/crm/reserve-housings/${xuhuiOwn.id}`, {
+      token: r3StoreMgrToken,
+      body: { expectedPrice: '2100' },
+    });
+    expect(r3OwnChange.status).toBe(200);
+    raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: xuhuiOwn.id } }),
+    );
+    expect(raw.expectedPrice?.toString()).toBe('2100');
+
+    const r1Clear = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+      token: adminToken,
+      body: { expectedPrice: null },
+    });
+    expect(r1Clear.status).toBe(200);
+    raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    expect(raw.expectedPrice).toBeNull();
+  });
+
+  it('B3 R4 转正式房源不带 ownerFloorPrice 时，正式房源房东底价沿用 1800.00', async () => {
+    const created = await createReserveHousing(r4SelfToken, {
+      propertyAddress: `测试-勿用 小区X 转房真值 ${tag}`,
+      expectedPrice: '1800',
+    });
+
+    const submit = await req('POST', `/api/v1/crm/reserve-housings/${created.id}/submit-approval`, {
+      token: adminToken,
+    });
+    expect(submit.status).toBe(200);
+    const approvalId = submit.json.data.approvalId as string;
+    createdApprovalIds.push(approvalId);
+    const detail = await req('GET', `/api/v1/approvals/${approvalId}`, { token: adminToken });
+    const decide = await req('POST', `/api/v1/approvals/${approvalId}/decision`, {
+      token: adminToken,
+      body: { decision: 'APPROVE', comment: '测试-勿用 转房真值审批', version: detail.json.data.version },
+    });
+    expect(decide.status).toBe(200);
+
+    // R4 看不到底价：前端转房弹窗不预填金额，只带必填的挂牌月租。
+    const convert = await req('POST', `/api/v1/crm/reserve-housings/${created.id}/convert`, {
+      token: r4SelfToken,
+      body: {
+        communityId: DEMO_IDS.communityAlpha1,
+        doorNumber: `B3-${tag}`,
+        roomNumber: '整套',
+        pricingAmount: '1800',
+      },
+    });
+    expect(convert.status).toBe(200);
+    const housingId = convert.json.data.housingId as string;
+    createdHousingIds.push(housingId);
+
+    const housing = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.housing.findUniqueOrThrow({ where: { id: housingId } }),
+    );
+    expect(housing.ownerFloorPrice?.toString()).toBe('1800');
+  });
+
+  it('B3 无金额权限的角色转房时自带 ownerFloorPrice → 403', async () => {
+    const created = await createReserveHousing(r4SelfToken, {
+      propertyAddress: `测试-勿用 小区Y 转房盲写 ${tag}`,
+      expectedPrice: '1800',
+    });
+
+    const submit = await req('POST', `/api/v1/crm/reserve-housings/${created.id}/submit-approval`, {
+      token: adminToken,
+    });
+    expect(submit.status).toBe(200);
+    const approvalId = submit.json.data.approvalId as string;
+    createdApprovalIds.push(approvalId);
+    const detail = await req('GET', `/api/v1/approvals/${approvalId}`, { token: adminToken });
+    const decide = await req('POST', `/api/v1/approvals/${approvalId}/decision`, {
+      token: adminToken,
+      body: { decision: 'APPROVE', comment: '测试-勿用 转房盲写审批', version: detail.json.data.version },
+    });
+    expect(decide.status).toBe(200);
+
+    const convert = await req('POST', `/api/v1/crm/reserve-housings/${created.id}/convert`, {
+      token: r4SelfToken,
+      body: {
+        communityId: DEMO_IDS.communityAlpha1,
+        doorNumber: `B3X-${tag}`,
+        roomNumber: '整套',
+        pricingAmount: '1800',
+        ownerFloorPrice: '4000.00',
+      },
+    });
+    expect(convert.status).toBe(403);
+
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    expect(raw.deletedAt).toBeNull();
+    expect(raw.expectedPrice?.toString()).toBe('1800');
   });
 });

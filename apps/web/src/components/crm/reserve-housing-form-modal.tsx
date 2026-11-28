@@ -112,22 +112,35 @@ export interface ReserveHousingFormBodyInput {
   mode: 'create' | 'edit';
 }
 
+export interface ReserveHousingFormBodyOptions {
+  /**
+   * 编辑模式下的「没改」标记。为真时请求体不带 `expectedPrice`，
+   * 服务端就不会用表单空值覆盖库里的真实底价。
+   * 只有回显值来自脱敏占位（`'***'`）时才会是 true；有权看价的人清空输入框不算「没改」。
+   */
+  expectedPriceUnchanged?: boolean;
+}
+
+/** 业主底价在列表 / 详情里不可见时接口返回的占位，与 `REDACTED_MONEY` 同值。 */
+export const RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER = '***';
+
 /**
- * 录入 / 编辑弹窗的请求体。空串折成 null，金额与面积原样交给服务端校验；
- * 编辑模式下电话留空表示不改，不带 ownerPhone。
+ * 录入 / 编辑弹窗的请求体。空串折成 null，金额与面积原样交给服务端校验。
+ *
+ * 编辑模式只带表单真有输入框的字段：
+ * - `areaName` / `businessAreaName` 表单没有输入框，任何模式都不带，避免编辑一次清掉这两列；
+ * - `expectedPriceUnchanged` 为真时不带 `expectedPrice`（B1：无权看价的人改别的字段不该清底价）；
+ * - 电话留空表示不改，不带 `ownerPhone`。
  */
-export function buildReserveHousingFormBody({
-  form,
-  businessType,
-  plateType,
-  mode,
-}: ReserveHousingFormBodyInput): Record<string, unknown> {
+export function buildReserveHousingFormBody(
+  { form, businessType, plateType, mode }: ReserveHousingFormBodyInput,
+  options: ReserveHousingFormBodyOptions = {},
+): Record<string, unknown> {
   const trimmedDetail = Object.fromEntries(
     Object.entries(form.detailInfo).filter(([, value]) => value.trim() !== ''),
   );
-  const qftFields = {
-    areaName: null,
-    businessAreaName: null,
+
+  const qftFields: Record<string, unknown> = {
     doorNumber: form.doorNumber.trim() || null,
     layoutRooms: form.layoutRooms === '' ? null : Number(form.layoutRooms),
     layoutHalls: form.layoutHalls === '' ? null : Number(form.layoutHalls),
@@ -145,14 +158,16 @@ export function buildReserveHousingFormBody({
     detailInfo: Object.keys(trimmedDetail).length > 0 ? trimmedDetail : null,
   };
 
-  const shared = {
+  const skipPrice = mode === 'edit' && options.expectedPriceUnchanged === true;
+
+  const shared: Record<string, unknown> = {
     businessType,
     plateType,
     propertyAddress: form.propertyAddress.trim(),
     ownerSurname: form.ownerSurname.trim() || null,
     sourceChannelCode: form.sourceChannelCode || null,
     renovationState: form.renovationState.trim() || null,
-    expectedPrice: form.expectedPrice.trim() || null,
+    ...(skipPrice ? {} : { expectedPrice: form.expectedPrice.trim() || null }),
     ...qftFields,
   };
 

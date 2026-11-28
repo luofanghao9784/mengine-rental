@@ -51,12 +51,17 @@ import {
   formatReserveHousingSuitableTypes,
 } from './reserve-housing-columns';
 import {
+  RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER,
   ReserveHousingFormModal,
   buildReserveHousingFormBody,
   createEmptyReserveHousingForm,
   type ReserveHousingFormState,
 } from './reserve-housing-form-modal';
-import { buildReserveHousingConvertBody, buildReserveHousingListQuery } from './reserve-housing-requests';
+import {
+  buildBatchSalesmanBody,
+  buildReserveHousingConvertBody,
+  buildReserveHousingListQuery,
+} from './reserve-housing-requests';
 
 export interface CrmRankingsData {
   summary: {
@@ -96,9 +101,6 @@ export interface ReserveHousingOperationLogRow {
 export interface ReserveHousingTabProps {
   tabButtons: React.ReactNode;
   canBatchSalesman: boolean;
-  selectedIds: string[];
-  onSelectedIdsChange: (ids: string[]) => void;
-  onOpenBatchSalesman: () => void;
   onOpenProtectSettings: () => void;
   onOpenRankings: () => void;
   onRefresh: () => Promise<void>;
@@ -137,9 +139,6 @@ const EMPTY_FILTERS: ReserveHousingListFilters = {
 export function ReserveHousingTab({
   tabButtons,
   canBatchSalesman,
-  selectedIds,
-  onSelectedIdsChange,
-  onOpenBatchSalesman,
   onOpenProtectSettings,
   onOpenRankings,
   onRefresh,
@@ -154,6 +153,8 @@ export function ReserveHousingTab({
   profileMemberId,
   rankings,
 }: ReserveHousingTabProps) {
+  /** 「全部房源 | 我的房源」两个页签；我的房源 = 业务员或跟进人是当前用户。 */
+  const [scopeTab, setScopeTab] = useState<'ALL' | 'MINE'>('ALL');
   const [filters, setFilters] = useState<ReserveHousingListFilters>(EMPTY_FILTERS);
   const [keyword, setKeyword] = useState<string>('');
   const [page, setPage] = useState<number>(1);
@@ -164,6 +165,18 @@ export function ReserveHousingTab({
   const [openRowMenu, setOpenRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  /** 房源页签自己的勾选状态；批量修改业务员只认这份 id，不再和客源共用。 */
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchSalesmanOpen, setBatchSalesmanOpen] = useState(false);
+  const [batchSalesmanSaving, setBatchSalesmanSaving] = useState(false);
+  const [batchSalesmanForm, setBatchSalesmanForm] = useState({
+    oldSalesmanMemberId: '',
+    newSalesmanMemberId: '',
+    newFollowerMemberId: '',
+  });
+  /** 编辑回显时底价是脱敏占位，用户没改就不该把空值写回库（B1）。 */
+  const [expectedPriceUnchanged, setExpectedPriceUnchanged] = useState(false);
 
   const [formOpen, setFormOpen] = useState(false);
   const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
@@ -226,7 +239,7 @@ export function ReserveHousingTab({
     queryFn: async () => (await apiRequest<{ id: string; communityName: string }[]>('/api/v1/properties/communities')).data,
   });
 
-  const query = buildReserveHousingListQuery(filters);
+  const query = buildReserveHousingListQuery({ ...filters, onlyMine: scopeTab === 'MINE' });
 
   const { data: housings } = useQuery({
     queryKey: ['reserve-housings', profileCompanyId, query],
@@ -280,6 +293,7 @@ export function ReserveHousingTab({
     setModalError(null);
     setEditingId(null);
     setFormMode('create');
+    setExpectedPriceUnchanged(false);
     setFormState(createEmptyReserveHousingForm(filters.storeId || stores?.[0]?.id || '', profileMemberId || ''));
     setFormBusinessType('JOINT');
     setFormPlateType('PRIVATE');
@@ -292,9 +306,13 @@ export function ReserveHousingTab({
     setFormMode('edit');
     setFormBusinessType(row.businessType);
     setFormPlateType(row.plateType);
+    // 接口在底价不可见时返回占位符；此时表单显示空，保存时也不带该键，避免清掉真值。
+    const priceHidden = row.expectedPrice === RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER;
+    setExpectedPriceUnchanged(priceHidden);
     setFormState({
       storeId: row.storeId,
-      sourceChannelCode: row.sourceChannelCode || 'walk_in',
+      // 旧数据本来没有来源 / 委托类型时保持空，不要顺手写上一个默认值。
+      sourceChannelCode: row.sourceChannelCode || '',
       ownerSurname: row.ownerSurname || '',
       propertyAddress: row.propertyAddress,
       buildingNo: row.buildingNo || '',
@@ -306,15 +324,14 @@ export function ReserveHousingTab({
       layoutKitchens: row.layoutKitchens != null ? String(row.layoutKitchens) : '',
       doorNumber: row.doorNumber || '',
       renovationState: row.renovationState || '',
-      // R6 这类角色拿到的是占位符，回显时不要把它变成可提交的值。
-      expectedPrice: row.expectedPrice && row.expectedPrice !== '***' ? row.expectedPrice : '',
+      expectedPrice: priceHidden ? '' : row.expectedPrice || '',
       salesmanMemberId: row.salesmanMemberId || profileMemberId || '',
       suitableTypes: (row.suitableTypes ?? []) as ReserveHousingFormState['suitableTypes'],
       ownerPhone: '',
       buildingArea: row.buildingArea || '',
       innerArea: row.innerArea || '',
       expectedPayment: row.expectedPayment || '',
-      entrustType: row.entrustType || 'NON_EXCLUSIVE',
+      entrustType: row.entrustType || '',
       keyNote: row.keyNote || '',
       detailInfo: {
         layoutComment: row.detailInfo?.layoutComment ?? '',
@@ -336,12 +353,15 @@ export function ReserveHousingTab({
     setModalError(null);
     onError('');
     try {
-      const body = buildReserveHousingFormBody({
-        form: formState,
-        businessType: formBusinessType,
-        plateType: formPlateType,
-        mode: formMode,
-      });
+      const body = buildReserveHousingFormBody(
+        {
+          form: formState,
+          businessType: formBusinessType,
+          plateType: formPlateType,
+          mode: formMode,
+        },
+        { expectedPriceUnchanged },
+      );
       if (formMode === 'edit' && editingId) {
         await apiRequest(`/api/v1/crm/reserve-housings/${editingId}`, { method: 'PATCH', body });
         setFormOpen(false);
@@ -467,7 +487,94 @@ export function ReserveHousingTab({
     }
   };
 
+  /** 房源页签自己的批量弹窗：只算房源自己的勾选与列表，不看当前是哪个页签。 */
+  const openBatchSalesmanModal = () => {
+    setModalError(null);
+    const selectedRows = filteredHousings.filter((r) => selectedIds.includes(r.id));
+    const uniqueOldIds = Array.from(
+      new Set(selectedRows.map((r) => r.salesmanMemberId).filter((id): id is string => Boolean(id))),
+    );
+    const defaultOld = uniqueOldIds.length === 1 ? uniqueOldIds[0] : '';
+    const defaultNew = members.find((m) => m.id !== defaultOld)?.id || members[0]?.id || '';
+    setBatchSalesmanForm({
+      oldSalesmanMemberId: defaultOld,
+      newSalesmanMemberId: defaultNew,
+      newFollowerMemberId: '',
+    });
+    setBatchSalesmanOpen(true);
+  };
+
+  /**
+   * 储备房源的批量修改业务员：提交固定打房源接口、固定 `RESERVE_HOUSING`，
+   * 只带房源自己的勾选 id。搬家时这里曾被接成客源接口，B2 就是这条回归的修复。
+   */
+  const submitBatchSalesmanForHousings = async (form: {
+    oldSalesmanMemberId: string;
+    newSalesmanMemberId: string;
+    newFollowerMemberId: string;
+    selectedIds: string[];
+    candidates: Array<{ id: string; salesmanMemberId?: string | null }>;
+  }) => {
+    setModalError(null);
+    if (!form.newSalesmanMemberId) {
+      setModalError('请选择目标新业务员');
+      return;
+    }
+    if (form.selectedIds.length === 0 && !form.oldSalesmanMemberId) {
+      setModalError('请至少勾选一条记录或指定原业务员');
+      return;
+    }
+    if (form.oldSalesmanMemberId && form.oldSalesmanMemberId === form.newSalesmanMemberId) {
+      setModalError('新业务员不可与原业务员相同');
+      return;
+    }
+    const ids =
+      form.selectedIds.length > 0
+        ? form.selectedIds
+        : form.candidates
+            .filter((row) => row.salesmanMemberId === form.oldSalesmanMemberId)
+            .map((row) => row.id);
+    if (ids.length === 0) {
+      setModalError('当前列表下未找到该原业务员的可转移线索，请先勾选目标记录或切换筛选条件');
+      return;
+    }
+    setBatchSalesmanSaving(true);
+    try {
+      const res = await apiRequest<{ updatedCount: number }>('/api/v1/crm/reserve-housings/batch-salesman', {
+        method: 'POST',
+        body: buildBatchSalesmanBody({
+          targetType: 'RESERVE_HOUSING',
+          ids,
+          newSalesmanMemberId: form.newSalesmanMemberId,
+          newFollowerMemberId: form.newFollowerMemberId || undefined,
+          oldSalesmanMemberId: form.oldSalesmanMemberId || undefined,
+        }),
+      });
+      setBatchSalesmanOpen(false);
+      setSelectedIds([]);
+      onNotice(`批量修改业务员成功：已转移 ${res.data.updatedCount} 条储备房源`);
+      await onRefresh();
+    } catch (err) {
+      setModalError((err as Error).message);
+    } finally {
+      setBatchSalesmanSaving(false);
+    }
+  };
+
+  const handleSubmitBatchSalesman = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitBatchSalesmanForHousings({
+      ...batchSalesmanForm,
+      selectedIds,
+      candidates: filteredHousings,
+    });
+  };
+
   const activeRowForMenu = openRowMenu ? filteredHousings.find((r) => r.id === openRowMenu.id) || null : null;
+
+  /** 转房弹窗里是否处在「底价被遮蔽」状态：此时房东底价不可填，留空由服务端沿用真值。 */
+  const convertPriceHidden =
+    convertTarget?.expectedPrice === RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER;
 
   return (
     <>
@@ -477,7 +584,7 @@ export function ReserveHousingTab({
           {canBatchSalesman && (
             <button
               type="button"
-              onClick={onOpenBatchSalesman}
+              onClick={openBatchSalesmanModal}
               className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
             >
               <UserCheck className="h-3.5 w-3.5 text-[#245ce5]" />
@@ -553,6 +660,31 @@ export function ReserveHousingTab({
       </div>
 
       <div className="space-y-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
+        <div className="flex items-center gap-2" role="tablist" aria-label="房源范围">
+          {([
+            { key: 'ALL', label: '全部房源' },
+            { key: 'MINE', label: '我的房源' },
+          ] as const).map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={scopeTab === t.key}
+              onClick={() => {
+                setScopeTab(t.key);
+                setPage(1);
+              }}
+              className={`rounded-full border px-3 py-0.5 text-[12px] transition ${
+                scopeTab === t.key
+                  ? 'border-[#245ce5]/45 bg-[#e4eeff] font-semibold text-[#185bb1]'
+                  : 'border-[#dce4ec] bg-white text-[#526077] hover:bg-[#f2f5fb]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+          <span className="text-[10.5px] text-[#8b8fa3]">我的房源 = 业务员或跟进人是当前用户</span>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1">
             <span className="text-[#647189]">店面：</span>
@@ -643,18 +775,6 @@ export function ReserveHousingTab({
               <option value="PUBLIC">公盘</option>
             </MwSelect>
           </div>
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[#dce4ec] bg-white px-2.5 py-0.5 text-[11.5px] text-[#4f5368]">
-            <input
-              type="checkbox"
-              aria-label="只看我的房源"
-              checked={filters.onlyMine}
-              onChange={(e) => {
-                setFilters({ ...filters, onlyMine: e.target.checked });
-                setPage(1);
-              }}
-            />
-            我的房源
-          </label>
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
             <input
@@ -715,7 +835,7 @@ export function ReserveHousingTab({
                       type="checkbox"
                       aria-label="全选当前页储备房源"
                       checked={pagedHousings.length > 0 && pagedHousings.every((rh) => selectedIds.includes(rh.id))}
-                      onChange={(e) => onSelectedIdsChange(e.target.checked ? pagedHousings.map((rh) => rh.id) : [])}
+                      onChange={(e) => setSelectedIds(e.target.checked ? pagedHousings.map((rh) => rh.id) : [])}
                     />
                   </th>
                   {RESERVE_HOUSING_COLUMN_LABELS.map((label) => (
@@ -747,7 +867,7 @@ export function ReserveHousingTab({
                             aria-label={`选择储备房源 ${rh.propertyAddress}`}
                             checked={selectedIds.includes(rh.id)}
                             onChange={(e) =>
-                              onSelectedIdsChange(
+                              setSelectedIds(
                                 e.target.checked ? [...selectedIds, rh.id] : selectedIds.filter((id) => id !== rh.id),
                               )
                             }
@@ -826,14 +946,17 @@ export function ReserveHousingTab({
                                 type="button"
                                 onClick={() => {
                                   setModalError(null);
+                                  // 底价被遮蔽时不要预填任何金额：房东底价留空由服务端回退到真值，
+                                  // 挂牌月租留空交必填校验，避免把 5000 / 4000 写成正式房源的价格。
+                                  const priceKnown =
+                                    rh.expectedPrice != null &&
+                                    rh.expectedPrice !== RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER;
                                   setConvertForm({
                                     communityId: '',
-                                    doorNumber: rh.doorNumber || '608室',
+                                    doorNumber: rh.doorNumber || '',
                                     roomNumber: rh.businessType === 'JOINT' ? 'A卧' : '整套',
-                                    pricingAmount:
-                                      rh.expectedPrice && rh.expectedPrice !== '***' ? rh.expectedPrice : '5000.00',
-                                    ownerFloorPrice:
-                                      rh.expectedPrice && rh.expectedPrice !== '***' ? rh.expectedPrice : '4000.00',
+                                    pricingAmount: priceKnown ? (rh.expectedPrice as string) : '',
+                                    ownerFloorPrice: priceKnown ? (rh.expectedPrice as string) : '',
                                   });
                                   setConvertTarget(rh);
                                 }}
@@ -1135,14 +1258,18 @@ export function ReserveHousingTab({
                 className="h-[36px] rounded border border-[#dce4ec] px-2.5 font-mono text-[12px]"
               />
               <input
-                required
                 aria-label="转正收房底价"
-                placeholder="收房底价"
+                placeholder={convertPriceHidden ? '无权查看，留空沿用原底价' : '收房底价'}
                 value={convertForm.ownerFloorPrice}
                 onChange={(e) => setConvertForm({ ...convertForm, ownerFloorPrice: e.target.value })}
                 className="h-[36px] rounded border border-[#dce4ec] px-2.5 font-mono text-[12px]"
               />
             </div>
+            {convertPriceHidden && (
+              <p className="text-[11px] text-[#9a5b10]" data-testid="convert-price-redacted-hint">
+                业主底价无权查看，留空沿用原底价；挂牌月租请按实际定价填写。
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setConvertTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[12px]">
                 取消
@@ -1196,6 +1323,99 @@ export function ReserveHousingTab({
               </table>
             )}
           </div>
+        </div>
+      )}
+
+      {batchSalesmanOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
+          <form
+            onSubmit={(e) => void handleSubmitBatchSalesman(e)}
+            aria-label="批量修改储备房源业务员"
+            className="w-full max-w-md space-y-3 rounded-[16px] border border-[#dce4ec] bg-white p-6 text-[12.5px] shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2">
+              <h3 className="text-[15.5px] font-semibold text-[#191b2e]">批量修改储备房源业务员</h3>
+              <button
+                type="button"
+                aria-label="关闭批量修改业务员"
+                onClick={() => setBatchSalesmanOpen(false)}
+                className="rounded p-1 text-[#8b8fa3]"
+              >
+                ×
+              </button>
+            </div>
+
+            {modalError && (
+              <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
+            )}
+
+            <div className="rounded-[10px] border border-[#bfd6ff] bg-[#e4eeff]/50 px-3 py-2 text-[12px] text-[#185bb1] tabular-nums">
+              当前已勾选 <strong>{selectedIds.length}</strong> 条储备房源；若未勾选则自动选中当前列表中所选「原业务员」的全部房源。
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[11.5px] text-[#526077]">原业务员（选填，未勾选时按当前列表该业务员房源转移）</span>
+              <MwSelect
+                aria-label="原业务员"
+                size="sm"
+                value={batchSalesmanForm.oldSalesmanMemberId}
+                onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, oldSalesmanMemberId: e.target.value })}
+                className="w-full"
+              >
+                <option value="">不限原业务员（按勾选 ID 转移）</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11.5px] text-[#526077]">目标新业务员 *</span>
+              <MwSelect
+                aria-label="目标新业务员"
+                size="sm"
+                value={batchSalesmanForm.newSalesmanMemberId}
+                onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, newSalesmanMemberId: e.target.value })}
+                className="w-full"
+              >
+                <option value="">请选择新业务员</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11.5px] text-[#526077]">目标跟进人（选填，留空跟随新业务员）</span>
+              <MwSelect
+                aria-label="目标跟进人"
+                size="sm"
+                value={batchSalesmanForm.newFollowerMemberId}
+                onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, newFollowerMemberId: e.target.value })}
+                className="w-full"
+              >
+                <option value="">跟随新业务员</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setBatchSalesmanOpen(false)} className="mw-btn mw-btn-outline">
+                取消
+              </button>
+              <button type="submit" disabled={batchSalesmanSaving} className="mw-btn mw-btn-primary">
+                {batchSalesmanSaving ? '转移中...' : '确认批量修改'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

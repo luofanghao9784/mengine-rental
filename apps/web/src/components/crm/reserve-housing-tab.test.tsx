@@ -1,6 +1,16 @@
 import React from 'react';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+
+// 静态渲染不需要真实请求：把 react-query 与工作门店 hook 打桩，只验证 DOM 结构。
+vi.mock('@tanstack/react-query', () => ({
+  useQuery: () => ({ data: undefined }),
+}));
+vi.mock('@/lib/work-stores', () => ({
+  useWorkStores: () => ({ data: undefined }),
+}));
 import {
   RESERVE_HOUSING_CHART_FORM_PENDING,
   RESERVE_HOUSING_COLUMN_LABELS,
@@ -9,8 +19,10 @@ import {
   formatReserveHousingLayout,
   formatReserveHousingSuitableTypes,
 } from './reserve-housing-columns';
+import { ReserveHousingTab } from './reserve-housing-tab';
 import {
   EMPTY_DETAIL_INFO,
+  RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER,
   RESERVE_HOUSING_REQUIRED_FIELDS,
   ReserveHousingFormModal,
   buildReserveHousingFormBody,
@@ -21,6 +33,29 @@ import type { ReserveHousingRow } from './crm-types';
 
 const STORES = [{ id: '11111111-0002-4000-8000-000000000001', storeName: '测试-勿用 示例门店A' }];
 const MEMBERS = [{ id: '11111111-0004-4000-8000-000000000001', displayName: '测试-勿用 张三' }];
+
+
+const TAB_MEMBERS = [{ id: '11111111-0004-4000-8000-000000000001', displayName: '测试-勿用 张三' }];
+
+function renderTab() {
+  return renderToStaticMarkup(
+    <ReserveHousingTab
+      tabButtons={<span>储备房源 / 储备客源 页签</span>}
+      canBatchSalesman
+      onOpenProtectSettings={vi.fn()}
+      onOpenRankings={vi.fn()}
+      onRefresh={async () => undefined}
+      onNotice={vi.fn()}
+      onError={vi.fn()}
+      memberMap={new Map(TAB_MEMBERS.map((m) => [m.id, m.displayName]))}
+      members={TAB_MEMBERS}
+      profileCompanyId="11111111-1111-4111-8111-111111111111"
+      profileDisplayName="测试-勿用 张三"
+      profileMemberId={TAB_MEMBERS[0].id}
+      rankings={undefined}
+    />,
+  );
+}
 
 function renderForm(overrides: Partial<ReserveHousingFormState> = {}) {
   return renderToStaticMarkup(
@@ -206,8 +241,6 @@ describe('录入房源请求体：新列与空值', () => {
       renovationState: '精装',
       expectedPrice: '1800',
       ownerPhone: null,
-      areaName: null,
-      businessAreaName: null,
       doorNumber: '101',
       layoutRooms: 3,
       layoutHalls: 1,
@@ -263,12 +296,114 @@ describe('储备房源金额脱敏展示口径', () => {
     expect(shielded.expectedPrice).toBe('***');
   });
 
-  it('编辑回显遇到星号占位时，不回填成可提交的值', () => {
-    const echoed = shielded.expectedPrice && shielded.expectedPrice !== '***' ? shielded.expectedPrice : '';
-    expect(echoed).toBe('');
+  it('编辑回显遇到星号占位时，请求体不带 expectedPrice（B1）', () => {
+    expect(shielded.expectedPrice).toBe(RESERVE_HOUSING_REDACTED_PRICE_PLACEHOLDER);
+
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区A',
+      expectedPrice: '',
+    };
+    const body = buildReserveHousingFormBody(
+      { form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' },
+      { expectedPriceUnchanged: true },
+    );
+    expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['expectedPrice']));
+    // 同一个请求体仍然会带其他改动过的字段
+    expect(body.propertyAddress).toBe('测试-勿用 小区A');
+  });
+
+  it('有权看价的人主动清空底价时，请求体带 expectedPrice: null', () => {
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区A',
+      expectedPrice: '',
+    };
+    const body = buildReserveHousingFormBody(
+      { form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' },
+      { expectedPriceUnchanged: false },
+    );
+    expect(body.expectedPrice).toBeNull();
+  });
+
+  it('编辑请求体不带表单没有输入框的 areaName / businessAreaName', () => {
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区A',
+      expectedPrice: '1800',
+    };
+    const body = buildReserveHousingFormBody({ form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' });
+    expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['areaName']));
+    expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['businessAreaName']));
   });
 
   it('图表形态待采集的说明文案存在', () => {
     expect(RESERVE_HOUSING_CHART_FORM_PENDING).toBe('图表形态待采集，当前用表格 + 数字');
+  });
+});
+
+describe('储备房源页结构：两个页签、五个工具、右侧四面板', () => {
+  it('渲染出「全部房源 | 我的房源」两个页签，默认选中全部房源', () => {
+    const html = renderTab();
+    expect(html.includes('role="tablist"')).toBe(true);
+    expect(html.includes('全部房源')).toBe(true);
+    expect(html.includes('我的房源')).toBe(true);
+    const allTab = html.slice(html.indexOf('全部房源') - 200, html.indexOf('全部房源'));
+    const mineTab = html.slice(html.indexOf('我的房源') - 200, html.indexOf('我的房源'));
+    expect(allTab.includes('aria-selected="true"')).toBe(true);
+    expect(mineTab.includes('aria-selected="false"')).toBe(true);
+  });
+
+  it('五个工具按钮都在：偏好设置、列表自定义、操作日志、使用说明、导出房源', () => {
+    const html = renderTab();
+    const tools: Array<[string, string]> = [
+      ['偏好设置', '偏好设置'],
+      ['列表自定义', '列表自定义'],
+      ['操作日志', '操作日志'],
+      ['使用说明', '使用说明'],
+      ['导出房源', '导出房源'],
+    ];
+    const missing = tools.filter(([, label]) => !html.includes(`>${label}`) && !html.includes(label)).map(([k]) => k);
+    expect(missing).toEqual([]);
+    // 待采集的两个按钮带标注，不能假装已接入
+    expect(html.includes('待采集')).toBe(true);
+  });
+
+  it('右侧栏四个面板都在，且标注图表形态待采集', () => {
+    const html = renderTab();
+    expect(html.includes('aria-label="储备房源右侧分析栏"')).toBe(true);
+    const missing = [
+      '房源增量分析（全部房源）',
+      '当前员工录入分析',
+      '本月录入房源排名分析',
+      '跟进信息',
+    ].filter((title) => !html.includes(title));
+    expect(missing).toEqual([]);
+    expect(html.includes(RESERVE_HOUSING_CHART_FORM_PENDING)).toBe(true);
+  });
+
+  it('空态渲染「暂无数据」原文', () => {
+    const html = renderTab();
+    expect(html.includes(RESERVE_HOUSING_EMPTY_TEXT)).toBe(true);
+  });
+});
+
+describe('B3 转正式房源：底价被遮蔽时不预填金额', () => {
+  const tabSource = readFileSync(path.join(__dirname, 'reserve-housing-tab.tsx'), 'utf8');
+
+  it('转房预填里没有 5000.00 / 4000.00 这类无来源默认值', () => {
+    expect(tabSource.includes('5000.00')).toBe(false);
+    expect(tabSource.includes('4000.00')).toBe(false);
+  });
+
+  it('遮蔽时不预填挂牌月租与房东底价，并给留空提示', () => {
+    const convertBlock = tabSource.slice(
+      tabSource.indexOf("aria-label=\"转正挂牌月租\""),
+      tabSource.indexOf('确认转正式房源'),
+    );
+    expect(convertBlock.includes('无权查看，留空沿用原底价')).toBe(true);
+    // 房东底价不再是 required：留空由服务端回退到储备房源真值
+    const floorInput = convertBlock.slice(convertBlock.indexOf('aria-label="转正收房底价"') - 120, convertBlock.indexOf('aria-label="转正收房底价"'));
+    expect(floorInput.includes('required')).toBe(false);
   });
 });
