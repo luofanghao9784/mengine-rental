@@ -446,9 +446,9 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     expect(legacyAdmin.status).toBe(200);
     expect(legacyR6.status).toBe(200);
     expect(legacyAdmin.json.data.summary).toHaveProperty('restTotalMoney');
-    const legacyFixture = legacyR6.json.data.items.find((r: { id: string }) => r.id === legacyProbeBillId);
-    expect(legacyFixture).toBeDefined();
-    expect(legacyFixture!.debtAmount).toBe(REDACTED_MONEY);
+    expect(legacyR6.json.data.items.some((r: { id: string }) => r.id === legacyProbeBillId)).toBe(true);
+    const legacyFixture = legacyR6.json.data.items.find((r: { id: string }) => r.id === legacyProbeBillId)!;
+    expect(legacyFixture.debtAmount).toBe(REDACTED_MONEY);
   });
 
   it('M15 上海时区 settledAfterOverdue：次日结清进 SETTLED，当日结清仍 UNPAID', async () => {

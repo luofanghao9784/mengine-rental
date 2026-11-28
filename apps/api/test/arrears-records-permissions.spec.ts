@@ -709,7 +709,7 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
 
     const legacyR6 = await req('GET', '/api/v1/finance/arrears', { token: r6Token });
     expect(legacyR6.status).toBe(200);
-    expect(legacyR6.json.data.items.length).toBeGreaterThan(0);
+    expect(legacyR6.json.data.items.some((r: { id: string }) => r.id === legacyFixtureBillId)).toBe(true);
     const maskedRow = legacyR6.json.data.items.find((r: { id: string }) => r.id === legacyFixtureBillId)!;
     expect(maskedRow.id).toBe(legacyFixtureBillId);
     expect(maskedRow.debtAmount).toBe(REDACTED_MONEY);
