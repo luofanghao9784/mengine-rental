@@ -693,6 +693,7 @@ describe('全房通租客合同列表', () => {
     expect(idsOf(byPhone)).toEqual([]);
     const phoneByDoor = await list(phoneBlindToken, { keyword: moneyDoor });
     expect(idsOf(phoneByDoor)).toEqual([moneyId]);
+    expect(phoneByDoor.json.data[0].counterpartyPhoneMasked).toBe(HIDDEN_PHONE);
     const visibleName = await list(r3Token, { keyword: moneyName });
     expect(idsOf(visibleName)).toEqual([moneyId]);
     const visiblePhone = await list(r3Token, { keyword: moneyPhone });

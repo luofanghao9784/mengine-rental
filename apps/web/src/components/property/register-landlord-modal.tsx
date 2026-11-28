@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '@/components/auth-provider';
 import { useWorkStores } from '@/lib/work-stores';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -650,8 +650,8 @@ export function RegisterLandlordModal({
     setErrorMsg(landlordDetailLoadFailedMessage(landlordDetailError));
   }, [open, continueCentralizedProject, housingId, landlordDetailIsError, landlordDetailError]);
 
-  // 项目或详情到达时重算房型，不改向导步骤。续登的空草稿不回落到示例房号。
-  useEffect(() => {
+  // 在按钮可交互前应用草稿，避免详情到达时短暂露出上一轮房型或示例行。
+  useLayoutEffect(() => {
     const incomingDraft =
       continueCentralizedProject && landlordDetailIsError
         ? []
@@ -1897,6 +1897,8 @@ export function RegisterLandlordModal({
 
   const continueDetailLoadFailed =
     continueCentralizedProject && Boolean(housingId) && landlordDetailIsError;
+  const continueDetailPending =
+    continueCentralizedProject && Boolean(housingId) && !landlordDetail && !landlordDetailIsError;
   const isCentralizedWizard =
     businessType === 'CENTRALIZED' && ((mode === 'create' && !continueCentralizedProject) || continueCentralizedProject);
   const modalTitle =
@@ -1953,7 +1955,7 @@ export function RegisterLandlordModal({
             )}
             <button
               type="button"
-              disabled={loading || continueDetailLoadFailed}
+              disabled={loading || continueDetailLoadFailed || (wizardStep === 2 && continueDetailPending)}
               onClick={() => void advanceCentralizedWizard()}
               className="mw-btn-primary px-4 py-1.5 text-[12.5px] font-medium"
             >
@@ -2272,6 +2274,8 @@ export function RegisterLandlordModal({
                 </div>
                 <button
                   type="button"
+                  data-testid="cent-add-room-type"
+                  disabled={continueDetailPending}
                   onClick={() =>
                     commitRoomTypes((prev) => [
                       ...prev,
@@ -2290,8 +2294,11 @@ export function RegisterLandlordModal({
                 </button>
               </div>
 
+              {continueDetailPending && (
+                <p role="status" className="text-[12px] text-[#647189]">{LANDLORD_DETAIL_LOADING_MESSAGE}</p>
+              )}
               <div className="space-y-3">
-                {roomTypes.map((rt, idx) => (
+                {!continueDetailPending && roomTypes.map((rt, idx) => (
                   <div key={idx} className="grid grid-cols-1 gap-3 rounded-[10px] border border-[#e2e8f0] bg-[#fafbfd] p-3 sm:grid-cols-12">
                     <div className="sm:col-span-3">
                       <label className="mb-1 block text-[11.5px] text-[#526077]">房型名称</label>

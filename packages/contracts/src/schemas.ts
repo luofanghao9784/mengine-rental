@@ -689,36 +689,6 @@ export const ConvertReserveHousingRequestSchema = z.object({
   pricingAmount: decimalMoneySchema,
   ownerFloorPrice: decimalMoneySchema.nullable().optional(),
 });
-export const CreateReserveCustomerRequestSchema = z.object({
-  storeId: uuidSchema.optional(),
-  groupId: uuidSchema.nullable().optional(),
-  clientSurname: z.string().min(1).max(64),
-  salutation: z.string().max(24).nullable().optional(),
-  phone: z.string().min(6).max(32),
-  seekRentAddress: z.string().max(255).nullable().optional(),
-  businessType: BusinessTypeSchema.nullable().optional(),
-  demandTypeCode: z.string().max(64).nullable().optional(),
-  purposeCode: z.string().max(64).nullable().optional(),
-  sourceChannelCode: z.string().max(64).nullable().optional(),
-  minMoney: decimalMoneySchema.nullable().optional(),
-  maxMoney: decimalMoneySchema.nullable().optional(),
-  urgencyLevel: z.string().max(32).nullable().optional(),
-  publicOrPrivate: z.union([z.literal(1), z.literal(2)]).default(1),
-});
-export const UpdateReserveCustomerRequestSchema = z.object({
-  clientSurname: z.string().min(1).max(64).optional(),
-  salutation: z.string().max(24).nullable().optional(),
-  phone: z.string().min(6).max(32).optional(),
-  seekRentAddress: z.string().max(255).nullable().optional(),
-  businessType: BusinessTypeSchema.nullable().optional(),
-  minMoney: decimalMoneySchema.nullable().optional(),
-  maxMoney: decimalMoneySchema.nullable().optional(),
-  urgencyLevel: z.string().max(32).nullable().optional(),
-  clientState: z.enum(['FOLLOWING', 'BOOKED', 'SIGNED', 'LOST']).optional(),
-  publicOrPrivate: z.union([z.literal(1), z.literal(2)]).optional(),
-  followUpNow: z.boolean().optional(),
-  followUpNote: z.string().max(1000).optional(),
-});
 
 // IoT Smart Devices, Lock Passwords & Utility Rules
 export const CreateIotVendorAccountRequestSchema = z.object({

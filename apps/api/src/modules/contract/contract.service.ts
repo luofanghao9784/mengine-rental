@@ -20,6 +20,7 @@ import {
   resolveFieldVisible,
   hmacBlindIndex,
   REDACTED_MONEY,
+  REDACTED_PHONE,
   redactMoney,
   resolveContractRowActions,
   maskBankAccount,
@@ -29,6 +30,7 @@ import {
   shanghaiContractToday,
   summarizeContractStatuses,
   displayLandlordRentStageAmounts,
+  coerceStoredOtherFeeRows,
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
@@ -43,23 +45,6 @@ function maskIdCard(val: string): string {
     return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`;
   }
   return '****';
-}
-
-function coerceContractOtherFees(raw: unknown): LandlordPayableAdjustmentTerms['withdraw'] {
-  if (!Array.isArray(raw)) return undefined;
-  const fees: NonNullable<LandlordPayableAdjustmentTerms['withdraw']> = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const row = item as Record<string, unknown>;
-    const costMethod = typeof row.costMethod === 'number' ? row.costMethod : Number(row.costMethod);
-    if (!Number.isFinite(costMethod)) continue;
-    fees.push({
-      costName: typeof row.costName === 'string' ? row.costName : '',
-      costMethod,
-      costMoney: row.costMoney == null ? '0' : String(row.costMoney),
-    });
-  }
-  return fees;
 }
 
 function landlordAdjustmentTermsFromContract(contract: {
@@ -84,8 +69,8 @@ function landlordAdjustmentTermsFromContract(contract: {
     depositMoney: toMoneyStr(contract.depositMoney),
     extendType: contract.repairPlanType,
     extendRepairAmount: contract.repairPlanAmount != null ? toMoneyStr(contract.repairPlanAmount) : '0.00',
-    coverWithdraw: coerceContractOtherFees(contract.otherExpensesSnapshot),
-    withdraw: coerceContractOtherFees(contract.withdrawTermsSnapshot),
+    coverWithdraw: coerceStoredOtherFeeRows(contract.otherExpensesSnapshot),
+    withdraw: coerceStoredOtherFeeRows(contract.withdrawTermsSnapshot),
     freeRentType: contract.freeRentType,
     externalPreFreeRentDays:
       typeof preDays === 'number' && Number.isFinite(preDays)
@@ -339,8 +324,11 @@ function contractListOrder(
   tenant: TenantContext,
   coreCtx: ContractCoreFieldContext,
   filters: ContractListQuery,
-): Prisma.ContractTreatyOrderByWithRelationInput {
-  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') return { createdAt: 'desc' };
+): Prisma.ContractTreatyOrderByWithRelationInput | Prisma.ContractTreatyOrderByWithRelationInput[] {
+  const stableTail: Prisma.ContractTreatyOrderByWithRelationInput = { id: 'desc' };
+  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') {
+    return [{ createdAt: 'desc' }, stableTail];
+  }
   if (!tenant.isSuperManager) {
     const perms = evaluateFieldPermissions(tenant);
     const landlord = filters.rentType === 'LANDLORD_PAYABLE';
@@ -354,9 +342,9 @@ function contractListOrder(
         isButler: false,
       }),
     ));
-    if (!everyRowVisible) return { createdAt: 'desc' };
+    if (!everyRowVisible) return [{ createdAt: 'desc' }, stableTail];
   }
-  return { contractEnd: filters.expireSort };
+  return [{ contractEnd: filters.expireSort }, stableTail];
 }
 
 /**
@@ -786,7 +774,7 @@ export class ContractService {
       roomNumberSnapshot: c.roomNumberSnapshot,
       tenantNature: c.counterpartyNature ?? 'PERSONAL',
       counterpartyNameSnapshot: canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot),
-      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : maskPhone(c.counterpartyPhoneMasked),
+      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE,
       otherPhoneMasked: canSeePhone ? (c.otherPhoneMasked ?? null) : null,
       idAddress: canSeeAddress ? (c.idAddress ?? null) : null,
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
@@ -982,7 +970,7 @@ export class ContractService {
             canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'endDate', selfMatch));
 
         const personName = canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot);
-        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : '***********';
+        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE;
         const rentPriceVal = canSeePrice ? toMoneyStr(c.rentPrice) : REDACTED_MONEY;
         const depositMoneyVal = canSeeDeposit ? toMoneyStr(c.depositMoney) : REDACTED_MONEY;
         const period =
@@ -2159,6 +2147,14 @@ export class ContractService {
         tenantUpdateAuthCodesForBiz(existing.businessType),
         '缺少修改/完善租客合同的权限',
       );
+
+      if (existing.rentType !== 'TENANT_RECEIVABLE') {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '该接口仅用于租客合同，房东合同请通过房东登记修改',
+        );
+      }
 
       if (existing.contractStatus === 'SETTLED_CLOSED' || existing.contractStatus === 'TERMINATED') {
         throw new DomainHttpException(
