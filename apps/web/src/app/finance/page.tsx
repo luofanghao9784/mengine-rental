@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
+import { REDACTED_MONEY } from '@mengine/domain-rules';
 import { AppShell } from '@/components/app-shell';
 import { ArrearsTabPanel, ArrearsTabRoot, ArrearsTabSubTabs, ArrearsTabToolbar } from '@/components/finance/arrears-tab';
 import { PlanTabPanel, PlanTabRoot, PlanTabSubTabs, PlanTabToolbar } from '@/components/finance/plan-tab';
@@ -2265,7 +2266,7 @@ function FinanceContent() {
                         <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowListSummary.expenseTotal}</strong></span>
                         <span
                           className={
-                            flowListSummary.balance === '***' || Number(flowListSummary.balance) >= 0
+                            flowListSummary.balance === REDACTED_MONEY || Number(flowListSummary.balance) >= 0
                               ? 'text-[#245ce5]'
                               : 'text-[#a43e42]'
                           }

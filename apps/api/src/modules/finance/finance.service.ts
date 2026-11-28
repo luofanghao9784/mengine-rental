@@ -1157,6 +1157,7 @@ export class FinanceService {
         companyCoreConfig: coreCtx.companyCoreConfig,
         positionCorePerms: coreCtx.positionCorePerms,
       };
+      const totalCount = await tx.financeFlowRecord.count({ where });
       const flows = await tx.financeFlowRecord.findMany({
         where,
         select: { id: true, tradeDirection: true, tradeAmount: true },
@@ -1179,7 +1180,7 @@ export class FinanceService {
         incomeTotal === REDACTED_MONEY || expenseTotal === REDACTED_MONEY
           ? redactAggregate([{ amount: '0', visible: false }])
           : toMoneyStr(toDecimal(incomeTotal).minus(toDecimal(expenseTotal)));
-      return { incomeTotal, expenseTotal, balance, totalCount: flows.length };
+      return { incomeTotal, expenseTotal, balance, totalCount };
     });
   }
 

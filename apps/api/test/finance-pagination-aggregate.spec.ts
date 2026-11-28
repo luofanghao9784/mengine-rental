@@ -350,7 +350,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const res = await req('GET', '/api/v1/finance/bills?pageSize=500', { token: adminToken });
     expect(res.status).toBe(200);
     expect(res.json.meta.pagination.pageSize).toBe(100);
-    expect(res.json.data.length).toBeLessThanOrEqual(100);
+    expect(res.json.data).toHaveLength(100);
   });
 
   it('清单4b 越界页码返回空数据且total不变', async () => {

@@ -140,13 +140,6 @@ function paths(): string[] {
   return apiRequest.mock.calls.map((call) => String(call[0]));
 }
 
-function listQueryParams(apiPathPrefix: string, occurrence: 'first' | 'last' = 'first'): URLSearchParams {
-  const matched = paths().filter((p) => p.startsWith(apiPathPrefix));
-  const path = occurrence === 'last' ? matched.at(-1) : matched[0];
-  expect(path).not.toBeNull();
-  return new URL(path!, 'http://localhost').searchParams;
-}
-
 async function settle() {
   for (let i = 0; i < 8; i += 1) {
     await act(async () => {
@@ -303,24 +296,21 @@ describe('财务页拆标签后的共享状态', () => {
     expect(host.textContent?.includes('第 1 页/共 35 条')).toBe(true);
     expect(host.textContent?.includes('H-01')).toBe(true);
     expect(host.textContent?.includes('H-31')).toBe(false);
-    expect(listQueryParams('/api/v1/finance/bills?').get('pageSize')).toBe('30');
-    expect(listQueryParams('/api/v1/finance/bills?').get('page')).toBe('1');
+    expect(paths().some((path) => path === '/api/v1/finance/bills?page=1&pageSize=30')).toBe(true);
 
     await clickLabel(host, '下一页');
     await settle();
     expect(host.textContent?.includes('第 2 页/共 35 条')).toBe(true);
     expect(host.textContent?.includes('H-31')).toBe(true);
     expect(host.textContent?.includes('H-01')).toBe(false);
-    expect(listQueryParams('/api/v1/finance/bills?', 'last').get('page')).toBe('2');
-    expect(listQueryParams('/api/v1/finance/bills?', 'last').get('pageSize')).toBe('30');
+    expect(paths().some((path) => path === '/api/v1/finance/bills?page=2&pageSize=30')).toBe(true);
 
     await clickText(host, '流水账');
     await settle();
     expect(host.textContent?.includes('第 1 页/共 0 条')).toBe(true);
     expect(host.textContent?.includes('暂无匹配的实收付流水记录')).toBe(true);
     expect(host.textContent?.includes('H-21')).toBe(false);
-    expect(listQueryParams('/api/v1/finance/flows?').get('pageSize')).toBe('30');
-    expect(listQueryParams('/api/v1/finance/flows?').get('page')).toBe('1');
+    expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=30')).toBe(true);
 
     await clickText(host, '账单');
     const billSearch = inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人');
@@ -347,13 +337,14 @@ describe('财务页拆标签后的共享状态', () => {
     expect(host.textContent?.includes('第 1 页/共 35 条')).toBe(true);
     expect(host.textContent?.includes('H-01')).toBe(true);
     expect(host.textContent?.includes('H-31')).toBe(true);
-    expect(listQueryParams('/api/v1/finance/bills?', 'last').get('pageSize')).toBe('50');
+    expect(host.textContent?.includes('H-35')).toBe(true);
+    expect(paths().some((path) => path === '/api/v1/finance/bills?page=1&pageSize=50')).toBe(true);
 
     await clickText(host, '流水账');
     await settle();
     expect(buttonByText(host, '50条/页')).toBeInstanceOf(HTMLButtonElement);
     expect(host.textContent?.includes('第 1 页/共 0 条')).toBe(true);
-    expect(listQueryParams('/api/v1/finance/flows?', 'last').get('pageSize')).toBe('50');
+    expect(paths().some((path) => path === '/api/v1/finance/flows?page=1&pageSize=50')).toBe(true);
   });
 
   it('欠款、计划和代付的子筛选在切走后保留，页面重置仍清掉代付筛选', async () => {
