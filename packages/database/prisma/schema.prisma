@@ -2078,6 +2078,10 @@ model RepairWorkOrder {
   aiReturnVisitFlag   Boolean                 @default(false) @map("ai_return_visit_flag")
   tenantCommentRating Int?                    @map("tenant_comment_rating")
   tenantCommentText   String?                 @map("tenant_comment_text") @db.VarChar(500)
+  // 回访时间。可空，旧行保持空。
+  visitRatingAt       DateTime?               @map("visit_rating_at") @db.Timestamptz(6)
+  // 派单时间。派单人复用 dispatcher_member_id，这里只补时间。状态机暂不写此列。
+  dispatchedAt        DateTime?               @map("dispatch_at") @db.Timestamptz(6)
   version             Int                     @default(1)
   deletedAt           DateTime?               @map("deleted_at") @db.Timestamptz(6)
   createdAt           DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)

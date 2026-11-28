@@ -1,16 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, normalizeCoreField3BizMatrix, type CoreBizType } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   addMoney,
   buildRoomDataScopeWhere,
+  decryptPii,
   encryptPii,
+  evaluateFieldPermissions,
+  isMaskedPlaceholder,
   maskBankAccount,
   maskPhone,
+  REDACTED_MONEY,
+  redactAggregate,
+  redactMoney,
+  redactText,
+  resolveFieldVisible,
   subMoney,
   toDecimal,
   toMoneyStr,
+  type FieldRedactionActor,
 } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
@@ -60,6 +69,127 @@ const DEFAULT_ATTENDANCE_POLICY: AttendanceRulePolicy = {
   allowFieldCheckin: true,
 };
 
+/**
+ * 待与全房通核对：收租客费、配件费谁可见。
+ * 内部约定是超管，或持有财务账单查看权限。待老板确认前不要改成别的字段开关。
+ */
+export function workOrderMoneyVisible(tenant: { isSuperManager: boolean; authCodes: readonly string[] }): boolean {
+  return tenant.isSuperManager || tenant.authCodes.includes(AUTH_CODES.FINANCE_BILL_VIEW);
+}
+
+/** 待与全房通核对：已采到的进展示例句，不能当成状态枚举映射。 */
+export const WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT = ['完成维修/任务', '维修任务已结束', '入户没有电源'] as const;
+
+/** 没有对应列时列表与导出统一用这个占位，不编造业务值。 */
+export const WORK_ORDER_FIELD_PENDING = '待接入';
+
+/**
+ * 待与全房通核对：底栏「员工报修」是否包含系统自动生成。
+ * 当前只计 PC 与 APP，系统自动单仍进入金额汇总，但不计进这一条数。
+ */
+const WORK_ORDER_STAFF_REPORT_SOURCES = ['PC', 'APP'] as const;
+
+const WORK_ORDER_STATUS_TEXT: Record<string, string> = {
+  PRE_AUDIT_PENDING: '待客服审核',
+  SUBMITTED: '待派单',
+  DISPATCHED: '已派工待接单',
+  IN_PROGRESS: '上门维修中',
+  COMPLETED_WAIT_CONFIRM: '待交差验收',
+  POSTED_TO_FINANCE: '已财务入账',
+  CLOSED_ARCHIVED: '已回访归档',
+  CANCELLED: '已取消',
+};
+
+const WORK_ORDER_RESPONSIBILITY_TEXT: Record<string, string> = {
+  COMPANY: '公司承担',
+  TENANT: '租客承担(转应收)',
+  LANDLORD: '房东承担(扣款)',
+  THIRD_PARTY: '第三方质保/物业',
+};
+
+const WORK_ORDER_CREDIT_TEXT: Record<string, string> = {
+  UNPOSTED: '未入账',
+  PENDING_POST: '待财务入账',
+  POSTED: '已生成账单',
+  WAIVED: '免记账',
+};
+
+const WORK_ORDER_BUSINESS_TEXT: Record<string, string> = {
+  WHOLE: '整租',
+  JOINT: '合租',
+  CENTRALIZED: '集中',
+};
+
+const MAINLAND_MOBILE = /(?<!\d)(1\d{10})(?!\d)/g;
+
+export interface WorkOrderListFilters {
+  source?: string;
+  kind?: string;
+  orderStatus?: string;
+  creditPostStatus?: string;
+  storeId?: string;
+  butlerMemberId?: string;
+  keyword?: string;
+  categoryCode?: string;
+  doorNumber?: string;
+  statMonth?: string;
+}
+
+function rejectMaskedWriteback(value: string | null | undefined, label: string): void {
+  if (value == null || value === '') return;
+  const phoneMasks = value.match(/\d{3}\*{4}\d{4}/g) ?? [];
+  const phoneMaskHit = phoneMasks.some((piece) => isMaskedPlaceholder(piece));
+  if (value.includes(REDACTED_MONEY) || isMaskedPlaceholder(value) || phoneMaskHit) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${label}不能写回掩码`);
+  }
+}
+
+function normalizeWorkOrderMoney(value: string | undefined, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  rejectMaskedWriteback(value, label);
+  const trimmed = value.trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${label}金额格式不正确`);
+  }
+  return toMoneyStr(trimmed);
+}
+
+function statMonthRange(statMonth: string): { gte: Date; lt: Date } {
+  if (!/^\d{4}-\d{2}$/.test(statMonth)) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '统计月份格式必须为 YYYY-MM');
+  }
+  const year = Number(statMonth.slice(0, 4));
+  const monthIndex = Number(statMonth.slice(5, 7));
+  if (monthIndex < 1 || monthIndex > 12) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '统计月份格式必须为 YYYY-MM');
+  }
+  const start = new Date(`${statMonth}-01T00:00:00+08:00`);
+  const nextMonth = monthIndex === 12 ? `${year + 1}-01` : `${year}-${String(monthIndex + 1).padStart(2, '0')}`;
+  return { gte: start, lt: new Date(`${nextMonth}-01T00:00:00+08:00`) };
+}
+
+function coreBizType(value: string): CoreBizType | null {
+  if (value === 'WHOLE' || value === 'JOINT' || value === 'CENTRALIZED') return value;
+  return null;
+}
+
+function redactPhonesInFreeText(text: string | null, phoneVisible: boolean): string | null {
+  if (text == null) return null;
+  if (phoneVisible) return text;
+  return text.replace(MAINLAND_MOBILE, (phone) => maskPhone(phone));
+}
+
+function layoutTextOf(housing: {
+  huxing: string | null;
+  bedroomCount: number;
+  livingRoomCount: number;
+  kitchenCount: number;
+  bathroomCount: number;
+}): string {
+  if (housing.huxing && housing.huxing.trim()) return housing.huxing.trim();
+  return `${housing.bedroomCount}室${housing.livingRoomCount}厅${housing.kitchenCount}厨${housing.bathroomCount}卫`;
+}
+
 @Injectable()
 export class OperationsService {
   constructor(private readonly prisma: TenantPrismaService) {}
@@ -107,10 +237,82 @@ export class OperationsService {
   // ============================================================================
   // Work Orders (Omni-channel Repair / Cleaning / Patrol)
   // ============================================================================
-  async getWorkOrderSummary(tenant: TenantContext) {
+  private buildWorkOrderListWhere(
+    tenant: TenantContext,
+    filters: WorkOrderListFilters,
+  ): Prisma.RepairWorkOrderWhereInput {
+    const kw = filters.keyword?.trim();
+    const door = filters.doorNumber?.trim();
+    const category = filters.categoryCode?.trim();
+    const month = filters.statMonth?.trim();
+    return {
+      AND: [
+        this.buildWorkOrderScopeWhere(tenant),
+        workStoreWhere(tenant, filters.storeId),
+        ...(filters.source ? [{ source: filters.source as Prisma.EnumWorkOrderSourceFilter }] : []),
+        ...(filters.kind ? [{ kind: filters.kind as Prisma.EnumWorkOrderKindFilter }] : []),
+        ...(filters.orderStatus ? [{ orderStatus: filters.orderStatus as Prisma.EnumWorkOrderStatusFilter }] : []),
+        ...(filters.creditPostStatus
+          ? [{ creditPostStatus: filters.creditPostStatus as Prisma.EnumCreditPostStatusFilter }]
+          : []),
+        ...(filters.butlerMemberId ? [{ butlerMemberId: filters.butlerMemberId }] : []),
+        ...(category ? [{ categoryCode: category }] : []),
+        ...(month ? [{ createdAt: statMonthRange(month) }] : []),
+        ...(door
+          ? [
+              {
+                OR: [
+                  { room: { roomNumber: { contains: door, mode: 'insensitive' as const } } },
+                  { room: { housing: { doorNumber: { contains: door, mode: 'insensitive' as const } } } },
+                ],
+              },
+            ]
+          : []),
+        ...(kw
+          ? [
+              {
+                OR: [
+                  { orderNo: { contains: kw, mode: 'insensitive' as const } },
+                  { description: { contains: kw, mode: 'insensitive' as const } },
+                  { room: { houseCode: { contains: kw, mode: 'insensitive' as const } } },
+                  { room: { roomNumber: { contains: kw, mode: 'insensitive' as const } } },
+                  { room: { housing: { doorNumber: { contains: kw, mode: 'insensitive' as const } } } },
+                ],
+              },
+            ]
+          : []),
+      ],
+    };
+  }
+
+  private async loadWorkOrderRedactionActor(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+  ): Promise<FieldRedactionActor> {
+    const [companyRule, position] = await Promise.all([
+      tx.businessRuleConfig.findFirst({
+        where: { companyId: tenant.companyId, ruleDomain: 'CRM_PROTECT', ruleKey: 'RBAC_CORE_FIELDS_CONFIG' },
+        select: { rulePayload: true },
+      }),
+      tenant.positionId
+        ? tx.positionRole.findFirst({
+            where: { id: tenant.positionId, deletedAt: null },
+            select: { corePermissions: true },
+          })
+        : Promise.resolve(null),
+    ]);
+    return {
+      isSuperManager: tenant.isSuperManager,
+      fieldFlags: evaluateFieldPermissions(tenant),
+      companyCoreConfig: normalizeCoreField3BizMatrix(companyRule?.rulePayload, 'ALL_TRUE'),
+      positionCorePerms: normalizeCoreField3BizMatrix(position?.corePermissions, 'COMPANY_DEFAULT'),
+    };
+  }
+
+  async getWorkOrderSummary(tenant: TenantContext, filters: WorkOrderListFilters = {}) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const orders = await tx.repairWorkOrder.findMany({
-        where: { AND: [workStoreWhere(tenant), this.buildWorkOrderScopeWhere(tenant)] },
+        where: this.buildWorkOrderListWhere(tenant, filters),
         select: {
           source: true,
           kind: true,
@@ -121,8 +323,9 @@ export class OperationsService {
           partsCost: true,
         },
       });
-      let collectTotal = '0.00';
-      let partsTotal = '0.00';
+      const moneyVisible = workOrderMoneyVisible(tenant);
+      const collectTotal = redactAggregate(orders.map((o) => ({ amount: o.collectCost, visible: moneyVisible })));
+      const partsTotal = redactAggregate(orders.map((o) => ({ amount: o.partsCost, visible: moneyVisible })));
       const bySource = { PC: 0, APP: 0, WECHAT_TENANT: 0, SYSTEM_AUTO: 0 };
       const byKind = { REPAIR: 0, CLEANING: 0, PATROL: 0 };
       const byStatus: Record<string, number> = {};
@@ -131,13 +334,12 @@ export class OperationsService {
         bySource[o.source] = (bySource[o.source] ?? 0) + 1;
         byKind[o.kind] = (byKind[o.kind] ?? 0) + 1;
         byStatus[o.orderStatus] = (byStatus[o.orderStatus] ?? 0) + 1;
-        collectTotal = addMoney(collectTotal, o.collectCost);
-        partsTotal = addMoney(partsTotal, o.partsCost);
       }
 
       const unpostedCount = orders.filter((o) => o.creditPostStatus === 'UNPOSTED').length;
       const pendingPostCount = orders.filter((o) => o.creditPostStatus === 'PENDING_POST').length;
       const postedCount = orders.filter((o) => o.creditPostStatus === 'POSTED').length;
+      const staffReportCount = WORK_ORDER_STAFF_REPORT_SOURCES.reduce((sum, source) => sum + bySource[source], 0);
 
       return {
         total: orders.length,
@@ -149,6 +351,7 @@ export class OperationsService {
         collectCost: collectTotal,
         partsCost: partsTotal,
         wechatCount: bySource.WECHAT_TENANT,
+        staffReportCount,
         pccount: bySource.PC,
         appcount: bySource.APP,
         systemAutoCount: bySource.SYSTEM_AUTO,
@@ -166,49 +369,13 @@ export class OperationsService {
 
   async listWorkOrders(
     tenant: TenantContext,
-    filters: {
-      source?: string;
-      kind?: string;
-      orderStatus?: string;
-      creditPostStatus?: string;
-      storeId?: string;
-      butlerMemberId?: string;
-      keyword?: string;
-    },
+    filters: WorkOrderListFilters,
     page = 1,
     pageSize = 20,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildWorkOrderScopeWhere(tenant);
-      const kw = filters.keyword?.trim();
-      const where: Prisma.RepairWorkOrderWhereInput = {
-        AND: [
-          scopeWhere,
-          ...(filters.source ? [{ source: filters.source as Prisma.EnumWorkOrderSourceFilter }] : []),
-          workStoreWhere(tenant, filters.storeId),
-          ...(filters.kind ? [{ kind: filters.kind as Prisma.EnumWorkOrderKindFilter }] : []),
-          ...(filters.orderStatus ? [{ orderStatus: filters.orderStatus as Prisma.EnumWorkOrderStatusFilter }] : []),
-          ...(filters.creditPostStatus
-            ? [{ creditPostStatus: filters.creditPostStatus as Prisma.EnumCreditPostStatusFilter }]
-            : []),
-          ...(filters.butlerMemberId ? [{ butlerMemberId: filters.butlerMemberId }] : []),
-          ...(kw
-            ? [
-                {
-                  OR: [
-                    { orderNo: { contains: kw, mode: 'insensitive' as const } },
-                    { description: { contains: kw, mode: 'insensitive' as const } },
-                    { room: { houseCode: { contains: kw, mode: 'insensitive' as const } } },
-                    { room: { roomNumber: { contains: kw, mode: 'insensitive' as const } } },
-                    { room: { housing: { doorNumber: { contains: kw, mode: 'insensitive' as const } } } },
-                  ],
-                },
-              ]
-            : []),
-        ],
-      };
-
-      const [items, total] = await Promise.all([
+      const where = this.buildWorkOrderListWhere(tenant, filters);
+      const [items, total, actor] = await Promise.all([
         tx.repairWorkOrder.findMany({
           where,
           include: {
@@ -217,7 +384,25 @@ export class OperationsService {
               select: {
                 roomNumber: true,
                 houseCode: true,
-                housing: { select: { doorNumber: true, community: { select: { communityName: true } } } },
+                businessType: true,
+                activeContractId: true,
+                butlerMemberId: true,
+                roomButlerMemberId: true,
+                salesmanMemberId: true,
+                creatorMemberId: true,
+                housing: {
+                  select: {
+                    doorNumber: true,
+                    huxing: true,
+                    bedroomCount: true,
+                    livingRoomCount: true,
+                    kitchenCount: true,
+                    bathroomCount: true,
+                    butlerMemberId: true,
+                    salesmanMemberId: true,
+                    community: { select: { communityName: true } },
+                  },
+                },
               },
             },
             dispatcher: { select: { displayName: true } },
@@ -230,42 +415,127 @@ export class OperationsService {
           take: pageSize,
         }),
         tx.repairWorkOrder.count({ where }),
+        this.loadWorkOrderRedactionActor(tx, tenant),
       ]);
 
+      const roomIds = items.map((o) => o.roomId);
+      const activeIds = items
+        .map((o) => o.room.activeContractId)
+        .filter((id): id is string => Boolean(id));
+      const contracts =
+        roomIds.length === 0
+          ? []
+          : await tx.contractTreaty.findMany({
+              where: {
+                deletedAt: null,
+                rentType: 'TENANT_RECEIVABLE',
+                OR: [
+                  { roomId: { in: roomIds } },
+                  ...(activeIds.length > 0 ? [{ id: { in: activeIds } }] : []),
+                ],
+              },
+              orderBy: { createdAt: 'desc' },
+              select: {
+                id: true,
+                roomId: true,
+                counterpartyNameSnapshot: true,
+                counterpartyPhoneEncrypted: true,
+              },
+            });
+      const contractById = new Map(contracts.map((contract) => [contract.id, contract]));
+      const latestContractByRoom = new Map<string, (typeof contracts)[number]>();
+      for (const contract of contracts) {
+        if (contract.roomId && !latestContractByRoom.has(contract.roomId)) {
+          latestContractByRoom.set(contract.roomId, contract);
+        }
+      }
+
+      const moneyVisible = workOrderMoneyVisible(tenant);
       return {
-        items: items.map((o) => ({
-          id: o.id,
-          orderNo: o.orderNo,
-          storeId: o.storeId,
-          storeName: o.store.storeName,
-          roomId: o.roomId,
-          houseCode: o.room.houseCode,
-          roomLabel: `${o.room.housing.community.communityName} ${o.room.housing.doorNumber} · ${o.room.roomNumber}`,
-          kind: o.kind,
-          source: o.source,
-          categoryCode: o.categoryCode,
-          description: o.description,
-          expectedVisitAt: o.expectedVisitAt?.toISOString() ?? null,
-          directEnterRepair: o.directEnterRepair,
-          preAuditStatus: o.preAuditStatus,
-          orderStatus: o.orderStatus,
-          dispatcherName: o.dispatcher?.displayName ?? null,
-          assigneeName: o.assignee?.displayName ?? null,
-          confirmerName: o.confirmer?.displayName ?? null,
-          butlerMemberId: o.butlerMemberId,
-          butlerName: o.butler?.displayName ?? null,
-          responsibility: o.responsibility,
-          collectCost: toMoneyStr(o.collectCost),
-          partsCost: toMoneyStr(o.partsCost),
-          intersectionDone: o.intersectionDone,
-          creditPostStatus: o.creditPostStatus,
-          financeBillId: o.financeBillId,
-          aiReturnVisitFlag: o.aiReturnVisitFlag,
-          tenantCommentRating: o.tenantCommentRating,
-          tenantCommentText: o.tenantCommentText,
-          version: o.version,
-          createdAt: o.createdAt.toISOString(),
-        })),
+        items: items.map((o) => {
+          const biz = coreBizType(o.room.businessType);
+          const selfMatch = {
+            isButler:
+              o.butlerMemberId === tenant.memberId ||
+              o.room.butlerMemberId === tenant.memberId ||
+              o.room.roomButlerMemberId === tenant.memberId ||
+              o.room.housing.butlerMemberId === tenant.memberId,
+            isSalesman:
+              o.room.salesmanMemberId === tenant.memberId || o.room.housing.salesmanMemberId === tenant.memberId,
+            isCreator: o.room.creatorMemberId === tenant.memberId,
+          };
+          const contact =
+            (o.room.activeContractId ? contractById.get(o.room.activeContractId) : undefined) ??
+            latestContractByRoom.get(o.roomId);
+          const phoneVisible =
+            biz != null &&
+            resolveFieldVisible(actor, { party: 'TENANT', businessType: biz, field: 'phone', selfMatch });
+          const nameVisible =
+            biz != null &&
+            resolveFieldVisible(actor, { party: 'TENANT', businessType: biz, field: 'name', selfMatch });
+          const phonePlain = contact?.counterpartyPhoneEncrypted
+            ? decryptPii(contact.counterpartyPhoneEncrypted)
+            : null;
+          const customerFeedback = redactPhonesInFreeText(o.tenantCommentText, phoneVisible);
+          const visitResultLabel =
+            customerFeedback && customerFeedback.trim()
+              ? customerFeedback
+              : o.tenantCommentRating == null && o.visitRatingAt == null
+                ? '未回访'
+                : WORK_ORDER_FIELD_PENDING;
+          return {
+            id: o.id,
+            orderNo: o.orderNo,
+            storeId: o.storeId,
+            storeName: o.store.storeName,
+            roomId: o.roomId,
+            houseCode: o.room.houseCode,
+            doorNumber: o.room.housing.doorNumber,
+            roomLabel: `${o.room.housing.community.communityName} ${o.room.housing.doorNumber} · ${o.room.roomNumber}`,
+            layoutText: layoutTextOf(o.room.housing),
+            kind: o.kind,
+            source: o.source,
+            categoryCode: o.categoryCode,
+            description: o.description,
+            businessType: o.room.businessType,
+            businessTypeLabel: WORK_ORDER_BUSINESS_TEXT[o.room.businessType] ?? o.room.businessType,
+            repairItemLabel: WORK_ORDER_FIELD_PENDING,
+            registrarLabel: WORK_ORDER_FIELD_PENDING,
+            completedAtLabel: WORK_ORDER_FIELD_PENDING,
+            expectedVisitAt: o.expectedVisitAt?.toISOString() ?? null,
+            directEnterRepair: o.directEnterRepair,
+            allowDirectEnterLabel: o.directEnterRepair ? '是' : '否',
+            preAuditStatus: o.preAuditStatus,
+            orderStatus: o.orderStatus,
+            progressLabel: WORK_ORDER_STATUS_TEXT[o.orderStatus] ?? o.orderStatus,
+            dispatcherName: o.dispatcher?.displayName ?? null,
+            dispatchedAt: o.dispatchedAt?.toISOString() ?? null,
+            assigneeName: o.assignee?.displayName ?? null,
+            taskClaimLabel: o.assigneeMemberId ? '已领取' : '未领取',
+            confirmerName: o.confirmer?.displayName ?? null,
+            butlerMemberId: o.butlerMemberId,
+            butlerName: o.butler?.displayName ?? null,
+            responsibility: o.responsibility,
+            responsibilityLabel: WORK_ORDER_RESPONSIBILITY_TEXT[o.responsibility] ?? o.responsibility,
+            collectCost: redactMoney(o.collectCost, moneyVisible),
+            partsCost: redactMoney(o.partsCost, moneyVisible),
+            intersectionDone: o.intersectionDone,
+            handbackLabel: o.intersectionDone ? '已交差' : '未交差',
+            creditPostStatus: o.creditPostStatus,
+            creditPostLabel: WORK_ORDER_CREDIT_TEXT[o.creditPostStatus] ?? o.creditPostStatus,
+            financeBillId: o.financeBillId,
+            aiReturnVisitFlag: o.aiReturnVisitFlag,
+            tenantCommentRating: o.tenantCommentRating,
+            tenantCommentText: customerFeedback,
+            customerFeedback,
+            customerName: redactText(contact?.counterpartyNameSnapshot ?? null, nameVisible, 'name'),
+            customerPhone: redactText(phonePlain, phoneVisible, 'phone'),
+            visitResultLabel,
+            visitRatingAt: o.visitRatingAt?.toISOString() ?? null,
+            version: o.version,
+            createdAt: o.createdAt.toISOString(),
+          };
+        }),
         total,
       };
     });
@@ -410,9 +680,16 @@ export class OperationsService {
       collectCost?: string;
       partsCost?: string;
       butlerMemberId?: string | null;
+      visitRatingAt?: string | null;
+      dispatchedAt?: string | null;
+      tenantCommentText?: string | null;
+      tenantCommentRating?: number | null;
       version: number;
     },
   ) {
+    const nextCollectCost = normalizeWorkOrderMoney(input.collectCost, '收租客费');
+    const nextPartsCost = normalizeWorkOrderMoney(input.partsCost, '配件费');
+    rejectMaskedWriteback(input.tenantCommentText, '客户反馈');
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.repairWorkOrder.findFirst({ where: { id: orderId, deletedAt: null } });
       if (!existing) {
@@ -459,21 +736,32 @@ export class OperationsService {
             : {}),
           ...(input.directEnterRepair !== undefined ? { directEnterRepair: input.directEnterRepair } : {}),
           ...(input.responsibility !== undefined ? { responsibility: input.responsibility } : {}),
-          ...(input.collectCost !== undefined ? { collectCost: input.collectCost } : {}),
-          ...(input.partsCost !== undefined ? { partsCost: input.partsCost } : {}),
+          ...(nextCollectCost !== undefined ? { collectCost: nextCollectCost } : {}),
+          ...(nextPartsCost !== undefined ? { partsCost: nextPartsCost } : {}),
           ...(input.butlerMemberId !== undefined ? { butlerMemberId: input.butlerMemberId } : {}),
+          ...(input.visitRatingAt !== undefined
+            ? { visitRatingAt: input.visitRatingAt ? new Date(input.visitRatingAt) : null }
+            : {}),
+          ...(input.dispatchedAt !== undefined
+            ? { dispatchedAt: input.dispatchedAt ? new Date(input.dispatchedAt) : null }
+            : {}),
+          ...(input.tenantCommentText !== undefined ? { tenantCommentText: input.tenantCommentText } : {}),
+          ...(input.tenantCommentRating !== undefined ? { tenantCommentRating: input.tenantCommentRating } : {}),
           version: { increment: 1 },
         },
       });
 
+      const moneyVisible = workOrderMoneyVisible(tenant);
       return {
         id: updated.id,
         orderNo: updated.orderNo,
         kind: updated.kind,
         responsibility: updated.responsibility,
-        collectCost: toMoneyStr(updated.collectCost),
-        partsCost: toMoneyStr(updated.partsCost),
+        collectCost: redactMoney(updated.collectCost, moneyVisible),
+        partsCost: redactMoney(updated.partsCost, moneyVisible),
         butlerMemberId: updated.butlerMemberId,
+        visitRatingAt: updated.visitRatingAt?.toISOString() ?? null,
+        dispatchedAt: updated.dispatchedAt?.toISOString() ?? null,
         version: updated.version,
       };
     });

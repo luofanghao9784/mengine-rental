@@ -1,0 +1,1005 @@
+import 'reflect-metadata';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import dotenv from 'dotenv';
+import * as XLSX from 'xlsx';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { hashPassword } from '@mengine/domain-rules';
+import { AUTH_CODES } from '@mengine/contracts';
+import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import { AppModule } from '../src/app.module';
+import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+const VIEW_FLAGS = [
+  'viewHouseJoePrice',
+  'viewTenantsPhone',
+  'viewTenantsName',
+  'viewIdCard',
+  'viewLeasePrice',
+  'viewTenantsDepositMoney',
+  'viewHouseDepositMoney',
+  'viewHouseName',
+  'viewHousePhone',
+  'viewTransferBank',
+  'viewAccountNumber',
+  'viewTransferAccounts',
+  'viewTenantsHelperName',
+  'viewTenantsSalesmanName',
+  'viewTenantsOtherPhone',
+  'viewIdAddress',
+  'viewPayInfo',
+  'viewCohabit',
+  'viewTenantsChannelDicName',
+  'viewTenantsContractNature',
+  'viewLeaseStarttime',
+  'viewLeaseEndtime',
+  'viewGiveDays',
+] as const;
+
+function viewFlags(on: string[] = []): Record<string, boolean> {
+  const flags: Record<string, boolean> = {};
+  for (const key of VIEW_FLAGS) flags[key] = on.includes(key);
+  return flags;
+}
+
+function coreSlice(butlerSelfBypass: boolean) {
+  return {
+    landlordFields: { bankCardNo: false, landlordPhone: false, landlordName: false },
+    tenantFields: { tenantPhone: false, tenantName: false, idNumber: false },
+    creatorSelfBypass: false,
+    salesmanSelfBypass: false,
+    butlerSelfBypass,
+  };
+}
+
+function visiblePolicy(storeIds: string[]) {
+  return {
+    viewRefineDataMode: 1,
+    primaryScopeMode: 'ALL',
+    canSeeCityIds: [],
+    canSeeStoreIds: storeIds,
+    canSeeStoreGroupIds: [],
+    canSeeOtherDepositStatus: true,
+    canSeeOtherTreatCheckOut: true,
+    canSeeOtherTreatBarter: true,
+    canSeeOtherTreatSublease: true,
+    canSeeRoomIsFreeze: true,
+    otherStoreCityIds: [],
+    otherStoreIds: [],
+    otherStoreGroupIds: [],
+    otherStoreNotRented: true,
+    otherStoreOneselfDepositStatus: true,
+    otherStoreOneselfAlreadyRented: true,
+    otherStoreOneselfAlreadyRecv: true,
+    otherStoreOtherTreatCheckOut: true,
+    otherStoreOtherTreatBarter: true,
+    otherStoreOtherTreatSublease: true,
+    otherStoreRoomIsFreeze: true,
+  };
+}
+
+interface OrderRow {
+  id: string;
+  orderNo: string;
+  roomId: string;
+  storeId: string;
+  description: string;
+  collectCost: string;
+  partsCost: string;
+  progressLabel: string;
+  taskClaimLabel: string;
+  handbackLabel: string;
+  visitResultLabel: string;
+  visitRatingAt: string | null;
+  dispatchedAt: string | null;
+  customerPhone: string | null;
+  customerName: string | null;
+  customerFeedback: string | null;
+  repairItemLabel: string;
+  registrarLabel: string;
+  completedAtLabel: string;
+  version: number;
+}
+
+interface SummaryBody {
+  total: number;
+  collectCost: string;
+  partsCost: string;
+  collectTotal: string;
+  partsTotal: string;
+  wechatCount: number;
+  staffReportCount: number;
+}
+
+describe('维修保洁静态约束', () => {
+  it('工作台待办不调用工单金额汇总，查询也不取出费用', () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, '../src/modules/operations/workbench.service.ts'),
+      'utf8',
+    );
+    expect(source.includes('getWorkOrderSummary')).toBe(false);
+    expect(source.includes('collectCost')).toBe(false);
+    expect(source.includes('partsCost')).toBe(false);
+    expect(source).toContain('select: { kind: true, orderStatus: true, categoryCode: true, createdAt: true }');
+  });
+
+  it('工单服务的金额遮蔽走 redactAggregate，不新写星号字面量', () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, '../src/modules/operations/operations.service.ts'),
+      'utf8',
+    );
+    expect(source.includes("'***'")).toBe(false);
+    expect(source.includes('"***"')).toBe(false);
+    expect(source).toContain('redactAggregate');
+    expect(source).toContain('workOrderMoneyVisible');
+  });
+});
+
+describe('维修保洁对齐全房通', () => {
+  let app: NestFastifyApplication;
+  let tenantPrisma: TenantPrismaService;
+  let adminToken = '';
+  let betaToken = '';
+  const tokens: Record<string, string> = {};
+  const memberIds: Record<string, string> = {};
+  const positionIds: string[] = [];
+  const userIds: string[] = [];
+  const memberIdList: string[] = [];
+  const housingIds: string[] = [];
+  const roomIds: string[] = [];
+  const contractIds: string[] = [];
+  const orderIds: string[] = [];
+  const billIds: string[] = [];
+  const stamp = Date.now().toString().slice(-6);
+  const moneyTag = `测试-勿用 金额${stamp}`;
+  const scopeTag = `测试-勿用 跨店${stamp}`;
+  const phoneTag = `测试-勿用 管家${stamp}`;
+  const selfTag = `测试-勿用 业务员${stamp}`;
+  let moneyRoomId = '';
+  let moneyDoor = '';
+  let xuhuiRoomId = '';
+  let phoneRoomId = '';
+  let otherPhoneRoomId = '';
+  let orderA: OrderRow;
+  let orderB: OrderRow;
+  let orderC: OrderRow;
+  let pudongScope: OrderRow;
+  let xuhuiScope: OrderRow;
+
+  function requirePassword(): string {
+    const value = process.env.E2E_SEED_PASSWORD;
+    if (!value) throw new Error('E2E_SEED_PASSWORD must be set for work-order-qft.spec.ts');
+    return value;
+  }
+
+  async function req(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    url: string,
+    opts?: { token?: string; body?: unknown },
+  ) {
+    const res = await app.inject({
+      method,
+      url,
+      headers: {
+        ...(opts?.token ? { authorization: `Bearer ${opts.token}` } : {}),
+        ...(opts?.body ? { 'content-type': 'application/json' } : {}),
+      },
+      payload: opts?.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = res.body;
+    const json = text ? (JSON.parse(text) as { data?: unknown; error?: { message?: string }; meta?: { pagination?: { page: number; pageSize: number; total: number } } }) : null;
+    return { status: res.statusCode, json };
+  }
+
+  async function reqBinary(url: string, token: string) {
+    const res = await app.inject({
+      method: 'GET',
+      url,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    return { status: res.statusCode, buffer: res.rawPayload };
+  }
+
+  async function switchScope(token: string, body: { mode: 'STORE'; storeId: string } | { mode: 'CITY'; cityId: string } | { mode: 'COMPANY' }) {
+    const res = await req('PUT', '/api/v1/auth/work-context', { token, body });
+    expect(res.status).toBe(200);
+  }
+
+  async function createStaff(input: {
+    key: string;
+    roleName: string;
+    dataRange: 'COMPANY' | 'STORE' | 'SELF';
+    storeId: string;
+    authCodes: string[];
+    viewOn?: string[];
+    butlerBypass?: boolean;
+  }) {
+    const password = requirePassword();
+    const position = await req('POST', '/api/v1/rbac/positions', {
+      token: adminToken,
+      body: {
+        roleCode: `WQ${input.key}${stamp}`.slice(0, 32),
+        roleName: `测试-勿用 ${input.roleName}${stamp}`,
+        dataRange: input.dataRange,
+        viewHousingDataMode: 1,
+        authCodes: input.authCodes,
+        fieldMaskingConfig: viewFlags(input.viewOn ?? []),
+        corePermissions: {
+          WHOLE: coreSlice(input.butlerBypass === true),
+          JOINT: coreSlice(input.butlerBypass === true),
+          CENTRALIZED: coreSlice(input.butlerBypass === true),
+        },
+        visibleRangePolicy: visiblePolicy([input.storeId]),
+      },
+    });
+    expect(position.status).toBe(201);
+    const positionId = (position.json?.data as { id: string }).id;
+    positionIds.push(positionId);
+    const userId = randomUUID();
+    const memberId = randomUUID();
+    userIds.push(userId);
+    memberIdList.push(memberId);
+    memberIds[input.key] = memberId;
+    const username = `qft.wo.${input.key}.${stamp}@demo.local`;
+    await tenantPrisma.runtime.userAccount.create({
+      data: {
+        id: userId,
+        username,
+        realName: `测试-勿用 ${input.roleName}`,
+        phoneEncrypted: `enc-${userId}`,
+        phoneHash: `ph-${userId}`,
+        phoneMasked: '138****0000',
+        passwordHash: hashPassword(password),
+        status: 'ACTIVE',
+      },
+    });
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.create({
+        data: {
+          id: memberId,
+          companyId: DEMO_IDS.companyAlpha,
+          userId,
+          displayName: `测试-勿用 ${input.roleName}`,
+          userNumber: `WQ${input.key}${stamp}`.slice(0, 20),
+          departmentId: DEMO_IDS.deptAlphaPudong,
+          storeId: input.storeId,
+          positionId,
+          employmentStatus: 'ACTIVE',
+        },
+      });
+    });
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: { account: username, password, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.status).toBe(200);
+    tokens[input.key] = (login.json?.data as { tokens: { accessToken: string } }).tokens.accessToken;
+  }
+
+  async function createHousing(storeId: string, doorNumber: string) {
+    const houseCode = `TY${stamp}${housingIds.length}${doorNumber.length}`.slice(0, 32);
+    const created = await req('POST', '/api/v1/housings', {
+      token: adminToken,
+      body: {
+        storeId,
+        communityId: DEMO_IDS.communityAlpha1,
+        businessType: 'WHOLE',
+        houseCode,
+        doorNumber,
+        roomCount: 1,
+        defaultPricingAmount: '2800.00',
+        ownerFloorPrice: '2200.00',
+      },
+    });
+    expect(created.status).toBe(201);
+    const housingId = (created.json?.data as { id: string }).id;
+    housingIds.push(housingId);
+    const detail = await req('GET', `/api/v1/housings/${housingId}`, { token: adminToken });
+    expect(detail.status).toBe(200);
+    const roomId = (detail.json?.data as { rooms: Array<{ id: string }> }).rooms[0]?.id;
+    expect(roomId).toBeTruthy();
+    roomIds.push(roomId as string);
+    return { housingId, roomId: roomId as string, houseCode, doorNumber };
+  }
+
+  async function createContract(housingId: string, roomId: string) {
+    const created = await req('POST', '/api/v1/contracts', {
+      token: adminToken,
+      body: {
+        rentType: 'TENANT_RECEIVABLE',
+        businessType: 'WHOLE',
+        housingId,
+        roomId,
+        counterpartyName: '测试-勿用 张三',
+        counterpartyPhone: '13800000000',
+        contractStart: '2026-11-01',
+        contractEnd: '2027-10-31',
+        rentPrice: '2800.00',
+        depositMoney: '2800.00',
+        paymentMethodCode: 'monthly',
+      },
+    });
+    expect(created.status).toBe(201);
+    contractIds.push((created.json?.data as { id: string }).id);
+  }
+
+  async function createOrder(input: {
+    roomId: string;
+    storeId: string;
+    kind?: 'REPAIR' | 'CLEANING';
+    source?: 'PC' | 'WECHAT_TENANT';
+    description: string;
+    collectCost: string;
+    partsCost?: string;
+    responsibility?: 'TENANT' | 'COMPANY';
+    categoryCode?: string;
+    butlerMemberId?: string;
+    directEnterRepair?: boolean;
+  }) {
+    const created = await req('POST', '/api/v1/work-orders', {
+      token: adminToken,
+      body: {
+        storeId: input.storeId,
+        roomId: input.roomId,
+        kind: input.kind ?? 'REPAIR',
+        source: input.source ?? 'PC',
+        categoryCode: input.categoryCode ?? null,
+        description: input.description,
+        directEnterRepair: input.directEnterRepair ?? false,
+        responsibility: input.responsibility ?? 'TENANT',
+        collectCost: input.collectCost,
+        partsCost: input.partsCost ?? '0.00',
+        ...(input.butlerMemberId ? { butlerMemberId: input.butlerMemberId } : {}),
+      },
+    });
+    expect(created.status).toBe(201);
+    const id = (created.json?.data as { id: string }).id;
+    orderIds.push(id);
+    return id;
+  }
+
+  async function listOrders(token: string, query: string) {
+    const res = await req('GET', `/api/v1/work-orders?${query}`, { token });
+    return res;
+  }
+
+  async function summaryOf(token: string, query: string) {
+    const res = await req('GET', `/api/v1/work-orders/summary?${query}`, { token });
+    expect(res.status).toBe(200);
+    return res.json?.data as SummaryBody;
+  }
+
+  function rowsOf(res: { json: { data?: unknown } | null }): OrderRow[] {
+    return (res.json?.data ?? []) as OrderRow[];
+  }
+
+  beforeAll(async () => {
+    const password = requirePassword();
+    app = await NestFactory.create<NestFastifyApplication>(
+      AppModule,
+      new FastifyAdapter({ logger: false }),
+      { logger: false },
+    );
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    tenantPrisma = app.get(TenantPrismaService);
+    const adminLogin = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(adminLogin.status).toBe(200);
+    adminToken = (adminLogin.json?.data as { tokens: { accessToken: string } }).tokens.accessToken;
+    const betaLogin = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password, companyId: DEMO_IDS.companyBeta },
+    });
+    expect(betaLogin.status).toBe(200);
+    betaToken = (betaLogin.json?.data as { tokens: { accessToken: string } }).tokens.accessToken;
+    await switchScope(adminToken, { mode: 'COMPANY' });
+
+    await createStaff({
+      key: 'r2',
+      roleName: '公司财务',
+      dataRange: 'COMPANY',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE, AUTH_CODES.FINANCE_BILL_VIEW, AUTH_CODES.FINANCE_BILL_CREATE],
+      viewOn: ['viewLeasePrice', 'viewTenantsDepositMoney', 'viewTenantsPhone', 'viewTenantsName'],
+    });
+    await createStaff({
+      key: 'r3',
+      roleName: '店长',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE, AUTH_CODES.FINANCE_BILL_VIEW, AUTH_CODES.FINANCE_BILL_CREATE],
+      viewOn: ['viewLeasePrice', 'viewTenantsName'],
+    });
+    await createStaff({
+      key: 'r4',
+      roleName: '业务员',
+      dataRange: 'SELF',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+    await createStaff({
+      key: 'r5',
+      roleName: '管家',
+      dataRange: 'SELF',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+      viewOn: ['viewTenantsPhone', 'viewTenantsName'],
+      butlerBypass: true,
+    });
+    await createStaff({
+      key: 'r6',
+      roleName: '只读无金额',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+    await createStaff({
+      key: 'r7',
+      roleName: '无工单权限',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.LEASE_HOUSING_VIEW],
+    });
+    await createStaff({
+      key: 'r8',
+      roleName: '他店用户',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storeXuhui,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE, AUTH_CODES.FINANCE_BILL_VIEW],
+    });
+
+    const moneyHousing = await createHousing(DEMO_IDS.storePudong, `测试-勿用甲${stamp}`);
+    moneyRoomId = moneyHousing.roomId;
+    moneyDoor = moneyHousing.doorNumber;
+    const xuhuiHousing = await createHousing(DEMO_IDS.storeXuhui, `测试-勿用乙${stamp}`);
+    xuhuiRoomId = xuhuiHousing.roomId;
+    const phoneHousing = await createHousing(DEMO_IDS.storePudong, `测试-勿用丙${stamp}`);
+    phoneRoomId = phoneHousing.roomId;
+    const otherHousing = await createHousing(DEMO_IDS.storePudong, `测试-勿用丁${stamp}`);
+    otherPhoneRoomId = otherHousing.roomId;
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.room.update({
+        where: { id: phoneRoomId },
+        data: { butlerMemberId: memberIds.r5, roomButlerMemberId: memberIds.r5 },
+      });
+      await tx.housing.update({
+        where: { id: phoneHousing.housingId },
+        data: { butlerMemberId: memberIds.r5 },
+      });
+    });
+    await createContract(phoneHousing.housingId, phoneRoomId);
+    await createContract(otherHousing.housingId, otherPhoneRoomId);
+
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${moneyTag} 维修A`,
+      collectCost: '200.00',
+      partsCost: '80.00',
+      categoryCode: '水管',
+    });
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${moneyTag} 维修B`,
+      collectCost: '150.50',
+      partsCost: '0.00',
+      categoryCode: '电路',
+    });
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      kind: 'CLEANING',
+      description: `${moneyTag} 保洁C`,
+      collectCost: '60.00',
+      partsCost: '0.00',
+    });
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${scopeTag} 浦东`,
+      collectCost: '11.00',
+    });
+    await createOrder({
+      roomId: xuhuiRoomId,
+      storeId: DEMO_IDS.storeXuhui,
+      description: `${scopeTag} 徐汇`,
+      collectCost: '22.00',
+    });
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${selfTag} 本人`,
+      collectCost: '9.00',
+      butlerMemberId: memberIds.r4,
+    });
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${selfTag} 他人`,
+      collectCost: '8.00',
+      butlerMemberId: DEMO_IDS.memberAlphaAdmin,
+    });
+    const ownPhoneId = await createOrder({
+      roomId: phoneRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${phoneTag} 管辖`,
+      collectCost: '7.00',
+      butlerMemberId: memberIds.r5,
+    });
+    const otherPhoneId = await createOrder({
+      roomId: otherPhoneRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${phoneTag} 非管辖`,
+      collectCost: '6.00',
+      butlerMemberId: DEMO_IDS.memberAlphaAdmin,
+    });
+    const claimed = await req('POST', `/api/v1/work-orders/${otherPhoneId}/transition`, {
+      token: adminToken,
+      body: { nextStatus: 'DISPATCHED', assigneeMemberId: memberIds.r5, version: 1 },
+    });
+    expect(claimed.status).toBe(200);
+    for (const id of [ownPhoneId, otherPhoneId]) {
+      const noted = await req('PATCH', `/api/v1/work-orders/${id}`, {
+        token: adminToken,
+        body: {
+          tenantCommentText: '请联系13800000000处理',
+          version: id === otherPhoneId ? 2 : 1,
+        },
+      });
+      expect(noted.status).toBe(200);
+    }
+
+    const listed = await listOrders(adminToken, `keyword=${encodeURIComponent(moneyTag)}&pageSize=20`);
+    expect(listed.status).toBe(200);
+    const rows = rowsOf(listed);
+    orderA = rows.find((row) => row.description.includes('维修A')) as OrderRow;
+    orderB = rows.find((row) => row.description.includes('维修B')) as OrderRow;
+    orderC = rows.find((row) => row.description.includes('保洁C')) as OrderRow;
+    expect(orderA?.collectCost).toBe('200.00');
+    expect(orderB?.collectCost).toBe('150.50');
+    expect(orderC?.collectCost).toBe('60.00');
+    const scoped = await listOrders(adminToken, `keyword=${encodeURIComponent(scopeTag)}&pageSize=20`);
+    pudongScope = rowsOf(scoped).find((row) => row.description.includes('浦东')) as OrderRow;
+    xuhuiScope = rowsOf(scoped).find((row) => row.description.includes('徐汇')) as OrderRow;
+    expect(pudongScope?.id).toBeTruthy();
+    expect(xuhuiScope?.id).toBeTruthy();
+  });
+
+  afterAll(async () => {
+    if (tenantPrisma) {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        const roomBills = roomIds.length
+          ? await tx.financeBill.findMany({ where: { roomId: { in: roomIds } }, select: { id: true } })
+          : [];
+        const allBillIds = [...new Set([...billIds, ...roomBills.map((bill) => bill.id)])];
+        if (allBillIds.length > 0) {
+          await tx.financeFlowAllocation.deleteMany({ where: { billId: { in: allBillIds } } });
+          await tx.financeBillItem.deleteMany({ where: { billId: { in: allBillIds } } });
+          await tx.financeBill.deleteMany({ where: { id: { in: allBillIds } } });
+        }
+        if (orderIds.length > 0) {
+          await tx.approvalInstance.deleteMany({ where: { bizEntityId: { in: orderIds } } });
+          await tx.repairWorkOrder.deleteMany({ where: { id: { in: orderIds } } });
+        }
+        if (contractIds.length > 0) await tx.contractTreaty.deleteMany({ where: { id: { in: contractIds } } });
+        if (roomIds.length > 0) await tx.room.deleteMany({ where: { id: { in: roomIds } } });
+        if (housingIds.length > 0) await tx.housing.deleteMany({ where: { id: { in: housingIds } } });
+        if (memberIdList.length > 0) await tx.companyMember.deleteMany({ where: { id: { in: memberIdList } } });
+        if (positionIds.length > 0) await tx.positionRole.deleteMany({ where: { id: { in: positionIds } } });
+      });
+      if (userIds.length > 0) {
+        await tenantPrisma.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
+      }
+    }
+    if (app) await app.close();
+  });
+
+  it('清单1 超管看全部金额、底栏和删除入口数据', async () => {
+    const repair = await summaryOf(adminToken, `kind=REPAIR&keyword=${encodeURIComponent(moneyTag)}`);
+    expect(repair.collectCost).toBe('350.50');
+    expect(repair.partsCost).toBe('80.00');
+    expect(repair.collectTotal).toBe('350.50');
+    expect(repair.partsTotal).toBe('80.00');
+    expect(repair.total).toBe(2);
+    const list = await listOrders(adminToken, `kind=REPAIR&keyword=${encodeURIComponent(moneyTag)}&pageSize=20`);
+    expect(list.status).toBe(200);
+    const amounts = rowsOf(list).map((row) => row.collectCost).sort();
+    expect(amounts).toEqual(['150.50', '200.00']);
+    expect(orderA.visitRatingAt).toBeNull();
+    expect(orderA.dispatchedAt).toBeNull();
+    expect(orderA.repairItemLabel).toBe('待接入');
+    expect(orderA.registrarLabel).toBe('待接入');
+    expect(orderA.completedAtLabel).toBe('待接入');
+    expect(orderA.taskClaimLabel).toBe('未领取');
+    expect(orderA.progressLabel).toBe('待派单');
+    expect(orderA.handbackLabel).toBe('未交差');
+    expect(orderA.visitResultLabel).toBe('未回访');
+  });
+
+  it('金额核对：维修含 A+B 为 350.50/80.00，保洁为 60.00，只剩 B 为 150.50/0.00', async () => {
+    const repair = await summaryOf(adminToken, `kind=REPAIR&keyword=${encodeURIComponent(moneyTag)}`);
+    expect(repair.collectCost).toBe('350.50');
+    expect(repair.partsCost).toBe('80.00');
+    const cleaning = await summaryOf(adminToken, `kind=CLEANING&keyword=${encodeURIComponent(moneyTag)}`);
+    expect(cleaning.collectCost).toBe('60.00');
+    expect(cleaning.partsCost).toBe('0.00');
+    expect(cleaning.total).toBe(1);
+    const onlyB = await summaryOf(
+      adminToken,
+      `kind=REPAIR&keyword=${encodeURIComponent(`${moneyTag} 维修B`)}`,
+    );
+    expect(onlyB.collectCost).toBe('150.50');
+    expect(onlyB.partsCost).toBe('0.00');
+    expect(onlyB.total).toBe(1);
+    const byDoor = await summaryOf(
+      adminToken,
+      `kind=REPAIR&doorNumber=${encodeURIComponent(moneyDoor)}&keyword=${encodeURIComponent(moneyTag)}`,
+    );
+    expect(byDoor.collectCost).toBe('350.50');
+    const byCategory = await summaryOf(
+      adminToken,
+      `kind=REPAIR&categoryCode=${encodeURIComponent('水管')}&keyword=${encodeURIComponent(moneyTag)}`,
+    );
+    expect(byCategory.collectCost).toBe('200.00');
+    expect(byCategory.partsCost).toBe('80.00');
+  });
+
+  it('金额核对：31 条跨页后两页底栏都是 31.00，默认每页 20 条', async () => {
+    const tag = `测试-勿用 分页${stamp}`;
+    for (let index = 0; index < 31; index += 1) {
+      await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${tag} ${index}`,
+        collectCost: '1.00',
+        partsCost: '0.00',
+      });
+    }
+    const query = `kind=REPAIR&keyword=${encodeURIComponent(tag)}`;
+    const page1 = await listOrders(adminToken, `${query}&page=1&pageSize=30`);
+    const page2 = await listOrders(adminToken, `${query}&page=2&pageSize=30`);
+    expect(page1.status).toBe(200);
+    expect(page2.status).toBe(200);
+    expect(rowsOf(page1)).toHaveLength(30);
+    expect(rowsOf(page2)).toHaveLength(1);
+    expect(page1.json?.meta?.pagination?.total).toBe(31);
+    expect(page2.json?.meta?.pagination?.total).toBe(31);
+    const summary1 = await summaryOf(adminToken, query);
+    const summary2 = await summaryOf(adminToken, query);
+    expect(summary1.collectCost).toBe('31.00');
+    expect(summary2.collectCost).toBe('31.00');
+    expect(summary1.partsCost).toBe('0.00');
+    expect(summary1.total).toBe(31);
+    const hidden = await summaryOf(tokens.r6, query);
+    expect(hidden.collectCost).toBe('***');
+    expect(hidden.partsCost).toBe('***');
+    expect(hidden.collectTotal).toBe('***');
+    expect(hidden.partsTotal).toBe('***');
+    const defaultPage = await listOrders(adminToken, query);
+    expect(defaultPage.json?.meta?.pagination?.pageSize).toBe(20);
+    expect(defaultPage.json?.meta?.pagination?.total).toBe(31);
+    const hiddenRows = await listOrders(tokens.r6, `${query}&pageSize=30`);
+    expect(rowsOf(hiddenRows).every((row) => row.collectCost === '***' && row.partsCost === '***')).toBe(true);
+  });
+
+  it('清单2 财务和店长只看当前范围，传他店门店返回 403', async () => {
+    await switchScope(tokens.r2, { mode: 'STORE', storeId: DEMO_IDS.storePudong });
+    const pudong = await summaryOf(tokens.r2, `keyword=${encodeURIComponent(scopeTag)}`);
+    expect(pudong.collectCost).toBe('11.00');
+    expect(pudong.total).toBe(1);
+    const denied = await listOrders(tokens.r2, `storeId=${DEMO_IDS.storeXuhui}&keyword=${encodeURIComponent(scopeTag)}`);
+    expect(denied.status).toBe(403);
+    await switchScope(tokens.r2, { mode: 'CITY', cityId: DEMO_IDS.cityShanghai });
+    const city = await summaryOf(tokens.r2, `keyword=${encodeURIComponent(scopeTag)}`);
+    expect(city.collectCost).toBe('33.00');
+    expect(city.total).toBe(2);
+    await switchScope(tokens.r2, { mode: 'COMPANY' });
+    const company = await summaryOf(tokens.r2, `keyword=${encodeURIComponent(scopeTag)}`);
+    expect(company.collectCost).toBe('33.00');
+    expect(company.partsCost).toBe('0.00');
+    await switchScope(tokens.r2, { mode: 'STORE', storeId: DEMO_IDS.storeXuhui });
+    const xuhui = await summaryOf(tokens.r2, `keyword=${encodeURIComponent(scopeTag)}`);
+    expect(xuhui.collectCost).toBe('22.00');
+    expect(xuhui.total).toBe(1);
+    const managerDenied = await listOrders(
+      tokens.r3,
+      `storeId=${DEMO_IDS.storeXuhui}&keyword=${encodeURIComponent(scopeTag)}`,
+    );
+    expect(managerDenied.status).toBe(403);
+    const managerList = await listOrders(tokens.r3, `keyword=${encodeURIComponent(scopeTag)}`);
+    expect(managerList.status).toBe(200);
+    expect(rowsOf(managerList).map((row) => row.id)).toEqual([pudongScope.id]);
+  });
+
+  it('清单3 业务员只看自己负责的工单', async () => {
+    const list = await listOrders(tokens.r4, `keyword=${encodeURIComponent(selfTag)}&pageSize=20`);
+    expect(list.status).toBe(200);
+    const rows = rowsOf(list);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.description).toContain('本人');
+    expect(rows.map((row) => row.description).join('')).not.toContain('他人');
+  });
+
+  it('清单4 无金额权限时行和底栏都是星号，编号地址进展仍可见', async () => {
+    const list = await listOrders(tokens.r6, `keyword=${encodeURIComponent(moneyTag)}&pageSize=20`);
+    expect(list.status).toBe(200);
+    const rows = rowsOf(list);
+    expect(rows.length).toBeGreaterThanOrEqual(3);
+    for (const row of rows) {
+      expect(row.collectCost).toBe('***');
+      expect(row.partsCost).toBe('***');
+      expect(row.orderNo.length).toBeGreaterThan(0);
+      expect(row.progressLabel.length).toBeGreaterThan(0);
+    }
+    const summary = await summaryOf(tokens.r6, `kind=REPAIR&keyword=${encodeURIComponent(moneyTag)}`);
+    expect(summary.collectCost).toBe('***');
+    expect(summary.partsCost).toBe('***');
+    expect(summary.collectTotal).toBe('***');
+    expect(summary.partsTotal).toBe('***');
+    expect(summary.total).toBe(2);
+  });
+
+  it('清单5 客户电话和姓名：超管明文，无权限掩码，管家只对自己管辖房间绕过', async () => {
+    const adminList = await listOrders(adminToken, `keyword=${encodeURIComponent(phoneTag)}&pageSize=20`);
+    const adminRows = rowsOf(adminList);
+    expect(adminRows).toHaveLength(2);
+    for (const row of adminRows) {
+      expect(row.customerPhone).toBe('13800000000');
+      expect(row.customerName).toBe('测试-勿用 张三');
+      expect(row.customerFeedback).toBe('请联系13800000000处理');
+    }
+    const hidden = rowsOf(await listOrders(tokens.r6, `keyword=${encodeURIComponent(phoneTag)}&pageSize=20`));
+    expect(hidden).toHaveLength(2);
+    for (const row of hidden) {
+      expect(row.customerPhone).toBe('138****0000');
+      expect(row.customerName).toBe('测*******');
+      expect(row.customerFeedback).toBe('请联系138****0000处理');
+    }
+    const butlerRows = rowsOf(await listOrders(tokens.r5, `keyword=${encodeURIComponent(phoneTag)}&pageSize=20`));
+    const own = butlerRows.find((row) => row.description.endsWith(' 管辖'));
+    const other = butlerRows.find((row) => row.description.endsWith(' 非管辖'));
+    expect(own?.customerPhone).toBe('13800000000');
+    expect(own?.customerName).toBe('测试-勿用 张三');
+    expect(own?.customerFeedback).toBe('请联系13800000000处理');
+    expect(other?.customerPhone).toBe('138****0000');
+    expect(other?.customerFeedback).toBe('请联系138****0000处理');
+  });
+
+  it('清单6 掩码不能写回金额和评语', async () => {
+    const before = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`${moneyTag} 维修B`)}`))[0];
+    expect(before?.collectCost).toBe('150.50');
+    const money = await req('PATCH', `/api/v1/work-orders/${orderB.id}`, {
+      token: adminToken,
+      body: { collectCost: '***', version: before?.version },
+    });
+    expect(money.status).toBe(400);
+    expect(money.json?.error?.message).toContain('不能写回掩码');
+    const phone = await req('PATCH', `/api/v1/work-orders/${orderB.id}`, {
+      token: adminToken,
+      body: { tenantCommentText: '请联系138****0000处理', version: before?.version },
+    });
+    expect(phone.status).toBe(400);
+    expect(phone.json?.error?.message).toContain('不能写回掩码');
+    const after = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`${moneyTag} 维修B`)}`))[0];
+    expect(after?.collectCost).toBe('150.50');
+    expect(after?.partsCost).toBe('0.00');
+    expect(after?.version).toBe(before?.version);
+    expect(after?.customerFeedback ?? null).toBe(before?.customerFeedback ?? null);
+  });
+
+  it('清单7 无权限删除 403，他店删除 404，批量夹带他店整批拒绝', async () => {
+    const forbidden = await req('DELETE', `/api/v1/work-orders/${orderB.id}`, { token: tokens.r7 });
+    expect(forbidden.status).toBe(403);
+    const missing = await req('PATCH', `/api/v1/work-orders/${pudongScope.id}`, {
+      token: tokens.r8,
+      body: { description: '测试-勿用 不应写上', version: pudongScope.version },
+    });
+    expect(missing.status).toBe(404);
+    const batch = await req('POST', '/api/v1/work-orders/batch-delete', {
+      token: tokens.r3,
+      body: { orderIds: [pudongScope.id, xuhuiScope.id] },
+    });
+    expect(batch.status).toBe(404);
+    const still = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(scopeTag)}&pageSize=20`));
+    expect(still.map((row) => row.id).sort()).toEqual([pudongScope.id, xuhuiScope.id].sort());
+    const disposableId = await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `测试-勿用 删除${stamp}`,
+      collectCost: '10.00',
+    });
+    const before = await summaryOf(adminToken, `keyword=${encodeURIComponent(`测试-勿用 删除${stamp}`)}`);
+    expect(before.collectCost).toBe('10.00');
+    const removed = await req('DELETE', `/api/v1/work-orders/${disposableId}`, { token: tokens.r3 });
+    expect(removed.status).toBe(204);
+    const after = await summaryOf(adminToken, `keyword=${encodeURIComponent(`测试-勿用 删除${stamp}`)}`);
+    expect(after.collectCost).toBe('0.00');
+    expect(after.total).toBe(0);
+    const gone = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`测试-勿用 删除${stamp}`)}`));
+    expect(gone).toEqual([]);
+  });
+
+  it('清单8 无财务账单创建权限不能入账，有权限入账账单是 200.00 而不是 280.00', async () => {
+    await switchScope(tokens.r2, { mode: 'COMPANY' });
+    const blocked = await req('POST', `/api/v1/work-orders/${orderA.id}/post-to-finance`, {
+      token: tokens.r6,
+      body: { tradeDate: '2026-11-28', version: orderA.version },
+    });
+    expect(blocked.status).toBe(403);
+    const freshId = await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `测试-勿用 入账${stamp}`,
+      collectCost: '200.00',
+      partsCost: '80.00',
+      responsibility: 'TENANT',
+    });
+    let version = 1;
+    for (const nextStatus of ['DISPATCHED', 'IN_PROGRESS', 'COMPLETED_WAIT_CONFIRM'] as const) {
+      const moved = await req('POST', `/api/v1/work-orders/${freshId}/transition`, {
+        token: adminToken,
+        body: { nextStatus, version },
+      });
+      expect(moved.status).toBe(200);
+      version = (moved.json?.data as { version: number }).version;
+    }
+    const afterDispatch = rowsOf(
+      await listOrders(adminToken, `keyword=${encodeURIComponent(`测试-勿用 入账${stamp}`)}`),
+    )[0];
+    expect(afterDispatch?.taskClaimLabel).toBe('已领取');
+    expect(afterDispatch?.dispatchedAt).toBeNull();
+    const visited = await req('PATCH', `/api/v1/work-orders/${freshId}`, {
+      token: adminToken,
+      body: {
+        tenantCommentText: '回访完成',
+        visitRatingAt: '2026-11-28T02:00:00.000Z',
+        dispatchedAt: '2026-11-28T01:00:00.000Z',
+        version,
+      },
+    });
+    expect(visited.status).toBe(200);
+    version = (visited.json?.data as { version: number }).version;
+    const posted = await req('POST', `/api/v1/work-orders/${freshId}/post-to-finance`, {
+      token: tokens.r2,
+      body: { tradeDate: '2026-11-28', version },
+    });
+    expect(posted.status).toBe(200);
+    const postedBody = posted.json?.data as { billAmount: string; financeBillId: string; creditPostStatus: string };
+    expect(postedBody.billAmount).toBe('200.00');
+    expect(postedBody.creditPostStatus).toBe('POSTED');
+    billIds.push(postedBody.financeBillId);
+    const detail = await req('GET', `/api/v1/finance/bills/${postedBody.financeBillId}`, { token: adminToken });
+    expect(detail.status).toBe(200);
+    expect((detail.json?.data as { receivableAmount: string; sourceType: string }).receivableAmount).toBe('200.00');
+    expect((detail.json?.data as { sourceType: string }).sourceType).toBe('WORK_ORDER');
+    const ledger = await req(
+      'GET',
+      `/api/v1/finance/bills?sourceType=WORK_ORDER&keyword=${encodeURIComponent(moneyDoor)}&pageSize=100`,
+      { token: adminToken },
+    );
+    expect(ledger.status).toBe(200);
+    const bills = ledger.json?.data as Array<{ id: string; receivableAmount: string }>;
+    expect(bills.find((bill) => bill.id === postedBody.financeBillId)?.receivableAmount).toBe('200.00');
+    const extraId = await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `测试-勿用 入账${stamp} 追加`,
+      collectCost: '10.00',
+    });
+    const withExtra = await summaryOf(adminToken, `keyword=${encodeURIComponent(`测试-勿用 入账${stamp}`)}`);
+    expect(withExtra.collectCost).toBe('210.00');
+    expect(withExtra.partsCost).toBe('80.00');
+    const removed = await req('DELETE', `/api/v1/work-orders/${extraId}`, { token: adminToken });
+    expect(removed.status).toBe(204);
+    const afterDelete = await summaryOf(adminToken, `keyword=${encodeURIComponent(`测试-勿用 入账${stamp}`)}`);
+    expect(afterDelete.collectCost).toBe('200.00');
+    expect(afterDelete.partsCost).toBe('80.00');
+    expect(afterDelete.total).toBe(1);
+  });
+
+  it('清单9 无工单权限接口 403', async () => {
+    const list = await listOrders(tokens.r7, `keyword=${encodeURIComponent(moneyTag)}`);
+    expect(list.status).toBe(403);
+    const summary = await req('GET', `/api/v1/work-orders/summary?keyword=${encodeURIComponent(moneyTag)}`, {
+      token: tokens.r7,
+    });
+    expect(summary.status).toBe(403);
+    const removed = await req('DELETE', `/api/v1/work-orders/${orderC.id}`, { token: tokens.r7 });
+    expect(removed.status).toBe(403);
+  });
+
+  it('清单10 他店和他公司都读不到浦东工单', async () => {
+    const otherStore = await req('PATCH', `/api/v1/work-orders/${orderA.id}`, {
+      token: tokens.r8,
+      body: { description: '测试-勿用 他店改写', version: orderA.version },
+    });
+    expect(otherStore.status).toBe(404);
+    const otherCompany = await req('PATCH', `/api/v1/work-orders/${orderA.id}`, {
+      token: betaToken,
+      body: { description: '测试-勿用 他公司改写', version: orderA.version },
+    });
+    expect(otherCompany.status).toBe(404);
+    const betaList = await listOrders(betaToken, `keyword=${encodeURIComponent(moneyTag)}`);
+    expect(betaList.status).toBe(200);
+    expect(rowsOf(betaList)).toEqual([]);
+    const still = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`${moneyTag} 维修A`)}`))[0];
+    expect(still?.collectCost).toBe('200.00');
+    expect(still?.description).toContain('维修A');
+  });
+
+  it('清单11 导出与列表同一口径，无金额权限不能导出明文', async () => {
+    await switchScope(adminToken, { mode: 'COMPANY' });
+    const visible = await reqBinary(
+      `/api/v1/work-orders/export?kind=REPAIR&keyword=${encodeURIComponent(moneyTag)}`,
+      adminToken,
+    );
+    expect(visible.status).toBe(200);
+    const visibleSheet = XLSX.utils.sheet_to_csv(XLSX.read(visible.buffer, { type: 'buffer' }).Sheets['第1页'] as XLSX.WorkSheet);
+    expect(visibleSheet).toContain('200.00');
+    expect(visibleSheet).toContain('150.50');
+    expect(visibleSheet).toContain('80.00');
+    expect(visibleSheet).toContain('维修编号');
+    const hidden = await reqBinary(
+      `/api/v1/work-orders/export?kind=REPAIR&keyword=${encodeURIComponent(moneyTag)}`,
+      tokens.r6,
+    );
+    expect(hidden.status).toBe(200);
+    const hiddenSheet = XLSX.utils.sheet_to_csv(XLSX.read(hidden.buffer, { type: 'buffer' }).Sheets['第1页'] as XLSX.WorkSheet);
+    expect(hiddenSheet).toContain('***');
+    expect(hiddenSheet.includes('200.00')).toBe(false);
+    expect(hiddenSheet.includes('150.50')).toBe(false);
+    expect(hiddenSheet.includes('80.00')).toBe(false);
+    await switchScope(tokens.r2, { mode: 'STORE', storeId: DEMO_IDS.storePudong });
+    const scoped = await reqBinary(
+      `/api/v1/work-orders/export?keyword=${encodeURIComponent(scopeTag)}`,
+      tokens.r2,
+    );
+    expect(scoped.status).toBe(200);
+    const scopedSheet = XLSX.utils.sheet_to_csv(XLSX.read(scoped.buffer, { type: 'buffer' }).Sheets['第1页'] as XLSX.WorkSheet);
+    expect(scopedSheet).toContain('11.00');
+    expect(scopedSheet.includes('22.00')).toBe(false);
+    const denied = await req('GET', `/api/v1/work-orders/export?keyword=${encodeURIComponent(moneyTag)}`, {
+      token: tokens.r7,
+    });
+    expect(denied.status).toBe(403);
+  });
+
+  it('员工报修只计 PC 与 APP，微信报修单独计数', async () => {
+    const tag = `测试-勿用 来源${stamp}`;
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      source: 'WECHAT_TENANT',
+      description: `${tag} 微信`,
+      collectCost: '3.00',
+    });
+    await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      source: 'PC',
+      description: `${tag} 员工`,
+      collectCost: '4.00',
+    });
+    const summary = await summaryOf(adminToken, `keyword=${encodeURIComponent(tag)}`);
+    expect(summary.wechatCount).toBe(1);
+    expect(summary.staffReportCount).toBe(1);
+    expect(summary.collectCost).toBe('7.00');
+  });
+
+  it('R6 打开工作台时维修保洁计数仍是有限数字', async () => {
+    const overview = await req('GET', '/api/v1/workbench/overview', { token: tokens.r6 });
+    expect(overview.status).toBe(200);
+    const afterSales = (overview.json?.data as {
+      customerAndAfterSales: { repairStatus: Array<{ count: number }>; cleaningStatus: Array<{ count: number }> };
+    }).customerAndAfterSales;
+    for (const row of [...afterSales.repairStatus, ...afterSales.cleaningStatus]) {
+      expect(Number.isFinite(row.count)).toBe(true);
+    }
+  });
+});
