@@ -1,6 +1,9 @@
-import React from 'react';
+// @vitest-environment jsdom
+
+import React, { act } from 'react';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -51,13 +54,14 @@ import {
   createEmptyReserveCustomerQftForm,
   reserveCustomerRowToQftEditForm,
   validateReserveCustomerQftCreateForm,
+  type ReserveCustomerQftFormValues,
 } from './reserve-customer-requests';
 import { ReserveCustomerTab } from './reserve-customer-tab';
 
 const MEMBERS = [{ id: MEMBER_ID, displayName: '测试-勿用 张三' }];
 
-function renderTab() {
-  return renderToStaticMarkup(
+function customerTab() {
+  return (
     <ReserveCustomerTab
       tabButtons={<span>储备房源 / 储备客源 页签</span>}
       canBatchSalesman
@@ -72,8 +76,12 @@ function renderTab() {
       profileDisplayName="测试-勿用 张三"
       profileMemberId={MEMBER_ID}
       protectRuleData={undefined}
-    />,
+    />
   );
+}
+
+function renderTab() {
+  return renderToStaticMarkup(customerTab());
 }
 
 function headerTexts(html: string): string[] {
@@ -83,12 +91,17 @@ function headerTexts(html: string): string[] {
     .filter(Boolean);
 }
 
-function renderForm(mode: 'create' | 'edit' = 'create') {
+function renderForm(
+  mode: 'create' | 'edit' = 'create',
+  form = createEmptyReserveCustomerQftForm({ storeId: STORE_ID, salesmanMemberId: MEMBER_ID }),
+  editBaselineRentScope?: ReserveCustomerQftFormValues['rentScope'],
+) {
   return renderToStaticMarkup(
     <ReserveCustomerFormModal
       open
       mode={mode}
-      form={createEmptyReserveCustomerQftForm({ storeId: STORE_ID, salesmanMemberId: MEMBER_ID })}
+      form={form}
+      editBaselineRentScope={editBaselineRentScope}
       onFormChange={vi.fn()}
       stores={[{ id: STORE_ID, storeName: '测试-勿用 示例门店A' }]}
       groups={[{ id: '11111111-0003-4000-8000-000000000001', groupName: '测试-勿用 分组A' }]}
@@ -509,6 +522,51 @@ describe('录入求租弹窗', () => {
     expect(RESERVE_CUSTOMER_CONTACT_TYPE_OPTIONS.map((o) => o.label)).toEqual(['电话', '微信', 'QQ']);
     expect(RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS.map((o) => o.label)).toEqual(['整租', '合租', '不限']);
     expect(RESERVE_CUSTOMER_URGENCY_OPTIONS.map((o) => o.label)).toEqual(['着急', '一般', '不着急']);
+  });
+
+  it('集中旧口径 baseline 编辑时保留「集中（旧口径）」求租选项', () => {
+    const baseline = reserveCustomerRowToQftEditForm(LEGACY_ROW);
+    const html = renderForm('edit', baseline, baseline.rentScope);
+    expect(html).toContain('集中（旧口径）');
+  });
+
+  it('整租 baseline、表单值为 CENTRALIZED 时不出现「集中（旧口径）」', () => {
+    const baseline = reserveCustomerRowToQftEditForm(SAMPLE_ROW);
+    const html = renderForm('edit', { ...baseline, rentScope: 'CENTRALIZED' }, baseline.rentScope);
+    expect(html).not.toContain('集中（旧口径）');
+  });
+
+  it('从 tab 编辑旧集中客源，切换到整租后仍可选回「集中（旧口径）」', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const previousCustomers = mockState.customers;
+    mockState.customers = [LEGACY_ROW];
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+
+    try {
+      act(() => root.render(customerTab()));
+      act(() => container.querySelector<HTMLButtonElement>('tbody .mw-qft-btn-more')!.click());
+      const editButton = [...container.querySelectorAll('button')].find((button) => button.textContent?.trim() === '编辑资料');
+      act(() => editButton!.click());
+
+      const rentScope = container.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="求租类型"]')!;
+      expect(rentScope.textContent?.trim()).toBe('集中（旧口径）');
+      act(() => rentScope.click());
+      const listboxId = rentScope.getAttribute('aria-controls')!;
+      const whole = [...document.getElementById(listboxId)!.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+        .find((option) => option.textContent?.trim() === '整租');
+      act(() => whole!.click());
+      expect(rentScope.textContent?.trim()).toBe('整租');
+
+      act(() => rentScope.click());
+      const options = [...document.getElementById(listboxId)!.querySelectorAll('[role="option"]')];
+      expect(options.map((option) => option.textContent?.trim())).toContain('集中（旧口径）');
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      mockState.customers = previousCustomers;
+      vi.unstubAllGlobals();
+    }
   });
 
   it('编辑模式不出现店面 / 业务员 / 客户来源，电话留空占位提示不修改', () => {

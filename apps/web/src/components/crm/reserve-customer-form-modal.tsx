@@ -69,11 +69,7 @@ export function ReserveCustomerFormModal({
   const patch = (partial: Partial<ReserveCustomerQftFormValues>) => onFormChange({ ...form, ...partial });
   const title = create ? '录入求租' : '编辑储备客源';
 
-  const rentScopeOptions = buildReserveCustomerRentScopeOptions(
-    create ? 'create' : 'edit',
-    editBaselineRentScope,
-    form.rentScope,
-  );
+  const rentScopeOptions = buildReserveCustomerRentScopeOptions(mode, editBaselineRentScope);
 
   const layoutSelectOptions: Array<{ value: string; label: string }> = [];
   if (!create) layoutSelectOptions.push({ value: '', label: '请选择' });

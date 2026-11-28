@@ -66,10 +66,7 @@ export const RESERVE_CUSTOMER_LEGACY_CENTRALIZED_RENT_SCOPE_OPTION = {
 export function buildReserveCustomerRentScopeOptions(
   mode: 'create' | 'edit',
   editBaselineRentScope?: ReserveCustomerRentScopeOptionValue,
-  /** 当前表单求租类型；选项是否含「集中（旧口径）」只看 baseline，不看此值（N15）。 */
-  _formRentScope?: ReserveCustomerRentScopeOptionValue,
 ): Array<{ value: ReserveCustomerRentScopeOptionValue; label: string }> {
-  void _formRentScope;
   if (mode === 'create') {
     return [...RESERVE_CUSTOMER_RENT_SCOPE_OPTIONS];
   }
