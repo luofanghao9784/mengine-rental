@@ -3433,9 +3433,10 @@ export class ContractService {
   ) {
     const assertCheckoutMoney = (value: string | undefined, label: string) => {
       if (value == null) return;
-      if (value === REDACTED_MONEY || value.includes('*')) {
+      if (value === REDACTED_MONEY) {
         throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${label}不可为掩码占位`);
       }
+      assertNoMaskedValue(value, label);
     };
     assertCheckoutMoney(input.penaltyAmount, '违约金');
     assertCheckoutMoney(input.energyDeductTotal, '能源费');

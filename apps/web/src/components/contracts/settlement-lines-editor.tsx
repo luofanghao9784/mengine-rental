@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { Trash2 } from 'lucide-react';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 
 export type SettlementLineSide = 'REFUND' | 'DEDUCT';
 
@@ -40,7 +41,7 @@ export function SettlementLinesEditor({
   onRemoveLine,
   onAddLine,
 }: SettlementLinesEditorProps) {
-  const displayTotal = moneyVisible ? total : '***';
+  const displayTotal = moneyVisible ? total : REDACTED_MONEY;
   return (
     <div className="rounded-[12px] border border-[#dce4ec]">
       <button
@@ -67,11 +68,11 @@ export function SettlementLinesEditor({
               className="mb-1 grid grid-cols-[1.2fr,0.7fr,1fr,0.7fr,1.4fr,32px] gap-1 text-[12px]"
             >
               <span className="truncate">{line.feeName}</span>
-              <span className="font-mono">{moneyVisible ? line.amount : '***'}</span>
+              <span className="font-mono">{moneyVisible ? line.amount : REDACTED_MONEY}</span>
               <span className="truncate text-[#647189]">{line.periodLabel || '—'}</span>
               <input
                 disabled={!moneyVisible}
-                value={moneyVisible ? line.amount : '***'}
+                value={moneyVisible ? line.amount : REDACTED_MONEY}
                 onChange={(e) =>
                   onChangeLine(line.key, {
                     amount: e.target.value,
@@ -82,7 +83,7 @@ export function SettlementLinesEditor({
                 className="h-[30px] rounded border border-[#dce4ec] px-1.5 font-mono"
               />
               <span className="truncate text-[#647189]" title={line.comment}>
-                {moneyVisible ? line.comment : line.comment.replace(/\d+(?:\.\d+)?/g, '***')}
+                {moneyVisible ? line.comment : line.comment.replace(/\d+(?:\.\d+)?/g, REDACTED_MONEY)}
               </span>
               <button type="button" className="text-[#a43e42]" disabled={!moneyVisible} onClick={() => onRemoveLine(line.key)}>
                 <Trash2 className="h-3.5 w-3.5" />
@@ -104,6 +105,9 @@ export function SettlementLinesEditor({
 }
 
 export function formatSettlementTotalLabel(displayTotal: string): { text: string; suffix: string } {
+  if (displayTotal === REDACTED_MONEY) {
+    return { text: `${REDACTED_MONEY}元`, suffix: '' };
+  }
   const n = Number(displayTotal);
   if (!Number.isFinite(n)) return { text: displayTotal, suffix: '' };
   if (n < 0) {
