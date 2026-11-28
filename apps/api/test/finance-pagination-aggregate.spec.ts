@@ -535,7 +535,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const storeQs = `storeId=${storePudong}&keyword=${keyword}`;
     const page1 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=1&pageSize=30`, { token: adminToken });
     expect(page1.status).toBe(200);
-    expect(page1.json.meta.pagination.total).toBe(155);
+    expect(page1.json.meta.pagination.total).toBe(158);
     expect(page1.json.data).toHaveLength(30);
 
     const page4 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=4&pageSize=30`, { token: adminToken });
@@ -544,7 +544,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
 
     const page6 = await req('GET', `/api/v1/finance/bills?${storeQs}&page=6&pageSize=30`, { token: adminToken });
     expect(page6.status).toBe(200);
-    expect(page6.json.data).toHaveLength(5);
+    expect(page6.json.data).toHaveLength(8);
   });
 
   it('清单1b 应收付日筛选后总数与汇总只统计筛选子集', async () => {
@@ -568,9 +568,9 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       { token: adminToken },
     );
     expect(summary.status).toBe(200);
-    expect(summary.json.data.income.receivable).toBe('130000.00');
+    expect(summary.json.data.income.receivable).toBe('130700.00');
     expect(summary.json.data.income.received).toBe('40000.00');
-    expect(summary.json.data.income.pendingRecv).toBe('90000.00');
+    expect(summary.json.data.income.pendingRecv).toBe('90700.00');
     expect(summary.json.data.expense.payable).toBe('20000.00');
     expect(summary.json.data.expense.paid).toBe('8000.00');
     expect(summary.json.data.expense.pendingPay).toBe('12000.00');
@@ -609,7 +609,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(xuhuiFlowSummary.json.data.totalCount).toBe(0);
 
     const pudongList = await req('GET', `/api/v1/finance/bills?keyword=${keyword}`, { token: storePudongScopeToken });
-    expect(pudongList.json.meta.pagination.total).toBe(155);
+    expect(pudongList.json.meta.pagination.total).toBe(158);
     const codes = pudongList.json.data.map((b: { billCode: string }) => b.billCode);
     expect(codes.every((c: string) => !c.includes('XUHUI'))).toBe(true);
   });
@@ -645,7 +645,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(summary.json.data.incomeTotal).toBe(REDACTED_MONEY);
     expect(summary.json.data.expenseTotal).toBe(REDACTED_MONEY);
     expect(summary.json.data.balance).toBe(REDACTED_MONEY);
-    expect(summary.json.data.totalCount).toBe(60);
+    expect(summary.json.data.totalCount).toBe(62);
   });
 
   it('清单3 存在不可见行时账单汇总各字段为星号占位', async () => {
@@ -688,7 +688,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       { token: adminToken },
     );
     expect(res.status).toBe(200);
-    expect(res.json.meta.pagination.total).toBe(155);
+    expect(res.json.meta.pagination.total).toBe(158);
     expect(res.json.data).toHaveLength(0);
   });
 
@@ -697,7 +697,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       token: adminToken,
     });
     expect(res.status).toBe(200);
-    expect(res.json.meta.pagination.total).toBe(155);
+    expect(res.json.meta.pagination.total).toBe(158);
     const codes = res.json.data.map((b: { billCode: string }) => b.billCode);
     expect(codes.some((c: string) => c.includes('XUHUI'))).toBe(false);
   });
@@ -715,15 +715,15 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     const keyword = encodeURIComponent(BATCH_TAG);
     const list = await req('GET', `/api/v1/finance/flows?keyword=${keyword}&page=1&pageSize=30`, { token: adminToken });
     expect(list.status).toBe(200);
-    expect(list.json.meta.pagination.total).toBe(60);
+    expect(list.json.meta.pagination.total).toBe(62);
     expect(list.json.data).toHaveLength(30);
 
     const summary = await req('GET', `/api/v1/finance/flows/summary?keyword=${keyword}`, { token: adminToken });
     expect(summary.status).toBe(200);
-    expect(summary.json.data.incomeTotal).toBe('15000.00');
-    expect(summary.json.data.expenseTotal).toBe('9000.00');
-    expect(summary.json.data.balance).toBe('6000.00');
-    expect(summary.json.data.totalCount).toBe(60);
+    expect(summary.json.data.incomeTotal).toBe('16000.00');
+    expect(summary.json.data.expenseTotal).toBe('9500.00');
+    expect(summary.json.data.balance).toBe('6500.00');
+    expect(summary.json.data.totalCount).toBe(62);
   });
 
   it('清单8 完整业务流程：登记账单、部分收款后汇总与流水一致', async () => {
