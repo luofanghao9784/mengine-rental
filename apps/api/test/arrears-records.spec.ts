@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import * as XLSX from 'xlsx';
 import { hashPassword, REDACTED_MONEY } from '@mengine/domain-rules';
 import { AUTH_CODES } from '@mengine/contracts';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
@@ -12,6 +13,8 @@ import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+const HIDDEN_PHONE = '***********';
 
 describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   let app: NestFastifyApplication;
@@ -24,6 +27,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   const arrearsScopeTag = `ARR-E2E-${stamp}`;
   const billIds: string[] = [];
   let r6Token = '';
+  let legacyProbeBillId = '';
   const positionIds: string[] = [];
   const userIds: string[] = [];
   const memberIds: string[] = [];
@@ -105,7 +109,12 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       payload: opts?.body ? JSON.stringify(opts.body) : undefined,
     });
     const json = res.body ? JSON.parse(res.body) : null;
-    return { status: res.statusCode, json };
+    return { status: res.statusCode, json, raw: res.rawPayload as Buffer };
+  }
+
+  async function reqFile(url: string, token: string) {
+    const res = await app.inject({ method: 'GET', url, headers: { authorization: `Bearer ${token}` } });
+    return { status: res.statusCode, buffer: res.rawPayload as Buffer };
   }
 
   beforeAll(async () => {
@@ -380,17 +389,129 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
         expect(row.debtAmount).toBe(REDACTED_MONEY);
       }
     }
-    if (masked.json.data.items.length > 0) {
-      expect(masked.json.data.summary.unpaidDebtTotal).toBe(REDACTED_MONEY);
-    }
+    expect(masked.json.data.summary.unpaidDebtTotal).toBe(REDACTED_MONEY);
+
+    const legacyProbeRes = await req('POST', '/api/v1/finance/bills', {
+      token: adminToken,
+      body: {
+        storeId,
+        tradeDirection: 'RECEIVABLE',
+        sourceType: 'MANUAL_ENTRY',
+        counterpartyType: 'TENANT',
+        counterpartyName: `测试-勿用 旧接口探针 ${arrearsScopeTag}`,
+        propertyAddressSnapshot: `测试-勿用 旧接口探针 ${arrearsScopeTag}`,
+        tradeDate: '2026-06-10',
+        items: [{ feeSubjectId, itemTradeDate: '2026-06-10', amount: '1700.00', costBearingParty: 'TENANT' }],
+      },
+    });
+    expect(legacyProbeRes.status).toBe(201);
+    const legacyProbe = legacyProbeRes.json.data;
+    billIds.push(legacyProbe.id);
+    legacyProbeBillId = legacyProbe.id;
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.update({
+        where: { id: legacyProbeBillId },
+        data: { contractId: DEMO_IDS.contractAlphaTenant1 },
+      });
+    });
+
+    const adminPhoneRow = (
+      await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+        token: adminToken,
+      })
+    ).json.data.items.find((r: { id: string }) => r.id === legacyProbeBillId);
+    expect(adminPhoneRow?.counterpartyPhone).toBe('139****1001');
+    const r6PhoneRow = (
+      await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+        token: r6Token,
+      })
+    ).json.data.items.find((r: { id: string }) => r.id === legacyProbeBillId);
+    expect(r6PhoneRow?.counterpartyPhone).toBe(HIDDEN_PHONE);
+
+    const r6Export = await reqFile(
+      arrearsRecordsUrl('/api/v1/finance/arrears-records/export?category=OTHER_TO_US&repaymentFilter=UNPAID'),
+      r6Token,
+    );
+    expect(r6Export.status).toBe(200);
+    const wb = XLSX.read(r6Export.buffer, { type: 'buffer' });
+    const exportRows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets[wb.SheetNames[0]!]!, {
+      header: 1,
+      defval: '',
+    });
+    const phoneMaskedRow = exportRows.slice(1).find((r) => String(r[3]).includes('旧接口探针'));
+    expect(phoneMaskedRow?.[8]).toBe(HIDDEN_PHONE);
+
     const legacyAdmin = await req('GET', '/api/v1/finance/arrears', { token: adminToken });
     const legacyR6 = await req('GET', '/api/v1/finance/arrears', { token: r6Token });
     expect(legacyAdmin.status).toBe(200);
     expect(legacyR6.status).toBe(200);
     expect(legacyAdmin.json.data.summary).toHaveProperty('restTotalMoney');
-    if (legacyR6.json.data.items.length > 0) {
-      expect(legacyR6.json.data.items[0].debtAmount).toBe(REDACTED_MONEY);
-    }
+    const legacyFixture = legacyR6.json.data.items.find((r: { id: string }) => r.id === legacyProbeBillId);
+    expect(legacyFixture).toBeDefined();
+    expect(legacyFixture!.debtAmount).toBe(REDACTED_MONEY);
+  });
+
+  it('M15 上海时区 settledAfterOverdue：次日结清进 SETTLED，当日结清仍 UNPAID', async () => {
+    const settledAfter = await createReceivableBill('800.00', '2026-07-01', '测试-勿用 M15次日');
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.update({
+        where: { id: settledAfter.id },
+        data: { isOverdue: true, overdueDays: 3, billStatus: 'OVERDUE' },
+      });
+    });
+    const settledAfterFresh = await req('GET', `/api/v1/finance/bills/${settledAfter.id}`, { token: adminToken });
+    expect(settledAfterFresh.status).toBe(200);
+    const settleNext = await req('POST', `/api/v1/finance/bills/${settledAfter.id}/settle`, {
+      token: adminToken,
+      body: {
+        paymentMethodCode: 'wechat_pay',
+        tradeAmount: '800.00',
+        transactionAt: '2026-07-01T23:30:00.000Z',
+        version: settledAfterFresh.json.data.version,
+      },
+    });
+    expect(settleNext.status).toBe(200);
+
+    const sameDay = await createReceivableBill('600.00', '2026-07-01', '测试-勿用 M15当日');
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.update({
+        where: { id: sameDay.id },
+        data: { isOverdue: true, overdueDays: 2, billStatus: 'OVERDUE' },
+      });
+    });
+    const sameDayFresh = await req('GET', `/api/v1/finance/bills/${sameDay.id}`, { token: adminToken });
+    expect(sameDayFresh.status).toBe(200);
+    const partialSameDay = await req('POST', `/api/v1/finance/bills/${sameDay.id}/settle`, {
+      token: adminToken,
+      body: {
+        paymentMethodCode: 'wechat_pay',
+        tradeAmount: '200.00',
+        transactionAt: '2026-07-01T15:00:00.000Z',
+        version: sameDayFresh.json.data.version,
+      },
+    });
+    expect(partialSameDay.status).toBe(200);
+
+    const settledList = await req(
+      'GET',
+      arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=SETTLED'),
+      { token: adminToken },
+    );
+    expect(settledList.status).toBe(200);
+    expect(settledList.json.data.items.some((r: { id: string }) => r.id === settledAfter.id)).toBe(true);
+    expect(settledList.json.data.items.some((r: { id: string }) => r.id === sameDay.id)).toBe(false);
+
+    const unpaidList = await req(
+      'GET',
+      arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'),
+      { token: adminToken },
+    );
+    expect(unpaidList.status).toBe(200);
+    const sameDayRow = unpaidList.json.data.items.find((r: { id: string }) => r.id === sameDay.id)!;
+    expect(sameDayRow.repaymentStatus).toBe('UNPAID');
+    expect(sameDayRow.isOverdue).toBe(true);
+    expect(sameDayRow.debtAmount).toBe('400.00');
+    expect(unpaidList.json.data.items.some((r: { id: string }) => r.id === settledAfter.id)).toBe(false);
   });
 
   it('R9 他公司列表不含本公司账单；带本公司 storeId 返回 404', async () => {

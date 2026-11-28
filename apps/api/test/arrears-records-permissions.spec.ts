@@ -14,7 +14,9 @@ import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
-type MoneyMode = 'all' | 'none' | 'tenant-only';
+const HIDDEN_PHONE = '***********';
+
+type MoneyMode = 'all' | 'none' | 'tenant-only' | 'landlord-only';
 
 describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
   let app: NestFastifyApplication;
@@ -46,6 +48,7 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
   let r8Token = '';
   let viewOnlyToken = '';
   let asymmetricToken = '';
+  let reverseAsymmetricToken = '';
 
   let pudongBillId = '';
   let xuhuiBillId = '';
@@ -102,9 +105,9 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
 
   function coreSlice(mode: MoneyMode, opts?: { butlerSelfBypass?: boolean; salesmanSelfBypass?: boolean }) {
     const tenantRent = mode === 'all' || mode === 'tenant-only';
-    const landlordRent = mode === 'all';
+    const landlordRent = mode === 'all' || mode === 'landlord-only';
     const tenantDep = mode === 'all' || mode === 'tenant-only';
-    const landlordDep = mode === 'all';
+    const landlordDep = mode === 'all' || mode === 'landlord-only';
     return {
       landlordFields: {
         purchasePrice: landlordRent,
@@ -126,8 +129,8 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
 
   function moneyFieldFlags(mode: MoneyMode) {
     return {
-      viewHouseJoePrice: mode === 'all',
-      viewHouseDepositMoney: mode === 'all',
+      viewHouseJoePrice: mode === 'all' || mode === 'landlord-only',
+      viewHouseDepositMoney: mode === 'all' || mode === 'landlord-only',
       viewLeasePrice: mode === 'all' || mode === 'tenant-only',
       viewTenantsDepositMoney: mode === 'all' || mode === 'tenant-only',
     };
@@ -403,6 +406,19 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
     });
     asymmetricToken = asymmetric.token;
 
+    const reverseAsymmetric = await mintStaff({
+      roleCode: `ARRP-ASYM2-${stamp}`,
+      roleName: `测试-勿用 不对称房东-${stamp}`,
+      dataRange: 'COMPANY',
+      authCodes: financeViewOnly,
+      money: 'landlord-only',
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaFinance,
+      displayName: '测试-勿用 房东金额可见',
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+    });
+    reverseAsymmetricToken = reverseAsymmetric.token;
+
     const companyScope = await req('PUT', '/api/v1/auth/work-context', {
       token: adminToken,
       body: { mode: 'COMPANY' },
@@ -575,10 +591,18 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
     expect(list.status).toBe(200);
     const ids = new Set(list.json.data.items.map((r: { id: string }) => r.id));
     expect(ids.has(butlerBillId)).toBe(true);
+    expect(ids.has(r4OtherBillId)).toBe(false);
     expect(list.json.data.items.find((r: { id: string }) => r.id === butlerBillId)?.receivableAmount).toBe(REDACTED_MONEY);
   });
 
   it('R6 只读无金额：姓名电话掩码、列表与导出金额 ***', async () => {
+    const adminList = await req('GET', scopedUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+      token: adminToken,
+    });
+    expect(adminList.status).toBe(200);
+    const adminProbe = adminList.json.data.items.find((r: { id: string }) => r.id === maskProbeBillId)!;
+    expect(adminProbe.counterpartyPhone).toBe('139****1001');
+
     const list = await req('GET', scopedUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
       token: r6Token,
     });
@@ -587,10 +611,26 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
     expect(probe?.id).toBe(maskProbeBillId);
     const probeRow = probe!;
     expect(probeRow.counterpartyName).not.toBe(`测试-勿用 掩码探测 ${scopeTag}`);
-    expect(probeRow.counterpartyPhone).not.toBe(null);
+    expect(probeRow.counterpartyPhone).toBe(HIDDEN_PHONE);
     expect(probeRow.receivableAmount).toBe(REDACTED_MONEY);
     expect(probeRow.debtAmount).toBe(REDACTED_MONEY);
     expect(list.json.data.summary.unpaidDebtTotal).toBe(REDACTED_MONEY);
+
+    const adminPhoneHit = await req(
+      'GET',
+      `/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID&keyword=${encodeURIComponent('1001')}`,
+      { token: adminToken },
+    );
+    expect(adminPhoneHit.status).toBe(200);
+    expect(adminPhoneHit.json.data.items.some((r: { id: string }) => r.id === maskProbeBillId)).toBe(true);
+
+    const r6PhoneMiss = await req(
+      'GET',
+      `/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID&keyword=${encodeURIComponent('1001')}`,
+      { token: r6Token },
+    );
+    expect(r6PhoneMiss.status).toBe(200);
+    expect(r6PhoneMiss.json.data.items.some((r: { id: string }) => r.id === maskProbeBillId)).toBe(false);
 
     const exportRes = await reqFile(scopedUrl('/api/v1/finance/arrears-records/export?category=OTHER_TO_US&repaymentFilter=UNPAID'), r6Token);
     expect(exportRes.status).toBe(200);
@@ -598,7 +638,7 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
     const rows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, defval: '' });
     const exportMasked = rows
       .slice(1)
-      .find((r) => String(r[3]).includes('掩码探测') && r[10] === REDACTED_MONEY && r[11] === REDACTED_MONEY);
+      .find((r) => String(r[3]).includes('掩码探测') && r[8] === HIDDEN_PHONE && r[10] === REDACTED_MONEY && r[11] === REDACTED_MONEY);
     expect(exportMasked === undefined).toBe(false);
   });
 
@@ -628,6 +668,32 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
     expect(legacy.json.data.summary.restTotalMoney).toBe(REDACTED_MONEY);
   });
 
+  it('不对称权限（反向）：房东应付金额可见、租客应收 ***', async () => {
+    const recv = await req('GET', scopedUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+      token: reverseAsymmetricToken,
+    });
+    expect(recv.status).toBe(200);
+    const tenantRow = recv.json.data.items.find((r: { id: string }) => r.id === tenantAsymBillId)!;
+    expect(tenantRow.debtAmount).toBe(REDACTED_MONEY);
+    expect(tenantRow.receivableAmount).toBe(REDACTED_MONEY);
+
+    const pay = await req('GET', scopedUrl('/api/v1/finance/arrears-records?category=US_TO_OTHER&repaymentFilter=UNPAID'), {
+      token: reverseAsymmetricToken,
+    });
+    expect(pay.status).toBe(200);
+    const landlordRow = pay.json.data.items.find((r: { id: string }) => r.id === landlordAsymBillId)!;
+    expect(landlordRow.debtAmount).toBe('3300.00');
+    expect(landlordRow.receivableAmount).toBe('3300.00');
+
+    const legacy = await req('GET', '/api/v1/finance/arrears', { token: reverseAsymmetricToken });
+    expect(legacy.status).toBe(200);
+    const legacyTenant = legacy.json.data.items.find((r: { id: string }) => r.id === tenantAsymBillId);
+    const legacyLandlord = legacy.json.data.items.find((r: { id: string }) => r.id === landlordAsymBillId);
+    expect(legacyTenant?.debtAmount).toBe(REDACTED_MONEY);
+    expect(legacyLandlord?.debtAmount).toBe('3300.00');
+    expect(legacy.json.data.summary.restTotalMoney).toBe(REDACTED_MONEY);
+  });
+
   it('旧接口 GET /finance/arrears：超管数值与 arrears-records 一致，R6 金额 ***', async () => {
     const records = await req('GET', scopedUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
       token: adminToken,
@@ -643,14 +709,26 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
 
     const legacyR6 = await req('GET', '/api/v1/finance/arrears', { token: r6Token });
     expect(legacyR6.status).toBe(200);
-    const maskedRow = legacyR6.json.data.items.find((r: { id: string }) => r.id === legacyFixtureBillId);
-    if (maskedRow) {
-      expect(maskedRow.debtAmount).toBe(REDACTED_MONEY);
-    }
+    expect(legacyR6.json.data.items.length).toBeGreaterThan(0);
+    const maskedRow = legacyR6.json.data.items.find((r: { id: string }) => r.id === legacyFixtureBillId)!;
+    expect(maskedRow.id).toBe(legacyFixtureBillId);
+    expect(maskedRow.debtAmount).toBe(REDACTED_MONEY);
+    expect(maskedRow.counterpartyName).not.toBe(`测试-勿用 旧接口对照 ${scopeTag}`);
     expect(legacyR6.json.data.summary.restTotalMoney).toBe(REDACTED_MONEY);
 
     const legacyExport = await reqFile('/api/v1/finance/arrears/export', r6Token);
     expect(legacyExport.status).toBe(200);
+    const legacyWb = XLSX.read(legacyExport.buffer, { type: 'buffer' });
+    const legacyRows = XLSX.utils.sheet_to_json<Array<string | number>>(legacyWb.Sheets[legacyWb.SheetNames[0]!]!, {
+      header: 1,
+      defval: '',
+    });
+    const legacyRecord = records.json.data.items.find((r: { id: string }) => r.id === legacyFixtureBillId)!;
+    const legacyXlsxRow = legacyRows.slice(1).find((r) => r[0] === legacyRecord.billCode);
+    expect(legacyXlsxRow).toBeDefined();
+    expect(legacyXlsxRow![7]).toBe(REDACTED_MONEY);
+    expect(legacyXlsxRow![8]).toBe(REDACTED_MONEY);
+    expect(legacyXlsxRow![9]).toBe(REDACTED_MONEY);
   });
 
   it('无 FINANCE_BILL_CREATE：PATCH 标坏账 403', async () => {
@@ -661,6 +739,16 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
       body: { version: fresh.json.data.version, isBadDebt: true, badDebtRemark: '测试-勿用 应拒绝' },
     });
     expect(patch.status).toBe(403);
+  });
+
+  it('R8 他店店员：欠款列表不含浦东 fixture', async () => {
+    const list = await req('GET', scopedUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
+      token: r8Token,
+    });
+    expect(list.status).toBe(200);
+    const ids = list.json.data.items.map((r: { id: string }) => r.id);
+    expect(ids).not.toContain(pudongBillId);
+    expect(ids).toContain(xuhuiBillId);
   });
 
   it('R8/R10 他店 STORE：PATCH 他店账单 404', async () => {
@@ -698,6 +786,17 @@ describe('欠款统计 arrears-records 权限（PR8 验收 B5）', () => {
     expect(afterIds.includes(xuhuiBillId)).toBe(true);
     expect(after.json.data.summary.unpaidDebtTotal).not.toBe(beforeSummary);
     expect(after.json.data.summary.unpaidDebtTotal).toBe('1800.00');
+
+    const exportRes = await reqFile(
+      scopedUrl('/api/v1/finance/arrears-records/export?category=OTHER_TO_US&repaymentFilter=UNPAID'),
+      adminToken,
+    );
+    expect(exportRes.status).toBe(200);
+    const wb = XLSX.read(exportRes.buffer, { type: 'buffer' });
+    const rows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, defval: '' });
+    const body = rows.slice(1);
+    expect(body.some((r) => String(r[3]).includes('徐汇欠款') && String(r[11]) === '1800.00')).toBe(true);
+    expect(body.some((r) => String(r[3]).includes('浦东欠款'))).toBe(false);
 
     await req('PUT', '/api/v1/auth/work-context', { token: adminToken, body: { mode: 'COMPANY' } });
   });

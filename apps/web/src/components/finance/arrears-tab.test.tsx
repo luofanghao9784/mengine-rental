@@ -237,10 +237,10 @@ describe('欠款统计标签（arrears-records）', () => {
   it('空列表时子标签、筛选占位、导出按钮、汇总和表头与全房通列一致', async () => {
     await mount(createElement(Harness));
 
-    expect(buttonByText(host, '他人欠公司').className.includes('font-semibold')).toBe(true);
-    expect(buttonByText(host, '他人欠公司').className.includes('text-[#245ce5]')).toBe(true);
-    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(false);
-    expect(buttonByText(host, '分公司之间借款').className.includes('font-semibold')).toBe(false);
+    expect(buttonByText(host, '他人欠公司').className).toContain('font-semibold');
+    expect(buttonByText(host, '他人欠公司').className).toContain('text-[#245ce5]');
+    expect(buttonByText(host, '公司欠他人').className).not.toContain('font-semibold');
+    expect(buttonByText(host, '分公司之间借款').className).not.toContain('font-semibold');
     expect(host.querySelector('input[placeholder="搜索"]')).not.toBeNull();
     expect(buttonByText(document.body, '全部')).toBeInstanceOf(HTMLButtonElement);
     expect(buttonByText(document.body, '全部状态')).toBeInstanceOf(HTMLButtonElement);
@@ -304,7 +304,7 @@ describe('欠款统计标签（arrears-records）', () => {
     await settle();
     expect(textIncludes(host, '测试-勿用 李四')).toBe(true);
     expect(textIncludes(host, '测试-勿用 张三')).toBe(false);
-    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(true);
+    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
     expect(arrearsPaths().some((p) => new URL(p, 'http://localhost').searchParams.get('category') === 'US_TO_OTHER')).toBe(
       true,
     );
@@ -324,7 +324,7 @@ describe('欠款统计标签（arrears-records）', () => {
     await mount(createElement(Harness, { active: false }));
     expect(host.querySelector('thead')).toBeNull();
     await mount(createElement(Harness, { active: true }));
-    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(true);
+    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
     expect(buttonByText(document.body, '坏账')).toBeInstanceOf(HTMLButtonElement);
   });
 
@@ -352,7 +352,7 @@ describe('欠款统计标签（arrears-records）', () => {
 
     await clickText(host, '重置');
     expect((host.querySelector('input[placeholder="搜索"]') as HTMLInputElement).value).toBe('');
-    expect(buttonByText(host, '公司欠他人').className.includes('font-semibold')).toBe(true);
+    expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
     expect(buttonByText(document.body, '租客')).toBeInstanceOf(HTMLButtonElement);
   });
 
@@ -428,6 +428,33 @@ describe('欠款统计标签（arrears-records）', () => {
     await mount(createElement(Harness));
     const btn = buttonByText(host, '应收账单收部分（待采集）');
     expect(btn.disabled).toBe(true);
-    expect(btn.getAttribute('title')?.includes('待采集')).toBe(true);
+    expect(btn.getAttribute('title') ?? '').toContain('待采集');
+  });
+
+  it('W1：仅 UNPAID 行展示坏账按钮，SETTLED/BAD_DEBT 不展示', async () => {
+    catalog = [
+      fixtureBill({ id: 'unpaid', billCode: 'AR-UNPAID', tradeDirection: 'RECEIVABLE', repaymentStatus: 'UNPAID' }),
+      fixtureBill({
+        id: 'settled',
+        billCode: 'AR-SETTLED',
+        tradeDirection: 'RECEIVABLE',
+        repaymentStatus: 'SETTLED',
+        billStatus: 'SETTLED',
+        debtAmount: '0.00',
+      }),
+      fixtureBill({
+        id: 'bad',
+        billCode: 'AR-BAD-W1',
+        tradeDirection: 'RECEIVABLE',
+        repaymentStatus: 'BAD_DEBT',
+        billStatus: 'BAD_DEBT',
+      }),
+    ];
+    summary = { totalCount: 3, unpaidDebtTotal: '60.00' };
+    await mount(createElement(Harness));
+
+    const badDebtButtons = Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '坏账');
+    expect(badDebtButtons).toHaveLength(1);
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(3);
   });
 });
