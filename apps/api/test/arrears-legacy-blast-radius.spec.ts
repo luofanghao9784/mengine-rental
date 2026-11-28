@@ -17,7 +17,7 @@ dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 const HIDDEN_PHONE = '***********';
 
 /**
- * 期望值来自 main 21ad4c0 实跑：fixture 账单金额字段与手建欠款一致。
+ * 期望值来自 main 21ad4c0 实跑：同一夹具的旧列表行、导出表头和单元格（包括类型）。
  */
 describe('旧欠款接口 blast-radius（/finance/arrears）', () => {
   let app: NestFastifyApplication;
@@ -27,6 +27,8 @@ describe('旧欠款接口 blast-radius（/finance/arrears）', () => {
   let receivableFeeSubjectId = '';
   const stamp = Date.now().toString().slice(-6);
   const scopeTag = `ARR-LEGACY-BR-${stamp}`;
+  const fixtureName = `测试-勿用 旧接口快照 ${scopeTag}`;
+  const fixtureAddress = `测试-勿用 旧欠款地址 ${scopeTag}`;
   const billIds: string[] = [];
   const positionIds: string[] = [];
   const userIds: string[] = [];
@@ -196,8 +198,8 @@ describe('旧欠款接口 blast-radius（/finance/arrears）', () => {
         tradeDirection: 'RECEIVABLE',
         sourceType: 'MANUAL_ENTRY',
         counterpartyType: 'TENANT',
-        counterpartyName: `测试-勿用 旧接口快照 ${scopeTag}`,
-        propertyAddressSnapshot: `测试-勿用 旧欠款地址 ${scopeTag}`,
+        counterpartyName: fixtureName,
+        propertyAddressSnapshot: fixtureAddress,
         tradeDate: '2026-05-20',
         items: [
           {
@@ -241,14 +243,47 @@ describe('旧欠款接口 blast-radius（/finance/arrears）', () => {
     expect(legacy.status).toBe(200);
     const row = legacy.json.data.items.find((r: { id: string }) => r.id === fixtureBillId);
     expect(row).toBeDefined();
-    expect(row!.billCode).toBe(fixtureBillCode);
-    expect(row!.tradeDirection).toBe('RECEIVABLE');
-    expect(row!.counterpartyType).toBe('TENANT');
-    expect(row!.counterpartyName).toBe(`测试-勿用 旧接口快照 ${scopeTag}`);
-    expect(row!.receivableAmount).toBe('2222.22');
-    expect(row!.realAmount).toBe('0.00');
-    expect(row!.debtAmount).toBe('2222.22');
-    expect(row!.propertyAddressSnapshot).toBe(`测试-勿用 旧欠款地址 ${scopeTag}`);
+    expect(Object.keys(row).sort()).toEqual([
+      'areaName', 'badDebtRemark', 'billCode', 'billPeriodEnd', 'billPeriodStart', 'billStatus',
+      'billTerm', 'businessType', 'butlerName', 'contractId', 'counterpartyName', 'counterpartyType',
+      'debtAmount', 'evidencePictures', 'houseCode', 'id', 'isBadDebt', 'isFrozen', 'isOverdue',
+      'lateFeeAmount', 'overdueDays', 'propertyAddressSnapshot', 'realAmount', 'receivableAmount',
+      'salesmanName', 'sourceType', 'storeId', 'storeName', 'syncStatus', 'tradeDate', 'tradeDirection', 'version',
+    ]);
+    expect(row).toStrictEqual({
+      areaName: null,
+      badDebtRemark: null,
+      billCode: fixtureBillCode,
+      billPeriodEnd: null,
+      billPeriodStart: null,
+      billStatus: 'PENDING',
+      billTerm: null,
+      businessType: null,
+      butlerName: null,
+      contractId: '11111111-0008-4000-8000-000000000001',
+      counterpartyName: fixtureName,
+      counterpartyType: 'TENANT',
+      debtAmount: '2222.22',
+      evidencePictures: [],
+      houseCode: null,
+      id: fixtureBillId,
+      isBadDebt: false,
+      isFrozen: false,
+      isOverdue: false,
+      lateFeeAmount: '0.00',
+      overdueDays: 0,
+      propertyAddressSnapshot: fixtureAddress,
+      realAmount: '0.00',
+      receivableAmount: '2222.22',
+      salesmanName: '系统示范管理员',
+      sourceType: 'MANUAL_ENTRY',
+      storeId: '11111111-0002-4000-8000-000000000001',
+      storeName: '浦东张江示范店',
+      syncStatus: 'PENDING_SYNC',
+      tradeDate: '2026-05-20',
+      tradeDirection: 'RECEIVABLE',
+      version: 1,
+    });
 
     const exported = await reqFile('/api/v1/finance/arrears/export', adminToken);
     expect(exported.status).toBe(200);
@@ -256,10 +291,18 @@ describe('旧欠款接口 blast-radius（/finance/arrears）', () => {
     const rows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, defval: '' });
     const xlsxRow = rows.slice(1).find((r) => r[0] === fixtureBillCode);
     expect(xlsxRow).toBeDefined();
-    expect(xlsxRow![3]).toBe(`测试-勿用 旧接口快照 ${scopeTag}`);
-    expect(xlsxRow![7]).toBe(2222.22);
-    expect(xlsxRow![8]).toBe(0);
-    expect(xlsxRow![9]).toBe(2222.22);
+    expect(rows[0]).toStrictEqual([
+      '账单编号', '交易方向', '欠款人身份', '欠款人姓名', '物业地址', '应收付日',
+      '逾期天数', '应收金额', '已结金额', '待结欠款', '状态',
+    ]);
+    expect(xlsxRow!.map((cell) => typeof cell)).toStrictEqual([
+      'string', 'string', 'string', 'string', 'string', 'string',
+      'number', 'number', 'number', 'number', 'string',
+    ]);
+    expect(xlsxRow).toStrictEqual([
+      fixtureBillCode, '应收', '租客', fixtureName, fixtureAddress, '2026-05-20',
+      0, 2222.22, 0, 2222.22, 'PENDING',
+    ]);
   });
 
   it('R6 旧接口列表姓名掩码、export 金额列为 ***', async () => {

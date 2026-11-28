@@ -266,8 +266,28 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     const row2 = list1.json.data.items.find((r: { id: string }) => r.id === bill2.id);
     expect(row1.debtAmount).toBe('2000.00');
     expect(row1.receivableAmount).toBe('3000.00');
+    expect(row1.repaymentStatus).toBe('UNPAID');
     expect(row2.debtAmount).toBe('4500.00');
+    expect(row2.isOverdue).toBe(true);
     expect(list1.json.data.summary.unpaidDebtTotal).toBe('6500.00');
+
+    const unpaidQuery = arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID');
+    const hidden = await req('GET', unpaidQuery, { token: r6Token });
+    expect(hidden.status).toBe(200);
+    expect(hidden.json.data.items.map((r: { id: string }) => r.id).sort()).toEqual([bill1.id, bill2.id].sort());
+    for (const row of hidden.json.data.items) {
+      expect(row.receivableAmount).toBe('***');
+      expect(row.debtAmount).toBe('***');
+    }
+    expect(hidden.json.data.summary.unpaidDebtTotal).toBe('***');
+    const hiddenExport = await reqFile(unpaidQuery.replace('arrears-records?', 'arrears-records/export?'), r6Token);
+    expect(hiddenExport.status).toBe(200);
+    const wb = XLSX.read(hiddenExport.buffer, { type: 'buffer' });
+    const rows = XLSX.utils.sheet_to_json<Array<string | number>>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1 });
+    expect(rows.slice(1).map((r) => [r[9], r[10], r[11]])).toEqual([
+      ['2026-01-01', '***', '***'],
+      ['2026-08-01', '***', '***'],
+    ]);
 
     const bill2fresh = await req('GET', `/api/v1/finance/bills/${bill2.id}`, { token: adminToken });
     const bad = await req('PATCH', `/api/v1/finance/bills/${bill2.id}`, {
@@ -325,6 +345,25 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     expect(listAfterBad.json.data.items.every((r: { tradeDirection: string }) => r.tradeDirection === 'RECEIVABLE')).toBe(
       true,
     );
+
+    expect(payList.json.data.items.map((r: { id: string }) => r.id)).toEqual([payBill.json.data.id]);
+    const remaining = await req('POST', `/api/v1/finance/bills/${bill1.id}/settle`, {
+      token: adminToken,
+      body: {
+        paymentMethodCode: 'wechat_pay',
+        tradeAmount: '2000.00',
+        transactionAt: '2026-08-16T10:00:00.000Z',
+        version: row1.version,
+      },
+    });
+    expect(remaining.status).toBe(200);
+    const repaid = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=SETTLED'), {
+      token: adminToken,
+    });
+    expect(repaid.status).toBe(200);
+    const paidRow = repaid.json.data.items.find((r: { id: string }) => r.id === bill1.id);
+    expect(paidRow.repaymentStatus).toBe('SETTLED');
+    expect(paidRow.debtAmount).toBe('0.00');
   });
 
   it('统计月份：上海自然月闭区间含 3/1–3/31 不含 2/28 与 4/1', async () => {
@@ -355,10 +394,11 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
   });
 
   it('R6 姓名关键字搜索不匹配脱敏侧；金额与汇总遮蔽', async () => {
+    const fixture = await createReceivableBill('3000.00', '2026-08-01', '测试-勿用 姓名搜索');
+    const fixtureBillId = fixture.id;
     const probe = await req('GET', arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=UNPAID'), {
       token: adminToken,
     });
-    const fixtureBillId = billIds[0]!;
     expect(billIds.includes(fixtureBillId)).toBe(true);
     const sampleBill = probe.json.data.items.find((r: { id: string }) => r.id === fixtureBillId);
     expect(sampleBill?.id).toBe(fixtureBillId);
@@ -451,7 +491,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     expect(legacyFixture.debtAmount).toBe(REDACTED_MONEY);
   });
 
-  it('M15 上海时区 settledAfterOverdue：次日结清进 SETTLED，当日结清仍 UNPAID', async () => {
+  it('M15 上海时区 settledAfterOverdue：次日全额结清进 SETTLED，当日全额结清不入榜', async () => {
     const settledAfter = await createReceivableBill('800.00', '2026-07-01', '测试-勿用 M15次日');
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.financeBill.update({
@@ -486,20 +526,11 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
       body: {
         paymentMethodCode: 'wechat_pay',
         tradeAmount: '200.00',
-        transactionAt: '2026-07-01T15:00:00.000Z',
+        transactionAt: '2026-07-01T14:00:00.000Z',
         version: sameDayFresh.json.data.version,
       },
     });
     expect(partialSameDay.status).toBe(200);
-
-    const settledList = await req(
-      'GET',
-      arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=SETTLED'),
-      { token: adminToken },
-    );
-    expect(settledList.status).toBe(200);
-    expect(settledList.json.data.items.some((r: { id: string }) => r.id === settledAfter.id)).toBe(true);
-    expect(settledList.json.data.items.some((r: { id: string }) => r.id === sameDay.id)).toBe(false);
 
     const unpaidList = await req(
       'GET',
@@ -512,6 +543,30 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     expect(sameDayRow.isOverdue).toBe(true);
     expect(sameDayRow.debtAmount).toBe('400.00');
     expect(unpaidList.json.data.items.some((r: { id: string }) => r.id === settledAfter.id)).toBe(false);
+
+    const settleSameDay = await req('POST', `/api/v1/finance/bills/${sameDay.id}/settle`, {
+      token: adminToken,
+      body: {
+        paymentMethodCode: 'wechat_pay',
+        tradeAmount: '400.00',
+        transactionAt: '2026-07-01T15:00:00.000Z',
+        version: sameDayRow.version,
+      },
+    });
+    expect(settleSameDay.status).toBe(200);
+    const paid = await req('GET', `/api/v1/finance/bills/${sameDay.id}`, { token: adminToken });
+    expect(paid.status).toBe(200);
+    expect(paid.json.data.billStatus).toBe('SETTLED');
+    expect(paid.json.data.debtAmount).toBe('0.00');
+
+    const settledList = await req(
+      'GET',
+      arrearsRecordsUrl('/api/v1/finance/arrears-records?category=OTHER_TO_US&repaymentFilter=SETTLED'),
+      { token: adminToken },
+    );
+    expect(settledList.status).toBe(200);
+    expect(settledList.json.data.items.some((r: { id: string }) => r.id === settledAfter.id)).toBe(true);
+    expect(settledList.json.data.items.some((r: { id: string }) => r.id === sameDay.id)).toBe(false);
   });
 
   it('R9 他公司列表不含本公司账单；带本公司 storeId 返回 404', async () => {
