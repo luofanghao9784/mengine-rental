@@ -12,7 +12,9 @@ import {
   maskPersonName,
   maskPhone,
   projectRoomWithFieldMasking,
+  redactAggregate,
   resolveEffectiveRules,
+  resolveFieldVisible,
   subMoney,
   toDecimal,
   toMoneyStr,
@@ -58,6 +60,61 @@ import {
   splitReceivableBillAmounts,
 } from './qft-room-detail.helpers';
 import { isFirstHostingPayableCycleBill } from './hosting-bill-term';
+import {
+  QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
+  QFT_ROOM_STATS_FOLLOW_FILTERS,
+} from './room-list-pagination';
+
+/**
+ * 整租 / 合租 / 集中列表与底栏聚合共用的筛选入参。
+ *
+ * 列表（`listRooms`）与统计（`getRoomStatistics`）都必须只通过
+ * `buildRoomQueryWhere` 生成 where，禁止在两处各写一份筛选条件：
+ * 任一处漏掉一个筛选项，底栏「合计 N 间」就会和列表条数对不上，
+ * 而这两个数在同一个底栏里并排显示，用户一眼能看出来。
+ */
+export interface RoomListFilters {
+  businessType?: string;
+  leaseState?: string;
+  subState?: string;
+  storeId?: string;
+  keyword?: string;
+  minPrice?: string;
+  maxPrice?: string;
+  minVacantDays?: string;
+  onlyDirty?: string;
+  onlyFrozen?: string;
+  onlyWegArrears?: string;
+  orientation?: string;
+  minFloor?: string;
+  maxFloor?: string;
+  minArea?: string;
+  maxArea?: string;
+  minFloorPrice?: string;
+  maxFloorPrice?: string;
+  hasPrivateBath?: string;
+  hasBalcony?: string;
+  hasAirConditioner?: string;
+  hasSmartLock?: string;
+  hasSmartMeter?: string;
+  salesmanMemberId?: string;
+  butlerMemberId?: string;
+  houseTag?: string;
+  burnHouseOnly?: string;
+  onlyConfiguring?: string;
+  onlyExpired?: string;
+  searchField?: string;
+  searchValue?: string;
+  staffRole?: string;
+  staffMemberId?: string;
+  decorationState?: string;
+  roomTypeName?: string;
+}
+
+/** 底栏聚合只依赖工作范围 + 业态 + 店面时的筛选（`QFT_ROOM_STATS_FOLLOW_FILTERS=false` 时使用）。 */
+function roomStatsScopeOnlyFilters(filters: RoomListFilters): RoomListFilters {
+  return { businessType: filters.businessType, storeId: filters.storeId };
+}
 
 @Injectable()
 export class PropertyService {
@@ -634,49 +691,18 @@ export class PropertyService {
 
   private buildRoomQueryWhere(
     tenant: TenantContext,
-    filters: {
-      businessType?: string;
-      leaseState?: string;
-      subState?: string;
-      storeId?: string;
-      keyword?: string;
-      minPrice?: string;
-      maxPrice?: string;
-      minVacantDays?: string;
-      onlyDirty?: string;
-      onlyFrozen?: string;
-      onlyWegArrears?: string;
-      orientation?: string;
-      minFloor?: string;
-      maxFloor?: string;
-      minArea?: string;
-      maxArea?: string;
-      minFloorPrice?: string;
-      maxFloorPrice?: string;
-      hasPrivateBath?: string;
-      hasBalcony?: string;
-      hasAirConditioner?: string;
-      hasSmartLock?: string;
-      hasSmartMeter?: string;
-      salesmanMemberId?: string;
-      butlerMemberId?: string;
-      houseTag?: string;
-      burnHouseOnly?: string;
-      onlyConfiguring?: string;
-      onlyExpired?: string;
-      searchField?: string;
-      searchValue?: string;
-      staffRole?: string;
-      staffMemberId?: string;
-      decorationState?: string;
-    },
+    filters: RoomListFilters,
   ): Prisma.RoomWhereInput {
     const scopeWhere = buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput;
     const andFilters: Prisma.RoomWhereInput[] = [workStoreWhere(tenant, filters.storeId), scopeWhere];
     if (filters.businessType) {
       andFilters.push({ businessType: filters.businessType as Prisma.EnumBusinessTypeFilter });
     }
-    if (filters.leaseState) {
+    if (filters.leaseState === 'UNLEASED') {
+      // 「未租」药丸是 VACANT + RESERVED 的合并口径（全房通「未租含已定」），
+      // 必须下推到 SQL，否则总数与聚合只覆盖当前页。
+      andFilters.push({ leaseState: { in: ['VACANT', 'RESERVED'] } });
+    } else if (filters.leaseState) {
       andFilters.push({ leaseState: filters.leaseState as Prisma.EnumRoomLeaseStateFilter });
     }
     if (filters.subState === 'TREAT_CHECKOUT' || filters.subState === 'CHECK_OUT') {
@@ -800,8 +826,28 @@ export class PropertyService {
           break;
       }
     }
-    if (filters.houseTag?.trim()) {
-      andFilters.push({ houseTags: { array_contains: [filters.houseTag.trim()] } });
+    if (filters.roomTypeName?.trim()) {
+      andFilters.push({ roomTypeName: { contains: filters.roomTypeName.trim(), mode: 'insensitive' } });
+    }
+    // 租客姓名 / 电话：按房间关联的租客合同快照过滤（原实现只在前端过滤已加载行，
+    // 改服务端分页后必须下推到 SQL，否则总数与聚合都只覆盖当前页）。
+    if (
+      filters.searchValue?.trim() &&
+      (filters.searchField === 'tenantName' || filters.searchField === 'tenantPhone')
+    ) {
+      const sv = filters.searchValue.trim();
+      andFilters.push({
+        contractTreaties: {
+          some: {
+            rentType: 'TENANT_RECEIVABLE',
+            deletedAt: null,
+            contractStatus: { in: ['TO_BE_SIGNED', 'PENDING_AFTER_AUDIT', 'RECTIFYING', 'ACTIVE', 'CHECKING_OUT'] },
+            ...(filters.searchField === 'tenantName'
+              ? { counterpartyNameSnapshot: { contains: sv, mode: 'insensitive' } }
+              : { counterpartyPhoneMasked: { contains: sv } }),
+          },
+        },
+      });
     }
     if (filters.onlyDirty === 'true') andFilters.push({ isDirty: true });
     if (filters.onlyFrozen === 'true') andFilters.push({ isFrozen: true });
@@ -824,44 +870,9 @@ export class PropertyService {
 
   async listRooms(
     tenant: TenantContext,
-    filters: {
-      businessType?: string;
-      leaseState?: string;
-      subState?: string;
-      storeId?: string;
-      keyword?: string;
-      minPrice?: string;
-      maxPrice?: string;
-      minVacantDays?: string;
-      onlyDirty?: string;
-      onlyFrozen?: string;
-      onlyWegArrears?: string;
-      orientation?: string;
-      minFloor?: string;
-      maxFloor?: string;
-      minArea?: string;
-      maxArea?: string;
-      minFloorPrice?: string;
-      maxFloorPrice?: string;
-      hasPrivateBath?: string;
-      hasBalcony?: string;
-      hasAirConditioner?: string;
-      hasSmartLock?: string;
-      hasSmartMeter?: string;
-      salesmanMemberId?: string;
-      butlerMemberId?: string;
-      houseTag?: string;
-      burnHouseOnly?: string;
-      onlyConfiguring?: string;
-      onlyExpired?: string;
-      searchField?: string;
-      searchValue?: string;
-      staffRole?: string;
-      staffMemberId?: string;
-      decorationState?: string;
-    },
+    filters: RoomListFilters,
     page = 1,
-    pageSize = 20,
+    pageSize = QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const where = this.buildRoomQueryWhere(tenant, filters);
@@ -1155,12 +1166,25 @@ export class PropertyService {
     });
   }
 
-  async getRoomStatistics(tenant: TenantContext, filters: { businessType?: string; storeId?: string }) {
+  /**
+   * 底栏聚合：合计间数、未租 / 已租数、总租客租金、总租客押金。
+   *
+   * 与 `listRooms` 共用 `buildRoomQueryWhere`，因此同一组筛选下
+   * 「合计 N 间」与列表的 `meta.pagination.total` 必然相等，
+   * 底栏两处数字不会互相打架。
+   *
+   * 金额只累加「在租租客合同」的月租与押金，不再用空置房的
+   * 定价（`pricingAmount`）顶替 —— 全房通「总租客租金」是在租
+   * 合同月租合计（验收表 R-40）。
+   */
+  async getRoomStatistics(tenant: TenantContext, filters: RoomListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where = this.buildRoomQueryWhere(tenant, filters);
+      const statsFilters = QFT_ROOM_STATS_FOLLOW_FILTERS ? filters : roomStatsScopeOnlyFilters(filters);
+      const where = this.buildRoomQueryWhere(tenant, statsFilters);
       const rooms = await tx.room.findMany({
         where,
         select: {
+          id: true,
           businessType: true,
           leaseState: true,
           isFrozen: true,
@@ -1171,6 +1195,10 @@ export class PropertyService {
           treatSublease: true,
           vacantDays: true,
           pricingAmount: true,
+          activeContractId: true,
+          creatorMemberId: true,
+          salesmanMemberId: true,
+          butlerMemberId: true,
         },
       });
 
@@ -1228,6 +1256,8 @@ export class PropertyService {
         }
       }
 
+      const tenantRentTotals = await this.sumInLeaseTenantRentAndDeposit(tx, tenant, rooms);
+
       return {
         totalRooms: rooms.length,
         vacantRooms,
@@ -1240,11 +1270,99 @@ export class PropertyService {
         treatCheckoutRooms,
         treatBarterRooms,
         treatSubleaseRooms,
+        /** 底栏「未租」= 未租 + 已定（全房通房态图分组「未租含已定、含冻结」）。 */
+        unleasedRooms: vacantRooms + reservedRooms,
+        /** 底栏「总租客租金」：在租租客合同月租合计；任一行对本角色不可见时为 `'***'`。 */
+        totalTenantRent: tenantRentTotals.rent,
+        /** 底栏「总租客押金」：在租租客合同押金合计；任一行对本角色不可见时为 `'***'`。 */
+        totalTenantDeposit: tenantRentTotals.deposit,
         expectedMonthlyRentTotal: toMoneyStr(rentSum.toFixed(2)),
         byBusinessType,
         vacancyBuckets,
       };
     });
+  }
+
+  /**
+   * 在租租客合同的月租与押金合计。
+   *
+   * 口径：房间的 `activeContractId` 指向一张 `TENANT_RECEIVABLE` 且仍处于
+   * `ACTIVE` / `CHECKING_OUT` 的合同。已到期但未退房的合同仍在租，计入；
+   * 空置、已定房间的定价不计入。
+   *
+   * 脱敏：逐行判断可见性（与列表里「出房价格 / 押金」两列的判定同源，
+   * 都用职位 `view*` 开关 + 公司 / 职位核心字段 + 本人绕过），
+   * 再交给 `redactAggregate` 求和——只要有一行不可见就整笔 `'***'`，
+   * 不能返回部分和，否则可以用合计反推出被遮蔽的那一行。
+   */
+  private async sumInLeaseTenantRentAndDeposit(
+    tx: TenantTxClient,
+    tenant: TenantContext,
+    rooms: ReadonlyArray<{
+      id: string;
+      businessType: 'JOINT' | 'WHOLE' | 'CENTRALIZED';
+      activeContractId: string | null;
+      creatorMemberId: string | null;
+      salesmanMemberId: string | null;
+      butlerMemberId: string | null;
+    }>,
+  ): Promise<{ rent: string; deposit: string }> {
+    const contractIds = rooms
+      .map((r) => r.activeContractId)
+      .filter((id): id is string => Boolean(id));
+    const contracts =
+      contractIds.length > 0
+        ? await tx.contractTreaty.findMany({
+            where: {
+              id: { in: contractIds },
+              rentType: 'TENANT_RECEIVABLE',
+              contractStatus: { in: ['ACTIVE', 'CHECKING_OUT'] },
+              deletedAt: null,
+            },
+            select: { id: true, rentPrice: true, depositMoney: true },
+          })
+        : [];
+    const contractMap = new Map(contracts.map((c) => [c.id, c]));
+
+    const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+    const actor = {
+      isSuperManager: tenant.isSuperManager,
+      fieldFlags: evaluateFieldPermissions(tenant),
+      companyCoreConfig: coreCtx.companyCoreConfig,
+      positionCorePerms: coreCtx.positionCorePerms,
+    };
+
+    const rentItems: Array<{ amount: string; visible: boolean }> = [];
+    const depositItems: Array<{ amount: string; visible: boolean }> = [];
+    for (const r of rooms) {
+      const contract = r.activeContractId ? contractMap.get(r.activeContractId) : undefined;
+      if (!contract) continue;
+      const selfMatch = {
+        isCreator: r.creatorMemberId === tenant.memberId,
+        isSalesman: r.salesmanMemberId === tenant.memberId,
+        isButler: r.butlerMemberId === tenant.memberId,
+      };
+      rentItems.push({
+        amount: toMoneyStr(contract.rentPrice),
+        visible: resolveFieldVisible(actor, {
+          party: 'TENANT',
+          businessType: r.businessType,
+          field: 'rent',
+          selfMatch,
+        }),
+      });
+      depositItems.push({
+        amount: toMoneyStr(contract.depositMoney),
+        visible: resolveFieldVisible(actor, {
+          party: 'TENANT',
+          businessType: r.businessType,
+          field: 'deposit',
+          selfMatch,
+        }),
+      });
+    }
+
+    return { rent: redactAggregate(rentItems), deposit: redactAggregate(depositItems) };
   }
 
   async createRoom(
