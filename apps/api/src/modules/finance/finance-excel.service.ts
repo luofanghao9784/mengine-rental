@@ -14,6 +14,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { FinanceService } from './finance.service';
+import { signedAllocationForBillItem } from './finance-allocation-display';
 
 export const QFT_BILLS_SUMMARY_HEADERS = [
   '账单编号',
@@ -485,7 +486,15 @@ export class FinanceExcelService {
             const bill = alloc?.bill;
             const item = alloc?.billItem;
             const housing = bill?.housing;
-            const amt = alloc ? Number(alloc.allocatedAmount) : Number(f.tradeAmount);
+            const amt = alloc
+              ? Number(
+                  signedAllocationForBillItem(
+                    alloc.bill.tradeDirection,
+                    alloc.billItem!.tradeDirection,
+                    alloc.allocatedAmount,
+                  ),
+                )
+              : Number(f.tradeAmount);
             rows.push([
               f.serialNumber,
               f.store.city?.cityName || '',
@@ -509,7 +518,11 @@ export class FinanceExcelService {
               item?.feeSubject?.subjectName || item?.level2Code || '综合款项',
               isRecv ? '房租或押金类收入' : '房租或押金类支出',
               item?.remark || item?.feeSubject?.subjectName || '',
-              isRecv ? '收入' : '支出',
+              item && item.tradeDirection !== alloc?.bill.tradeDirection
+                ? '抵扣'
+                : isRecv
+                  ? '收入'
+                  : '支出',
               item ? Number(item.lateMoney) : Number(f.lateAmount),
               item ? Number(item.amount) : Number(f.tradeAmount),
               isRecv ? amt : '',

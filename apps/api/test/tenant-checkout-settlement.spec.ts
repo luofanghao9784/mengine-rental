@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import XLSX from 'xlsx';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -864,13 +865,14 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       const allocs = await tx.financeFlowAllocation.findMany({ where: { billId } });
       const flowIds = [...new Set(allocs.map((a) => a.flowId))];
       const flows = await tx.financeFlowRecord.findMany({ where: { id: { in: flowIds } } });
+      const activeFlowIds = new Set(flows.filter((f) => !f.isReversed).map((f) => f.id));
       for (const item of bill.items) {
         const sum = allocs
-          .filter((a) => a.billItemId === item.id)
+          .filter((a) => a.billItemId === item.id && activeFlowIds.has(a.flowId))
           .reduce((acc, a) => acc.plus(a.allocatedAmount), new Prisma.Decimal(0));
         expect(toMoneyStr(sum)).toBe(toMoneyStr(item.realAmount));
       }
-      for (const flow of flows) {
+      for (const flow of flows.filter((f) => !f.isReversed)) {
         const flowAllocs = allocs.filter((a) => a.flowId === flow.id);
         const billItems = await tx.financeBillItem.findMany({
           where: { id: { in: flowAllocs.map((a) => a.billItemId) } },
@@ -887,6 +889,14 @@ describe('租客退房 v2 权限清单与金额核对', () => {
         expect(toMoneyStr(net)).toBe(toMoneyStr(flow.tradeAmount));
       }
     });
+  }
+
+  function sumSignedItemDetails(
+    itemDetails: Array<{ allocatedAmount: string }>,
+    tradeAmount: string,
+  ) {
+    const sum = itemDetails.reduce((acc, row) => acc.plus(row.allocatedAmount), new Prisma.Decimal(0));
+    expect(toMoneyStr(sum)).toBe(tradeAmount);
   }
 
   async function reloadCheckoutBill(billId: string) {
@@ -1351,8 +1361,45 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   }
 
   it('混向结算单：全额核销后分摊合计等于流水且明细已收等于分摊合计', async () => {
-    const { current, billId } = await checkoutMixedSettlementFixture('混向全额');
-    const { flowId } = await settleCheckoutBill(current.id, '1689.96');
+    const { billId } = await checkoutMixedSettlementFixture('混向全额');
+    const settleRes = await req('POST', `/api/v1/finance/bills/${billId}/settle`, {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `tenant-checkout-settle-${randomUUID()}` },
+      body: {
+        paymentMethodCode: 'cash',
+        tradeAmount: '1689.96',
+        transactionAt: new Date().toISOString(),
+        evidencePictureUrls: [],
+        version: (await reloadCheckoutBill(billId)).version,
+      },
+    });
+    expect(settleRes.status).toBe(200);
+    const flowPayload = (settleRes.json as { data: { id: string; serialNumber: string; tradeAmount: string; itemDetails: Array<{ allocatedAmount: string; level2Code: string }> } }).data;
+    sumSignedItemDetails(flowPayload.itemDetails, flowPayload.tradeAmount);
+    const penaltyRow = flowPayload.itemDetails.find((row) => row.level2Code === 'late_fee');
+    expect(penaltyRow?.allocatedAmount).toBe('-600.00');
+    const list = await req('GET', `/api/v1/finance/flows?keyword=${encodeURIComponent(flowPayload.serialNumber)}`, {
+      token: adminToken,
+    });
+    expect(list.status).toBe(200);
+    const listed = (list.json.data as unknown as typeof flowPayload[]).find((f) => f.id === flowPayload.id);
+    expect(listed).toBeDefined();
+    sumSignedItemDetails(listed!.itemDetails, '1689.96');
+    const exportBin = await app.inject({
+      method: 'GET',
+      url: `/api/v1/finance/flows/export?viewMode=items&keyword=${encodeURIComponent(flowPayload.serialNumber)}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(exportBin.statusCode).toBe(200);
+    const wb = XLSX.read(exportBin.rawPayload, { type: 'buffer' });
+    const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, defval: '' });
+    const payCol = 26;
+    const serialCol = 0;
+    const exportRows = rows.filter((row) => row[serialCol] === flowPayload.serialNumber);
+    expect(exportRows.length).toBe(5);
+    const exportSum = exportRows.reduce((acc, row) => acc + Number(row[payCol] || 0), 0);
+    expect(exportSum.toFixed(2)).toBe('1689.96');
+    const { flowId } = { flowId: flowPayload.id };
     const bill = await reloadCheckoutBill(billId);
     expect(bill.billStatus).toBe('SETTLED');
     await assertBillFinanceInvariants(billId);
@@ -1373,8 +1420,23 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   });
 
   it('混向结算单：全额核销后红冲，单据 PENDING 且各明细已收归零', async () => {
-    const { current, billId } = await checkoutMixedSettlementFixture('混向红冲');
-    const { flowId, flowVersion } = await settleCheckoutBill(current.id, '1689.96');
+    const { billId } = await checkoutMixedSettlementFixture('混向红冲');
+    const billBefore = await reloadCheckoutBill(billId);
+    const settleFirst = await req('POST', `/api/v1/finance/bills/${billId}/settle`, {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `tenant-checkout-rev-settle-${randomUUID()}` },
+      body: {
+        paymentMethodCode: 'cash',
+        tradeAmount: '1689.96',
+        transactionAt: new Date().toISOString(),
+        evidencePictureUrls: [],
+        version: billBefore.version,
+      },
+    });
+    expect(settleFirst.status).toBe(200);
+    const flowId = (settleFirst.json as { data: { id: string; version: number; serialNumber: string } }).data.id;
+    const flowVersion = (settleFirst.json as { data: { version: number } }).data.version;
+    const flowSerial = (settleFirst.json as { data: { serialNumber: string } }).data.serialNumber;
     const rev = await req('POST', `/api/v1/finance/flows/${flowId}/reverse`, {
       token: adminToken,
       headers: { 'Idempotency-Key': `tenant-checkout-rev-${randomUUID()}` },
@@ -1389,6 +1451,101 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       expect(toMoneyStr(item.realAmount)).toBe('0.00');
     }
     await assertBillFinanceInvariants(billId);
+    const flowList = await req('GET', `/api/v1/finance/flows?keyword=${encodeURIComponent(flowSerial)}`, {
+      token: adminToken,
+    });
+    const reversedOrig = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeFlowRecord.findUniqueOrThrow({
+        where: { id: flowId },
+        include: { allocations: { include: { bill: true } } },
+      }),
+    );
+    expect(reversedOrig.isReversed).toBe(true);
+    expect(reversedOrig.allocations.length).toBe(5);
+    const listedOrig = (
+      flowList.json.data as unknown as Array<{ id: string; linkedBills: unknown[]; itemDetails: unknown[] }>
+    ).find((f) => f.id === flowId);
+    expect(listedOrig?.linkedBills.length).toBeGreaterThan(0);
+    expect(listedOrig?.itemDetails.length).toBe(5);
+  });
+
+  it('普通账单核销后红冲仍保留原流水关联与分摊', async () => {
+    const rentSubject = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.feeSubject.findFirstOrThrow({ where: { subjectCode: 'rent' } }),
+    );
+    const billId = randomUUID();
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.create({
+        data: {
+          id: billId,
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `ZD-PROBE-R4-${billId.slice(0, 6)}`,
+          storeId: DEMO_IDS.storePudong,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: '测试-勿用红冲探针',
+          propertyAddressSnapshot: '测试-勿用',
+          billTerm: '探针',
+          tradeDate: new Date(`${CHECKOUT_DATE}T00:00:00.000Z`),
+          receivableAmount: '100.00',
+          realAmount: '0.00',
+          debtAmount: '100.00',
+          billStatus: 'PENDING',
+          isBadDebt: false,
+          items: {
+            create: {
+              companyId: DEMO_IDS.companyAlpha,
+              billItemCode: `ZDMX-PROBE-${randomUUID().slice(0, 6)}`,
+              feeSubjectId: rentSubject.id,
+              level1Code: rentSubject.groupCode,
+              level2Code: rentSubject.subjectCode,
+              tradeDirection: 'RECEIVABLE',
+              itemTradeDate: new Date(`${CHECKOUT_DATE}T00:00:00.000Z`),
+              amount: '100.00',
+            },
+          },
+        },
+      });
+    });
+    const billLoaded = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeBill.findUniqueOrThrow({ where: { id: billId } }),
+    );
+    const settle = await req('POST', `/api/v1/finance/bills/${billId}/settle`, {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `tenant-checkout-probe-${randomUUID()}` },
+      body: {
+        paymentMethodCode: 'cash',
+        tradeAmount: '100.00',
+        transactionAt: new Date().toISOString(),
+        evidencePictureUrls: [],
+        version: billLoaded.version,
+      },
+    });
+    expect(settle.status).toBe(200);
+    const flowId = (settle.json as { data: { id: string; version: number } }).data.id;
+    const flowVersion = (settle.json as { data: { version: number } }).data.version;
+    const rev = await req('POST', `/api/v1/finance/flows/${flowId}/reverse`, {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `tenant-checkout-probe-rev-${randomUUID()}` },
+      body: { reverseReason: '测试-勿用 探针红冲', version: flowVersion },
+    });
+    expect(rev.status).toBe(200);
+    const orig = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeFlowRecord.findUniqueOrThrow({
+        where: { id: flowId },
+        include: { allocations: { include: { bill: true } } },
+      }),
+    );
+    expect(orig.allocations.length).toBe(1);
+    expect(orig.allocations[0]?.bill.billCode).toBe(billLoaded.billCode);
+    const flowSerial = (settle.json as { data: { serialNumber: string } }).data.serialNumber;
+    const detail = await req('GET', `/api/v1/finance/flows?keyword=${encodeURIComponent(flowSerial)}`, {
+      token: adminToken,
+    });
+    const flowPages = detail.json.data as unknown as Array<{ id: string; linkedBills: Array<{ billCode: string }> }>;
+    const hit = flowPages.find((f) => f.id === flowId);
+    expect(hit?.linkedBills.some((b) => b.billCode === billLoaded.billCode)).toBe(true);
   });
 
   it('混向结算单：批量核销分摊合计等于流水', async () => {
@@ -1408,6 +1565,9 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     const settled = await reloadCheckoutBill(billId);
     expect(settled.billStatus).toBe('SETTLED');
     expect(toMoneyStr(settled.debtAmount)).toBe('0.00');
+    for (const item of settled.items) {
+      expect(toMoneyStr(item.realAmount)).toBe(toMoneyStr(item.amount));
+    }
     await assertBillFinanceInvariants(billId);
     const flowKey = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const alloc = await tx.financeFlowAllocation.findFirst({ where: { billId }, orderBy: { createdAt: 'desc' } });
@@ -1443,6 +1603,13 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(firstItems.tenant_mgmt ?? '0.00').toBe('0.00');
     expect(firstItems.electricity_fee ?? '0.00').toBe('0.00');
     expect(firstItems.late_fee ?? '0.00').toBe('0.00');
+    const penaltyItem = bill.items.find((item) => item.level2Code === 'late_fee');
+    expect(penaltyItem).toBeDefined();
+    const firstFlowAllocs = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeFlowAllocation.findMany({ where: { billId } }),
+    );
+    const penaltyAllocs = firstFlowAllocs.filter((a) => a.billItemId === penaltyItem!.id);
+    expect(penaltyAllocs).toHaveLength(0);
     await assertBillFinanceInvariants(billId);
     await settleCheckoutBill(current.id, '689.96');
     bill = await reloadCheckoutBill(billId);

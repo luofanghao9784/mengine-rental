@@ -150,31 +150,6 @@ export async function createTenantV2CheckoutSettlementBill(
 
   let signedNet = '0.00';
   const itemCreates: Array<Promise<unknown>> = [];
-  for (const line of settlement.refundLines.filter((l) => toDecimal(l.amount).gt(0))) {
-    const subj = await resolveFeeSubject(tx, line);
-    if (!subj) throw new Error('缺少退房结算费用科目');
-    itemCreates.push(
-      tx.financeBillItem.create({
-        data: {
-          companyId,
-          billId: bill.id,
-          billItemCode: `ZDMX-TF-${randomUUID().slice(0, 6).toUpperCase()}`,
-          feeSubjectId: subj.id,
-          level1Code: subj.groupCode,
-          level2Code: subj.subjectCode,
-          tradeDirection,
-          itemTradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
-          amount: line.amount,
-          costBearingParty: tradeDirection === 'PAYABLE' ? 'COMPANY' : counterpartyType,
-          remark: `${line.feeName}：${line.comment}`.slice(0, 255),
-        },
-      }),
-    );
-    signedNet =
-      tradeDirection === 'PAYABLE'
-        ? addMoney(signedNet, line.amount)
-        : subMoney(signedNet, line.amount);
-  }
   const deductDirection = tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
   for (const line of settlement.deductLines.filter((l) => toDecimal(l.amount).gt(0))) {
     const subj = await resolveFeeSubject(tx, line);
@@ -200,6 +175,31 @@ export async function createTenantV2CheckoutSettlementBill(
       tradeDirection === 'PAYABLE'
         ? subMoney(signedNet, line.amount)
         : addMoney(signedNet, line.amount);
+  }
+  for (const line of settlement.refundLines.filter((l) => toDecimal(l.amount).gt(0))) {
+    const subj = await resolveFeeSubject(tx, line);
+    if (!subj) throw new Error('缺少退房结算费用科目');
+    itemCreates.push(
+      tx.financeBillItem.create({
+        data: {
+          companyId,
+          billId: bill.id,
+          billItemCode: `ZDMX-TF-${randomUUID().slice(0, 6).toUpperCase()}`,
+          feeSubjectId: subj.id,
+          level1Code: subj.groupCode,
+          level2Code: subj.subjectCode,
+          tradeDirection,
+          itemTradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
+          amount: line.amount,
+          costBearingParty: tradeDirection === 'PAYABLE' ? 'COMPANY' : counterpartyType,
+          remark: `${line.feeName}：${line.comment}`.slice(0, 255),
+        },
+      }),
+    );
+    signedNet =
+      tradeDirection === 'PAYABLE'
+        ? addMoney(signedNet, line.amount)
+        : subMoney(signedNet, line.amount);
   }
   await Promise.all(itemCreates);
 
