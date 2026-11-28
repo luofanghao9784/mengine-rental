@@ -20,6 +20,22 @@ import {
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
+import {
+  createTenantV2CheckoutSettlementBill,
+  resolveTenantV2CheckoutSettlement,
+  type TenantCheckoutRuntimeParams,
+} from './tenant-checkout-runtime';
+
+export interface TenantCheckoutSettlementLineInput {
+  key?: string;
+  feeName: string;
+  amount: string;
+  periodLabel?: string | null;
+  comment?: string;
+  manuallyEdited?: boolean;
+  level1Code?: string | null;
+  level2Code?: string | null;
+}
 
 export interface FinalizeCheckoutParams {
   contractId: string;
@@ -32,6 +48,15 @@ export interface FinalizeCheckoutParams {
   refundAccountEncrypted?: string | null;
   refundAccountMasked?: string | null;
   expectedVersion?: number;
+  checkoutNature?: 'NORMAL' | 'BREACH' | 'NO_DEAL';
+  penaltyAmount?: string;
+  prepaidElectricity?: { quantity: string; unitPrice: string } | null;
+  energyDeductTotal?: string;
+  settlementRefundLines?: TenantCheckoutSettlementLineInput[];
+  settlementDeductLines?: TenantCheckoutSettlementLineInput[];
+  checkoutRemark?: string | null;
+  /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
+  frozenTenantV2Settlement?: import('@mengine/domain-rules').TenantCheckoutSettlementResult;
 }
 
 /**
@@ -354,14 +379,34 @@ export async function finalizeCheckoutInTx(
   const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, params.actualCheckoutDate);
   const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
-  const preview = calculateCheckoutPreview({
-    depositMoney: await computeCheckoutDeposit(tx, c),
-    monthlyRent: toMoneyStr(c.rentPrice),
-    contractStart: c.contractStart.toISOString().slice(0, 10),
-    actualCheckoutDate: params.actualCheckoutDate,
-    unpaidBillDebtSum: debtSum,
-    extraAdjustments: params.adjustments,
-  });
+  const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
+  const runtimeParams = params as TenantCheckoutRuntimeParams;
+  let tenantV2Settlement = params.frozenTenantV2Settlement ?? null;
+  let preview: ReturnType<typeof calculateCheckoutPreview>;
+  if (isTenantV2 && tenantV2Settlement) {
+    const depositHeld = await computeCheckoutDeposit(tx, c);
+    preview = {
+      depositHeld,
+      proratedRentAmount: tenantV2Settlement.occupiedRentAmount,
+      unpaidBillsTotal: debtSum,
+      extraDeductTotal: tenantV2Settlement.deductTotal,
+      extraRefundTotal: tenantV2Settlement.refundTotal,
+      netRefundOrCollect: tenantV2Settlement.netRefundOrCollect,
+    };
+  } else if (isTenantV2) {
+    const tenantV2Resolved = await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams);
+    preview = tenantV2Resolved.preview;
+    tenantV2Settlement = tenantV2Resolved.settlement;
+  } else {
+    preview = calculateCheckoutPreview({
+      depositMoney: await computeCheckoutDeposit(tx, c),
+      monthlyRent: toMoneyStr(c.rentPrice),
+      contractStart: c.contractStart.toISOString().slice(0, 10),
+      actualCheckoutDate: params.actualCheckoutDate,
+      unpaidBillDebtSum: debtSum,
+      extraAdjustments: params.adjustments,
+    });
+  }
 
   // Cancel un-due future cycle bills whose period has not yet begun after checkout date
   await tx.financeBill.updateMany({
@@ -384,51 +429,63 @@ export async function finalizeCheckoutInTx(
     const direction = settlement.tradeDirection;
     const counterpartyType = c.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'LANDLORD';
     const absAmt = toMoneyStr(netDec.abs());
-    const subj =
-      (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'deposit' } })) ??
-      (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
-    if (subj) {
-      const adjNotes = (params.adjustments || [])
-        .map((a) => `${a.label}(${a.direction === 'DEDUCT' ? '扣' : '退'}¥${a.amount})`)
-        .join('、');
-      const bill = await tx.financeBill.create({
-        data: {
-          companyId,
-          billCode: `ZD-TF-${Date.now().toString().slice(-7)}-${randomUUID().slice(0, 3).toUpperCase()}`,
-          storeId: c.storeId,
-          housingId: c.housingId,
-          roomId: c.roomId,
-          contractId: c.id,
-          sourceType: 'CHECKOUT_SETTLEMENT',
-          tradeDirection: direction,
-          counterpartyType,
-          counterpartyName: c.counterpartyNameSnapshot,
-          propertyAddressSnapshot: c.propertyAddressSnapshot,
-          houseCodeSnapshot: c.houseCodeSnapshot,
-          billTerm: '退房结算单',
-          tradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
-          receivableAmount: absAmt,
-          realAmount: '0.00',
-          debtAmount: absAmt,
-          billStatus: 'PENDING',
-          salesmanMemberId: actorMemberId,
-        },
+    if (isTenantV2 && tenantV2Settlement) {
+      await createTenantV2CheckoutSettlementBill(tx, {
+        companyId,
+        actorMemberId,
+        contract: c,
+        params: runtimeParams,
+        settlement: tenantV2Settlement,
+        tradeDirection: direction,
+        absAmt,
       });
-      await tx.financeBillItem.create({
-        data: {
-          companyId,
-          billId: bill.id,
-          billItemCode: `ZDMX-TF-${randomUUID().slice(0, 6).toUpperCase()}`,
-          feeSubjectId: subj.id,
-          level1Code: subj.groupCode,
-          level2Code: subj.subjectCode,
-          tradeDirection: direction,
-          itemTradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
-          amount: absAmt,
-          costBearingParty: direction === 'PAYABLE' ? 'COMPANY' : counterpartyType,
-          remark: `退房结算(${params.checkoutTypeCode})${adjNotes ? `｜调整项: ${adjNotes}` : ''}`.slice(0, 255),
-        },
-      });
+    } else {
+      const subj =
+        (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'deposit' } })) ??
+        (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
+      if (subj) {
+        const adjNotes = (params.adjustments || [])
+          .map((a) => `${a.label}(${a.direction === 'DEDUCT' ? '扣' : '退'}¥${a.amount})`)
+          .join('、');
+        const bill = await tx.financeBill.create({
+          data: {
+            companyId,
+            billCode: `ZD-TF-${Date.now().toString().slice(-7)}-${randomUUID().slice(0, 3).toUpperCase()}`,
+            storeId: c.storeId,
+            housingId: c.housingId,
+            roomId: c.roomId,
+            contractId: c.id,
+            sourceType: 'CHECKOUT_SETTLEMENT',
+            tradeDirection: direction,
+            counterpartyType,
+            counterpartyName: c.counterpartyNameSnapshot,
+            propertyAddressSnapshot: c.propertyAddressSnapshot,
+            houseCodeSnapshot: c.houseCodeSnapshot,
+            billTerm: '退房结算单',
+            tradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
+            receivableAmount: absAmt,
+            realAmount: '0.00',
+            debtAmount: absAmt,
+            billStatus: 'PENDING',
+            salesmanMemberId: actorMemberId,
+          },
+        });
+        await tx.financeBillItem.create({
+          data: {
+            companyId,
+            billId: bill.id,
+            billItemCode: `ZDMX-TF-${randomUUID().slice(0, 6).toUpperCase()}`,
+            feeSubjectId: subj.id,
+            level1Code: subj.groupCode,
+            level2Code: subj.subjectCode,
+            tradeDirection: direction,
+            itemTradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
+            amount: absAmt,
+            costBearingParty: direction === 'PAYABLE' ? 'COMPANY' : counterpartyType,
+            remark: `退房结算(${params.checkoutTypeCode})${adjNotes ? `｜调整项: ${adjNotes}` : ''}`.slice(0, 255),
+          },
+        });
+      }
     }
   }
 

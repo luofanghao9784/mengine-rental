@@ -42,6 +42,8 @@ import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import { loadCoreFieldAccessContext } from '../property/property-registration.service';
+import { signedAllocationForBillItem } from './finance-allocation-display';
+import { sortBillItemsForSettlement } from './finance-settlement-order';
 import { redactLegacyArrearsPayload } from './arrears.service';
 
 export type FinanceBillListFilters = {
@@ -497,10 +499,12 @@ export class FinanceService {
           counterpartyName: string;
           propertyAddressSnapshot: string | null;
           tradeDate?: Date;
+          tradeDirection: string;
         };
         billItem?: {
           level1Code: string;
           level2Code: string;
+          tradeDirection: string;
           remark: string | null;
           feeSubject?: { subjectName: string } | null;
         } | null;
@@ -515,6 +519,7 @@ export class FinanceService {
       subjectName: string;
       level1Code: string;
       level2Code: string;
+      itemTradeDirection: string;
       remark: string | null;
       allocatedAmount: string;
     }> = [];
@@ -540,13 +545,20 @@ export class FinanceService {
           });
         }
       }
-      if (a.billItem) {
+      if (a.billItem && a.bill) {
+        const rawAlloc = a.allocatedAmount ? toMoneyStr(a.allocatedAmount) : toMoneyStr(f.tradeAmount);
+        const signed = signedAllocationForBillItem(
+          a.bill.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
+          a.billItem.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
+          rawAlloc,
+        );
         itemDetails.push({
           subjectName: a.billItem.feeSubject?.subjectName || a.billItem.level2Code,
           level1Code: a.billItem.level1Code,
           level2Code: a.billItem.level2Code,
+          itemTradeDirection: a.billItem.tradeDirection,
           remark: a.billItem.remark,
-          allocatedAmount: a.allocatedAmount ? toMoneyStr(a.allocatedAmount) : toMoneyStr(f.tradeAmount),
+          allocatedAmount: signed,
         });
       }
     }
@@ -652,7 +664,7 @@ export class FinanceService {
           salesman: { select: { displayName: true } },
           butler: { select: { displayName: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
-          flowAllocations: { include: { flow: true } },
+          flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
         },
       });
       if (!bill) {
@@ -680,16 +692,139 @@ export class FinanceService {
         })),
         flows: bill.flowAllocations.map((al) => ({
           id: al.flow.id,
+          billItemId: al.billItemId,
           serialNumber: al.flow.serialNumber,
           tradeDirection: al.flow.tradeDirection,
           paymentMethodCode: al.flow.paymentMethodCode,
-          allocatedAmount: toMoneyStr(al.allocatedAmount),
+          allocatedAmount: signedAllocationForBillItem(bill.tradeDirection, al.billItem.tradeDirection, al.allocatedAmount),
           finalAuditStatus: al.flow.finalAuditStatus,
           isReversed: al.flow.isReversed,
           transactionAt: al.flow.transactionAt.toISOString(),
         })),
       };
     });
+  }
+
+  private flowSerializeInclude = {
+    store: { select: { storeName: true } },
+    wallet: { select: { walletName: true, sonMerchantNo: true } },
+    allocations: {
+      include: {
+        bill: {
+          select: {
+            id: true,
+            billCode: true,
+            houseCodeSnapshot: true,
+            sourceType: true,
+            counterpartyName: true,
+            propertyAddressSnapshot: true,
+            tradeDate: true,
+            tradeDirection: true,
+          },
+        },
+        billItem: {
+          select: {
+            level1Code: true,
+            level2Code: true,
+            tradeDirection: true,
+            remark: true,
+            feeSubject: { select: { subjectName: true } },
+          },
+        },
+      },
+    },
+  } satisfies Prisma.FinanceFlowRecordInclude;
+
+  private async applySettleAllocationsInTx(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    bill: Prisma.FinanceBillGetPayload<{
+      include: { items: true };
+    }>,
+    flowId: string,
+    payAmt: ReturnType<typeof toDecimal>,
+  ): Promise<void> {
+    const orderedItems = sortBillItemsForSettlement(bill);
+    const offsetDirection = bill.tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
+    const hasOffsetItems = orderedItems.some((item) => item.tradeDirection === offsetDirection);
+    const currentDebt = toDecimal(bill.debtAmount);
+    const isFullSettlement = payAmt.gte(currentDebt);
+
+    if (hasOffsetItems && isFullSettlement) {
+      const primary = orderedItems.filter((item) => item.tradeDirection === bill.tradeDirection);
+      const offset = orderedItems.filter((item) => item.tradeDirection === offsetDirection);
+      let primaryAlloc = toDecimal(0);
+      let offsetAlloc = toDecimal(0);
+      for (const item of primary) {
+        const outstanding = toDecimal(item.amount).minus(item.realAmount);
+        if (outstanding.lte(0)) continue;
+        primaryAlloc = primaryAlloc.plus(outstanding);
+        await tx.financeFlowAllocation.create({
+          data: {
+            companyId: tenant.companyId,
+            flowId,
+            billId: bill.id,
+            billItemId: item.id,
+            allocatedAmount: toMoneyStr(outstanding),
+          },
+        });
+        await tx.financeBillItem.update({
+          where: { id: item.id },
+          data: { realAmount: toMoneyStr(item.amount) },
+        });
+      }
+      for (const item of offset) {
+        const outstanding = toDecimal(item.amount).minus(item.realAmount);
+        if (outstanding.lte(0)) continue;
+        offsetAlloc = offsetAlloc.plus(outstanding);
+        await tx.financeFlowAllocation.create({
+          data: {
+            companyId: tenant.companyId,
+            flowId,
+            billId: bill.id,
+            billItemId: item.id,
+            allocatedAmount: toMoneyStr(outstanding),
+          },
+        });
+        await tx.financeBillItem.update({
+          where: { id: item.id },
+          data: { realAmount: toMoneyStr(item.amount) },
+        });
+      }
+      const netAlloc = primaryAlloc.minus(offsetAlloc);
+      if (!netAlloc.eq(payAmt)) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          `Mixed bill net allocation (${toMoneyStr(netAlloc)}) must equal payment (${toMoneyStr(payAmt)})`,
+        );
+      }
+      return;
+    }
+
+    let remaining = payAmt;
+    for (const item of orderedItems) {
+      if (remaining.lte(0)) break;
+      if (hasOffsetItems && item.tradeDirection !== bill.tradeDirection) continue;
+      const itemOutstanding = toDecimal(item.amount).minus(item.realAmount);
+      if (itemOutstanding.lte(0)) continue;
+      const alloc = remaining.gt(itemOutstanding) ? itemOutstanding : remaining;
+      remaining = remaining.minus(alloc);
+
+      await tx.financeFlowAllocation.create({
+        data: {
+          companyId: tenant.companyId,
+          flowId,
+          billId: bill.id,
+          billItemId: item.id,
+          allocatedAmount: toMoneyStr(alloc),
+        },
+      });
+      await tx.financeBillItem.update({
+        where: { id: item.id },
+        data: { realAmount: addMoney(item.realAmount, alloc) },
+      });
+    }
   }
 
   async createBill(
@@ -907,7 +1042,11 @@ export class FinanceService {
             throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
           }
         }
-        return this.serializeFlow(existingFlow);
+        const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
+          where: { id: existingFlow.id },
+          include: this.flowSerializeInclude,
+        });
+        return this.serializeFlow(flowFull);
       }
 
       const bill = await tx.financeBill.findFirst({
@@ -960,29 +1099,7 @@ export class FinanceService {
         },
       });
 
-      // Allocate settlement sequentially across bill items
-      let remaining = payAmt;
-      for (const item of bill.items) {
-        if (remaining.lte(0)) break;
-        const itemOutstanding = toDecimal(item.amount).minus(item.realAmount);
-        if (itemOutstanding.lte(0)) continue;
-        const alloc = remaining.gt(itemOutstanding) ? itemOutstanding : remaining;
-        remaining = remaining.minus(alloc);
-
-        await tx.financeFlowAllocation.create({
-          data: {
-            companyId: tenant.companyId,
-            flowId: flow.id,
-            billId: bill.id,
-            billItemId: item.id,
-            allocatedAmount: toMoneyStr(alloc),
-          },
-        });
-        await tx.financeBillItem.update({
-          where: { id: item.id },
-          data: { realAmount: addMoney(item.realAmount, alloc) },
-        });
-      }
+      await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, payAmt);
 
       const nextReal = toDecimal(bill.realAmount).plus(payAmt);
       const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
@@ -1015,7 +1132,11 @@ export class FinanceService {
         tradeAmount: toMoneyStr(payAmt),
       });
 
-      return this.serializeFlow(flow);
+      const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
+        where: { id: flow.id },
+        include: this.flowSerializeInclude,
+      });
+      return this.serializeFlow(flowFull);
     });
   }
 
@@ -1063,24 +1184,7 @@ export class FinanceService {
           },
         });
 
-        for (const item of bill.items) {
-          const out = toDecimal(item.amount).minus(item.realAmount);
-          if (out.gt(0)) {
-            await tx.financeFlowAllocation.create({
-              data: {
-                companyId: tenant.companyId,
-                flowId: flow.id,
-                billId: bill.id,
-                billItemId: item.id,
-                allocatedAmount: toMoneyStr(out),
-              },
-            });
-            await tx.financeBillItem.update({
-              where: { id: item.id },
-              data: { realAmount: toMoneyStr(item.amount) },
-            });
-          }
-        }
+        await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, debt);
 
         await tx.financeBill.update({
           where: { id: bill.id },
@@ -1254,12 +1358,14 @@ export class FinanceService {
                     counterpartyName: true,
                     propertyAddressSnapshot: true,
                     tradeDate: true,
+                    tradeDirection: true,
                   },
                 },
                 billItem: {
                   select: {
                     level1Code: true,
                     level2Code: true,
+                    tradeDirection: true,
                     remark: true,
                     feeSubject: { select: { subjectName: true } },
                   },
@@ -1617,8 +1723,8 @@ export class FinanceService {
         },
       });
 
-      // Reopen affected bills and items
-      const billDeltas = new Map<string, string>();
+      // Reopen affected bills and items（保留分摊记录，汇总时排除 isReversed）
+      const affectedBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))];
       for (const alloc of flow.allocations) {
         const item = await tx.financeBillItem.findUnique({ where: { id: alloc.billItemId } });
         if (item) {
@@ -1628,13 +1734,12 @@ export class FinanceService {
             data: { realAmount: toDecimal(itemNextReal).isNegative() ? '0.00' : itemNextReal },
           });
         }
-        billDeltas.set(alloc.billId, addMoney(billDeltas.get(alloc.billId) || '0.00', alloc.allocatedAmount));
       }
 
-      for (const [billId, reversedAmt] of billDeltas.entries()) {
+      for (const billId of affectedBillIds) {
         const bill = await tx.financeBill.findUnique({ where: { id: billId } });
         if (!bill) continue;
-        const nextRealDec = toDecimal(bill.realAmount).minus(reversedAmt);
+        const nextRealDec = toDecimal(bill.realAmount).minus(flow.tradeAmount);
         const safeReal = nextRealDec.isNegative() ? toDecimal('0.00') : nextRealDec;
         const nextDebt = toDecimal(bill.receivableAmount).minus(safeReal);
         await tx.financeBill.update({
@@ -1681,7 +1786,7 @@ export class FinanceService {
 
       await appendOutboxEvent(tx, tenant.companyId, 'FinanceFlowRecord', flow.id, 'flow.reversed', {
         reversalFlowId: reversalFlow.id,
-        affectedBillIds: Array.from(billDeltas.keys()),
+        affectedBillIds,
       });
 
       return this.serializeFlow(reversalFlow);

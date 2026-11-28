@@ -14,6 +14,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { FinanceService } from './finance.service';
+import { signedAllocationForBillItem } from './finance-allocation-display';
 
 export const QFT_BILLS_SUMMARY_HEADERS = [
   '账单编号',
@@ -485,7 +486,15 @@ export class FinanceExcelService {
             const bill = alloc?.bill;
             const item = alloc?.billItem;
             const housing = bill?.housing;
-            const amt = alloc ? Number(alloc.allocatedAmount) : Number(f.tradeAmount);
+            const amt = alloc
+              ? Number(
+                  signedAllocationForBillItem(
+                    alloc.bill.tradeDirection,
+                    alloc.billItem!.tradeDirection,
+                    alloc.allocatedAmount,
+                  ),
+                )
+              : Number(f.tradeAmount);
             rows.push([
               f.serialNumber,
               f.store.city?.cityName || '',
