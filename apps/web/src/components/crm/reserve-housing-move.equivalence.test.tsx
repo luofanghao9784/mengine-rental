@@ -69,7 +69,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     ).toBe('pageSize=100&onlyMine=true');
   });
 
-  it('录入请求体与搬家前一致（金额提交不经 normalizeMoneyInput，首尾空格去掉，由服务端校验两位小数）', () => {
+  it('录入请求体字段口径：提交金额不经 normalizeMoneyInput，由服务端 decimalMoneySchema 归一成两位小数', () => {
     expect(
       buildReserveHousingFormBody({ form: form(), businessType: 'JOINT', plateType: 'PRIVATE', mode: 'create' }),
     ).toEqual({
