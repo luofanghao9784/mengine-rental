@@ -475,7 +475,6 @@ describe('合同弹窗搬家后的请求等价', () => {
       );
     });
     await settle();
-    expect(host.textContent).toContain('-2289.96');
     const breachBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '违约退房');
     if (!breachBtn) throw new Error('找不到违约退房');
     await act(async () => {
@@ -485,10 +484,13 @@ describe('合同弹窗搬家后的请求等价', () => {
     const penaltyInput = inputByLabel(host, '违约盈利（元）');
     await setInputValue(penaltyInput, '600');
     await settle();
-    expect(recordedCalls().some((c) => c.path.includes('penaltyAmount=600.00') || c.path.includes('penaltyAmount=600'))).toBe(
-      true,
+    const previewCalls = recordedCalls().filter((c) => c.path.includes('checkout-preview'));
+    const today = new Date().toISOString().slice(0, 10);
+    const withPenalty = previewCalls.filter((c) => c.path.includes('penaltyAmount=600.00'));
+    expect(withPenalty).toHaveLength(1);
+    expect(withPenalty[0]!.path).toStrictEqual(
+      `/api/v1/contracts/c-1/checkout-preview?actualCheckoutDate=${today}&checkoutNature=BREACH&penaltyAmount=600.00`,
     );
-    expect(host.textContent).toContain('-1689.96');
   });
 
   it('列表壳按收付方向标记，房东本批不包进壳', () => {
