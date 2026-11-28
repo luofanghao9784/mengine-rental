@@ -1,4 +1,5 @@
 export * from './money';
+export { REDACTED_PHONE } from './redacted-phone';
 export * from './crypto';
 export * from './data-scope';
 export * from './field-redaction';

@@ -20,6 +20,7 @@ import {
   resolveFieldVisible,
   hmacBlindIndex,
   REDACTED_MONEY,
+  REDACTED_PHONE,
   redactMoney,
   resolveContractRowActions,
   maskBankAccount,
@@ -776,7 +777,7 @@ export class ContractService {
       roomNumberSnapshot: c.roomNumberSnapshot,
       tenantNature: c.counterpartyNature ?? 'PERSONAL',
       counterpartyNameSnapshot: canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot),
-      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : REDACTED_MONEY,
+      counterpartyPhoneMasked: canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE,
       otherPhoneMasked: canSeePhone ? (c.otherPhoneMasked ?? null) : null,
       idAddress: canSeeAddress ? (c.idAddress ?? null) : null,
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
@@ -972,7 +973,7 @@ export class ContractService {
             canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'endDate', selfMatch));
 
         const personName = canSeeName ? c.counterpartyNameSnapshot : maskPersonName(c.counterpartyNameSnapshot);
-        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : '***********';
+        const personPhone = canSeePhone ? c.counterpartyPhoneMasked : REDACTED_PHONE;
         const rentPriceVal = canSeePrice ? toMoneyStr(c.rentPrice) : REDACTED_MONEY;
         const depositMoneyVal = canSeeDeposit ? toMoneyStr(c.depositMoney) : REDACTED_MONEY;
         const period =
@@ -3560,7 +3561,6 @@ export class ContractService {
           });
         }
 
-        const checkoutVersionAfterSubmit = c.version + 1;
         const approvalNo = `SP-TF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
         const payloadSnapshot: Record<string, unknown> = {
           contractNo: c.contractNo,
@@ -3576,7 +3576,6 @@ export class ContractService {
           refundAccountMasked: input.refundAccountNo ? maskBankAccount(input.refundAccountNo) : null,
           netRefundOrCollect: preview.netRefundOrCollect,
           preview,
-          expectedVersion: checkoutVersionAfterSubmit,
         };
         if (isTenantV2) {
           payloadSnapshot.checkoutNature = input.checkoutNature ?? 'NORMAL';

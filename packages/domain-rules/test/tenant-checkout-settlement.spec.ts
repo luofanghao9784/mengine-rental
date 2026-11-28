@@ -185,14 +185,26 @@ describe('租客退房结算纯函数（batch3-tenant-checkout）', () => {
     expect(result.settlementDisplayTotal).toBe('-4451.61');
   });
 
-  it('RC-12b 不变量：押金3000与未结6000均出现在应退/应扣行', () => {
+  it('RC-12b 不变量：押金与欠款各一条、不重算租期扣项', () => {
     const result = calculateTenantCheckoutSettlement({
       depositHeld: '3000.00',
       unpaidDebt: '6000.00',
       penaltyAmount: '0.00',
     });
-    expect(result.refundLines.some((l) => l.feeName === '押金' && l.amount === '3000.00')).toBe(true);
-    expect(result.deductLines.some((l) => l.feeName === '欠款' && l.amount === '6000.00')).toBe(true);
+    expect(result.refundLines).toEqual([
+      expect.objectContaining({ feeName: '押金', amount: '3000.00', level2Code: 'deposit' }),
+    ]);
+    expect(result.deductLines).toEqual([
+      expect.objectContaining({
+        feeName: '欠款',
+        amount: '6000.00',
+        comment: '退房前未结清账单',
+        level2Code: null,
+      }),
+    ]);
+    expect(result.deductLines.filter((l) => l.level2Code === 'rent')).toHaveLength(0);
+    expect(result.refundLines.filter((l) => l.feeName === '押金')).toHaveLength(1);
+    expect(result.deductLines.filter((l) => l.feeName === '欠款')).toHaveLength(1);
   });
 
   it('RC-12b2 违约金1500独立扣项', () => {
