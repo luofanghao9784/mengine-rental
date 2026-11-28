@@ -123,11 +123,13 @@ describe('租客合同列表对齐', () => {
   let root: Root;
   const signed: string[] = [];
   const checkouts: string[] = [];
+  const notices: string[] = [];
 
   beforeEach(() => {
     calls.length = 0;
     signed.length = 0;
     checkouts.length = 0;
+    notices.length = 0;
     apiRequest.mockReset();
     apiDownloadFile.mockReset();
     apiRequest.mockImplementation(async (path: string) => {
@@ -173,7 +175,7 @@ describe('租客合同列表对齐', () => {
             onCheckout={(item) => checkouts.push(item.id)}
             onExchange={() => undefined}
             onRenew={() => undefined}
-            onNotice={() => undefined}
+            onNotice={(message) => notices.push(message)}
             onError={() => undefined}
           />
         </Harness>,
@@ -242,6 +244,23 @@ describe('租客合同列表对齐', () => {
     expect(pager?.textContent?.replace(/\s+/g, ' ').trim()).toBe('第 1 页/共 5 条');
   });
 
+  it('默认视图和列设置打开待采集占位', async () => {
+    await mount();
+    await act(async () => {
+      buttonByText(host, '默认视图').click();
+    });
+    expect(host.querySelector('[role="dialog"][aria-label="默认视图"] h3')?.textContent).toBe('默认视图');
+    expect(host.querySelector('[role="dialog"][aria-label="默认视图"] p')?.textContent).toBe('待采集');
+    await act(async () => {
+      buttonByText(host, '关闭').click();
+    });
+    await act(async () => {
+      buttonByText(host, '列设置').click();
+    });
+    expect(host.querySelector('[role="dialog"][aria-label="列设置"] h3')?.textContent).toBe('列设置');
+    expect(host.querySelector('[role="dialog"][aria-label="列设置"] p')?.textContent).toBe('待采集');
+  });
+
   it('行操作按显示态和数据版本区分，遮蔽金额不会变成 NaN', async () => {
     await mount();
     const tr = (...parts: string[]) => {
@@ -270,6 +289,18 @@ describe('租客合同列表对齐', () => {
     expect(buttons(active)).toEqual(['查看', '更多']);
     const settled = tr('已退房');
     expect(buttons(settled)).toEqual(['上传', '更多']);
+    await act(async () => {
+      buttonByText(settled, '更多').click();
+    });
+    expect(buttons(settled)).toEqual(['上传', '更多', '删除']);
+    await act(async () => {
+      buttonByText(settled, '删除').click();
+    });
+    await act(async () => {
+      buttonByText(host, '确认删除').click();
+    });
+    expect(notices).toEqual(['删除未接入']);
+    expect(calls.every((path) => !path.toLowerCase().includes('delete'))).toBe(true);
     expect(cells(settled)[8]).toBe('***');
     expect(cells(settled)[9]).toBe('***');
     expect(cells(settled).some((cell) => cell?.includes('NaN'))).toBe(false);
