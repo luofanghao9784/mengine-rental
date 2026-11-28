@@ -24,7 +24,6 @@ const TENANT_MONEY = '1500.00';
 const LANDLORD_MONEY = '1000.00';
 const LANDLORD_DEPOSIT = '2000.00';
 const HIDDEN_MONEY = '***';
-const HIDDEN_PHONE = '***********';
 
 describe('全房通房东合同列表', () => {
   let app: NestFastifyApplication;
