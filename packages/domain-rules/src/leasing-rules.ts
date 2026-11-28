@@ -761,14 +761,34 @@ function allocateAnnualAmountToStages(
   return perStage;
 }
 
-/** Integer costMethod, including numeric strings such as "1". Non-integers are ignored. */
-function readFeeCostMethod(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isInteger(raw)) return raw;
+/** 整数 costMethod；纯整数字符串如 "1" 可解析；非整数（含 "1.0"）返回 null，正算与回推共用。 */
+export function readFeeCostMethod(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw)) return raw;
   if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) {
     const parsed = Number(raw.trim());
     if (Number.isSafeInteger(parsed)) return parsed;
   }
   return null;
+}
+
+/** 从合同快照 JSON 解析其他费行；与 property-registration / contract 详情展示共用。 */
+export function coerceStoredOtherFeeRows(
+  raw: unknown,
+): OtherFeePreviewInput[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const fees: OtherFeePreviewInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const costMethod = readFeeCostMethod(row.costMethod);
+    if (costMethod === null) continue;
+    fees.push({
+      costName: typeof row.costName === 'string' ? row.costName : '',
+      costMethod,
+      costMoney: row.costMoney == null ? '0' : String(row.costMoney),
+    });
+  }
+  return fees;
 }
 
 function allocateFeesToStages(

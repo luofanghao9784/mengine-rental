@@ -92,6 +92,21 @@ import { SearchableMemberSelect, type SearchableOption } from '@/components/prop
 import { TransferStoreModal } from '@/components/property/transfer-store-modal';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
+import {
+  appendRoomListPaging,
+  buildRoomListFilterParams,
+  buildRoomListFilterSignature,
+  formatRoomListAggregateMoney,
+  formatRoomListTotalMeta,
+  QFT_ROOM_LIST_DEBOUNCE_MS,
+  QFT_ROOM_LIST_DEFAULT_PAGE_SIZE,
+  QFT_ROOM_LIST_PAGE_SIZE_OPTIONS,
+  QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE,
+  type RoomListFilterInput,
+  type RoomListQueryState,
+  usesServerRoomPagination,
+} from '@/lib/room-list-query';
+import { useDebouncedValue } from '@/lib/use-debounced-value';
 import { BUSINESS_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
 
 interface RoomRow {
@@ -184,7 +199,27 @@ interface RoomStats {
   treatCheckoutRooms?: number;
   treatBarterRooms?: number;
   treatSubleaseRooms?: number;
+  /** 底栏「未租」= 未租 + 已定（全房通「未租含已定、含冻结」）。 */
+  unleasedRooms: number;
+  /** 在租租客合同月租合计；对本角色有不可见行时是 `'***'`。 */
+  totalTenantRent: string;
+  /** 在租租客合同押金合计；对本角色有不可见行时是 `'***'`。 */
+  totalTenantDeposit: string;
+  /** 挂牌定价合计（旧字段，保留给其它调用方，底栏不再使用）。 */
   expectedMonthlyRentTotal: string;
+  /**
+   * 药丸计数：后端固定去掉 `leaseState` / `subState` 再统计，
+   * 否则点「可租」后「全部」会变成可租数、「已定」「已租」会变成 0。
+   */
+  pillCounts: {
+    totalRooms: number;
+    vacantRooms: number;
+    reservedRooms: number;
+    leasedRooms: number;
+    expiredRooms: number;
+    frozenRooms: number;
+    unleasedRooms: number;
+  };
 }
 
 function formatQftLeaseDuration(start?: string | null, end?: string | null): string {
@@ -375,7 +410,8 @@ export function PropertyContent() {
   const [frozenColCount, setFrozenColCount] = useState(2);
   const [rowDensity, setRowDensity] = useState<'COMPACT' | 'DEFAULT' | 'RELAXED'>('DEFAULT');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
+  // 默认每页 30 条（内部约定，待与全房通核对，验收表 R-42）
+  const [pageSize, setPageSize] = useState(QFT_ROOM_LIST_DEFAULT_PAGE_SIZE);
   const [wholeSortMode, setWholeSortMode] = useState<'address' | 'time'>('address');
   const [landlordStateFilter, setLandlordStateFilter] = useState<'ALL' | 'FULL_LEASED' | 'PARTIAL_VACANT' | 'FROZEN' | 'MINE'>('ALL');
   const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
@@ -644,46 +680,66 @@ export function PropertyContent() {
     newTenantPhone: '',
   });
 
-  const queryParams = new URLSearchParams({ pageSize: '100' });
-  if (businessType) queryParams.set('businessType', businessType);
-  if (leaseState && leaseState !== 'UNLEASED') queryParams.set('leaseState', leaseState);
-  if (opFilter !== 'ALL') queryParams.set('subState', opFilter);
-  if (storeFilter) queryParams.set('storeId', storeFilter);
-  const mergedKw = [keyword.trim(), houseCodeInput.trim()].filter(Boolean).join(' ');
-  if (mergedKw) queryParams.set('keyword', mergedKw);
-  if (extFilters.searchValue.trim()) {
-    queryParams.set('searchField', extFilters.searchField);
-    queryParams.set('searchValue', extFilters.searchValue.trim());
-  }
-  if (extFilters.staffMemberId) {
-    queryParams.set('staffRole', extFilters.staffRole);
-    queryParams.set('staffMemberId', extFilters.staffMemberId);
-  }
-  if (extFilters.decorationState) queryParams.set('decorationState', extFilters.decorationState);
-  if (extFilters.minPrice.trim()) queryParams.set('minPrice', extFilters.minPrice.trim());
-  if (extFilters.maxPrice.trim()) queryParams.set('maxPrice', extFilters.maxPrice.trim());
-  if (extFilters.minFloorPrice.trim()) queryParams.set('minFloorPrice', extFilters.minFloorPrice.trim());
-  if (extFilters.maxFloorPrice.trim()) queryParams.set('maxFloorPrice', extFilters.maxFloorPrice.trim());
-  if (extFilters.orientation.trim()) queryParams.set('orientation', extFilters.orientation.trim());
-  if (extFilters.minFloor.trim()) queryParams.set('minFloor', extFilters.minFloor.trim());
-  if (extFilters.maxFloor.trim()) queryParams.set('maxFloor', extFilters.maxFloor.trim());
-  if (extFilters.minArea.trim()) queryParams.set('minArea', extFilters.minArea.trim());
-  if (extFilters.maxArea.trim()) queryParams.set('maxArea', extFilters.maxArea.trim());
-  if (extFilters.houseTag.trim()) queryParams.set('houseTag', extFilters.houseTag.trim());
-  if (extFilters.minVacantDays.trim()) queryParams.set('minVacantDays', extFilters.minVacantDays.trim());
-  if (extFilters.salesmanMemberId) queryParams.set('salesmanMemberId', extFilters.salesmanMemberId);
-  if (extFilters.butlerMemberId) queryParams.set('butlerMemberId', extFilters.butlerMemberId);
-  if (extFilters.hasPrivateBath) queryParams.set('hasPrivateBath', 'true');
-  if (extFilters.hasBalcony) queryParams.set('hasBalcony', 'true');
-  if (extFilters.hasAirConditioner) queryParams.set('hasAirConditioner', 'true');
-  if (extFilters.hasSmartLock) queryParams.set('hasSmartLock', 'true');
-  if (extFilters.hasSmartMeter) queryParams.set('hasSmartMeter', 'true');
-  if (extFilters.onlyDirty) queryParams.set('onlyDirty', 'true');
-  if (extFilters.onlyFrozen) queryParams.set('onlyFrozen', 'true');
-  if (extFilters.onlyConfiguring) queryParams.set('onlyConfiguring', 'true');
-  if (extFilters.onlyExpired) queryParams.set('onlyExpired', 'true');
-  if (extFilters.burnHouseOnly) queryParams.set('burnHouseOnly', 'true');
-  if (extFilters.onlyWegArrears) queryParams.set('onlyWegArrears', 'true');
+  /**
+   * 列表与底栏聚合共用同一份筛选入参。
+   * 页码 / 每页条数由 `buildRoomListQuery` 追加，两个请求不会各自筛一遍。
+   */
+  const roomListFilterInput: RoomListFilterInput = {
+    businessType,
+    // 「未租」药丸是 VACANT + RESERVED 的合并口径，不能直接下推成 leaseState，
+    // 由服务端筛选 `leaseState=UNLEASED` 处理；这里原样透传。
+    leaseState,
+    opFilter,
+    storeFilter,
+    keyword,
+    houseCodeInput,
+    searchField: extFilters.searchField,
+    searchValue: extFilters.searchValue,
+    staffRole: extFilters.staffRole,
+    staffMemberId: extFilters.staffMemberId,
+    decorationState: extFilters.decorationState,
+    minPrice: extFilters.minPrice,
+    maxPrice: extFilters.maxPrice,
+    minFloorPrice: extFilters.minFloorPrice,
+    maxFloorPrice: extFilters.maxFloorPrice,
+    orientation: extFilters.orientation,
+    minFloor: extFilters.minFloor,
+    maxFloor: extFilters.maxFloor,
+    minArea: extFilters.minArea,
+    maxArea: extFilters.maxArea,
+    roomTypeName: extFilters.roomTypeName,
+    houseTag: extFilters.houseTag,
+    minVacantDays: extFilters.minVacantDays,
+    salesmanMemberId: extFilters.salesmanMemberId,
+    butlerMemberId: extFilters.butlerMemberId,
+    hasPrivateBath: extFilters.hasPrivateBath,
+    hasBalcony: extFilters.hasBalcony,
+    hasAirConditioner: extFilters.hasAirConditioner,
+    hasSmartLock: extFilters.hasSmartLock,
+    hasSmartMeter: extFilters.hasSmartMeter,
+    onlyDirty: extFilters.onlyDirty,
+    onlyFrozen: extFilters.onlyFrozen,
+    onlyConfiguring: extFilters.onlyConfiguring,
+    onlyExpired: extFilters.onlyExpired,
+    burnHouseOnly: extFilters.burnHouseOnly,
+    onlyWegArrears: extFilters.onlyWegArrears,
+  };
+  const roomListFilterSignature = buildRoomListFilterSignature(roomListFilterInput);
+  /** 防抖后的筛选签名：快速连续输入只发最后一次请求。 */
+  const debouncedFilterSignature = useDebouncedValue(roomListFilterSignature, QFT_ROOM_LIST_DEBOUNCE_MS);
+  const viewState: RoomListQueryState = { viewMode, subView };
+  const serverPagination = usesServerRoomPagination(viewState);
+  const roomListQueryString = appendRoomListPaging(debouncedFilterSignature, viewState, page, pageSize);
+  /**
+   * 统计与列表共用**防抖后**的筛选串。
+   * 不再用未防抖的 `roomListFilterInput`：那样每敲一个字就发一次统计请求，
+   * 而且底栏会和防抖后的列表短暂对不上。
+   * 分页参数不带——聚合与页码无关；`leaseState` / `subState` 照常带上，
+   * 由后端拆成「底栏按全部筛选」+「药丸按去掉这两维」两套计数。
+   */
+  const statsQueryString = debouncedFilterSignature;
+  /** 导出沿用列表筛选（不含分页），服务端固定导全量。 */
+  const queryParams = buildRoomListFilterParams(roomListFilterInput);
 
   const hasExtendedFilters = Boolean(
     houseCodeInput.trim() ||
@@ -717,17 +773,45 @@ export function PropertyContent() {
       extFilters.onlyWegArrears,
   );
 
-  const statsParams = new URLSearchParams();
-  if (businessType) statsParams.set('businessType', businessType);
-  if (storeFilter) statsParams.set('storeId', storeFilter);
-
-  const { data: roomsRaw, isLoading } = useQuery({
-    queryKey: ['rooms', profile?.companyId, queryParams.toString()],
+  const { data: roomsPage, isLoading } = useQuery({
+    queryKey: ['rooms', profile?.companyId, roomListQueryString, debouncedFilterSignature],
     enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<RoomRow[]>(`/api/v1/rooms?${queryParams.toString()}`)).data,
+    queryFn: async () => {
+      const res = await apiRequest<RoomRow[]>(`/api/v1/rooms?${roomListQueryString}`);
+      return { items: res.data, total: res.meta?.pagination?.total ?? res.data.length };
+    },
+    // 切到「房东信息」tab 会换 query key（快照模式），切回来时先用上一次的页数据，
+    // 避免表格闪一下空态。分页与筛选变化仍走新的 key，不会串数据。
+    placeholderData: (previous) => previous,
+  });
+  const roomsRaw = roomsPage?.items;
+  /** 服务端返回的真实总条数（不是已加载条数）。 */
+  const roomsTotal = roomsPage?.total ?? 0;
+
+  /**
+   * 选房弹窗（换房、CRM 带入签约）需要的是「全部空置房」，不是当前页。
+   * 列表改服务端分页后不能再拿 `roomsRaw` 当全量用，这里显式取一次
+   * 空置房快照（`leaseState=VACANT`，上限 100），与列表分页互不影响。
+   */
+  const vacantRoomsParams = new URLSearchParams({
+    leaseState: 'VACANT',
+    pageSize: String(QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE),
+  });
+  if (businessType) vacantRoomsParams.set('businessType', businessType);
+  if (storeFilter) vacantRoomsParams.set('storeId', storeFilter);
+  const { data: vacantRoomsForPicker } = useQuery({
+    queryKey: ['rooms-vacant-picker', profile?.companyId, vacantRoomsParams.toString()],
+    enabled: Boolean(profile),
+    queryFn: async () =>
+      (await apiRequest<RoomRow[]>(`/api/v1/rooms?${vacantRoomsParams.toString()}`)).data.filter(
+        (r) => r.leaseState === 'VACANT' && !r.isFrozen,
+      ),
   });
 
-  const centralizedHousingParams = new URLSearchParams({ businessType: 'CENTRALIZED', pageSize: '200' });
+  const centralizedHousingParams = new URLSearchParams({
+    businessType: 'CENTRALIZED',
+    pageSize: String(QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE),
+  });
   if (storeFilter) centralizedHousingParams.set('storeId', storeFilter);
   const { data: centralizedHousingsList } = useQuery({
     queryKey: ['housings', profile?.companyId, centralizedHousingParams.toString()],
@@ -755,18 +839,9 @@ export function PropertyContent() {
   });
 
   const rooms = useMemo(() => {
-    const base = [...(roomsRaw || [])];
-    const rtKw = extFilters.roomTypeName.trim().toLowerCase();
-    let list = rtKw ? base.filter((r) => (r.roomTypeName || '').toLowerCase().includes(rtKw)) : base;
-    if (leaseState === 'UNLEASED') {
-      list = list.filter((r) => r.leaseState === 'VACANT' || r.leaseState === 'RESERVED');
-    }
-    if (extFilters.searchValue.trim() && (extFilters.searchField === 'tenantName' || extFilters.searchField === 'tenantPhone')) {
-      const sv = extFilters.searchValue.trim().toLowerCase();
-      list = list.filter((r) =>
-        `${r.activeTenantNameMasked || ''} ${r.activeTenantPhoneMasked || ''}`.toLowerCase().includes(sv),
-      );
-    }
+    // 所有筛选（含「未租 = 未租 + 已定」的合并口径）都已在服务端生效，
+    // 这里只剩展示排序，不能再对已加载页做过滤，否则总数与列表条数对不上。
+    const list = [...(roomsRaw || [])];
     if (businessType === 'WHOLE' && viewMode === 'grid' && wholeSortMode === 'time') {
       return [...list].sort((a, b) => b.vacantDays - a.vacantDays);
     }
@@ -793,12 +868,17 @@ export function PropertyContent() {
       });
     }
     return list;
-  }, [roomsRaw, leaseState, extFilters.roomTypeName, extFilters.searchField, extFilters.searchValue, businessType, viewMode, wholeSortMode, tableSort]);
+  }, [roomsRaw, businessType, viewMode, wholeSortMode, tableSort]);
 
+  /**
+   * 列表视图的数据已经是服务端分页后的当前页，直接渲染；
+   * 房态图 / 经典分屏是一次性快照，仍需在前端切片（快照本身已限制条数）。
+   */
   const pagedRooms = useMemo(() => {
+    if (serverPagination) return rooms;
     const start = (page - 1) * pageSize;
     return rooms.slice(start, start + pageSize);
-  }, [rooms, page, pageSize]);
+  }, [rooms, page, pageSize, serverPagination]);
 
   const groupedHousings = useMemo(() => {
     const groups = new Map<
@@ -851,9 +931,9 @@ export function PropertyContent() {
   }, [rooms, businessType, centralizedHousingsList]);
 
   const { data: stats } = useQuery({
-    queryKey: ['room-stats', profile?.companyId, businessType, storeFilter],
+    queryKey: ['room-stats', profile?.companyId, statsQueryString],
     enabled: Boolean(profile),
-    queryFn: async () => (await apiRequest<RoomStats>(`/api/v1/rooms/statistics?${statsParams.toString()}`)).data,
+    queryFn: async () => (await apiRequest<RoomStats>(`/api/v1/rooms/statistics?${statsQueryString}`)).data,
   });
 
   const { data: orgTree } = useQuery({
@@ -1613,7 +1693,7 @@ export function PropertyContent() {
         setExtendModalRoom(targetRoom);
         break;
       case 'exchange': {
-        const firstVacant = (roomsRaw || []).find((x) => x.leaseState === 'VACANT' && !x.isFrozen);
+        const firstVacant = (vacantRoomsForPicker || []).find((x) => x.id !== targetRoom.id);
         setExchangeForm({
           targetRoomId: firstVacant?.id || '',
           exchangeDate: new Date().toISOString().slice(0, 10),
@@ -1780,14 +1860,27 @@ export function PropertyContent() {
     return filteredLandlordHousings.slice(start, start + pageSize);
   }, [filteredLandlordHousings, page, pageSize]);
 
-  const totalRoomRent = useMemo(
-    () => rooms.reduce((s, r) => s + Number(r.activeLeasePrice || r.pricingAmount || 0), 0),
-    [rooms],
-  );
-  const totalRoomDeposit = useMemo(
-    () => rooms.reduce((s, r) => s + Number(r.activeContractDeposit || 0), 0),
-    [rooms],
-  );
+  /**
+   * 底栏「总租客租金 / 总租客押金」全部来自服务端聚合（`getRoomStatistics`），
+   * 不再对已加载的最多 100 行求和，也不再用空置房定价顶替在租租金（R-40）。
+   * 金额不可见时后端返回 `'***'`，这里原样展示。
+   */
+  const totalRoomRent = stats?.totalTenantRent ?? '0.00';
+  const totalRoomDeposit = stats?.totalTenantDeposit ?? '0.00';
+  const leftRoomSummary = `【总租客租金：${formatRoomListAggregateMoney(totalRoomRent)} | 总租客押金：${formatRoomListAggregateMoney(totalRoomDeposit)}】`;
+  const rightRoomMeta = formatRoomListTotalMeta(stats);
+
+  /**
+   * 筛选变化一律回第 1 页：否则在第 5 页搜一个只有 12 条结果的词，
+   * 会请求第 5 页而拿到空列表，看起来像「搜不到」。
+   * 防抖后的签名才回页，避免逐字符输入时反复抖动页码。
+   */
+  const lastFilterSignatureRef = useRef(debouncedFilterSignature);
+  useEffect(() => {
+    if (lastFilterSignatureRef.current === debouncedFilterSignature) return;
+    lastFilterSignatureRef.current = debouncedFilterSignature;
+    setPage(1);
+  }, [debouncedFilterSignature]);
 
   const drawerFilters = {
     ...extFilters,
@@ -2266,7 +2359,7 @@ export function PropertyContent() {
                     {
                       key: 'ALL',
                       label: '全部',
-                      count: stats?.totalRooms ?? 0,
+                      count: stats?.pillCounts.totalRooms ?? 0,
                       active: !leaseState && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('');
@@ -2277,7 +2370,7 @@ export function PropertyContent() {
                     {
                       key: 'VACANT',
                       label: '可租',
-                      count: stats?.vacantRooms ?? 0,
+                      count: stats?.pillCounts.vacantRooms ?? 0,
                       active: leaseState === 'VACANT' && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('VACANT');
@@ -2288,7 +2381,7 @@ export function PropertyContent() {
                     {
                       key: 'RESERVED',
                       label: '已定',
-                      count: stats?.reservedRooms ?? 0,
+                      count: stats?.pillCounts.reservedRooms ?? 0,
                       active: leaseState === 'RESERVED' && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('RESERVED');
@@ -2299,7 +2392,7 @@ export function PropertyContent() {
                     {
                       key: 'FROZEN',
                       label: '冻结',
-                      count: stats?.frozenRooms ?? 0,
+                      count: stats?.pillCounts.frozenRooms ?? 0,
                       active: opFilter === 'FROZEN',
                       onClick: () => {
                         setLeaseState('');
@@ -2317,7 +2410,7 @@ export function PropertyContent() {
                   {
                     key: 'UNLEASED',
                     label: '未租',
-                    count: (stats?.vacantRooms ?? 0) + (stats?.reservedRooms ?? 0),
+                    count: stats?.pillCounts.unleasedRooms ?? 0,
                     active: leaseState === 'UNLEASED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'UNLEASED' ? '' : 'UNLEASED');
@@ -2328,7 +2421,7 @@ export function PropertyContent() {
                   {
                     key: 'LEASED',
                     label: '已租',
-                    count: stats?.leasedRooms ?? 0,
+                    count: stats?.pillCounts.leasedRooms ?? 0,
                     active: leaseState === 'LEASED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'LEASED' ? '' : 'LEASED');
@@ -2339,7 +2432,7 @@ export function PropertyContent() {
                   {
                     key: 'EXPIRED',
                     label: '已到期',
-                    count: stats?.expiredRooms ?? 0,
+                    count: stats?.pillCounts.expiredRooms ?? 0,
                     active: leaseState === 'EXPIRED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'EXPIRED' ? '' : 'EXPIRED');
@@ -2943,14 +3036,15 @@ export function PropertyContent() {
             <QftPagination
               page={page}
               pageSize={pageSize}
-              total={rooms.length}
+              total={roomsTotal}
               onPageChange={setPage}
               onPageSizeChange={(n) => {
                 setPageSize(n);
                 setPage(1);
               }}
-              leftSummary={`【总租客租金：¥${totalRoomRent.toFixed(2)}元 | 总租客押金：¥${totalRoomDeposit.toFixed(2)}元】`}
-              rightMeta={`合计 ${stats?.totalRooms ?? rooms.length} 间：未租 ${(stats?.vacantRooms ?? 0) + (stats?.reservedRooms ?? 0)} 间、已租 ${stats?.leasedRooms ?? 0} 间`}
+              leftSummary={leftRoomSummary}
+              rightMeta={rightRoomMeta}
+              pageSizeOptions={QFT_ROOM_LIST_PAGE_SIZE_OPTIONS}
             />
           </div>
         )}
@@ -2961,11 +3055,12 @@ export function PropertyContent() {
             pagination={{
               page,
               pageSize,
-              total: rooms.length,
+              total: roomsTotal,
               onPageChange: setPage,
               onPageSizeChange: setPageSize,
-              leftSummary: `【总租客租金：¥${totalRoomRent.toFixed(2)}元 | 总租客押金：¥${totalRoomDeposit.toFixed(2)}元】`,
-              rightMeta: `合计 ${stats?.totalRooms ?? rooms.length} 间：未租 ${(stats?.vacantRooms ?? 0) + (stats?.reservedRooms ?? 0)} 间、已租 ${stats?.leasedRooms ?? 0} 间`,
+              leftSummary: leftRoomSummary,
+              rightMeta: rightRoomMeta,
+              pageSizeOptions: QFT_ROOM_LIST_PAGE_SIZE_OPTIONS,
             }}
             beforeTable={selectedRoomIds.length > 0 && (
               <div className="mx-3.5 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#bfd6ff] bg-[#f4f8ff] px-3 py-1.5 text-[12px]">
@@ -4325,14 +4420,18 @@ export function PropertyContent() {
                   className="w-full"
                 >
                   <option value="">请选择空置房间...</option>
-                  {(roomsRaw || [])
-                    .filter((r) => r.leaseState === 'VACANT' && !r.isFrozen)
+                  {(vacantRoomsForPicker || [])
                     .map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.communityName || ''} {r.doorNumber || ''} · {r.roomNumber}（¥{r.pricingAmount}/月）
                       </option>
                     ))}
                 </MwSelect>
+                {(vacantRoomsForPicker?.length ?? 0) >= QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE && (
+                  <p className="mt-1 text-[11px] text-[#a43e42]">
+                    仅列出前 {QFT_ROOM_LIST_SNAPSHOT_PAGE_SIZE} 间空置房；更多房源请用综合查询缩小范围，或在房态列表中点「登记」。
+                  </p>
+                )}
                 <p className="mt-1.5 text-[11px] text-[#8b8fa3]">
                   也可先关闭此弹窗，直接在房态列表或房态图中点击任意空房的“登记”按钮带入签约。
                 </p>
@@ -4801,8 +4900,8 @@ export function PropertyContent() {
                   onChange={(e) => setExchangeForm({ ...exchangeForm, targetRoomId: e.target.value })}
                   className="mt-1 w-full"
                 >
-                  {(roomsRaw || [])
-                    .filter((x) => x.leaseState === 'VACANT' && !x.isFrozen && x.id !== exchangeModalRoom.id)
+                  {(vacantRoomsForPicker || [])
+                    .filter((x) => x.id !== exchangeModalRoom.id)
                     .map((v) => (
                       <option key={v.id} value={v.id}>
                         {v.communityName} · {v.doorNumber} · {v.roomNumber} (¥{v.pricingAmount}/月)
@@ -5245,7 +5344,7 @@ export function PropertyContent() {
                 <QrCode className="h-32 w-32 text-[#245ce5]" />
               </div>
               <p className="text-[12px] text-[#526077]">
-                当前门店可租房源 <strong className="text-[#191b2e]">{stats?.vacantRooms ?? 0}</strong> 间，扫码直连租客端预约看房与在线签约。
+                当前门店可租房源 <strong className="text-[#191b2e]">{stats?.pillCounts.vacantRooms ?? 0}</strong> 间，扫码直连租客端预约看房与在线签约。
               </p>
               <button type="button" onClick={() => setQrOpen(false)} className="mw-btn-primary w-full py-2 text-[12.5px] font-medium">
                 关闭
