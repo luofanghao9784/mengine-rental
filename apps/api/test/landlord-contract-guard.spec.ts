@@ -222,8 +222,8 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     expect(res.status).toBe(400);
     expect(res.json.error?.message).toContain('该接口仅用于租客合同');
     const text = JSON.stringify(res.json);
-    expect(text.includes('99999')).toBe(false);
-    expect(text.includes(LANDLORD_SEED_DEPOSIT)).toBe(false);
+    expect(text.includes('99999')).toEqual(false);
+    expect(text.includes(LANDLORD_SEED_DEPOSIT)).toEqual(false);
   }
 
   async function seedLegacyLandlordNetOnly(): Promise<string> {
@@ -276,7 +276,9 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
         where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
         select: { id: true },
       });
-      expect(lc).toBeTruthy();
+      if (!lc) {
+        throw new Error('登记后未找到房东合同');
+      }
       await tx.contractTreaty.update({
         where: { id: lc!.id },
         data: {
@@ -485,8 +487,8 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       token: salesmanToken,
       body: { depositMoney: '99999.00' },
     });
-    expect([400, 404]).toContain(rej.status);
-    expect(JSON.stringify(rej.json).includes(LANDLORD_SEED_DEPOSIT)).toBe(false);
+    expect(rej.status).toBe(404);
+    expect(JSON.stringify(rej.json).includes(LANDLORD_SEED_DEPOSIT)).toEqual(false);
 
     const rollback = await req('PATCH', `/api/v1/contracts/${selfTenantContractId}`, {
       token: adminToken,
