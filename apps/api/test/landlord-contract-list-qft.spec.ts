@@ -44,10 +44,14 @@ describe('全房通房东合同列表', () => {
   let landlordId = '';
   let landlordName = '';
   let landlordPhone = '';
+  let landlordPhone2 = '';
   let landlordDoor = '';
   let tenantMoneyId = '';
   let landlordStoreBId = '';
   let landlordId2 = '';
+  let landlordPendingId = '';
+  const sortLandlordIds: string[] = [];
+  let r6MaskToken = '';
   const salesmanName = '测试-勿用 业务员';
 
   const createdPositionIds: string[] = [];
@@ -83,6 +87,10 @@ describe('全房通房东合同列表', () => {
   async function list(token: string, rentType: 'LANDLORD_PAYABLE' | 'TENANT_RECEIVABLE', query: Record<string, string>) {
     const params = new URLSearchParams({ rentType, pageSize: '100', ...query });
     return req('GET', `/api/v1/contracts?${params.toString()}`, { token });
+  }
+
+  function idsOf(res: { json: { data: Array<{ id: string }> } }) {
+    return res.json.data.map((row) => row.id);
   }
 
   async function mint(input: {
@@ -364,11 +372,36 @@ describe('全房通房东合同列表', () => {
     landlordDoor = primary.doorNumber;
     const second = await registerLandlord(storeA, `${stamp}2`);
     landlordId2 = second.contractId;
+    landlordPhone2 = second.landlordPhone;
 
     const storeBLd = await registerLandlord(storeB, `B${stamp}`);
     landlordStoreBId = storeBLd.contractId;
 
     tenantMoneyId = await registerTenant(storeA, stamp);
+
+    for (let i = 0; i < 6; i += 1) {
+      const batch = await registerLandlord(storeA, `S${stamp}${i}`);
+      sortLandlordIds.push(batch.contractId);
+    }
+    const pending = await registerLandlord(storeA, `P${stamp}`);
+    landlordPendingId = pending.contractId;
+
+    r6MaskToken = (
+      await mint({
+        suffix: 'R6M',
+        dataRange: 'STORE',
+        storeId: storeA,
+        authCodes: ['contract:treaty:view', 'finance:bill:view'],
+        flags: {
+          ...viewFlags,
+          viewHouseName: false,
+          viewHousePhone: false,
+          viewHouseJoePrice: true,
+          viewHouseDepositMoney: true,
+        },
+        displayName: '测试-勿用 无房东名电话',
+      })
+    ).token;
 
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.contractTreaty.update({
@@ -381,8 +414,17 @@ describe('全房通房东合同列表', () => {
       });
       const sameDate = new Date('2026-11-20T08:00:00.000Z');
       await tx.contractTreaty.updateMany({
-        where: { id: { in: [landlordId, landlordId2] } },
+        where: { id: { in: [...sortLandlordIds, landlordId, landlordId2] } },
         data: { createdAt: sameDate },
+      });
+      await tx.contractTreaty.update({
+        where: { id: landlordPendingId },
+        data: { contractStatus: 'TO_BE_SIGNED', signStatus: 'PENDING_SIGN' },
+      });
+      const tieEnd = new Date('2028-06-15T00:00:00.000Z');
+      await tx.contractTreaty.updateMany({
+        where: { id: { in: sortLandlordIds.slice(0, 3) } },
+        data: { contractEnd: tieEnd },
       });
     });
   });
@@ -391,10 +433,29 @@ describe('全房通房东合同列表', () => {
     if (tenantPrisma) {
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
         if (createdContractIds.length > 0) {
-          await tx.contractTreaty.updateMany({ where: { id: { in: createdContractIds } }, data: { deletedAt: new Date() } });
+          await tx.financeBill.updateMany({
+            where: { contractId: { in: createdContractIds } },
+            data: { deletedAt: new Date() },
+          });
+          await tx.contractRentStage.deleteMany({ where: { contractId: { in: createdContractIds } } });
+          await tx.contractTreaty.updateMany({
+            where: { id: { in: createdContractIds } },
+            data: { salesmanMemberId: null, deletedAt: new Date() },
+          });
         }
-        if (createdRoomIds.length > 0) await tx.room.updateMany({ where: { id: { in: createdRoomIds } }, data: { deletedAt: new Date() } });
-        if (createdHousingIds.length > 0) await tx.housing.updateMany({ where: { id: { in: createdHousingIds } }, data: { deletedAt: new Date() } });
+        if (createdRoomIds.length > 0) {
+          await tx.room.updateMany({
+            where: { id: { in: createdRoomIds } },
+            data: { salesmanMemberId: null, deletedAt: new Date() },
+          });
+        }
+        if (createdHousingIds.length > 0) {
+          await tx.housing.updateMany({ where: { id: { in: createdHousingIds } }, data: { deletedAt: new Date() } });
+        }
+        const storeIds = [storeA, storeB].filter(Boolean);
+        if (storeIds.length > 0) {
+          await tx.storeFront.updateMany({ where: { id: { in: storeIds } }, data: { deletedAt: new Date() } });
+        }
         if (createdMemberIds.length > 0) await tx.companyMember.deleteMany({ where: { id: { in: createdMemberIds } } });
         if (createdPositionIds.length > 0) await tx.positionRole.deleteMany({ where: { id: { in: createdPositionIds } } });
       });
@@ -419,6 +480,16 @@ describe('全房通房东合同列表', () => {
     const item = res.json.data.find((row: { id: string }) => row.id === landlordId);
     expect(item?.rentPrice).toBe(LANDLORD_MONEY);
     expect(item?.depositMoney).toBe(LANDLORD_DEPOSIT);
+  });
+
+  it('R6 无房东姓名电话权限时列表掩码', async () => {
+    const res = await list(r6MaskToken, 'LANDLORD_PAYABLE', { keyword: landlordDoor });
+    expectOk(res, 200);
+    const item = res.json.data.find((row: { id: string }) => row.id === landlordId);
+    expect(item?.counterpartyPhoneMasked).toBe(HIDDEN_PHONE);
+    expect(item?.counterpartyNameSnapshot?.startsWith('测')).toBe(true);
+    expect(item?.counterpartyNameSnapshot?.includes('*')).toBe(true);
+    expect(item?.counterpartyNameSnapshot).not.toBe(landlordName);
   });
 
   it('R6 无房东租金押金权限时列表与导出均为 ***', async () => {
@@ -459,10 +530,14 @@ describe('全房通房东合同列表', () => {
     expect(landlordRow?.depositMoney).toBe(HIDDEN_MONEY);
   });
 
-  it('tabStatus 合约中命中在租合同且不含将搬入 tab', async () => {
+  it('tabStatus 合约中命中在租合同、排除待签字，且枚举拒绝将搬入', async () => {
     const res = await list(adminToken, 'LANDLORD_PAYABLE', { tabStatus: '合约中' });
     expectOk(res, 200);
     expect(res.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
+    expect(res.json.data.some((row: { id: string }) => row.id === landlordPendingId)).toBe(false);
+    const pendingTab = await list(adminToken, 'LANDLORD_PAYABLE', { tabStatus: '待签字' });
+    expectOk(pendingTab, 200);
+    expect(pendingTab.json.data.some((row: { id: string }) => row.id === landlordPendingId)).toBe(true);
     const moved = await list(adminToken, 'LANDLORD_PAYABLE', { tabStatus: '将搬入' });
     expect(moved.status).toBe(400);
   });
@@ -491,8 +566,21 @@ describe('全房通房东合同列表', () => {
     const hit = await list(blindPhone.token, 'LANDLORD_PAYABLE', { keyword: landlordPhone });
     expectOk(hit, 200);
     expect(hit.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
-    const masked = hit.json.data.find((row: { id: string }) => row.id === landlordId);
-    if (masked) expect(masked.counterpartyPhoneMasked).toBe(HIDDEN_PHONE);
+  });
+
+  it('综合查询：有权角色用完整 11 位电话命中房东合同', async () => {
+    const adminHit = await list(adminToken, 'LANDLORD_PAYABLE', { keyword: landlordPhone });
+    expectOk(adminHit, 200);
+    expect(adminHit.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
+    const storeHit = await list(r3Token, 'LANDLORD_PAYABLE', { keyword: landlordPhone });
+    expectOk(storeHit, 200);
+    expect(storeHit.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
+    const selfHit = await list(r4Token, 'LANDLORD_PAYABLE', { keyword: landlordPhone });
+    expectOk(selfHit, 200);
+    expect(selfHit.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
+    const otherPhone = await list(r4Token, 'LANDLORD_PAYABLE', { keyword: landlordPhone2 });
+    expectOk(otherPhone, 200);
+    expect(otherPhone.json.data.some((row: { id: string }) => row.id === landlordId2)).toBe(false);
   });
 
   it('综合查询：无姓名权限时完整姓名不得命中', async () => {
@@ -530,16 +618,19 @@ describe('全房通房东合同列表', () => {
     expect(hit.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
   });
 
-  it('R3 他店 storeId 返回 403；R8 他店列表不出现本店合同', async () => {
+  it('R3 本店可见、他店 storeId 403；R8 他店列表不出现本店合同', async () => {
+    const own = await list(r3Token, 'LANDLORD_PAYABLE', { keyword: landlordDoor });
+    expectOk(own, 200);
+    expect(own.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
     const forbid = await list(r3Token, 'LANDLORD_PAYABLE', { storeId: storeB });
     expect(forbid.status).toBe(403);
     const foreign = await list(r8Token, 'LANDLORD_PAYABLE', { keyword: landlordDoor });
     expectOk(foreign, 200);
     expect(foreign.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
-    const own = await list(r8Token, 'LANDLORD_PAYABLE', {});
-    expectOk(own, 200);
-    expect(own.json.data.some((row: { id: string }) => row.id === landlordStoreBId)).toBe(true);
-    expect(own.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
+    const storeBOwn = await list(r8Token, 'LANDLORD_PAYABLE', {});
+    expectOk(storeBOwn, 200);
+    expect(storeBOwn.json.data.some((row: { id: string }) => row.id === landlordStoreBId)).toBe(true);
+    expect(storeBOwn.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
   });
 
   it('R4 业务员 SELF 只看自己名下房东合同', async () => {
@@ -564,20 +655,34 @@ describe('全房通房东合同列表', () => {
     expect(res.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
   });
 
-  it('列表相同 createdAt 时按 id 稳定排序', async () => {
-    const res = await list(adminToken, 'LANDLORD_PAYABLE', { storeId: storeA });
+  it('列表相同 createdAt 时六条房东合同按 id desc 稳定排序', async () => {
+    const res = await list(adminToken, 'LANDLORD_PAYABLE', { storeId: storeA, pageSize: '200' });
     expectOk(res, 200);
-    const order = res.json.data
-      .filter((row: { id: string }) => row.id === landlordId || row.id === landlordId2)
-      .map((row: { id: string }) => row.id);
-    const expected = [landlordId, landlordId2].sort((a, b) => b.localeCompare(a));
+    const order = res.json.data.filter((row: { id: string }) => sortLandlordIds.includes(row.id)).map((row: { id: string }) => row.id);
+    const expected = [...sortLandlordIds].sort((a, b) => b.localeCompare(a));
     expect(order).toEqual(expected);
+    expect(order).toHaveLength(6);
   });
 
-  it('blast-radius：租客列表字段未因房东列表改动漂移', async () => {
-    const res = await list(adminToken, 'TENANT_RECEIVABLE', {});
-    expectOk(res, 200);
-    const item = res.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
+  it('相同 contractEnd 时 expireSort asc/desc 在 id 次级键上稳定', async () => {
+    const tieIds = sortLandlordIds.slice(0, 3);
+    const asc = await list(adminToken, 'LANDLORD_PAYABLE', { storeId: storeA, expireSort: 'asc', pageSize: '200' });
+    expectOk(asc, 200);
+    const ascOrder = asc.json.data.filter((row: { id: string }) => tieIds.includes(row.id)).map((row: { id: string }) => row.id);
+    expect(ascOrder).toEqual([...tieIds].sort((a, b) => b.localeCompare(a)));
+    const desc = await list(adminToken, 'LANDLORD_PAYABLE', { storeId: storeA, expireSort: 'desc', pageSize: '200' });
+    expectOk(desc, 200);
+    const descOrder = desc.json.data.filter((row: { id: string }) => tieIds.includes(row.id)).map((row: { id: string }) => row.id);
+    expect(descOrder).toEqual([...tieIds].sort((a, b) => b.localeCompare(a)));
+  });
+
+  it('blast-radius：租客列表字段与连续两次请求顺序一致', async () => {
+    const first = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '50' });
+    const second = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '50' });
+    expectOk(first, 200);
+    expectOk(second, 200);
+    expect(idsOf(first)).toEqual(idsOf(second));
+    const item = first.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
     expect(item).toMatchObject({
       rentPrice: TENANT_MONEY,
       depositMoney: TENANT_MONEY,
