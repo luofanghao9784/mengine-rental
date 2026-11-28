@@ -33,6 +33,7 @@ import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftPagination } from '@/components/qft-pagination';
+import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
@@ -1965,6 +1966,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
+                pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
                 total={billsTotal}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
@@ -2053,6 +2055,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
+                pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
                 total={pagedBillItems.total}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
@@ -2296,6 +2299,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
+                pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
                 total={flowsTotal}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
@@ -2400,6 +2404,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
+                pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
                 total={flattenedFlowItems.total}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
@@ -2498,6 +2503,7 @@ function FinanceContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
+                pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
                 total={(invoices || []).length}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {

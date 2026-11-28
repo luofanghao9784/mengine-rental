@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Download, Plus } from 'lucide-react';
 import { QftPagination } from '@/components/qft-pagination';
+import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 
 export interface PlanMonthRow {
@@ -221,6 +222,7 @@ export function PlanTabPanel() {
       <QftPagination
         page={page}
         pageSize={pageSize}
+        pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
         total={rows.length}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}

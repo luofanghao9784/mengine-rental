@@ -5,6 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Download, RotateCcw } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import { QftPagination } from '@/components/qft-pagination';
+import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { BILL_STATUS_BADGES } from '@/lib/labels';
 
@@ -428,6 +429,7 @@ export function ArrearsTabPanel() {
       <QftPagination
         page={page}
         pageSize={pageSize}
+        pageSizeOptions={QFT_FINANCE_PAGE_SIZE_OPTIONS}
         total={filteredCount}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
