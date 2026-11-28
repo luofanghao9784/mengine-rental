@@ -87,6 +87,20 @@ const ROWS: LandlordContractRow[] = [
     depositMoney: '***',
     rowActions: { ...closed, upload: true, remove: true },
   }),
+  row({
+    id: 'landlord-renewal',
+    displayStatus: '合约中',
+    contractNature: 'RENEWAL',
+    counterpartyNameSnapshot: '测试-勿用 房东续签',
+    rowActions: { ...closed, view: true },
+  }),
+  row({
+    id: 'landlord-nature-masked',
+    displayStatus: '合约中',
+    contractNature: '***',
+    counterpartyNameSnapshot: '测试-勿用 遮蔽类型',
+    rowActions: { ...closed, view: true },
+  }),
 ];
 
 function lastListCall(): string {
@@ -127,13 +141,13 @@ describe('房东合同列表对齐', () => {
       calls.push(path);
       if (path.includes('summary-counts')) {
         return {
-          data: { allCount: 4, toBeSignCount: 1, activeCount: 2, renewedCount: 0, settledCount: 1 },
+          data: { allCount: 6, toBeSignCount: 1, activeCount: 4, renewedCount: 0, settledCount: 1 },
           meta: { requestId: 't', timestamp: 't', pagination: null },
         };
       }
       return {
         data: ROWS,
-        meta: { requestId: 't', timestamp: 't', pagination: { page: 1, pageSize: 20, total: 4 } },
+        meta: { requestId: 't', timestamp: 't', pagination: { page: 1, pageSize: 20, total: 6 } },
       };
     });
     host = document.createElement('div');
@@ -177,9 +191,9 @@ describe('房东合同列表对齐', () => {
     await mount();
     const labels = Array.from(host.querySelectorAll('button')).map((el) => el.textContent?.replace(/\s+/g, '') ?? '');
     expect(labels.filter((label) => /^(全部|待签字|合约中|已被续约|已退房)\(/.test(label))).toEqual([
-      '全部(4)',
+      '全部(6)',
       '待签字(1)',
-      '合约中(2)',
+      '合约中(4)',
       '已被续约(0)',
       '已退房(1)',
     ]);
@@ -224,7 +238,7 @@ describe('房东合同列表对齐', () => {
   it('点合约中 tab 会带上 tabStatus=合约中', async () => {
     await mount();
     await act(async () => {
-      buttonByText(host, '合约中(2)').click();
+      buttonByText(host, '合约中(4)').click();
     });
     await settle();
     expect(calls.some((path) => decodeURIComponent(path).includes('tabStatus=合约中'))).toBe(true);
@@ -283,7 +297,7 @@ describe('房东合同列表对齐', () => {
   it('导出请求去掉 page/pageSize 且保留筛选', async () => {
     await mount();
     await act(async () => {
-      buttonByText(host, '合约中(2)').click();
+      buttonByText(host, '合约中(4)').click();
     });
     await settle();
     await act(async () => {
@@ -295,6 +309,13 @@ describe('房东合同列表对齐', () => {
     expect(exportPath).not.toContain('page=');
     expect(exportPath).not.toContain('pageSize=');
     expect(decodeURIComponent(exportPath)).toContain('tabStatus=合约中');
+  });
+
+  it('有登记与签字权限时显示登记房东与待签字行签字', async () => {
+    await mount();
+    expect(host.textContent?.includes('登记房东')).toBe(true);
+    const signRow = Array.from(host.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes('待签字'));
+    expect(signRow?.textContent?.includes('签字')).toBe(true);
   });
 
   it('没有登记与签字权限时不显示对应按钮', async () => {
@@ -341,6 +362,16 @@ describe('房东合同列表对齐', () => {
     const cells = Array.from(settled.querySelectorAll('td')).map((td) => td.textContent?.trim());
     expect(cells[8]).toBe('***');
     expect(cells.some((c) => c?.includes('NaN'))).toBe(false);
+  });
+
+  it('合同类型列显示续签；遮蔽 contractNature 显示待采集（F5）', async () => {
+    await mount();
+    const renewalRow = Array.from(host.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes('房东续签'));
+    const renewalCells = Array.from(renewalRow!.querySelectorAll('td')).map((td) => td.textContent?.trim());
+    expect(renewalCells[3]).toBe('续签');
+    const maskedRow = Array.from(host.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes('遮蔽类型'));
+    const maskedCells = Array.from(maskedRow!.querySelectorAll('td')).map((td) => td.textContent?.trim());
+    expect(maskedCells[3]).toBe('待采集');
   });
 
   it('合同种类是电子/纸质，合同类型是新签/续签（raw1:67）', async () => {

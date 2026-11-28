@@ -131,8 +131,6 @@ function ContractsContent() {
     roomId?: string | null;
     contractId?: string | null;
   }>({ open: false, mode: 'create' });
-  const [confirmTerminateTarget, setConfirmTerminateTarget] = useState<ContractRow | null>(null);
-  const [terminatingContract, setTerminatingContract] = useState(false);
   const [confirmVoidEnterpriseId, setConfirmVoidEnterpriseId] = useState<string | null>(null);
   const [voidingEnterprise, setVoidingEnterprise] = useState(false);
 
@@ -142,16 +140,6 @@ function ContractsContent() {
   const [exchangeTarget, setExchangeTarget] = useState<ContractRow | null>(null);
 
   const [renewTarget, setRenewTarget] = useState<ContractRow | null>(null);
-
-  const [extendTarget, setExtendTarget] = useState<ContractRow | null>(null);
-  const [extendForm, setExtendForm] = useState({
-    newContractEnd: '',
-    extendRentPrice: '',
-    remark: '到期后延长租期',
-  });
-
-  const [paperSignTarget, setPaperSignTarget] = useState<ContractRow | null>(null);
-  const [paperFileUrlsText, setPaperFileUrlsText] = useState('https://oss.example.com/contracts/signed-paper-001.pdf');
 
   const [enterpriseCreateOpen, setEnterpriseCreateOpen] = useState(false);
   const [enterpriseForm, setEnterpriseForm] = useState({
@@ -234,25 +222,19 @@ function ContractsContent() {
     router.replace(`/contracts?tab=${next}`);
   };
 
-  const handleSign = async (c: ContractRow, signMode: 'ELECTRONIC_CA' | 'PAPER_UPLOAD' = 'ELECTRONIC_CA', paperFileUrls: string[] = []) => {
+  const handleSign = async (c: ContractRow) => {
     setErrorMsg(null);
-    setModalError(null);
     setStatusNotice(null);
     try {
       await apiRequest(`/api/v1/contracts/${c.id}/sign`, {
         method: 'POST',
         withIdempotency: true,
-        body: { signMode, paperFileUrls },
+        body: { signMode: 'ELECTRONIC_CA', paperFileUrls: [] },
       });
-      setPaperSignTarget(null);
-      setStatusNotice(signMode === 'PAPER_UPLOAD' ? `合同 ${c.contractNo} 已完成纸质归档签约` : `合同 ${c.contractNo} 已触发电子签章生效`);
+      setStatusNotice(`合同 ${c.contractNo} 已触发电子签章生效`);
       await refresh();
     } catch (err) {
-      if (signMode === 'PAPER_UPLOAD') {
-        setModalError((err as Error).message);
-      } else {
-        setErrorMsg((err as Error).message);
-      }
+      setErrorMsg((err as Error).message);
     }
   };
 
@@ -268,48 +250,6 @@ function ContractsContent() {
   const clearContractModalBanner = () => {
     setErrorMsg(null);
     setStatusNotice(null);
-  };
-
-  const handleConfirmExtend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!extendTarget) return;
-    setModalError(null);
-    setStatusNotice(null);
-    try {
-      await apiRequest(`/api/v1/contracts/${extendTarget.id}/extend`, {
-        method: 'POST',
-        withIdempotency: true,
-        body: {
-          newContractEnd: extendForm.newContractEnd,
-          extendRentPrice: normalizeMoneyInput(extendForm.extendRentPrice),
-          remark: extendForm.remark || undefined,
-          version: extendTarget.version,
-        },
-      });
-      setStatusNotice(`合同 ${extendTarget.contractNo} 已办理延期至 ${extendForm.newContractEnd}`);
-      setExtendTarget(null);
-      await refresh();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
-  const handleTerminate = async (c: ContractRow) => {
-    setErrorMsg(null);
-    setStatusNotice(null);
-    setTerminatingContract(true);
-    try {
-      await apiRequest(`/api/v1/contracts/${c.id}/terminate`, {
-        method: 'POST',
-      });
-      setStatusNotice(`合同 ${c.contractNo} 已作废终止，未收/付挂起账单已自动作废并释放房源`);
-      setConfirmTerminateTarget(null);
-      await refresh();
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    } finally {
-      setTerminatingContract(false);
-    }
   };
 
   const handleCreateEnterprise = async (e: React.FormEvent) => {
@@ -669,23 +609,6 @@ function ContractsContent() {
         />
 
         <MwConfirmDialog
-          open={Boolean(confirmTerminateTarget)}
-          title="确认作废终止合同"
-          description={
-            confirmTerminateTarget
-              ? `确定作废终止合同「${confirmTerminateTarget.contractNo}」吗？未收/未付的挂起账单将自动作废，关联房源也将释放。`
-              : ''
-          }
-          confirmText="确认作废终止"
-          tone="danger"
-          loading={terminatingContract}
-          onConfirm={() => {
-            if (confirmTerminateTarget) void handleTerminate(confirmTerminateTarget);
-          }}
-          onCancel={() => setConfirmTerminateTarget(null)}
-        />
-
-        <MwConfirmDialog
           open={Boolean(confirmVoidEnterpriseId)}
           title="确认作废企业包租合同"
           description="作废后该企业包租合同将不再计入履约状态，且不可撤销。确认继续吗？"
@@ -719,70 +642,6 @@ function ContractsContent() {
           onCompleted={completeContractModal}
           onBeforeSubmit={clearContractModalBanner}
         />
-
-        {/* Extend Contract Modal */}
-        {extendTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleConfirmExtend(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">合同延期 — {extendTarget.contractNo}</h3>
-              {modalError && (
-                <div className="rounded-[8px] border border-[#f3c9cb] bg-[#fff6f5] p-2.5 text-[12px] text-[#a43e42]">{modalError}</div>
-              )}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">延期至新到期日</label>
-                  <input type="date" required value={extendForm.newContractEnd} onChange={(e) => setExtendForm({ ...extendForm, newContractEnd: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">延期月租金 (元)</label>
-                  <input required value={extendForm.extendRentPrice} onChange={(e) => setExtendForm({ ...extendForm, extendRentPrice: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 font-mono text-[13px]" />
-                </div>
-              </div>
-              <div>
-                <label className="text-[12px] font-medium text-[#526077]">延期说明</label>
-                <input value={extendForm.remark} onChange={(e) => setExtendForm({ ...extendForm, remark: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setExtendTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">确认延期并顺延门锁权限</button>
-              </div>
-            </form>
-          </div>
-        )}
-
-        {/* Paper Upload Sign Modal */}
-        {paperSignTarget && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const urls = paperFileUrlsText
-                  .split(',')
-                  .map((s) => s.trim())
-                  .filter(Boolean);
-                void handleSign(paperSignTarget, 'PAPER_UPLOAD', urls);
-              }}
-              className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl"
-            >
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">纸质合同归档签约 — {paperSignTarget.contractNo}</h3>
-              {modalError && <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>}
-              <div>
-                <label className="text-[12px] font-medium text-[#526077]">纸质扫描件附件 URL（多个以逗号分隔）</label>
-                <textarea
-                  rows={3}
-                  required
-                  value={paperFileUrlsText}
-                  onChange={(e) => setPaperFileUrlsText(e.target.value)}
-                  className="mt-1 w-full rounded-[8px] border border-[#dce4ec] p-2.5 text-[12px]"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setPaperSignTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">确认归档生效</button>
-              </div>
-            </form>
-          </div>
-        )}
 
         {/* Enterprise Create Modal */}
         {enterpriseCreateOpen && (

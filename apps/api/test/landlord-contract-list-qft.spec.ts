@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hashPassword } from '@mengine/domain-rules';
+import { hashPassword, REDACTED_PHONE } from '@mengine/domain-rules';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -86,10 +86,6 @@ describe('全房通房东合同列表', () => {
   async function list(token: string, rentType: 'LANDLORD_PAYABLE' | 'TENANT_RECEIVABLE', query: Record<string, string>) {
     const params = new URLSearchParams({ rentType, pageSize: '100', ...query });
     return req('GET', `/api/v1/contracts?${params.toString()}`, { token });
-  }
-
-  function idsOf(res: { json: { data: Array<{ id: string }> } }) {
-    return res.json.data.map((row) => row.id);
   }
 
   async function mint(input: {
@@ -485,11 +481,20 @@ describe('全房通房东合同列表', () => {
     const res = await list(r6MaskToken, 'LANDLORD_PAYABLE', { keyword: landlordDoor });
     expectOk(res, 200);
     const item = res.json.data.find((row: { id: string }) => row.id === landlordId);
-    expect(item?.counterpartyPhoneMasked).not.toBe(landlordPhone);
-    expect(item?.counterpartyPhoneMasked).toMatch(/\*/);
-    expect(item?.counterpartyNameSnapshot?.startsWith('测')).toBe(true);
-    expect(item?.counterpartyNameSnapshot?.includes('*')).toBe(true);
-    expect(item?.counterpartyNameSnapshot).not.toBe(landlordName);
+    expect(item?.counterpartyPhoneMasked).toBe(REDACTED_PHONE);
+    expect(item?.counterpartyNameSnapshot).toBe(`${landlordName[0]}${'*'.repeat(landlordName.length - 1)}`);
+    const exp = await app.inject({
+      method: 'GET',
+      url: `/api/v1/contracts/export?rentType=LANDLORD_PAYABLE&keyword=${encodeURIComponent(landlordDoor)}`,
+      headers: { authorization: `Bearer ${r6MaskToken}` },
+    });
+    expect(exp.statusCode).toBe(200);
+    const wb = XLSX.read(exp.rawPayload, { type: 'buffer' });
+    const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, raw: false });
+    const headers = rows[0] ?? [];
+    const phoneIdx = headers.findIndex((h) => h === '房东电话');
+    expect(phoneIdx).toBeGreaterThanOrEqual(0);
+    expect(rows[1]?.[phoneIdx]).toBe(REDACTED_PHONE);
   });
 
   it('R6 无房东租金押金权限时列表与导出均为 ***', async () => {
@@ -676,17 +681,30 @@ describe('全房通房东合同列表', () => {
     expect(descOrder).toEqual([...tieIds].sort((a, b) => b.localeCompare(a)));
   });
 
-  it('blast-radius：租客列表字段与连续两次请求顺序一致', async () => {
-    const first = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '50' });
-    const second = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '50' });
-    expectOk(first, 200);
-    expectOk(second, 200);
-    expect(idsOf(first)).toEqual(idsOf(second));
-    const item = first.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
+  it('blast-radius：租客列表按 createdAt 倒序，平局 id desc；无权限电话仍为部分掩码', async () => {
+    const res = await list(adminToken, 'TENANT_RECEIVABLE', { pageSize: '100' });
+    expectOk(res, 200);
+    const rows = res.json.data as Array<{ id: string; createdAt?: string }>;
+    for (let i = 0; i < rows.length - 1; i += 1) {
+      const a = rows[i]!;
+      const b = rows[i + 1]!;
+      const ca = a.createdAt ?? '';
+      const cb = b.createdAt ?? '';
+      if (ca !== cb) {
+        expect(ca >= cb).toBe(true);
+      } else {
+        expect(a.id >= b.id).toBe(true);
+      }
+    }
+    const item = res.json.data.find((row: { id: string }) => row.id === tenantMoneyId);
     expect(item).toMatchObject({
       rentPrice: TENANT_MONEY,
       depositMoney: TENANT_MONEY,
       rentType: 'TENANT_RECEIVABLE',
     });
+    const visible = res.json.data.find(
+      (row: { counterpartyPhoneMasked?: string }) => row.counterpartyPhoneMasked && /\d{3}\*{4}\d{4}/.test(row.counterpartyPhoneMasked),
+    );
+    expect(visible?.counterpartyPhoneMasked).toBeDefined();
   });
 });

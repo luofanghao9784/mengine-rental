@@ -58,7 +58,6 @@ function kindLabel(contractType: string | undefined): string {
 
 /** raw1:67 合同类型 = 新签 / 续签（contractNature） */
 function natureLabel(contractNature: string | undefined): string {
-  if (contractNature === '***') return '待采集';
   if (contractNature === 'NEW_SIGN') return '新签';
   if (contractNature === 'RENEWAL') return '续签';
   return '待采集';
