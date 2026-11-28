@@ -55,9 +55,10 @@ describe('欠款统计页面：造账 → 部分收款 → 列表 → 标坏账'
         await browser.loginWebUi('admin@demo.local', undefined, 45_000);
         await browser.goto(`${WEB_BASE_URL}/finance?tab=arrears`);
         await browser.waitForSelector('.mw-saas-sheet');
-        await browser.waitForText('欠款统计');
-        await browser.fill('input[placeholder*="搜索"]', tag);
-        await browser.waitForText('2000.00');
+        await browser.waitForText('他人欠公司', 45_000);
+        await browser.waitForText('未还欠款总金额', 45_000);
+        await browser.fill('input[placeholder="搜索"]', tag);
+        await browser.waitForText('2000.00', 45_000);
         await browser.evaluate((needle: string) => {
           const row = Array.from(document.querySelectorAll('tr')).find((tr) => tr.textContent?.includes(needle));
           if (!row) throw new Error('未找到欠款行');
@@ -71,13 +72,9 @@ describe('欠款统计页面：造账 → 部分收款 → 列表 → 标坏账'
           if (!(btn instanceof HTMLButtonElement)) throw new Error('未找到确认标记坏账');
           btn.click();
         });
-        await browser.waitForText('坏账状态已更新');
-        await browser.evaluate(() => {
-          const tab = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === '坏账');
-          if (!(tab instanceof HTMLButtonElement)) throw new Error('未找到坏账筛选');
-          tab.click();
-        });
-        await browser.waitForText(tag);
+        await browser.waitForText('坏账状态已更新', 45_000);
+        await browser.selectMwOption('欠费状态', '坏账');
+        await browser.waitForText(tag, 45_000);
       } finally {
         await browser.close();
       }

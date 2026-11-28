@@ -318,7 +318,7 @@ describe('欠款统计 arrears-records 与旧接口脱敏', () => {
     );
   });
 
-  it('统计月份：按 UTC 日历边界含 3/1–3/31 不含相邻日', async () => {
+  it('统计月份：上海自然月闭区间含 3/1–3/31 不含 2/28 与 4/1', async () => {
     const feb = await createReceivableBill('100.00', '2026-02-28', '测试-勿用 二月');
     const marStart = await createReceivableBill('200.00', '2026-03-01', '测试-勿用 三月头');
     const marEnd = await createReceivableBill('400.00', '2026-03-31', '测试-勿用 三月尾');
