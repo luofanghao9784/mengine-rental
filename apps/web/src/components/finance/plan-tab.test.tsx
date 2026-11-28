@@ -431,7 +431,10 @@ describe('收支计划标签（PR6 与房源无关）', () => {
       '',
       '删除',
     ]);
-    expect(host.textContent).toContain('计划总金额汇总：***　已完成金额汇总：***');
+    const summaryText = Array.from(host.querySelectorAll('div'))
+      .map((el) => el.textContent?.trim())
+      .find((text) => text?.startsWith('计划总金额汇总：'));
+    expect(summaryText).toBe('计划总金额汇总：***　已完成金额汇总：***');
     expect(Array.from(rows[0].querySelectorAll('button')).some((b) => b.textContent?.trim() === '删除')).toBe(false);
     expect(Array.from(rows[1].querySelectorAll('button')).some((b) => b.textContent?.trim() === '删除')).toBe(true);
   });
@@ -439,6 +442,6 @@ describe('收支计划标签（PR6 与房源无关）', () => {
   it('点「收支计划统计报表」提示未接入', async () => {
     await mount(<Harness />);
     await clickText(host, '收支计划统计报表');
-    expect(host.querySelector('[data-probe="notice"]')?.textContent).toContain('未接入');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('收支计划统计报表：未接入');
   });
 });
