@@ -329,8 +329,11 @@ function contractListOrder(
   tenant: TenantContext,
   coreCtx: ContractCoreFieldContext,
   filters: ContractListQuery,
-): Prisma.ContractTreatyOrderByWithRelationInput {
-  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') return { createdAt: 'desc' };
+): Prisma.ContractTreatyOrderByWithRelationInput | Prisma.ContractTreatyOrderByWithRelationInput[] {
+  const stableTail: Prisma.ContractTreatyOrderByWithRelationInput = { id: 'desc' };
+  if (filters.expireSort !== 'asc' && filters.expireSort !== 'desc') {
+    return [{ createdAt: 'desc' }, stableTail];
+  }
   if (!tenant.isSuperManager) {
     const perms = evaluateFieldPermissions(tenant);
     const landlord = filters.rentType === 'LANDLORD_PAYABLE';
@@ -344,9 +347,9 @@ function contractListOrder(
         isButler: false,
       }),
     ));
-    if (!everyRowVisible) return { createdAt: 'desc' };
+    if (!everyRowVisible) return [{ createdAt: 'desc' }, stableTail];
   }
-  return { contractEnd: filters.expireSort };
+  return [{ contractEnd: filters.expireSort }, stableTail];
 }
 
 /**

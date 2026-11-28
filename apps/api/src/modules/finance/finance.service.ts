@@ -35,6 +35,7 @@ import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { sortBillItemsForSettlement } from './finance-settlement-order';
+import { redactLegacyArrearsPayload } from './arrears.service';
 
 const contractAuditSelect = {
   lifecycleVersion: true, contractStatus: true, signStatus: true, rentType: true,
@@ -1992,8 +1993,19 @@ export class FinanceService {
         },
         include: {
           store: { select: { storeName: true } },
-          housing: { select: { businessType: true, houseCode: true, community: { select: { areaName: true } } } },
+          housing: {
+            select: {
+              businessType: true,
+              houseCode: true,
+              building: true,
+              doorNumber: true,
+              community: { select: { areaName: true } },
+            },
+          },
           salesman: { select: { displayName: true } },
+          contract: { select: { counterpartyPhoneMasked: true } },
+          items: { include: { feeSubject: { select: { subjectName: true } } } },
+          flowAllocations: { include: { flow: { select: { transactionAt: true } } } },
         },
         orderBy: [{ overdueDays: 'desc' }, { tradeDate: 'asc' }],
       });
@@ -2020,7 +2032,7 @@ export class FinanceService {
         }
       }
 
-      return {
+      const payload = {
         summary: {
           totalCount: filtered.length,
           arrearageMoney,
@@ -2033,6 +2045,7 @@ export class FinanceService {
           counterpartyType: b.counterpartyType,
         })),
       };
+      return redactLegacyArrearsPayload(tx, tenant, payload, filtered);
     });
   }
 

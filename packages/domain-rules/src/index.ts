@@ -1,5 +1,4 @@
 export * from './money';
-export { REDACTED_PHONE } from './redacted-phone';
 export * from './crypto';
 export * from './data-scope';
 export * from './field-redaction';
@@ -7,5 +6,6 @@ export * from './rule-inheritance';
 export * from './contract-finance';
 export * from './leasing-rules';
 export * from './contract-lifecycle';
+export * from './arrears';
 export * from './contract-row-actions';
 export * from './tenant-checkout-settlement';

@@ -607,12 +607,12 @@ export class FinanceExcelService {
       b.counterpartyType === 'LANDLORD' ? '房东' : b.counterpartyType === 'TENANT' ? '租客' : '其他',
       b.counterpartyName,
       b.propertyAddressSnapshot || '',
-      b.tradeDate,
-      b.overdueDays,
-      Number(b.receivableAmount),
-      Number(b.realAmount),
-      Number(b.debtAmount),
-      b.billStatus,
+      String(b.tradeDate ?? ''),
+      b.overdueDays ?? 0,
+      /^-?\d+(\.\d+)?$/.test(b.receivableAmount) ? Number(b.receivableAmount) : b.receivableAmount,
+      /^-?\d+(\.\d+)?$/.test(b.realAmount) ? Number(b.realAmount) : b.realAmount,
+      /^-?\d+(\.\d+)?$/.test(b.debtAmount) ? Number(b.debtAmount) : b.debtAmount,
+      b.billStatus ?? '',
     ]);
     const stamp = new Date().toISOString().slice(0, 10);
     return {

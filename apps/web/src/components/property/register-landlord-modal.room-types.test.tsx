@@ -107,10 +107,18 @@ function lateDetail(roomNumbers: string[], housingId: string) {
   };
 }
 
+const roomNumberSelector = 'input[placeholder="如 201, 202, 203"]';
+
 function roomNumberInput(container: HTMLElement): HTMLInputElement {
-  const input = container.querySelector<HTMLInputElement>('input[placeholder="如 201, 202, 203"]');
+  const input = container.querySelector<HTMLInputElement>(roomNumberSelector);
   if (!input) throw new Error('未找到房间号输入框');
   return input;
+}
+
+function addRoomTypeButton(container: HTMLElement): HTMLButtonElement {
+  const button = container.querySelector<HTMLButtonElement>('button[data-testid="cent-add-room-type"]');
+  if (!button) throw new Error('未找到添加房型按钮');
+  return button;
 }
 
 describe('centralized wizard room types when landlord detail arrives late', () => {
@@ -152,51 +160,71 @@ describe('centralized wizard room types when landlord detail arrives late', () =
     vi.unstubAllGlobals();
   });
 
-  it('fills the real draft when landlord detail arrives after the form is already open', () => {
+  it('hides room types while loading and fills the real draft when landlord detail arrives', () => {
     renderModal('housing-late');
-    expect(roomNumberInput(container).value).toBe('201, 202, 203');
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('正在加载房东信息，请稍候');
 
     detailState.current = lateDetail(['301', '302'], 'housing-late');
     renderModal('housing-late');
 
+    expect(container.querySelector('[role="status"]')).toBeNull();
     expect(roomNumberInput(container).value).toBe('301, 302');
     expect(container.textContent).toContain('第 2 步：集中式项目房型配置');
   });
 
-  it('does not overwrite room numbers the user already edited when a late draft arrives', () => {
+  it('blocks adding room types during loading and allows editing the draft afterward', () => {
     renderModal('housing-edited');
-    const input = roomNumberInput(container);
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    act(() => {
-      setter?.call(input, '401');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(roomNumberInput(container).value).toBe('401');
+    const addRoomType = addRoomTypeButton(container);
+    expect(addRoomType.disabled).toBe(true);
+    act(() => addRoomType.click());
+    expect(container.querySelector(roomNumberSelector)).toBeNull();
 
     detailState.current = lateDetail(['501', '502'], 'housing-edited');
     renderModal('housing-edited');
 
+    expect(addRoomTypeButton(container).disabled).toBe(false);
+    expect(roomNumberInput(container).value).toBe('501, 502');
+    setNativeValue(roomNumberInput(container), '401');
     expect(roomNumberInput(container).value).toBe('401');
   });
 
-  it('keeps the current wizard step when a late draft arrives after the user moved to step 3', () => {
+  it('blocks moving to step 3 until the landlord detail arrives', () => {
     renderModal('housing-step');
     const next = Array.from(container.querySelectorAll('button')).find((button) =>
       button.textContent?.includes('下一步：分配房间'),
     );
     if (!next) throw new Error('未找到下一步按钮');
+    expect(next.disabled).toBe(true);
     act(() => next.click());
-    expect(container.textContent).toContain('第 3 步：集中式项目房间分配预览');
-    expect(container.textContent).toContain('201');
+    expect(container.querySelector('h4')?.textContent).toBe('第 2 步：集中式项目房型配置');
+    expect(container.textContent?.includes('第 3 步：集中式项目房间分配预览')).toBe(false);
+    expect(container.querySelector(roomNumberSelector)).toBeNull();
 
     detailState.current = lateDetail(['301', '302'], 'housing-step');
     renderModal('housing-step');
 
+    expect(next.disabled).toBe(false);
+    act(() => next.click());
     expect(container.textContent).toContain('第 3 步：集中式项目房间分配预览');
     expect(container.textContent).not.toContain('第 2 步：集中式项目房型配置');
     expect(container.textContent).toContain('301');
     expect(container.textContent).not.toContain('201');
+  });
+
+  it('keeps room types added after the landlord detail arrives when the detail refreshes', () => {
+    renderModal('housing-added');
+    detailState.current = lateDetail(['501'], 'housing-added');
+    renderModal('housing-added');
+
+    act(() => addRoomTypeButton(container).click());
+    expect(container.querySelectorAll(roomNumberSelector)).toHaveLength(2);
+
+    detailState.current = lateDetail(['501', '502'], 'housing-added');
+    renderModal('housing-added');
+
+    const roomNumbers = Array.from(container.querySelectorAll<HTMLInputElement>(roomNumberSelector), (input) => input.value);
+    expect(roomNumbers).toEqual(['501', '301, 302']);
   });
 
   it('opening a second project replaces the previous project room numbers', () => {
