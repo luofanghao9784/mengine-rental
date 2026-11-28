@@ -367,7 +367,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     return { token: previewOf(login).tokens?.accessToken as string, memberId };
   }
 
-  async function insertHousing(memberId: string, storeId = DEMO_IDS.storePudong): Promise<string> {
+  async function insertHousing(memberId: string, storeId: string = DEMO_IDS.storePudong): Promise<string> {
     const id = randomUUID();
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.housing.create({
@@ -630,6 +630,9 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   ): Promise<ApiResult> {
     try {
       const tenantCtx = await resolveTenantFromBearer(tenantPrisma, `Bearer ${token}`, randomUUID().slice(0, 8));
+      if (!tenantCtx) {
+        return { status: 401, json: { error: { message: 'Unauthorized' } } };
+      }
       const parsed = CheckoutPreviewQuerySchema.parse({
         actualCheckoutDate: CHECKOUT_DATE,
         ...query,
