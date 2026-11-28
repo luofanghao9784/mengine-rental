@@ -140,6 +140,16 @@ describe('房源列表分页参数构造', () => {
     expect(page1.replace('page=1', '')).toBe(page4.replace('page=4', ''));
   });
 
+  it('房源标签（houseTag）会进列表与统计的 query，不会被前端静默丢掉', () => {
+    // 回归点：houseTag 曾被后端忽略，列表与统计都返回全部 150 间。
+    // 这条锁住「前端确实把标签发出去」，后端由 API 用例 B1 锁住「确实按标签过滤」。
+    const filter = { ...EMPTY_FILTER, houseTag: '测试-勿用标签' };
+    expect(new URLSearchParams(buildRoomListFilterParams(filter)).get('houseTag')).toBe('测试-勿用标签');
+    expect(new URLSearchParams(buildRoomStatsQuery(filter)).get('houseTag')).toBe('测试-勿用标签');
+    // 空标签不应变成空串筛选
+    expect(buildRoomListFilterParams({ ...EMPTY_FILTER, houseTag: '   ' }).has('houseTag')).toBe(false);
+  });
+
   it('关键词里的中文与 & 会被编码，直接拼 URL 不会截断', () => {
     const query = buildRoomListQuery({ ...EMPTY_FILTER, keyword: '测试-勿用 小区A&B' }, TABLE_STATE, 1, 30);
     expect(query).not.toContain(' 小区A&B');
