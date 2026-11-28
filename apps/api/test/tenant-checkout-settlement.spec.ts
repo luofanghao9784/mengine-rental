@@ -800,7 +800,18 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       });
       return;
     }
-    await ensureTenantCheckoutGateClosed();
+    // 种子无审批开关配置：删除 beforeAll 为关门新建的行，等同默认关。
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.businessRuleConfig.deleteMany({
+        where: {
+          companyId: DEMO_IDS.companyAlpha,
+          scopeType: 'COMPANY',
+          scopeId: DEMO_IDS.companyAlpha,
+          ruleDomain: 'AUDIT_GATE',
+          ruleKey: 'contract_gates',
+        },
+      });
+    });
   }
 
   async function approveTenantCheckout(contractId: string) {
@@ -821,7 +832,10 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(decision.status).toBe(200);
   }
 
-  async function settleCheckoutBill(contractId: string, tradeAmount: string) {
+  async function settleCheckoutBill(
+    contractId: string,
+    tradeAmount: string,
+  ): Promise<{ billId: string; flowId: string; flowVersion: number }> {
     const bills = await settlementBills(contractId);
     expect(bills).toHaveLength(1);
     const bill = bills[0]!;
@@ -837,7 +851,51 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       },
     });
     expect(settle.status, JSON.stringify(settle.json)).toBe(200);
-    return bill.id;
+    const flow = (settle.json as { data: { id: string; version: number } }).data;
+    return { billId: bill.id, flowId: flow.id, flowVersion: flow.version };
+  }
+
+  async function assertBillFinanceInvariants(billId: string) {
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const bill = await tx.financeBill.findUniqueOrThrow({
+        where: { id: billId },
+        include: { items: true },
+      });
+      const allocs = await tx.financeFlowAllocation.findMany({ where: { billId } });
+      const flowIds = [...new Set(allocs.map((a) => a.flowId))];
+      const flows = await tx.financeFlowRecord.findMany({ where: { id: { in: flowIds } } });
+      for (const item of bill.items) {
+        const sum = allocs
+          .filter((a) => a.billItemId === item.id)
+          .reduce((acc, a) => acc.plus(a.allocatedAmount), new Prisma.Decimal(0));
+        expect(toMoneyStr(sum)).toBe(toMoneyStr(item.realAmount));
+      }
+      for (const flow of flows) {
+        const flowAllocs = allocs.filter((a) => a.flowId === flow.id);
+        const billItems = await tx.financeBillItem.findMany({
+          where: { id: { in: flowAllocs.map((a) => a.billItemId) } },
+        });
+        const itemDir = new Map(billItems.map((it) => [it.id, it.tradeDirection]));
+        let primarySum = new Prisma.Decimal(0);
+        let offsetSum = new Prisma.Decimal(0);
+        for (const alloc of flowAllocs) {
+          const dir = itemDir.get(alloc.billItemId);
+          if (dir === bill.tradeDirection) primarySum = primarySum.plus(alloc.allocatedAmount);
+          else offsetSum = offsetSum.plus(alloc.allocatedAmount);
+        }
+        const net = primarySum.minus(offsetSum);
+        expect(toMoneyStr(net)).toBe(toMoneyStr(flow.tradeAmount));
+      }
+    });
+  }
+
+  async function reloadCheckoutBill(billId: string) {
+    return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      return tx.financeBill.findUniqueOrThrow({
+        where: { id: billId },
+        include: { items: true },
+      });
+    });
   }
 
   async function ensureTenantCheckoutGateClosed() {
@@ -937,12 +995,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       await createStaff({
         code: 'R6',
         dataRange: 'STORE',
-        authCodes: [
-          AUTH_CODES.CONTRACT_TREATY_VIEW,
-          AUTH_CODES.CONTRACT_TREATY_CHECKOUT,
-          AUTH_CODES.FINANCE_BILL_VIEW,
-          AUTH_CODES.FINANCE_FLOW_VIEW,
-        ],
+        authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CHECKOUT],
         money: 'none',
         storeId: DEMO_IDS.storePudong,
         departmentId: DEMO_IDS.deptAlphaPudong,
@@ -1256,18 +1309,149 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       amount: '1689.96',
       lines: CHECKOUT_SETTLEMENT_LINES_CASE2,
     });
-    const settledBillId = await settleCheckoutBill(current.id, '1689.96');
-    const detail = await req('GET', `/api/v1/finance/bills/${settledBillId}`, { token: adminToken });
-    expect(detail.status).toBe(200);
-    const items = (detail.json as { data: { items: Array<{ level2Code: string | null; realAmount: string; amount: string }> } })
-      .data.items;
-    for (const expected of CHECKOUT_SETTLEMENT_LINES_CASE2) {
-      const row = items.find(
-        (item) => item.level2Code === expected.level2Code && toMoneyStr(item.amount) === expected.amount,
+    const { billId: settledBillId } = await settleCheckoutBill(current.id, '1689.96');
+    const settledBill = await reloadCheckoutBill(settledBillId);
+    expect(settledBill.billStatus).toBe('SETTLED');
+    expect(toMoneyStr(settledBill.realAmount)).toBe('1689.96');
+    expect(toMoneyStr(settledBill.debtAmount)).toBe('0.00');
+    const settledRows = sortSettlementItems(
+      settledBill.items.map((item) => ({
+        level1Code: item.level1Code,
+        level2Code: item.level2Code,
+        tradeDirection: item.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
+        amount: toMoneyStr(item.amount),
+      })),
+    ).map((row) => {
+      const match = settledBill.items.find(
+        (item) =>
+          item.level1Code === row.level1Code &&
+          item.level2Code === row.level2Code &&
+          item.tradeDirection === row.tradeDirection &&
+          toMoneyStr(item.amount) === row.amount,
       );
-      expect(row, `${expected.level2Code} ${expected.amount}`).toBeDefined();
-      expect(toMoneyStr(row!.realAmount)).toBe(expected.amount);
+      return { ...row, realAmount: toMoneyStr(match!.realAmount) };
+    });
+    expect(sortSettlementItems(settledRows.map(({ level1Code, level2Code, tradeDirection, amount, realAmount }) => ({ level1Code, level2Code, tradeDirection, amount, realAmount })))).toEqual(
+      sortSettlementItems(CHECKOUT_SETTLEMENT_LINES_CASE2.map((row) => ({ ...row, realAmount: row.amount }))),
+    );
+    await assertBillFinanceInvariants(settledBillId);
+  });
+
+  async function checkoutMixedSettlementFixture(label: string) {
+    const current = await insertTenantSeasonV2Fixture({ label, withSeasonBill: true });
+    const done = await tenantCheckout(current.id, adminToken, current.version, { penaltyAmount: '600.00' });
+    expect(done.status).toBe(200);
+    await expectCheckoutSettlementBill(current.id, {
+      direction: 'PAYABLE',
+      amount: '1689.96',
+      lines: CHECKOUT_SETTLEMENT_LINES_CASE2,
+    });
+    const bills = await settlementBills(current.id);
+    return { current, billId: bills[0]!.id };
+  }
+
+  it('混向结算单：全额核销后分摊合计等于流水且明细已收等于分摊合计', async () => {
+    const { current, billId } = await checkoutMixedSettlementFixture('混向全额');
+    const { flowId } = await settleCheckoutBill(current.id, '1689.96');
+    const bill = await reloadCheckoutBill(billId);
+    expect(bill.billStatus).toBe('SETTLED');
+    await assertBillFinanceInvariants(billId);
+    const allocs = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeFlowAllocation.findMany({ where: { billId, flowId } }),
+    );
+    const billForDir = await reloadCheckoutBill(billId);
+    const itemDir = new Map(billForDir.items.map((it) => [it.id, it.tradeDirection]));
+    let primarySum = new Prisma.Decimal(0);
+    let offsetSum = new Prisma.Decimal(0);
+    for (const a of allocs) {
+      const dir = itemDir.get(a.billItemId);
+      if (dir === billForDir.tradeDirection) primarySum = primarySum.plus(a.allocatedAmount);
+      else offsetSum = offsetSum.plus(a.allocatedAmount);
     }
+    expect(toMoneyStr(primarySum.minus(offsetSum))).toBe('1689.96');
+    expect(allocs).toHaveLength(5);
+  });
+
+  it('混向结算单：全额核销后红冲，单据 PENDING 且各明细已收归零', async () => {
+    const { current, billId } = await checkoutMixedSettlementFixture('混向红冲');
+    const { flowId, flowVersion } = await settleCheckoutBill(current.id, '1689.96');
+    const rev = await req('POST', `/api/v1/finance/flows/${flowId}/reverse`, {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `tenant-checkout-rev-${randomUUID()}` },
+      body: { reverseReason: '测试-勿用 退房结算红冲', version: flowVersion },
+    });
+    expect(rev.status).toBe(200);
+    const bill = await reloadCheckoutBill(billId);
+    expect(bill.billStatus).toBe('PENDING');
+    expect(toMoneyStr(bill.realAmount)).toBe('0.00');
+    expect(toMoneyStr(bill.debtAmount)).toBe('1689.96');
+    for (const item of bill.items) {
+      expect(toMoneyStr(item.realAmount)).toBe('0.00');
+    }
+    await assertBillFinanceInvariants(billId);
+  });
+
+  it('混向结算单：批量核销分摊合计等于流水', async () => {
+    const { billId } = await checkoutMixedSettlementFixture('混向批量');
+    const bill = await reloadCheckoutBill(billId);
+    const debtBefore = toMoneyStr(bill.debtAmount);
+    const batch = await req('POST', '/api/v1/finance/bills/batch-settle', {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `tenant-checkout-batch-${randomUUID()}` },
+      body: {
+        billIds: [billId],
+        paymentMethodCode: 'cash',
+        transactionAt: new Date().toISOString(),
+      },
+    });
+    expect(batch.status).toBe(200);
+    const settled = await reloadCheckoutBill(billId);
+    expect(settled.billStatus).toBe('SETTLED');
+    expect(toMoneyStr(settled.debtAmount)).toBe('0.00');
+    await assertBillFinanceInvariants(billId);
+    const flowKey = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const alloc = await tx.financeFlowAllocation.findFirst({ where: { billId }, orderBy: { createdAt: 'desc' } });
+      return alloc?.flowId ?? null;
+    });
+    expect(flowKey).toBeTruthy();
+    const allocs = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeFlowAllocation.findMany({ where: { billId, flowId: flowKey! } }),
+    );
+    const billForDir = await reloadCheckoutBill(billId);
+    const itemDir = new Map(billForDir.items.map((it) => [it.id, it.tradeDirection]));
+    let primarySum = new Prisma.Decimal(0);
+    let offsetSum = new Prisma.Decimal(0);
+    for (const a of allocs) {
+      const dir = itemDir.get(a.billItemId);
+      if (dir === billForDir.tradeDirection) primarySum = primarySum.plus(a.allocatedAmount);
+      else offsetSum = offsetSum.plus(a.allocatedAmount);
+    }
+    expect(toMoneyStr(primarySum.minus(offsetSum))).toBe(debtBefore);
+  });
+
+  it('混向结算单：分笔 1000 + 689.96 后逐条结清', async () => {
+    const { current, billId } = await checkoutMixedSettlementFixture('混向分笔');
+    await settleCheckoutBill(current.id, '1000.00');
+    let bill = await reloadCheckoutBill(billId);
+    expect(bill.billStatus).toBe('PARTIAL');
+    expect(toMoneyStr(bill.debtAmount)).toBe('689.96');
+    const firstItems = Object.fromEntries(
+      bill.items.map((item) => [item.level2Code ?? item.id, toMoneyStr(item.realAmount)]),
+    );
+    expect(firstItems.deposit).toBe('600.00');
+    expect(firstItems.rent).toBe('400.00');
+    expect(firstItems.tenant_mgmt ?? '0.00').toBe('0.00');
+    expect(firstItems.electricity_fee ?? '0.00').toBe('0.00');
+    expect(firstItems.late_fee ?? '0.00').toBe('0.00');
+    await assertBillFinanceInvariants(billId);
+    await settleCheckoutBill(current.id, '689.96');
+    bill = await reloadCheckoutBill(billId);
+    expect(bill.billStatus).toBe('SETTLED');
+    expect(toMoneyStr(bill.debtAmount)).toBe('0.00');
+    for (const item of bill.items) {
+      expect(toMoneyStr(item.realAmount)).toBe(toMoneyStr(item.amount));
+    }
+    await assertBillFinanceInvariants(billId);
   });
 
   it('金额核对3：欠款 200 -> -1489.96', async () => {
@@ -1408,32 +1592,6 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     }
     const maskedPreview = await tenantPreview(current.id, readOnlyToken, withPrepaidElectricity());
     expect(previewOf(maskedPreview).settlement?.settlementDisplayTotal).toBe(REDACTED_MONEY);
-    const settledBillId = bills[0]!.id;
-    const maskedBill = await req('GET', `/api/v1/finance/bills/${settledBillId}`, { token: readOnlyToken });
-    expect(maskedBill.status).toBe(200);
-    const billData = (
-      maskedBill.json as {
-        data: {
-          receivableAmount: string;
-          realAmount: string;
-          debtAmount: string;
-          items: Array<{ amount: string; realAmount: string }>;
-          flows?: Array<{ allocatedAmount: string; tradeAmount: string }>;
-        };
-      }
-    ).data;
-    expect(billData.receivableAmount).toBe(REDACTED_MONEY);
-    expect(billData.realAmount).toBe(REDACTED_MONEY);
-    expect(billData.debtAmount).toBe(REDACTED_MONEY);
-    for (const item of billData.items) {
-      expect(item.amount).toBe(REDACTED_MONEY);
-      expect(item.realAmount).toBe(REDACTED_MONEY);
-    }
-    expect(billData.flows?.length).toBeGreaterThan(0);
-    for (const flow of billData.flows ?? []) {
-      expect(flow.allocatedAmount).toBe(REDACTED_MONEY);
-      expect(flow.tradeAmount).toBe(REDACTED_MONEY);
-    }
   });
 
   it('审批开：提交违约金600预存电后审批通过，结算单与提交预览逐行一致', async () => {

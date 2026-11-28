@@ -477,6 +477,12 @@ describe('合同弹窗搬家后的请求等价', () => {
     });
     await settle();
     expect(host.textContent).toContain('-2289.96');
+    const foldButtons = Array.from(host.querySelectorAll('button')).filter(
+      (b) =>
+        b.textContent?.startsWith('收 应退还租客：¥') || b.textContent?.startsWith('收 应扣除租客：¥'),
+    );
+    expect(foldButtons[0]?.textContent).toStrictEqual('收 应退还租客：¥600.00');
+    expect(foldButtons[1]?.textContent).toStrictEqual('收 应扣除租客：¥1689.96');
     const breachBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '违约退房');
     if (!breachBtn) throw new Error('找不到违约退房');
     await act(async () => {
@@ -487,6 +493,12 @@ describe('合同弹窗搬家后的请求等价', () => {
     await setInputValue(penaltyInput, '600');
     await settle();
     expect(host.textContent).toContain('-1689.96');
+    const foldButtonsAfterPenalty = Array.from(host.querySelectorAll('button')).filter(
+      (b) =>
+        b.textContent?.startsWith('收 应退还租客：¥') || b.textContent?.startsWith('收 应扣除租客：¥'),
+    );
+    expect(foldButtonsAfterPenalty[0]?.textContent).toStrictEqual('收 应退还租客：¥600.00');
+    expect(foldButtonsAfterPenalty[1]?.textContent).toStrictEqual('收 应扣除租客：¥2289.96');
     const previewCalls = recordedCalls().filter((c) => c.path.includes('checkout-preview'));
     const today = new Date().toISOString().slice(0, 10);
     const withPenalty = previewCalls.filter((c) => c.path.includes('penaltyAmount=600.00'));

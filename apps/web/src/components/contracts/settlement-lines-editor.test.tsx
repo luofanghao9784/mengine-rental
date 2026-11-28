@@ -60,7 +60,8 @@ describe('SettlementLinesEditor', () => {
         />,
       );
     });
-    expect(container!.textContent).toMatch(/收 应退还租客：¥600\.00/);
+    const foldButton = container!.querySelector('button');
+    expect(foldButton?.textContent).toStrictEqual('收 应退还租客：¥600.00');
     expect(container!.textContent).toMatch(/\+ 添加退还费用/);
     expect(container!.textContent).toMatch(/押金/);
     expect(container!.textContent).toMatch(/600\.00/);
@@ -114,7 +115,7 @@ describe('SettlementLinesEditor', () => {
         />,
       );
     });
-    expect(container!.textContent).toMatch(/收 应退还租客：¥100\.00/);
+    expect(container!.querySelector('button')?.textContent).toStrictEqual('收 应退还租客：¥100.00');
     act(() => {
       root!.render(
         <SettlementLinesEditor
@@ -129,7 +130,7 @@ describe('SettlementLinesEditor', () => {
         />,
       );
     });
-    expect(container!.textContent).toMatch(/收 应退还租客：¥200\.00/);
+    expect(container!.querySelector('button')?.textContent).toStrictEqual('收 应退还租客：¥200.00');
     expect(container!.textContent).toMatch(/200\.00/);
   });
 

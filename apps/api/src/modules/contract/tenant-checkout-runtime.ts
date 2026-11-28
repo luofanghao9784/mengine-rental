@@ -234,60 +234,6 @@ export function resolveTenantCheckoutMoneyVisible(input: {
   return depositVisible && rentVisible;
 }
 
-type CheckoutSettlementBillView = {
-  receivableAmount: string;
-  realAmount: string;
-  debtAmount: string;
-  lateFeeAmount?: string;
-  items: Array<{
-    amount: string;
-    realAmount: string;
-    couponMoney?: string;
-    earnestMoney?: string;
-    discountMoney?: string;
-    rentFreeMoney?: string;
-    lateMoney?: string;
-  }>;
-  flows?: Array<{
-    allocatedAmount: string;
-    tradeAmount?: string;
-  }>;
-};
-
-export function redactCheckoutSettlementBillViewForActor<T extends CheckoutSettlementBillView>(
-  moneyVisible: boolean,
-  bill: T,
-): T {
-  if (moneyVisible) return bill;
-  const maskAmount = (): string => REDACTED_MONEY;
-  return {
-    ...bill,
-    receivableAmount: maskAmount(),
-    realAmount: maskAmount(),
-    debtAmount: maskAmount(),
-    ...(bill.lateFeeAmount !== undefined ? { lateFeeAmount: maskAmount() } : {}),
-    items: bill.items.map((item) => ({
-      ...item,
-      amount: maskAmount(),
-      realAmount: maskAmount(),
-      ...(item.couponMoney !== undefined ? { couponMoney: maskAmount() } : {}),
-      ...(item.earnestMoney !== undefined ? { earnestMoney: maskAmount() } : {}),
-      ...(item.discountMoney !== undefined ? { discountMoney: maskAmount() } : {}),
-      ...(item.rentFreeMoney !== undefined ? { rentFreeMoney: maskAmount() } : {}),
-      ...(item.lateMoney !== undefined ? { lateMoney: maskAmount() } : {}),
-    })),
-    ...(bill.flows
-      ? {
-          flows: bill.flows.map((flow) => ({
-            ...flow,
-            allocatedAmount: maskAmount(),
-            ...(flow.tradeAmount !== undefined ? { tradeAmount: maskAmount() } : {}),
-          })),
-        }
-      : {}),
-  };
-}
-
 export function redactTenantCheckoutSettlementForActor(input: {
   actor: FieldRedactionActor;
   businessType: ContractTreaty['businessType'];
