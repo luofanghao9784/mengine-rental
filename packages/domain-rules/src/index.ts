@@ -8,5 +8,6 @@ export * from './leasing-rules';
 export * from './contract-lifecycle';
 export * from './arrears';
 export * from './contract-row-actions';
+export * from './tenant-checkout-settlement';
 export * from './income-plan-kinds';
 export * from './income-plan';
