@@ -22,6 +22,9 @@ jobs:
       DATABASE_URL: postgresql://mengine_app:mengine_app_dev@127.0.0.1:5432/mengine_rental
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 守卫要取 merge-base，并读取 base 上的脚本和豁免名单。
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
         with:
@@ -49,6 +52,21 @@ jobs:
 
       - name: Install
         run: pnpm install --frozen-lockfile
+
+      - name: Guard 脚本自测
+        run: node --test scripts/ci/__tests__
+
+      - name: Guards
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+        run: node scripts/ci/run-guards.mjs
 
       - name: Lint
         run: pnpm lint

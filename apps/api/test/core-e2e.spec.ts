@@ -927,9 +927,31 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
         expect(bills.status, rentType).toBe(200);
         const settlementBills = bills.json.data.filter((bill: { contractId: string }) => bill.contractId === id);
         if (rentType === 'LANDLORD_PAYABLE') {
-          expect(settlementBills).toEqual([]);
+          // 口径修正：未付押金不计入欠款，只计已开始租期的未付房租 1000.00；押金实收 0，净额 -1000.00。
+          expect(settlementBills).toEqual([
+            expect.objectContaining({
+              contractId: id,
+              sourceType: 'CHECKOUT_SETTLEMENT',
+              tradeDirection: 'PAYABLE',
+              receivableAmount: '1000.00',
+              debtAmount: '1000.00',
+              billTerm: '退房结算单',
+              isBadDebt: false,
+            }),
+          ]);
         } else {
-          expect(settlementBills).not.toEqual(expect.arrayContaining([expect.objectContaining({ tradeDirection: 'PAYABLE' })]));
+          // 租客侧仍是应收：押金 0 − 欠款 13000（含租客欠的未付押金 12000）= -13000，开应收。
+          expect(settlementBills).toEqual([
+            expect.objectContaining({
+              contractId: id,
+              sourceType: 'CHECKOUT_SETTLEMENT',
+              tradeDirection: 'RECEIVABLE',
+              receivableAmount: '13000.00',
+              debtAmount: '13000.00',
+              billTerm: '退房结算单',
+              isBadDebt: false,
+            }),
+          ]);
         }
       }
 

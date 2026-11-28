@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { FileText } from 'lucide-react';
 import { apiRequest } from '@/lib/api';
+import { formatMoneyCell } from '@/lib/format';
 import {
   BILL_STATUS_BADGES,
   CONTRACT_STATUS_BADGES,
@@ -671,7 +672,7 @@ export function ClassicSplitView({
                     w.roomNumber,
                     w.description,
                     WORK_ORDER_STATUS_LABELS[w.orderStatus] || w.orderStatus,
-                    `¥${w.collectCost}`,
+                    formatMoneyCell(w.collectCost),
                   ])}
                 />
               )}
@@ -684,7 +685,7 @@ export function ClassicSplitView({
                     w.roomNumber,
                     w.description,
                     WORK_ORDER_STATUS_LABELS[w.orderStatus] || w.orderStatus,
-                    `¥${w.collectCost}`,
+                    formatMoneyCell(w.collectCost),
                   ])}
                 />
               )}
@@ -697,7 +698,7 @@ export function ClassicSplitView({
                     w.roomNumber,
                     w.description,
                     WORK_ORDER_STATUS_LABELS[w.orderStatus] || w.orderStatus,
-                    `¥${w.collectCost}`,
+                    formatMoneyCell(w.collectCost),
                   ])}
                 />
               )}

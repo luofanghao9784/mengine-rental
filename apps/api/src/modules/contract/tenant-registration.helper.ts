@@ -10,7 +10,10 @@ import {
   alignLandlordEndDate,
   evaluateCoreFieldEffectiveAccess,
   hmacBlindIndex,
+  isMaskedPlaceholder,
   previewTenantReceivableBills,
+  redactAggregate,
+  redactMoney,
   resolveEffectiveRules,
   toDecimal,
   toMoneyStr,
@@ -126,6 +129,13 @@ export async function assertMembersExistInCompany(
 }
 
 export function assertNonNegativeMoney(val: unknown, fieldName: string): string {
+  if (isMaskedPlaceholder(val)) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      `${fieldName} 不能写回掩码值`,
+    );
+  }
   const dec = toDecimal(val as string | number);
   if (dec.lt(0)) {
     throw new DomainHttpException(
@@ -293,6 +303,76 @@ export function deriveLeaseTermFromDates(
   return { limitYear, limitMonth, limitDay: remDays };
 }
 
+/** 全额支付。数值 0 必须原样保留，不能再被抬成月付。 */
+export const TENANT_PAYMENT_METHOD_LUMP_SUM = 0;
+/** 不规则分期。须另带分期表，不能再被抬成月付。 */
+export const TENANT_PAYMENT_METHOD_IRREGULAR = -1;
+/**
+ * 正整数上界，与房东更新 schema 的 max(120) 对齐。
+ * 全房通是否允许大于四年付（48），以及半月付 49、按天付 50 以外的档，待与全房通核对。
+ */
+export const TENANT_PAYMENT_METHOD_MAX = 120;
+
+/**
+ * 旧登记接口用英文码。修复前 parseInt 得到 NaN 后落到 1。
+ * 这里保持同一个数字结果，不把 one_time 改成全额、也不把 quarterly 改成季付。
+ */
+const LEGACY_TENANT_PAYMENT_METHOD_CODES = new Set([
+  'monthly',
+  'quarterly',
+  'half_yearly',
+  'semi_annual',
+  'yearly',
+  'annual',
+  'one_time',
+]);
+
+function invalidTenantPaymentMethod(): DomainHttpException {
+  return new DomainHttpException(
+    HttpStatus.BAD_REQUEST,
+    ERROR_CODES.VALIDATION_ERROR,
+    '缴费方式无效：须为整数。全额支付为 0，不规则分期为 -1，按月间隔为 1 到 120',
+  );
+}
+
+function acceptTenantPaymentMethodNumber(value: number): number {
+  if (value === TENANT_PAYMENT_METHOD_IRREGULAR || value === TENANT_PAYMENT_METHOD_LUMP_SUM) {
+    return value;
+  }
+  if (value >= 1 && value <= TENANT_PAYMENT_METHOD_MAX) return value;
+  throw invalidTenantPaymentMethod();
+}
+
+/**
+ * 保留 0 与 -1。拒绝小数、非数字、前导零和超大数，不再静默改成 1。
+ * 只作用于本次请求，不回写、不重算已经落库的账单。
+ */
+export function parseTenantPaymentMethod(raw: unknown): number {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) throw invalidTenantPaymentMethod();
+    return acceptTenantPaymentMethodNumber(raw);
+  }
+  if (typeof raw !== 'string') throw invalidTenantPaymentMethod();
+  const trimmed = raw.trim();
+  if (LEGACY_TENANT_PAYMENT_METHOD_CODES.has(trimmed)) return 1;
+  if (!/^-?\d+$/.test(trimmed) || String(Number(trimmed)) !== trimmed) {
+    throw invalidTenantPaymentMethod();
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) throw invalidTenantPaymentMethod();
+  return acceptTenantPaymentMethodNumber(parsed);
+}
+
+function assertIrregularPayListWhenRequired(paymentMethod: number, list: unknown): void {
+  if (paymentMethod !== TENANT_PAYMENT_METHOD_IRREGULAR) return;
+  if (Array.isArray(list) && list.length > 0) return;
+  throw new DomainHttpException(
+    HttpStatus.BAD_REQUEST,
+    ERROR_CODES.VALIDATION_ERROR,
+    '不规则分期须提供 irregularPayList',
+  );
+}
+
 export function normalizeTenantCreateInput(raw: Record<string, unknown>): NormalizedTenantInput {
   const isQftPayload =
     raw.leaseStarttime !== undefined ||
@@ -349,7 +429,7 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
   const depositMoney = assertNonNegativeMoney(raw.depositMoney ?? '0', 'depositMoney');
 
   const paymentMethodCode = String(raw.paymentMethodCode ?? raw.paymentMethod ?? '1');
-  const paymentMethodNum = Math.max(1, Number.parseInt(paymentMethodCode, 10) || 1);
+  const paymentMethodNum = parseTenantPaymentMethod(raw.paymentMethodCode ?? raw.paymentMethod ?? '1');
 
   const beforePostpone =
     raw.beforePostpone === 'POSTPONE'
@@ -409,6 +489,9 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
     freeRentDays: Number(s.freeRentDays ?? 0),
     stageAmount: assertNonNegativeMoney(s.stageAmount ?? '0', 'rentStages[].stageAmount'),
   }));
+  const irregularTerms =
+    Array.isArray(raw.irregularPayList) && raw.irregularPayList.length > 0 ? raw.irregularPayList : rentStages;
+  assertIrregularPayListWhenRequired(paymentMethodNum, irregularTerms);
 
   const cohabitants = Array.isArray(raw.cohabitants)
     ? (raw.cohabitants as Array<Record<string, unknown>>).map((c) => ({
@@ -906,7 +989,12 @@ export function previewQftTenantSchedule(
   try {
     const leasePrice = assertNonNegativeMoney(raw.leasePrice ?? raw.rentPrice ?? '0', 'leasePrice');
     const depositMoney = assertNonNegativeMoney(raw.depositMoney ?? '0', 'depositMoney');
-    const paymentMethod = Math.max(1, Number.parseInt(String(raw.paymentMethod ?? raw.paymentMethodCode ?? '1'), 10) || 1);
+    const paymentMethod = parseTenantPaymentMethod(raw.paymentMethod ?? raw.paymentMethodCode ?? '1');
+    const irregularSource = raw.irregularPayList ?? raw.incomeList;
+    const irregularPayList = Array.isArray(irregularSource)
+      ? (irregularSource as TenantBillPreviewInput['irregularPayList'])
+      : undefined;
+    assertIrregularPayListWhenRequired(paymentMethod, irregularPayList);
     const couponAmount =
       raw.couponAmount !== undefined && raw.couponAmount !== null
         ? assertNonNegativeMoney(raw.couponAmount, 'couponAmount')
@@ -948,9 +1036,7 @@ export function previewQftTenantSchedule(
         : undefined,
       earnestDeduction,
       couponAmount,
-      irregularPayList: Array.isArray(raw.irregularPayList ?? raw.incomeList)
-        ? ((raw.irregularPayList ?? raw.incomeList) as TenantBillPreviewInput['irregularPayList'])
-        : undefined,
+      irregularPayList,
     };
 
     result = previewTenantReceivableBills(previewInput);
@@ -991,4 +1077,117 @@ export function previewQftTenantSchedule(
     }),
     incomeList: result.stages,
   };
+}
+
+export interface TenantPreviewMoneyVisibility {
+  rentVisible: boolean;
+  depositVisible: boolean;
+  receivableVisible: boolean;
+}
+
+const STAGE_RENT_MONEY_KEYS = [
+  'grossRent',
+  'grossRentAmount',
+  'netRentAmount',
+  'freeRentDeduction',
+  'repairDeduction',
+  'otherFeeAdd',
+  'otherFeeDeduct',
+  'otherFeesAmount',
+  'earnestDeduction',
+  'earnestDeducted',
+  'couponDeduction',
+  'couponDeducted',
+] as const;
+
+const STAGE_DEPOSIT_MONEY_KEYS = ['depositAmount'] as const;
+const STAGE_RECEIVABLE_MONEY_KEYS = ['netPayableOrReceivable', 'stageTotalAmount'] as const;
+const SUMMARY_RENT_KEYS = [
+  'totalRent',
+  'totalRentAmount',
+  'otherFeesTotal',
+  'earnestDeduction',
+  'couponDeduction',
+] as const;
+const SUMMARY_DEPOSIT_KEYS = ['depositAmount', 'totalDeposit', 'otherDepositsTotal'] as const;
+const SUMMARY_RECEIVABLE_KEYS = ['totalAmount', 'totalReceivable'] as const;
+
+function hideMoneyField(record: Record<string, unknown>, key: string): void {
+  if (!(key in record)) return;
+  const current = record[key];
+  if (typeof current !== 'string' && typeof current !== 'number') return;
+  record[key] = redactMoney(current, false);
+}
+
+function isPositivePlainMoney(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+  if (typeof value !== 'string' || !/^\d+(\.\d+)?$/.test(value)) return false;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0;
+}
+
+/** 预览里只要有一笔正数押金，应收汇总就要同时受押金权限约束。 */
+export function tenantPreviewHasDepositSignal(preview: Record<string, unknown>): boolean {
+  const candidates: unknown[] = [preview.depositAmount, preview.totalDeposit];
+  if (Array.isArray(preview.stages)) {
+    for (const stage of preview.stages) {
+      if (stage && typeof stage === 'object') {
+        candidates.push((stage as Record<string, unknown>).depositAmount);
+      }
+    }
+  }
+  return candidates.some(isPositivePlainMoney);
+}
+
+/**
+ * 只改返回给调用方的预览副本。全部可见时返回原对象，金额字符串保持原样。
+ * 任一汇总不可见时整笔遮蔽，不把可见行加出来。
+ */
+export function redactTenantReceivablePreview<T extends Record<string, unknown>>(
+  preview: T,
+  visibility: TenantPreviewMoneyVisibility,
+): T {
+  if (visibility.rentVisible && visibility.depositVisible && visibility.receivableVisible) {
+    return preview;
+  }
+  const next = structuredClone(preview) as Record<string, unknown>;
+  for (const listKey of ['stages', 'incomeList'] as const) {
+    const list = next[listKey];
+    if (!Array.isArray(list)) continue;
+    for (const stage of list) {
+      if (!stage || typeof stage !== 'object') continue;
+      const row = stage as Record<string, unknown>;
+      if (!visibility.rentVisible) {
+        for (const key of STAGE_RENT_MONEY_KEYS) hideMoneyField(row, key);
+        if (Array.isArray(row.otherFeeItems)) {
+          for (const item of row.otherFeeItems) {
+            if (item && typeof item === 'object') hideMoneyField(item as Record<string, unknown>, 'amount');
+          }
+        }
+      }
+      if (!visibility.depositVisible) {
+        for (const key of STAGE_DEPOSIT_MONEY_KEYS) hideMoneyField(row, key);
+      }
+      if (!visibility.receivableVisible) {
+        for (const key of STAGE_RECEIVABLE_MONEY_KEYS) hideMoneyField(row, key);
+      }
+    }
+  }
+  const hiddenSummary = redactAggregate([{ amount: '0.00', visible: false }]);
+  if (!visibility.rentVisible) {
+    for (const key of SUMMARY_RENT_KEYS) {
+      if (key in next) next[key] = hiddenSummary;
+    }
+  }
+  if (!visibility.depositVisible) {
+    for (const key of SUMMARY_DEPOSIT_KEYS) {
+      if (key in next) next[key] = hiddenSummary;
+    }
+  }
+  if (!visibility.receivableVisible) {
+    for (const key of SUMMARY_RECEIVABLE_KEYS) {
+      if (key in next) next[key] = hiddenSummary;
+    }
+  }
+  return next as T;
 }
