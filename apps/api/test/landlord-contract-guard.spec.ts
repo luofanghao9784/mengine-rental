@@ -374,12 +374,22 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       },
     });
     expect(reg.status).toBe(201);
-    const housingId = reg.json.data?.id as string;
-    const roomId = reg.json.data?.rooms?.[0]?.id as string;
+    const regData = reg.json.data as { id: string; rooms?: Array<{ id: string }> };
+    const housingId = regData.id;
     createdHousingIds.push(housingId);
 
     let contractId = '';
+    let roomId = '';
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const room = await tx.room.findFirst({
+        where: { housingId, deletedAt: null },
+        select: { id: true },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (!room) {
+        throw new Error('登记后未找到房间');
+      }
+      roomId = room.id;
       const lc = await tx.contractTreaty.findFirst({
         where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
         select: { id: true, contractExtrasJson: true },
