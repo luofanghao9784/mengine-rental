@@ -155,6 +155,7 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
   let pudongMgrToken = '';
   let salesmanSelfToken = '';
   let noAmountToken = '';
+  let noAmountBoundaryToken = '';
   let noModuleToken = '';
   let xuhuiStoreToken = '';
 
@@ -767,6 +768,18 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
       fieldMaskingConfig: { viewLeasePrice: true }, corePermissions: visibleAmountCore,
       storeId: boundaryStore, canSeeStoreIds: [boundaryStore],
     })).token;
+    // 工作台概览不接受 keyword/门店参数，另用只含已知起点空置房的「边界」门店核对 R6 曲线遮蔽。
+    noAmountBoundaryToken = (
+      await mintRole({
+        suffix: 'R6CURVE',
+        dataRange: 'STORE',
+        authCodes: ['lease:housing:view', 'finance:bill:view'],
+        fieldMaskingConfig: { viewLeasePrice: false, viewTenantsDepositMoney: false, viewHouseJoePrice: false },
+        corePermissions: hiddenAmountCore,
+        storeId: boundaryStore,
+        canSeeStoreIds: [boundaryStore],
+      })
+    ).token;
 
     // 构造双向权限测试角色（R2 / R3 / R4 / R6 / R7 / R8）
     financeToken = (
@@ -1007,6 +1020,12 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
     const overview = await get('/workbench/overview');
     expect(overview.vacancy.buckets).toEqual(buckets);
     expect(overview.vacancy.totalLossAmount).toBe('2000.00');
+    // 本店 10 间有效房、8 间空置，空置天数按 30 天封顶求和 143 → 143 ÷ (10 × 30) = 47.67
+    expect(overview.occupancy.monthlyVacancyRate).toBe(47.67);
+    // 同一范围全部空置房起点已知：有金额权限的店长可见 6 个月曲线，首个点为 2000.00 ÷ 30 × 30。
+    const lossSeries = overview.vacancy.last6MonthsLoss as Array<{ amount: number }>;
+    expect(lossSeries).toHaveLength(6);
+    expect(lossSeries.map((p) => p.amount)).toEqual([2000, 0, 0, 0, 0, 0]);
     const list = await req('GET', '/api/v1/rooms?page=1&pageSize=50', { token: boundaryToken });
     const days = new Map((list.json.data as Array<{ id: string; vacantDays: number | null }>).map(r => [r.id, r.vacantDays]));
     expect(days.get(roomIds.created7)).toBe(7);
@@ -1030,11 +1049,19 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
     const report = await req('GET', `/api/v1/reports/operation-analytics?${query}`, { token: adminToken });
     expect(report.json.data.vacancy.summary).toMatchObject({ vacantRooms: 2, avgVacantDays: null, totalVacantEstimatedLoss: '-' });
     expect(report.json.data.vacancy.buckets.map((b: { count: number }) => b.count)).toEqual([0, 0, 0, 0]);
+    expect(report.json.data.vacancy.byStore).toHaveLength(1);
+    expect(report.json.data.vacancy.byStore[0]).toMatchObject({
+      storeId: DEMO_IDS.storePudong,
+      avgVacantDays: null,
+    });
     for (const row of report.json.data.vacancy.topVacantRooms) expect(row).toMatchObject({ vacantDays: null, estimatedLoss: '-' });
     const overview = await req('GET', '/api/v1/workbench/overview', { token: adminToken });
     const workbenchRows = overview.json.data.vacancy.vacantRoomsList as Array<{ roomId: string; vacantDays: number | null }>;
     expect(workbenchRows.find(r => r.roomId === roomIds.past)?.vacantDays).toBeNull();
     expect(overview.json.data.vacancy.totalLossAmount).toBe('-');
+    // 起点未知时工作台空置率与 6 个月曲线都必须是缺失值，不能用 0 或可反推金额的曲线顶替。
+    expect(overview.json.data.occupancy.monthlyVacancyRate).toBeNull();
+    expect(overview.json.data.vacancy.last6MonthsLoss).toEqual([]);
     for (const range of ['0_7', '8_15', '16_20', '21_30', '31_50', '50_plus', 'custom&minVacantDays=0']) {
       const filtered = await req('GET', `/api/v1/rooms?${query}&vacantDaysRange=${range}`, { token: adminToken });
       expect(filtered.status, range).toBe(200);
@@ -1194,16 +1221,74 @@ describe('QFT PR26 空置期读取时推导与 SQL 筛选（Postgres 集成）',
     expect(leased?.vacantDays).toBe(0);
     const report = await req('GET', `/api/v1/reports/operation-analytics?${allFixtureQuery()}`, { token: noAmountToken });
     expect(report.status).toBe(200);
-    const lossRows = report.json.data.vacancy.topVacantRooms as Array<{ roomId: string; estimatedLoss: string }>;
+    const lossRows = report.json.data.vacancy.topVacantRooms as Array<{
+      roomId: string;
+      pricingAmount: string;
+      estimatedLoss: string;
+    }>;
     expect(lossRows.find(r => r.roomId === roomIds.d8)?.estimatedLoss).toBe(REDACTED_MONEY);
     expect(lossRows.find(r => r.roomId === roomIds.d120)?.estimatedLoss).toBe(REDACTED_MONEY);
+    expect(lossRows.find(r => r.roomId === roomIds.d8)?.pricingAmount).toBe(REDACTED_MONEY);
+    expect(lossRows.find(r => r.roomId === roomIds.d120)?.pricingAmount).toBe(REDACTED_MONEY);
     expect(report.json.data.vacancy.summary.totalVacantEstimatedLoss).toBe(REDACTED_MONEY);
+    expect(report.json.data.vacancy.summary.totalVacantMonthlyLoss).toBe(REDACTED_MONEY);
+    const maskedBuckets = report.json.data.vacancy.buckets as Array<{ key: string; count: number; monthlyRentLoss: string }>;
+    const nonEmptyBuckets = maskedBuckets.filter((b) => b.count > 0);
+    expect(nonEmptyBuckets.length).toBe(4);
+    for (const bucket of nonEmptyBuckets) expect(bucket.monthlyRentLoss, bucket.key).toBe(REDACTED_MONEY);
+    const maskedByStore = report.json.data.vacancy.byStore as Array<{ storeId: string; monthlyRentLoss: string }>;
+    expect(maskedByStore).toHaveLength(1);
+    expect(maskedByStore[0]).toMatchObject({ storeId: DEMO_IDS.storePudong, monthlyRentLoss: REDACTED_MONEY });
     const overview = await req('GET', '/api/v1/workbench/overview', { token: noAmountToken });
     expect(overview.status).toBe(200);
     expect(overview.json.data.vacancy.totalLossAmount).toBe(REDACTED_MONEY);
     expect(overview.json.data.vacancy.last6MonthsLoss).toEqual([]);
+    // 本店含终止后起点未知的空置房，工作台月空置率必须为缺失值而不是 0。
+    expect(overview.json.data.occupancy.monthlyVacancyRate).toBeNull();
+    const wbLossRows = overview.json.data.vacancy.vacantRoomsList as Array<{ roomId: string; pricingAmount: string }>;
+    expect(wbLossRows.find(r => r.roomId === roomIds.d8)?.pricingAmount).toBe(REDACTED_MONEY);
+    expect(wbLossRows.find(r => r.roomId === roomIds.d120)?.pricingAmount).toBe(REDACTED_MONEY);
     // 金额字段确实被遮蔽，证明是真正的无金额权限角色
     expect(leased?.activeLeasePrice).toBeNull();
+
+    // 同一批数据上，有金额权限的超管拿到明文，证明遮蔽是按权限区分而不是无条件脱敏。
+    const adminReport = await req('GET', `/api/v1/reports/operation-analytics?${allFixtureQuery()}`, { token: adminToken });
+    expect(adminReport.status).toBe(200);
+    const adminRows = adminReport.json.data.vacancy.topVacantRooms as Array<{
+      roomId: string;
+      pricingAmount: string;
+      estimatedLoss: string;
+    }>;
+    expect(adminRows.find(r => r.roomId === roomIds.d8)).toMatchObject({ pricingAmount: '2000.00', estimatedLoss: '533.33' });
+    expect(adminRows.find(r => r.roomId === roomIds.d120)).toMatchObject({ pricingAmount: '2000.00', estimatedLoss: '8000.00' });
+    expect(adminReport.json.data.vacancy.summary.totalVacantMonthlyLoss).toBe('20000.00');
+    expect(adminReport.json.data.vacancy.summary.totalVacantEstimatedLoss).toBe('19533.34');
+    expect(
+      Object.fromEntries(
+        (adminReport.json.data.vacancy.buckets as Array<{ key: string; monthlyRentLoss: string }>).map((b) => [b.key, b.monthlyRentLoss]),
+      ),
+    ).toEqual({ d0_7: '4000.00', d8_15: '6000.00', d16_30: '4000.00', d30plus: '6000.00' });
+    const adminByStore = new Map(
+      (adminReport.json.data.vacancy.byStore as Array<{ storeId: string; monthlyRentLoss: string }>).map((s) => [s.storeId, s.monthlyRentLoss]),
+    );
+    expect(adminByStore.get(DEMO_IDS.storePudong)).toBe('18000.00');
+    expect(adminByStore.get(DEMO_IDS.storeXuhui)).toBe('2000.00');
+    const adminOverview = await req('GET', '/api/v1/workbench/overview', { token: adminToken });
+    const adminWbRows = adminOverview.json.data.vacancy.vacantRoomsList as Array<{ roomId: string; pricingAmount: string }>;
+    expect(adminWbRows.find(r => r.roomId === roomIds.d8)?.pricingAmount).toBe('2000.00');
+    expect(adminWbRows.find(r => r.roomId === roomIds.d120)?.pricingAmount).toBe('2000.00');
+
+    // 工作台曲线在「所有空置房起点都已知」的门店范围内才有 6 个点；该范围内无金额权限仍必须为空，
+    // 同范围有金额权限的账号首个点为 2000.00 ÷ 30 × min(30, 120) 求和。
+    const maskedCurve = await req('GET', '/api/v1/workbench/overview', { token: noAmountBoundaryToken });
+    expect(maskedCurve.status).toBe(200);
+    expect(maskedCurve.json.data.vacancy.totalLossAmount).toBe(REDACTED_MONEY);
+    expect(maskedCurve.json.data.vacancy.last6MonthsLoss).toEqual([]);
+    const visibleCurve = await req('GET', '/api/v1/workbench/overview', { token: boundaryToken });
+    expect(visibleCurve.status).toBe(200);
+    const visibleCurvePoints = visibleCurve.json.data.vacancy.last6MonthsLoss as Array<{ amount: number }>;
+    expect(visibleCurvePoints).toHaveLength(6);
+    expect(visibleCurvePoints.map((p) => p.amount)).toEqual([2000, 0, 0, 0, 0, 0]);
 
     const statsRes = await req('GET', `/api/v1/rooms/statistics?${allFixtureQuery()}`, { token: noAmountToken });
     expect(statsRes.status).toBe(200);
