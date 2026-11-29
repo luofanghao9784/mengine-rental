@@ -20,7 +20,7 @@ function formatSize(bytes: number): string {
 }
 
 /**
- * F1「上传合同」：只做已采 UI。删除合同、电子签、微信扫码上传均未接入。
+ * F1 / F2「上传合同」：只做已采 UI。删除合同、电子签、微信扫码上传均未接入。
  * 确认时后端没有上传接口，明确提示未接入，不假装写入。
  */
 export function ContractUploadDialog({

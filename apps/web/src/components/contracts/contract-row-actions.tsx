@@ -10,6 +10,8 @@ export function ContractRowActions({
   canCheckout,
   canRenew,
   canEdit,
+  variant = 'default',
+  uploadLabel = '上传（待接入）',
   onSign,
   onView,
   onUpload,
@@ -17,12 +19,16 @@ export function ContractRowActions({
   onExchange,
   onRenew,
   onRemove,
+  onMore,
 }: {
   decision: ContractRowActionDecision;
   canSign: boolean;
   canCheckout: boolean;
   canRenew: boolean;
   canEdit: boolean;
+  /** 房东列表按 F2：更多菜单含「上传 / 退房 / 续约 / 更多」，没有换房。 */
+  variant?: 'default' | 'landlord';
+  uploadLabel?: string;
   onSign: () => void;
   onView: () => void;
   onUpload: () => void;
@@ -30,6 +36,7 @@ export function ContractRowActions({
   onExchange: () => void;
   onRenew: () => void;
   onRemove: () => void;
+  onMore?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
@@ -50,15 +57,18 @@ export function ContractRowActions({
     };
   }, [open]);
   const more: Array<{ label: string; onClick: () => void }> = [];
+  const landlord = variant === 'landlord';
+  if (landlord && decision.upload && canSign) more.push({ label: '上传', onClick: onUpload });
   if (decision.checkout && canCheckout) more.push({ label: '退房', onClick: onCheckout });
-  if (decision.exchange && canCheckout) more.push({ label: '换房', onClick: onExchange });
+  if (!landlord && decision.exchange && canCheckout) more.push({ label: '换房', onClick: onExchange });
   if (decision.renew && canRenew) more.push({ label: '续约', onClick: onRenew });
   if (decision.remove && canEdit) more.push({ label: '删除（待接入）', onClick: onRemove });
+  if (landlord && more.length > 0) more.push({ label: '更多', onClick: onMore ?? (() => undefined) });
 
   const primary = decision.sign && canSign
     ? { label: '签字', onClick: onSign }
       : decision.upload && canSign
-      ? { label: '上传（待接入）', onClick: onUpload }
+      ? { label: uploadLabel, onClick: onUpload }
       : decision.view
         ? { label: '查看', onClick: onView }
         : null;

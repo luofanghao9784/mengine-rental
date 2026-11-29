@@ -309,7 +309,7 @@ interface ContractListQuery {
   expireSort?: string;
   contractKind?: string;
   contractCategory?: string;
-  /** 日期范围按哪个日期过滤：START=合同开始（默认），END=合同结束。 */
+  /** 日期范围按哪个日期过滤：START=合同开始（默认），END=合同结束。F1/F2 共用参数名。 */
   dateType?: string;
 }
 
@@ -322,7 +322,7 @@ function contractCategoryWhere(_category: string | undefined): Prisma.ContractTr
 }
 
 /**
- * 合同种类（租赁合同 / 非租赁合同）已在 F1 采集，但本库没有对应字段；
+ * 合同种类（租赁合同 / 非租赁合同）已在 F1/F2 采集，但本库没有对应字段；
  * 电子合同 / 纸质合同是合同类型，用 contractType。这里不收窄结果。
  */
 function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
@@ -468,7 +468,7 @@ function contractDateRangeWhere(
   const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
   const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
   if (!start && !end) return {};
-  // F1：日期类型默认「合同开始」，可切到「合同结束」；日期范围按所选日期字段过滤。
+  // F1/F2：日期类型默认「合同开始」，可切到「合同结束」；日期范围按所选日期字段过滤。
   const byEnd = filters.dateType === 'END';
   const range: Prisma.ContractTreatyWhereInput = byEnd
     ? { contractEnd: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } }
@@ -495,8 +495,8 @@ function contractListWhere(
   if (Object.keys(uploadedWhere).length > 0) and.push(uploadedWhere);
   const signedWhere = contractSignedWhere(filters.isSigned);
   if (Object.keys(signedWhere).length > 0) and.push(signedWhere);
-  const startWhere = contractDateRangeWhere(tenant, coreCtx, filters);
-  if (Object.keys(startWhere).length > 0) and.push(startWhere);
+  const dateRangeWhere = contractDateRangeWhere(tenant, coreCtx, filters);
+  if (Object.keys(dateRangeWhere).length > 0) and.push(dateRangeWhere);
   return {
     ...contractReadWhere(tenant, filters.rentType, filters.storeId),
     ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
@@ -810,6 +810,7 @@ export class ContractService {
       createdAt?: Date | null;
       isFrozen: boolean;
       isRenewed: boolean;
+      paperFilesJson?: unknown;
       version: number;
     },
     tenant: TenantContext,
@@ -897,6 +898,7 @@ export class ContractService {
       createdAt: c.createdAt ? c.createdAt.toISOString().slice(0, 10) : null,
       isFrozen: c.isFrozen,
       isRenewed: c.isRenewed,
+      isUploaded: Array.isArray(c.paperFilesJson) && c.paperFilesJson.length > 0,
       _fieldPermissions: perms,
       fieldMasking: perms,
       version: c.version,
@@ -1104,7 +1106,7 @@ export class ContractService {
         return [
           c.store.storeName,
           displayStatus,
-          '租赁合同',
+          '待采集',
           typeMap[c.contractType] || '电子合同',
           natureCell,
           addr,
