@@ -3,10 +3,10 @@
 import React, { useState } from 'react';
 import { IotDetailDialog, IotUnbindDialog } from './iot-device-details';
 import { DeviceStatusPills } from './device-status-pills';
-import { IotToolbar, type IotToolItem } from './iot-toolbar';
+import { IotDeviceAuthDialog, IotHardwareConfigDialog } from './iot-hardware-dialogs';
+import { IotSearchBox, IotToolbar, type IotToolItem } from './iot-toolbar';
 import {
   BUSINESS_OPTIONS,
-  ColumnSettings,
   FilterField,
   IotBindDialog,
   IotDataTable,
@@ -16,10 +16,7 @@ import {
   TextFilter,
   brandOptions,
   businessTypeLabel,
-  downloadIotCsv,
-  fetchIotExport,
   onlineLabel,
-  iotExportNotice,
   useIotBrands,
   useIotPagination,
   useIotPermissions,
@@ -68,13 +65,13 @@ export function LockTab() {
   const [applied, setApplied] = useState<LockFilters>(EMPTY_FILTERS);
   const [keywordDraft, setKeywordDraft] = useState('');
   const [keyword, setKeyword] = useState('');
+  const [onlineState, setOnlineState] = useState('');
   const [pill, setPill] = useState('all');
-  const [abnormalOnly, setAbnormalOnly] = useState(false);
   const [sortOrder, setSortOrder] = useState<'' | 'asc' | 'desc'>('');
-  const [hidden, setHidden] = useState<string[]>([]);
-  const [columnsOpen, setColumnsOpen] = useState(false);
   const [notice, setNotice] = useState('');
   const [bindOpen, setBindOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
   const [detail, setDetail] = useState<IotDeviceRow | null>(null);
   const [unbindTarget, setUnbindTarget] = useState<IotDeviceRow | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -87,8 +84,7 @@ export function LockTab() {
     unitName: canSeeHousing ? applied.unitName || undefined : undefined,
     brandNo: applied.brandNo || undefined,
     butlerKeyword: applied.butlerKeyword || undefined,
-    abnormalOnly: abnormalOnly ? 'true' : undefined,
-    onlineState: pill === 'online' ? '1' : pill === 'offline' ? '0' : undefined,
+    onlineState: onlineState || undefined,
     lowBattery: pill === 'battery' ? 'true' : undefined,
     sort: sortOrder ? 'battery' : undefined,
     sortOrder: sortOrder || undefined,
@@ -98,7 +94,6 @@ export function LockTab() {
   });
   const summary = query.data?.summary;
   const rows = query.data?.items ?? [];
-  const visibleColumns = COLUMNS.filter((column) => !hidden.includes(column.key));
 
   function resetAll() {
     setPage(1);
@@ -106,11 +101,11 @@ export function LockTab() {
     setApplied(EMPTY_FILTERS);
     setKeywordDraft('');
     setKeyword('');
+    setOnlineState('');
     setPill('all');
-    setAbnormalOnly(false);
     setSortOrder('');
-    setHidden([]);
     setSelectedIds([]);
+    setNotice('');
   }
 
   function search() {
@@ -120,47 +115,40 @@ export function LockTab() {
   }
 
   const tools: IotToolItem[] = [
-    {
-      label: '综合查询',
-      kind: 'search',
-      placeholder: housingPermissionKnown && !canSeeHousing ? '搜索门锁编号/名称' : '搜索门锁编号/物业地址/门…',
-      value: keywordDraft,
-      onChange: setKeywordDraft,
-    },
     { label: '默认视图', onClick: resetAll },
-    { label: '批量设置', unconnected: '未接入', onClick: () => setNotice('未接入') },
-    { label: '设备异常', pressed: abnormalOnly, onClick: () => { setPage(1); setAbnormalOnly((value) => !value); } },
-    { label: '设备授权', unconnected: '未接入', onClick: () => setNotice('未接入') },
-    { label: '硬件配置', unconnected: '未接入', onClick: () => setNotice('未接入') },
-    { label: '+ 绑定门锁', onClick: () => setBindOpen(true) },
-    { label: '导出', onClick: () => { void exportLock().catch((error: Error) => setNotice(error.message)); } },
-    { label: '列设置', onClick: () => setColumnsOpen((value) => !value) },
+    {
+      label: '批量绑定',
+      onClick: () => setNotice(selectedIds.length === 0 ? '至少选择一条数据！' : '弹窗内容待采集'),
+    },
+    { label: '设备异常', disabled: true, title: '弹窗内容待采集' },
+    { label: '设备授权', onClick: () => setAuthOpen(true) },
+    { label: '硬件配置', onClick: () => setConfigOpen(true) },
   ];
-
-  async function exportLock() {
-    const payload = await fetchIotExport('SMART_LOCK', params);
-    setNotice(iotExportNotice(payload));
-    await downloadIotCsv(
-      '智能硬件-门锁.csv',
-      ['联网状态', '绑定房源', '业务类型', '设备品牌', '门锁编号', '电量', '管家'],
-      payload.items.map((row) => [
-        onlineLabel(row.onlineState),
-        row.roomLabel,
-        businessTypeLabel(row.businessType),
-        row.brandName,
-        row.deviceSerialNo,
-        row.batteryPct === null ? '—' : String(row.batteryPct),
-        row.butlerName ?? '',
-      ]),
-    );
-  }
 
   return (
     <section aria-label="门锁">
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3">
         <IotToolbar tools={tools} />
+        <div className="flex flex-wrap items-center gap-2">
+          <IotSearchBox
+            value={keywordDraft}
+            placeholder={housingPermissionKnown && !canSeeHousing ? '搜索门锁编号/名称' : '搜索电表编号/物业地址/门牌号'}
+            onChange={setKeywordDraft}
+          />
+          <button type="button" className="mw-btn mw-btn-primary" onClick={() => setBindOpen(true)}>绑定门锁</button>
+        </div>
       </div>
       <div className="mw-saas-sheet-filters flex flex-wrap items-center gap-3">
+        <SelectFilter
+          label="联网状态"
+          value={onlineState}
+          options={[{ value: '', label: '全部' }, { value: '1', label: '在线' }, { value: '0', label: '离线' }]}
+          onChange={(value) => {
+            setPage(1);
+            setOnlineState(value);
+            setPill(value === '1' ? 'online' : value === '0' ? 'offline' : 'all');
+          }}
+        />
         <SelectFilter label="业务类型" value={draft.businessType} options={BUSINESS_OPTIONS} onChange={(value) => setDraft((prev) => ({ ...prev, businessType: value }))} />
         <TextFilter label="物业地址" disabled={!canSeeHousing} value={draft.propertyKeyword} placeholder="物业地址" onChange={(value) => setDraft((prev) => ({ ...prev, propertyKeyword: value }))} />
         <TextFilter label="座栋" disabled={!canSeeHousing} value={draft.building} placeholder="座栋" onChange={(value) => setDraft((prev) => ({ ...prev, building: value }))} />
@@ -176,7 +164,11 @@ export function LockTab() {
       </div>
       <DeviceStatusPills
         active={pill}
-        onChange={(value) => { setPage(1); setPill(value); }}
+        onChange={(value) => {
+          setPage(1);
+          setPill(value);
+          setOnlineState(value === 'online' ? '1' : value === 'offline' ? '0' : '');
+        }}
         pills={[
           { key: 'all', label: '全部', count: summary?.total ?? 0 },
           { key: 'online', label: '在线', count: summary?.onlineTotal ?? 0 },
@@ -191,14 +183,8 @@ export function LockTab() {
         ]}
       />
       <IotNotice text={notice} />
-      <ColumnSettings
-        open={columnsOpen}
-        columns={COLUMNS}
-        hidden={hidden}
-        onToggle={(key) => setHidden((prev) => (prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]))}
-      />
       <IotDataTable
-        columns={visibleColumns}
+        columns={COLUMNS}
         rows={rows}
         loading={query.isLoading}
         showCheckbox
@@ -210,6 +196,8 @@ export function LockTab() {
         renderCell={(row, key) => renderLockCell(row, key, () => setDetail(row), () => setNotice('未接入'), canManage ? () => setUnbindTarget(row) : undefined)}
       />
       <IotPagination pagination={pagination} summary={summary} total={query.data?.pagination?.total ?? 0} />
+      {authOpen && <IotDeviceAuthDialog onClose={() => setAuthOpen(false)} />}
+      {configOpen && <IotHardwareConfigDialog onClose={() => setConfigOpen(false)} />}
       {detail && <IotDetailDialog row={detail} onClose={() => setDetail(null)} />}
       {unbindTarget && (
         <IotUnbindDialog
@@ -217,6 +205,7 @@ export function LockTab() {
           onClose={() => setUnbindTarget(null)}
           onUnbound={() => {
             setUnbindTarget(null);
+            setSelectedIds((prev) => prev.filter((id) => id !== unbindTarget.id));
             setPage(1);
             setNotice(`已解绑设备 ${unbindTarget.deviceSerialNo}`);
           }}
