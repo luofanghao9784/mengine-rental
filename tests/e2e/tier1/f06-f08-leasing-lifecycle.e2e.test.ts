@@ -512,8 +512,10 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     // 4.2a：第 1 期 ADVANCE 应收日 = 合同起日；提前付租从第 2 期开始。赠送天数仍只作用于第 1 期房租（是否改预览属 6.5）。
     expect(preview.stages[0].dueDate).toBe('2026-12-01');
     expect(Number(preview.stages[0].netRentAmount)).toBeLessThan(3000);
-    expect(preview.depositBill).toMatchObject({
+    expect(preview.depositBill).toEqual({
       name: '缴纳押金',
+      startDate: '2026-12-01',
+      endDate: '2027-05-31',
       dueDate: '2026-12-01',
       amount: '3000.00',
     });
@@ -673,7 +675,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     const firstBill = contractBills.find((bill) => bill.billTerm?.startsWith('1/'));
     const depositBill = contractBills.find((bill) => bill.billTerm === '押金');
     expect(firstBill).toBeDefined();
-    expect(depositBill).toBeDefined();
+    expect(depositBill?.billTerm).toBe('押金');
 
     // 押金已拆成独立账单，需分别结清押金单和首期房租，押金实收后 checkout 的 depositHeld 才为合同押金。
     for (const bill of [depositBill!, firstBill!]) {

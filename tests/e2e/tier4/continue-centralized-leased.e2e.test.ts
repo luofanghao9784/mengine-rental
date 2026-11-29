@@ -440,7 +440,13 @@ describe('集中式租赁项目继续登记', () => {
       const previewApi = assertApiSuccess(
         await client.post<{
           stages: Array<{ payCount: number; stageAmount: string; netPayableOrReceivable: string }>;
-          depositBill?: { name: string; amount: string } | null;
+          depositBill?: {
+            name: string;
+            startDate: string;
+            endDate: string;
+            dueDate: string;
+            amount: string;
+          } | null;
         }>('/api/v1/housings/expend-bill-preview', {
           trustType: 'LEASED_FROM_LANDLORD',
           hostingStartTime: '2026-04-01',
@@ -451,22 +457,28 @@ describe('集中式租赁项目继续登记', () => {
         }),
         200,
       );
-      expect(previewApi.depositBill).toMatchObject({ name: '缴纳押金', amount: depositMoney });
+      expect(previewApi.depositBill).toEqual({
+        name: '缴纳押金',
+        startDate: '2026-04-01',
+        endDate: '2027-03-31',
+        dueDate: '2026-04-01',
+        amount: depositMoney,
+      });
       const billedTotal = bills.reduce((sum, b) => sum + Number(b.receivableAmount), 0);
       expect(billedTotal).toBeCloseTo(Number(previewAmounts.payableTotal), 2);
-      const persistedDeposit = bills.find((b) => b.billTerm === '押金');
-      expect(persistedDeposit).toBeTruthy();
-      expect(persistedDeposit!.receivableAmount).toBe(depositMoney);
+      const persistedDeposits = bills.filter((b) => b.billTerm === '押金');
+      expect(persistedDeposits).toHaveLength(1);
+      expect(persistedDeposits[0]!.receivableAmount).toBe(depositMoney);
       for (const st of stages) {
         const previewStage = previewAmounts.stages.find((s) => s.payCount === st.payCount);
-        expect(previewStage).toBeTruthy();
+        expect(previewStage?.payCount).toBe(st.payCount);
         expect(previewStage!.stageAmount).toBe(periodRentGross);
         expect(st.stageAmount).toBe(periodRentGross);
         const apiStage = previewApi.stages.find((s) => s.payCount === st.payCount);
-        expect(apiStage).toBeTruthy();
+        expect(apiStage?.payCount).toBe(st.payCount);
         expect(apiStage!.stageAmount).toBe(periodRentGross);
         const bill = bills.find((b) => b.billTerm === `第${st.payCount}期`);
-        expect(bill).toBeTruthy();
+        expect(bill?.billTerm).toBe(`第${st.payCount}期`);
         expect(bill!.receivableAmount).toBe(apiStage!.netPayableOrReceivable);
       }
     } finally {
