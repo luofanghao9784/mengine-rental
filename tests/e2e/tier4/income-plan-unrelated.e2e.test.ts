@@ -20,10 +20,14 @@ describe('与房源无关收支计划 E2E', () => {
     async () => {
       const { client } = await clientFor('adminAlpha');
       assertApiSuccess(await client.get('/api/v1/auth/me'), 200);
-      const reason = `测试-勿用 E2E原因 ${randomUUID()}`;
+      const tag = randomUUID();
+      const relatedPartyName = `测试-勿用 单位 ${tag}`;
       const endpoint = '/api/v1/finance/income-plans';
       const findPlans = async () => assertApiSuccess(
-        await client.get<{ items: { id: string; reasonText: string }[] }>(endpoint, { query: { reasonText: reason } }), 200,
+        await client.get<{ items: { id: string; reasonText: string; relatedPartyLabel: string }[] }>(
+          endpoint,
+          { query: { keyword: tag } },
+        ), 200,
       ).items;
 
       const browser = await CdpBrowser.launch();
@@ -31,32 +35,42 @@ describe('与房源无关收支计划 E2E', () => {
         await browser.loginWebUi('admin@demo.local', undefined, 45_000);
         await browser.goto(`${WEB_BASE_URL}/finance?tab=plan`);
         await clickButton(browser, '与房源无关收支计划');
-        await browser.fill('input[placeholder="搜索"]', reason);
+        await browser.fill('input[placeholder="搜索"]', tag);
         await clickButton(browser, '添加计划');
         await browser.selectMwOption('应收种类', '其他类收入');
-        await browser.fill('input[placeholder="待采集联动选项，当前可手填"]', reason);
+        await browser.selectMwOption('款项原因', '中介费');
         await browser.fill('input[name="totalAmount"]', '1200.00');
         await browser.fill('.mw-qft-modal input[type="number"]', '2');
         await browser.fill('.mw-qft-modal input[type="date"]', '2030-01-01');
-        await browser.fill('input[name="relatedPartyName"]', '测试-勿用 单位');
+        await browser.selectMwOption('款项关联人', '其他');
+        await browser.fill('input[name="relatedPartyName"]', relatedPartyName);
         await clickButton(browser, '生成计划');
 
-        await browser.waitForText(reason);
+        await browser.waitForText(tag);
         const amounts = await browser.evaluate((tag: string) => {
           const row = Array.from(document.querySelectorAll('tbody tr')).find((tr) => tr.textContent?.includes(tag));
           return row ? Array.from(row.querySelectorAll('td'), (td) => td.textContent) : [];
-        }, reason);
-        expect(amounts.slice(1, 8)).toEqual(['应收', '其他类收入', reason, '其他：测试-勿用 单位', '2', '1个月', '1200.00']);
+        }, tag);
+        expect(amounts.slice(1, 8)).toEqual([
+          '应收',
+          '其他类收入',
+          '中介费',
+          `其他：${relatedPartyName}`,
+          '2',
+          '1个月',
+          '1200.00',
+        ]);
         const plans = await findPlans();
         expect(plans).toHaveLength(1);
-        expect(plans[0].reasonText).toBe(reason);
+        expect(plans[0].reasonText).toBe('中介费');
+        expect(plans[0].relatedPartyLabel).toBe(`其他：${relatedPartyName}`);
 
         await browser.evaluate((tag: string) => {
           const row = Array.from(document.querySelectorAll('tbody tr')).find((tr) => tr.textContent?.includes(tag));
           const button = Array.from(row?.querySelectorAll('button') ?? []).find((b) => b.textContent === '删除');
           if (!button) throw new Error('收支计划行缺少删除按钮');
           button.click();
-        }, reason);
+        }, tag);
         await browser.waitForText('列表中无数据存在！');
         assertApiError(await client.get(`${endpoint}/${plans[0].id}`), 404, 'NOT_FOUND');
       } finally {
