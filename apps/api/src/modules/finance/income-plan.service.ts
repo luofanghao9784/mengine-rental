@@ -39,6 +39,14 @@ export interface IncomePlanListFilters {
   kindCode?: string;
   reasonText?: string;
   auditStatus?: 'PENDING' | 'APPROVED' | 'REJECTED';
+  hasHousing?: boolean;
+  periodStatus?: 'UNPAID' | 'PAID';
+  businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
+  areaName?: string;
+  propertyAddress?: string;
+  doorNumber?: string;
+  dueDateFrom?: string;
+  dueDateTo?: string;
 }
 
 type PlanWithRelations = Prisma.IncomeExpenditurePlanGetPayload<{
@@ -55,8 +63,14 @@ function rejectMaskedMoney(value: string, label: string): void {
   }
 }
 
-function buildIncomePlanScopeWhere(tenant: TenantContext): Prisma.IncomeExpenditurePlanWhereInput {
-  const base: Prisma.IncomeExpenditurePlanWhereInput = { deletedAt: null, housingId: null };
+function buildIncomePlanScopeWhere(
+  tenant: TenantContext,
+  hasHousing = false,
+): Prisma.IncomeExpenditurePlanWhereInput {
+  const base: Prisma.IncomeExpenditurePlanWhereInput = {
+    deletedAt: null,
+    housingId: hasHousing ? { not: null } : null,
+  };
   if (isUnrestrictedScope(tenant)) return base;
   const allowedStores = resolveAllowedStoreIds(tenant)!;
   const storeFilter: Prisma.StringFilter<'IncomeExpenditurePlan'> =
@@ -121,12 +135,35 @@ export class IncomePlanService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const and: Prisma.IncomeExpenditurePlanWhereInput[] = [
         workStoreWhere(tenant, filters.storeId),
-        buildIncomePlanScopeWhere(tenant),
+        buildIncomePlanScopeWhere(tenant, filters.hasHousing),
       ];
       if (filters.planDirection) and.push({ planDirection: filters.planDirection });
       if (filters.auditStatus) and.push({ auditStatus: filters.auditStatus });
       if (filters.kindCode) and.push({ kindCode: filters.kindCode });
       if (filters.reasonText) and.push({ reasonText: { contains: filters.reasonText } });
+      if (filters.periodStatus === 'UNPAID') {
+        and.push({ periods: { some: { status: { not: 'COMPLETED' } } } });
+      } else if (filters.periodStatus === 'PAID') {
+        and.push({ periods: { every: { status: 'COMPLETED' } } });
+      }
+      if (filters.businessType) and.push({ housing: { is: { businessType: filters.businessType } } });
+      if (filters.areaName) {
+        and.push({ housing: { is: { community: { areaName: { contains: filters.areaName } } } } });
+      }
+      if (filters.propertyAddress) {
+        and.push({
+          housing: { is: { community: { communityName: { contains: filters.propertyAddress } } } },
+        });
+      }
+      if (filters.doorNumber) {
+        and.push({ housing: { is: { doorNumber: { contains: filters.doorNumber } } } });
+      }
+      if (filters.dueDateFrom || filters.dueDateTo) {
+        const dueDate: Prisma.DateTimeFilter = {};
+        if (filters.dueDateFrom) dueDate.gte = new Date(`${filters.dueDateFrom}T00:00:00.000Z`);
+        if (filters.dueDateTo) dueDate.lte = new Date(`${filters.dueDateTo}T23:59:59.999Z`);
+        and.push({ periods: { some: { dueDate } } });
+      }
       if (filters.keyword?.trim()) {
         const kw = filters.keyword.trim();
         and.push({
