@@ -106,7 +106,11 @@ export function CollectorTab() {
           label="联网状态"
           value={onlineState}
           options={[{ value: '', label: '全部' }, { value: '1', label: '在线' }, { value: '0', label: '离线' }]}
-          onChange={(value) => { setPage(1); setOnlineState(value); }}
+          onChange={(value) => {
+            setPage(1);
+            setOnlineState(value);
+            setPill(value === '1' ? 'online' : value === '0' ? 'offline' : 'all');
+          }}
         />
         <SelectFilter
           label="设备品牌"
@@ -119,7 +123,11 @@ export function CollectorTab() {
           label="关联状态"
           value={linkState}
           options={[{ value: '', label: '全部' }, { value: 'LINKED', label: '已关联' }, { value: 'UNLINKED', label: '未关联' }]}
-          onChange={(value) => { setPage(1); setLinkState(value); }}
+          onChange={(value) => {
+            setPage(1);
+            setLinkState(value);
+            setPill(value === 'LINKED' ? 'linked' : value === 'UNLINKED' ? 'unlinked' : 'all');
+          }}
         />
         <FilterField label="搜索">
           <button type="button" className="mw-btn mw-btn-primary" onClick={search}>搜索</button>
@@ -130,7 +138,12 @@ export function CollectorTab() {
       </div>
       <DeviceStatusPills
         active={pill}
-        onChange={(value) => { setPage(1); setPill(value); }}
+        onChange={(value) => {
+          setPage(1);
+          setPill(value);
+          setOnlineState(value === 'online' ? '1' : value === 'offline' ? '0' : '');
+          setLinkState(value === 'linked' ? 'LINKED' : value === 'unlinked' ? 'UNLINKED' : '');
+        }}
         pills={[
           { key: 'all', label: '全部', count: summary?.total ?? 0 },
           { key: 'online', label: '在线', count: summary?.onlineTotal ?? 0 },

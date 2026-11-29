@@ -10,14 +10,16 @@ import IotPage from '@/app/iot/page';
 
 const { apiRequest, auth, navigation } = vi.hoisted(() => ({
   apiRequest: vi.fn(),
-  auth: { codes: [] as string[] },
+  auth: { codes: [] as string[], profileNull: false },
   navigation: { query: '' },
 }));
 
 vi.mock('@/lib/api', () => ({ apiRequest }));
 vi.mock('@/components/auth-provider', () => ({
   useAuth: () => ({
-    profile: { companyId: '测试-勿用-公司', memberId: '测试-勿用-员工', isSuperManager: false, authCodes: auth.codes },
+    profile: auth.profileNull
+      ? null
+      : { companyId: '测试-勿用-公司', memberId: '测试-勿用-员工', isSuperManager: false, authCodes: auth.codes },
     hasPermission: (code: string) => auth.codes.includes(code),
   }),
 }));
@@ -154,6 +156,7 @@ describe('智能硬件 batch-E 对齐', () => {
     root = createRoot(host);
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     auth.codes = ['lease:housing:view', 'iot:device:manage'];
+    auth.profileNull = false;
     navigation.query = '';
     unifiedRows = [];
     vendorAccounts = [];
@@ -269,6 +272,24 @@ describe('智能硬件 batch-E 对齐', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it('电表工具栏批量绑定未勾选时只提示至少选择一条数据，不发写请求', async () => {
+    navigation.query = 'tab=ELECTRICITY_METER';
+    await render();
+    const meter = section('电表');
+    const toolbarBind = tool(meter, '批量绑定');
+    expect(toolbarBind.textContent?.trim()).toBe('批量绑定');
+    expect(bottomTool(meter, '电表批量设置')).toBeInstanceOf(HTMLButtonElement);
+    const before = apiRequest.mock.calls.length;
+    await update(() => toolbarBind.click());
+    expect(noticeText(meter)).toBe('至少选择一条数据！');
+    expect(apiRequest.mock.calls.length).toBe(before);
+    const writes = apiRequest.mock.calls
+      .slice(before)
+      .filter(([, options]) => String((options as { method?: string } | undefined)?.method ?? 'GET').toUpperCase() !== 'GET');
+    expect(writes).toEqual([]);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
   it('勾选行后批量设置只提示弹窗待采集，不打开臆造表单', async () => {
     unifiedRows = [meterRow()];
     navigation.query = 'tab=ELECTRICITY_METER';
@@ -281,6 +302,31 @@ describe('智能硬件 batch-E 对齐', () => {
     expect(noticeText(section('电表'))).toBe('弹窗内容待采集');
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(apiRequest.mock.calls.length).toBe(before);
+  });
+
+  it('勾选后解绑成功会从已选设备移除，底部勾选数归 0', async () => {
+    unifiedRows = [meterRow()];
+    navigation.query = 'tab=ELECTRICITY_METER';
+    await render();
+    const meter = section('电表');
+    const checkbox = host.querySelector<HTMLInputElement>('input[aria-label="勾选 测试-勿用-电表编号"]');
+    expect(checkbox).toBeInstanceOf(HTMLInputElement);
+    await update(() => checkbox?.click());
+    expect(bottomTool(meter, '关闭勾选的房间配置（1）')).toBeInstanceOf(HTMLButtonElement);
+
+    await update(() => button(meter, '解绑').click());
+    expect(apiRequest.mock.calls.some(([, options]) => (options as { method?: string } | undefined)?.method === 'DELETE')).toBe(false);
+    await update(() => button(host, '确认解绑').click());
+    expect(apiRequest).toHaveBeenCalledWith('/api/v1/iot/devices/测试-勿用-电表', { method: 'DELETE' });
+    expect(noticeText(meter)).toBe('已解绑设备 测试-勿用-电表编号');
+    expect(bottomTool(meter, '关闭勾选的房间配置（0）')).toBeInstanceOf(HTMLButtonElement);
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="勾选 测试-勿用-电表编号"]')?.checked).toBe(false);
+
+    await update(() => bottomTool(section('电表'), '关闭勾选的房间配置（0）').click());
+    expect(noticeText(section('电表'))).toBe('未接入真实设备');
+    await update(() => bottomTool(section('电表'), '电表批量设置').click());
+    expect(noticeText(section('电表'))).toBe('至少选择一条数据！');
+    expect(noticeText(section('电表'))).not.toBe('弹窗内容待采集');
   });
 
   it('设备授权从工具栏打开，空态原文、27 项供应商品牌与列头齐全，添加授权不提交', async () => {
@@ -331,6 +377,29 @@ describe('智能硬件 batch-E 对齐', () => {
     expect(tableRows(panel)).toHaveLength(2);
   });
 
+  it('智房筛选覆盖 10003/10015/10030 且不收智房门锁 10006，智房门锁独立', async () => {
+    vendorAccounts = [
+      { id: '测试-勿用-智房电水表', brandNo: '10003', brandName: '智房电水表 (Zhifang)', accountAlias: '智房电水表账号' },
+      { id: '测试-勿用-智房新版', brandNo: '10015', brandName: '智房新版 (ZhifangV2)', accountAlias: '智房新版账号' },
+      { id: '测试-勿用-智房网关', brandNo: '10030', brandName: '智房网关 (Gateway)', accountAlias: '智房网关账号' },
+      { id: '测试-勿用-智房门锁', brandNo: '10006', brandName: '智房门锁 (Zhifang)', accountAlias: '智房门锁账号' },
+      { id: '测试-勿用-智房历史', brandName: '智房新版（历史无品牌编号）', accountAlias: '智房历史账号' },
+      { id: '测试-勿用-智房门锁历史', brandName: '智房门锁（历史无品牌编号）', accountAlias: '智房门锁历史账号' },
+    ];
+    const panel = await openAuthFromToolbar();
+    expect(tableRows(panel)).toHaveLength(6);
+    const brandSelect = panel.querySelector<HTMLButtonElement>('button[aria-label="供应商品牌"]');
+    if (!brandSelect) throw new Error('找不到供应商品牌下拉');
+
+    await chooseOption(brandSelect, '智房');
+    expect(tableRows(panel).map((row) => row[0])).toEqual(['智房电水表账号', '智房新版账号', '智房网关账号', '智房历史账号']);
+    expect(panel.textContent?.indexOf('智房门锁账号')).toBe(-1);
+    expect(panel.textContent?.indexOf('智房门锁历史账号')).toBe(-1);
+
+    await chooseOption(brandSelect, '智房门锁');
+    expect(tableRows(panel).map((row) => row[0])).toEqual(['智房门锁账号', '智房门锁历史账号']);
+  });
+
   it('设备授权请求失败时不显示空态原文，显示失败提示', async () => {
     vendorFailure = new Error('403 无权限');
     const panel = await openAuthFromToolbar();
@@ -351,6 +420,15 @@ describe('智能硬件 batch-E 对齐', () => {
 
   it('设备授权加载中不提前显示空态原文或暂无数据', async () => {
     vendorPending = true;
+    const panel = await openAuthFromToolbar();
+    expect(tableRows(panel)).toEqual([['正在加载...']]);
+    expect(panel.textContent?.indexOf('当前还没有可用的授权账号，请先完成授权后再继续绑定门锁。')).toBe(-1);
+    expect(panel.textContent?.indexOf('暂无数据')).toBe(-1);
+    expect(panel.textContent?.indexOf('加载失败')).toBe(-1);
+  });
+
+  it('设备授权查询尚未成功且不在加载中时不落到空表文案', async () => {
+    auth.profileNull = true;
     const panel = await openAuthFromToolbar();
     expect(tableRows(panel)).toEqual([['正在加载...']]);
     expect(panel.textContent?.indexOf('当前还没有可用的授权账号，请先完成授权后再继续绑定门锁。')).toBe(-1);

@@ -129,4 +129,60 @@ describe('采集器标签', () => {
     expect(selected.includes('brandNo=B-2')).toBe(true);
     expect(selected.includes('brandNo=B-1')).toBe(false);
   });
+
+  it('状态卡与联网/关联筛选互相同步，先离线再选在线不再带 onlineState=0', async () => {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    await settle();
+    const lastQuery = () => apiRequest.mock.calls
+      .map((call) => String(call[0]))
+      .filter((path) => path.includes('/iot/unified/GATEWAY_COLLECTOR'))
+      .at(-1) ?? '';
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-qft-pill="离线"]')?.click();
+    });
+    await settle();
+    expect(lastQuery().includes('onlineState=0')).toBe(true);
+
+    const onlineSelect = document.querySelector<HTMLButtonElement>('button[aria-label="联网状态"]');
+    if (!onlineSelect) throw new Error('找不到联网状态筛选');
+    await act(async () => {
+      onlineSelect.click();
+    });
+    const onlineOption = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.trim() === '在线');
+    if (!onlineOption) throw new Error('找不到在线选项');
+    await act(async () => {
+      onlineOption.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(lastQuery().includes('onlineState=1')).toBe(true);
+    expect(lastQuery().includes('onlineState=0')).toBe(false);
+    expect(document.querySelector('[data-qft-pill="在线"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelector('[data-qft-pill="离线"]')?.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-qft-pill="未关联"]')?.click();
+    });
+    await settle();
+    expect(lastQuery().includes('linkState=UNLINKED')).toBe(true);
+    expect(lastQuery().includes('onlineState=')).toBe(false);
+
+    const linkSelect = document.querySelector<HTMLButtonElement>('button[aria-label="关联状态"]');
+    if (!linkSelect) throw new Error('找不到关联状态筛选');
+    await act(async () => {
+      linkSelect.click();
+    });
+    const linkedOption = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.trim() === '已关联');
+    if (!linkedOption) throw new Error('找不到已关联选项');
+    await act(async () => {
+      linkedOption.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(lastQuery().includes('linkState=LINKED')).toBe(true);
+    expect(lastQuery().includes('linkState=UNLINKED')).toBe(false);
+    expect(document.querySelector('[data-qft-pill="已关联"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelector('[data-qft-pill="未关联"]')?.getAttribute('aria-pressed')).toBe('false');
+  });
 });

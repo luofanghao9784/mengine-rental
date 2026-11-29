@@ -44,40 +44,42 @@ export const SUPPLIER_BRANDS = [
 /**
  * 采集记录里的供应商品牌中文名与种子品牌编号的对应关系。
  * 接口返回的 brandName 带英文后缀（如「科技侠 (Sciener)」），不能拿中文名全等过滤。
+ * 「智房」在种子里对应电水表 10003、新版 10015 与网关 10030 三类账号，必须一并命中；
+ * 「智房门锁」10006 是独立品牌，不能被「智房」收入。
  */
-const SUPPLIER_BRAND_NO: Record<string, string> = {
-  云丁: '10001',
-  超仪: '10002',
-  智房: '10003',
-  科技侠: '10004',
-  蜂电: '10005',
-  智房门锁: '10006',
-  领虎: '10007',
-  辰域: '10013',
-  创佳门锁: '10012',
-  慧享佳: '10016',
-  宜管家: '10017',
-  集社: '10018',
-  乐开: '10019',
-  凯迪仕: '10020',
-  科德: '10024',
-  全民认证: '10025',
-  久婵物联: '10028',
-  小之物联: '10039',
-  合众致达: '10042',
-  汉光: '10043',
-  雷优: '10044',
-  威流: '10045',
-  若禅: '10046',
-  安科瑞: '10047',
-  亿玛: '10048',
-  杨格: '10049',
-  华立: '10053',
+const SUPPLIER_BRAND_NOS: Record<string, readonly string[]> = {
+  云丁: ['10001'],
+  超仪: ['10002'],
+  智房: ['10003', '10015', '10030'],
+  科技侠: ['10004'],
+  蜂电: ['10005'],
+  智房门锁: ['10006'],
+  领虎: ['10007'],
+  辰域: ['10013'],
+  创佳门锁: ['10012'],
+  慧享佳: ['10016'],
+  宜管家: ['10017'],
+  集社: ['10018'],
+  乐开: ['10019'],
+  凯迪仕: ['10020'],
+  科德: ['10024'],
+  全民认证: ['10025'],
+  久婵物联: ['10028'],
+  小之物联: ['10039'],
+  合众致达: ['10042'],
+  汉光: ['10043'],
+  雷优: ['10044'],
+  威流: ['10045'],
+  若禅: ['10046'],
+  安科瑞: ['10047'],
+  亿玛: ['10048'],
+  杨格: ['10049'],
+  华立: ['10053'],
 };
 
 const SUPPLIER_BRAND_OPTIONS = [
   { value: '', label: '全部' },
-  ...SUPPLIER_BRANDS.map((brand) => ({ value: SUPPLIER_BRAND_NO[brand] ?? brand, label: brand })),
+  ...SUPPLIER_BRANDS.map((brand) => ({ value: SUPPLIER_BRAND_NOS[brand]?.[0] ?? brand, label: brand })),
 ];
 
 const AUTH_COLUMNS = ['账号自定义名称', '供应商品牌', '供应商账号', '账号下设备数量', '授权日期', '授权状态', '操作'];
@@ -91,10 +93,23 @@ interface VendorAccount {
   createdAt?: string | null;
 }
 
+function supplierBrandFor(brandNo: string): { brand: string; brandNos: readonly string[] } | undefined {
+  const brand = SUPPLIER_BRANDS.find((item) => SUPPLIER_BRAND_NOS[item].includes(brandNo));
+  return brand ? { brand, brandNos: SUPPLIER_BRAND_NOS[brand] } : undefined;
+}
+
+function vendorBrandNameMatches(brandName: string, brand: string): boolean {
+  // 「智房」的中文名前缀兜底不能命中独立的「智房门锁」品牌。
+  if (brand === '智房') return brandName.startsWith('智房') && !brandName.startsWith('智房门锁');
+  return brandName.startsWith(brand);
+}
+
 function vendorBrandMatches(row: VendorAccount, brandNo: string): boolean {
-  if (row.brandNo) return row.brandNo === brandNo;
+  const group = supplierBrandFor(brandNo);
+  if (!group) return false;
+  if (row.brandNo) return group.brandNos.includes(row.brandNo);
   // 兼容没有 brandNo 的历史数据：按品牌中文名前缀兜底，避免英文后缀导致漏筛。
-  return SUPPLIER_BRANDS.some((brand) => SUPPLIER_BRAND_NO[brand] === brandNo && row.brandName.startsWith(brand));
+  return vendorBrandNameMatches(row.brandName, group.brand);
 }
 
 export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
@@ -117,9 +132,9 @@ export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
     if (alias && !row.accountAlias.includes(alias)) return false;
     return true;
   });
-  const loading = vendors.isLoading;
   const failed = vendors.isError;
-  const noAccounts = vendors.isSuccess && accounts.length === 0;
+  const loaded = vendors.isSuccess;
+  const noAccounts = loaded && accounts.length === 0;
 
   function reset() {
     setBrandNo('');
@@ -180,7 +195,7 @@ export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
               </tr>
             </thead>
             <tbody>
-              {loading ? (
+              {!loaded && !failed ? (
                 <tr>
                   <td colSpan={AUTH_COLUMNS.length} className="px-4 py-10 text-center text-[#8b8fa3]">正在加载...</td>
                 </tr>

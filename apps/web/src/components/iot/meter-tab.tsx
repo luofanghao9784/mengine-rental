@@ -299,6 +299,7 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
           onClose={() => setUnbindTarget(null)}
           onUnbound={() => {
             setUnbindTarget(null);
+            setSelectedIds((prev) => prev.filter((id) => id !== unbindTarget.id));
             setPage(1);
             setNotice(`已解绑设备 ${unbindTarget.deviceSerialNo}`);
           }}
