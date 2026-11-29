@@ -574,18 +574,18 @@ describe('财务页拆标签后的共享状态', () => {
 
     await goto('payouts');
     expect(buttonByText(host, '账单批量代付').className).toContain('font-semibold');
-    expect(host.textContent).not.toContain('导入文件批次');
+    expect(Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '批量代付导入')).toHaveLength(0);
     await clickText(host, '文件批量代付');
-    const payee = inputByPlaceholder(host, '收款人姓名');
+    const payee = inputByPlaceholder(host, '转款姓名');
     await act(async () => {
       setInputValue(payee, '测试-勿用 李四');
     });
     expect(payee.value).toBe('测试-勿用 李四');
-    expect(host.textContent).toContain('导入文件批次');
+    expect(Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '批量代付导入')).toHaveLength(1);
 
     await goto('arrears');
     expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
-    expect(host.textContent).not.toContain('收款人姓名');
+    expect(host.textContent).not.toContain('转款姓名');
     await clickText(host, '重置');
     expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
     expect(inputByPlaceholder(host, '搜索').value).toBe('');
@@ -595,9 +595,9 @@ describe('财务页拆标签后的共享状态', () => {
     expect(paths().filter((path) => path.startsWith('/api/v1/finance/income-plans')).length).toBe(3);
 
     await goto('payouts');
-    expect(inputByPlaceholder(host, '收款人姓名').value).toBe('');
+    expect(inputByPlaceholder(host, '转款姓名').value).toBe('');
     expect(buttonByText(host, '文件批量代付').className).toContain('font-semibold');
-    expect(host.textContent).toContain('导入文件批次');
+    expect(Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '批量代付导入')).toHaveLength(1);
   });
 
   it('关账只出现在流水账工具栏，且位于全部展开之后、导入备注之前', async () => {
