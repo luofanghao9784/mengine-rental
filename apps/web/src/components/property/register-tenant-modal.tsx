@@ -245,16 +245,19 @@ function isValidCalendarDate(iso: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
-/** 登记租客证件类型选项：顺序与用词按规格 3.5 原文（「居住」不是「居留」）。 */
+/**
+ * 登记租客证件类型选项：顺序与用词按规格 3.5 原文（「居住」不是「居留」）。
+ * value 必须与 `IdentityTypeCodeSchema` 的枚举成员逐项一致，租客本人与同住人共用。
+ */
 const TENANT_CERT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'ID_CARD', label: '身份证' },
   { value: 'HK_MACAU_PASS', label: '港澳通行证' },
   { value: 'TAIWAN_PASS', label: '台胞证' },
   { value: 'PASSPORT', label: '护照' },
-  { value: 'SOCIAL_SECURITY_CARD', label: '社会保障卡' },
-  { value: 'HOUSEHOLD_REGISTER', label: '户口簿' },
-  { value: 'TEMP_RESIDENT_ID', label: '临时居民身份证' },
-  { value: 'FOREIGN_PERMIT', label: '外国人永久居住证' },
+  { value: 'SOCIAL_SECURITY', label: '社会保障卡' },
+  { value: 'HOUSEHOLD_REG', label: '户口簿' },
+  { value: 'TEMP_ID_CARD', label: '临时居民身份证' },
+  { value: 'FOREIGN_PERM_RES', label: '外国人永久居住证' },
   { value: 'BUSINESS_LICENSE', label: '营业执照' },
 ];
 

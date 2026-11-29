@@ -3,6 +3,7 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IdentityTypeCodeSchema } from '@mengine/contracts';
 import { apiRequest } from '@/lib/api';
 import { RegisterTenantModal } from './register-tenant-modal';
 
@@ -286,6 +287,58 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
       '外国人永久居住证',
       '营业执照',
     ]);
+  });
+
+  it('D04 证件类型 value 与 IdentityTypeCodeSchema 枚举逐项一致', async () => {
+    renderModal();
+    const trigger = comboboxByLabel(container, '证件类型');
+    await act(async () => {
+      trigger.click();
+    });
+    const options = Array.from(document.body.querySelectorAll('[role="option"]')).map((el) => ({
+      value: (el as HTMLElement).dataset.value ?? '',
+      label: el.textContent?.trim() ?? '',
+    }));
+    expect(options.map((option) => option.value)).toEqual([...IdentityTypeCodeSchema.options]);
+    expect(options.map((option) => option.label)).toEqual([
+      '身份证',
+      '港澳通行证',
+      '台胞证',
+      '护照',
+      '社会保障卡',
+      '户口簿',
+      '临时居民身份证',
+      '外国人永久居住证',
+      '营业执照',
+    ]);
+  });
+
+  it('D04 同住人证件类型下拉复用同一组枚举值，不再出现旧码', async () => {
+    renderModal();
+    const openCohabitants = Array.from(container.querySelectorAll('button')).find((el) =>
+      el.textContent?.includes('网约人 / 同住人'),
+    );
+    if (!openCohabitants) throw new Error('未找到「网约人 / 同住人」按钮');
+    await act(async () => {
+      openCohabitants.click();
+    });
+    await clickButton(container, '新增同住人');
+    const dialog = Array.from(container.querySelectorAll('[role="dialog"]')).find((el) =>
+      el.textContent?.includes('同住人信息登记'),
+    );
+    const trigger = dialog?.querySelector<HTMLButtonElement>('button[role="combobox"]');
+    if (!trigger) throw new Error('未找到同住人证件类型下拉');
+    await act(async () => {
+      trigger.click();
+    });
+    const values = Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      (el) => (el as HTMLElement).dataset.value ?? '',
+    );
+    expect(values).toEqual([...IdentityTypeCodeSchema.options]);
+    expect(values).not.toContain('SOCIAL_SECURITY_CARD');
+    expect(values).not.toContain('HOUSEHOLD_REGISTER');
+    expect(values).not.toContain('TEMP_RESIDENT_ID');
+    expect(values).not.toContain('FOREIGN_PERMIT');
   });
 
   it('D04 护照号 T00000000 不做 18 位校验并可进入预览', async () => {

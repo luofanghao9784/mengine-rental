@@ -305,4 +305,53 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
       }),
     ).toThrow(/期数对不上/);
   });
+
+  it('证件类型：登记租客拒绝枚举外的 identityType', async () => {
+    const room = await createRoom('cert-type-invalid');
+    for (const identityType of ['SOCIAL_SECURITY_CARD', 'FOREIGN_PERMIT', 'NOT_A_CERT_TYPE']) {
+      const res = await req('POST', '/api/v1/contracts/register-tenant', {
+        token: adminToken,
+        body: sampleABody(room, 0, { identityType }),
+      });
+      expect(res.status, `${identityType}: ${JSON.stringify(res.json)}`).toBe(400);
+      expect(res.json.error?.code).toBe('VALIDATION_ERROR');
+      expect(res.json.error?.message).toContain('证件类型');
+    }
+  });
+
+  it('证件类型：登记租客拒绝同住人枚举外的 idType', async () => {
+    const room = await createRoom('cert-type-cohabit');
+    for (const idType of ['SOCIAL_SECURITY_CARD', 'FOREIGN_PERMIT', 'NOT_A_CERT_TYPE']) {
+      const res = await req('POST', '/api/v1/contracts/register-tenant', {
+        token: adminToken,
+        body: sampleABody(room, 0, {
+          cohabitants: [{ name: `${TEST_PREFIX} 同住人`, idType }],
+        }),
+      });
+      expect(res.status, `${idType}: ${JSON.stringify(res.json)}`).toBe(400);
+      expect(res.json.error?.code).toBe('VALIDATION_ERROR');
+      expect(res.json.error?.message).toContain('证件类型');
+    }
+  });
+
+  it('证件类型：合法枚举值 SOCIAL_SECURITY / FOREIGN_PERM_RES 可通过登记校验', async () => {
+    const room = await createRoom('cert-type-valid');
+    for (const identityType of ['SOCIAL_SECURITY', 'FOREIGN_PERM_RES']) {
+      const res = await req('POST', '/api/v1/contracts/register-tenant/check', {
+        token: adminToken,
+        body: sampleABody(room, 0, { identityType }),
+      });
+      expect(res.status, `${identityType}: ${JSON.stringify(res.json)}`).toBe(200);
+      expect(res.json.data?.canRegister).toBe(true);
+    }
+
+    const cohabit = await req('POST', '/api/v1/contracts/register-tenant/check', {
+      token: adminToken,
+      body: sampleABody(room, 0, {
+        cohabitants: [{ name: `${TEST_PREFIX} 同住人`, idType: 'SOCIAL_SECURITY' }],
+      }),
+    });
+    expect(cohabit.status, JSON.stringify(cohabit.json)).toBe(200);
+    expect(cohabit.json.data?.canRegister).toBe(true);
+  });
 });
