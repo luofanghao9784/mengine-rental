@@ -99,13 +99,11 @@ function Harness({
   profileReady = true,
   companyId = 'company-a',
   canCreateBill = true,
-  onAddPlan = () => undefined,
 }: {
   active?: boolean;
   profileReady?: boolean;
   companyId?: string;
   canCreateBill?: boolean;
-  onAddPlan?: () => void;
 }) {
   const [client] = useState(() => new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -128,7 +126,6 @@ function Harness({
           setPageSize(size);
           setPage(1);
         }}
-        onAddPlan={onAddPlan}
         onNotice={setNotice}
         onError={(message) => setError(message ?? '')}
       >
@@ -214,6 +211,29 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     expect(text.includes('列表中无数据存在！')).toBe(true);
     expect(incomePlanPaths()).toEqual([INCOME_PLAN_LIST]);
     expect(housingPlanPaths()).toEqual([]);
+  });
+
+  it('无关筛选：计划类型为全部/应支/应收，更多展开款项种类、原因与审核状态', async () => {
+    await mount(<Harness />);
+    const planType = host.querySelector('button[aria-label="计划类型"]');
+    if (!(planType instanceof HTMLButtonElement)) throw new Error('找不到计划类型下拉框');
+    await act(async () => {
+      planType.click();
+    });
+    expect(
+      Array.from(document.querySelectorAll('button[role="option"]')).map((el) => el.textContent?.trim()),
+    ).toEqual(['全部', '应支', '应收']);
+    await act(async () => {
+      planType.click();
+    });
+
+    expect(host.querySelector('button[aria-label="款项种类"]')).toBeNull();
+    await clickText(host, '更多');
+    expect(host.querySelector('button[aria-label="款项种类"]')).toBeInstanceOf(HTMLButtonElement);
+    expect(host.querySelector('button[aria-label="款项原因"]')).toBeInstanceOf(HTMLButtonElement);
+    expect(host.querySelector('button[aria-label="审核状态"]')).toBeInstanceOf(HTMLButtonElement);
+    await clickText(host, '收起');
+    expect(host.querySelector('button[aria-label="款项种类"]')).toBeNull();
   });
 
   it('无制单权限时不显示添加计划，无关列表仍请求', async () => {
@@ -324,13 +344,10 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     expect(incomePlanPaths()).toEqual([INCOME_PLAN_LIST, INCOME_PLAN_LIST]);
   });
 
-  it('导出与添加：有关走 onAddPlan 与 plan/export，无关走 income-plans/export', async () => {
-    const added = vi.fn();
-    await mount(<Harness onAddPlan={added} />);
+  it('导出：有关走 plan/export，无关走 income-plans/export', async () => {
+    await mount(<Harness />);
     await clickText(host, '与房源有关收支计划');
     await settle();
-    await clickText(host, '添加计划');
-    expect(added).toHaveBeenCalledTimes(1);
 
     apiDownloadFile.mockResolvedValueOnce('收支计划汇总_2026-11-28.xlsx');
     const planSpy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-11-28T00:00:00.000Z');
@@ -359,6 +376,20 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     await clickText(host, '导出计划');
     await settle();
     expect(host.querySelector('[data-probe="error"]')?.textContent).toBe('导出失败');
+  });
+
+  it('有关 tab 点添加计划只出现系统提示，不打开任何表单', async () => {
+    await mount(<Harness />);
+    await clickText(host, '与房源有关收支计划');
+    await settle();
+    await clickText(host, '添加计划');
+    expect(host.textContent?.includes('添加与房源有关的计划需到对应的房源下面进行操作')).toBe(true);
+    expect(host.querySelector('h2')?.textContent).toBe('系统提示');
+    expect(host.textContent?.includes('添加其他计划')).toBe(false);
+    expect(host.textContent?.includes('录入人员：')).toBe(false);
+    await clickText(host, '关闭');
+    expect(host.textContent?.includes('添加与房源有关的计划需到对应的房源下面进行操作')).toBe(false);
+    expect(host.querySelector('h2')).toBeNull();
   });
 
   it('列表有数据时渲染各列、掩码金额和汇总，不可删除的行没有删除按钮', async () => {
@@ -439,9 +470,16 @@ describe('收支计划标签（PR6 与房源无关）', () => {
     expect(Array.from(rows[1].querySelectorAll('button')).some((b) => b.textContent?.trim() === '删除')).toBe(true);
   });
 
-  it('点「收支计划统计报表」提示未接入', async () => {
+  it('点「收支计划统计报表」在当前应用内打开报表，不再提示未接入', async () => {
     await mount(<Harness />);
     await clickText(host, '收支计划统计报表');
-    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('收支计划统计报表：未接入');
+    await settle();
+    const text = host.textContent ?? '';
+    expect(text.includes('与房源有关的应收计划报表')).toBe(true);
+    expect(text.includes('与房源有关的应支计划报表')).toBe(true);
+    expect(text.includes('与房源无关的应收计划报表')).toBe(true);
+    expect(text.includes('与房源无关的应支计划报表')).toBe(true);
+    expect(text.includes('未接入')).toBe(false);
+    expect(text.includes('应收总额：0元 | 实收总额：0元')).toBe(true);
   });
 });

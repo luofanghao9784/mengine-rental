@@ -17,7 +17,7 @@ import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 const endpoint = '/api/v1/finance/income-plans';
-const { companyAlpha, companyBeta, storePudong, storeXuhui } = DEMO_IDS;
+const { companyAlpha, companyBeta, storePudong, storeXuhui, housingAlphaWhole } = DEMO_IDS;
 const runTag = `测试-勿用 ${randomUUID().slice(0, 8)}`;
 const view = AUTH_CODES.FINANCE_BILL_VIEW;
 const write = AUTH_CODES.FINANCE_BILL_CREATE;
@@ -141,6 +141,8 @@ describe('收支计划 与房源无关', () => {
       totalAmount?: string;
       createdAt?: Date;
       storeId?: string;
+      housingId?: string | null;
+      periodStatus?: 'PENDING' | 'PARTIAL' | 'COMPLETED';
     } = {},
   ) {
     const totalAmount = options.totalAmount ?? '100.00';
@@ -151,7 +153,7 @@ describe('收支计划 与房源无关', () => {
           companyId: companyAlpha,
           storeId: options.storeId ?? storePudong,
           planDirection: options.planDirection ?? 'RECEIVABLE',
-          housingId: null,
+          housingId: options.housingId ?? null,
           kindCode: options.kindCode ?? '其他类收入',
           reasonText: reason,
           relatedPartyType: '其他',
@@ -173,7 +175,9 @@ describe('收支计划 与房源无关', () => {
                 dueDate: new Date('2026-06-01T00:00:00.000Z'),
                 amount: totalAmount,
                 completedAmount,
-                status: completedAmount === '0.00' ? 'PENDING' : 'PARTIAL',
+                status:
+                  options.periodStatus ??
+                  (completedAmount === '0.00' ? 'PENDING' : 'PARTIAL'),
               },
             ],
           },
@@ -536,6 +540,55 @@ describe('收支计划 与房源无关', () => {
     }));
     expect(res.status).toBe(400);
     expect(res.json.error.message).toBe('备注不能超过 200 字');
+  });
+
+  it('B4 报表口径：hasHousing、审核状态与收付状态筛选后的汇总', async () => {
+    const tag = `${runTag} 报表`;
+    await createStoredPlan(`${tag} 有关已收`, {
+      housingId: housingAlphaWhole,
+      auditStatus: 'APPROVED',
+      totalAmount: '100.00',
+      completedAmount: '100.00',
+      periodStatus: 'COMPLETED',
+    });
+    await createStoredPlan(`${tag} 有关部分收`, {
+      housingId: housingAlphaWhole,
+      auditStatus: 'APPROVED',
+      totalAmount: '50.00',
+      completedAmount: '20.00',
+    });
+    await createStoredPlan(`${tag} 有关未审`, {
+      housingId: housingAlphaWhole,
+      auditStatus: 'PENDING',
+      totalAmount: '70.00',
+    });
+    await createStoredPlan(`${tag} 无关已审`, {
+      auditStatus: 'APPROVED',
+      totalAmount: '30.00',
+    });
+
+    async function summary(params: Record<string, string>) {
+      const res = await req('GET', `${endpoint}?${new URLSearchParams({ keyword: tag, page: '1', pageSize: '1', ...params })}`, admin);
+      expect(res.status).toBe(200);
+      return res.json.data.summary as { totalAmount: string; completedAmount: string };
+    }
+
+    expect(await summary({ hasHousing: 'true', auditStatus: 'APPROVED' })).toEqual({
+      totalAmount: '150.00',
+      completedAmount: '120.00',
+    });
+    expect(await summary({ hasHousing: 'true', auditStatus: 'APPROVED', periodStatus: 'UNPAID' })).toEqual({
+      totalAmount: '50.00',
+      completedAmount: '20.00',
+    });
+    expect(await summary({ hasHousing: 'true', auditStatus: 'APPROVED', periodStatus: 'PAID' })).toEqual({
+      totalAmount: '100.00',
+      completedAmount: '100.00',
+    });
+    expect(await summary({ hasHousing: 'false', auditStatus: 'APPROVED' })).toEqual({
+      totalAmount: '30.00',
+      completedAmount: '0.00',
+    });
   });
 
   it('B4 分页 skip：第 2 页内容不同且正确', async () => {
