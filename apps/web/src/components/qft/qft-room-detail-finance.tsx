@@ -117,7 +117,8 @@ function FinanceTable({
   tableKey,
 }: {
   columns: readonly string[];
-  hasTenant: boolean;
+  /** true=有租客，false=明确无租客，null=roomInfo/tenant 未就绪、无法判定。 */
+  hasTenant: boolean | null;
   total: number;
   noTenantText: string;
   tableKey: string;
@@ -127,7 +128,7 @@ function FinanceTable({
       <table className="mw-qft-table min-w-[1120px]" data-qft-finance-table={tableKey}>
         <TableHead columns={columns} />
         <tbody className="divide-y divide-[#edf1f7]">
-          {!hasTenant ? (
+          {hasTenant === false ? (
             <EmptyRow colSpan={columns.length} text={noTenantText} kind="no-tenant" />
           ) : total > 0 ? (
             <PendingRow colSpan={columns.length} total={total} />
@@ -144,7 +145,7 @@ export function QftOtherPlansPanel({
   hasTenant,
   total,
 }: {
-  hasTenant: boolean;
+  hasTenant: boolean | null;
   total: number;
 }) {
   return (
@@ -299,7 +300,7 @@ export function QftArrearsPanel({
   hasTenant,
   total,
 }: {
-  hasTenant: boolean;
+  hasTenant: boolean | null;
   total: number;
 }) {
   return (

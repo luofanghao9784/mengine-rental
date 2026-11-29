@@ -216,8 +216,13 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
   const activeTabLabel =
     [...QFT_ROOM_DETAIL_ROW1, ...QFT_ROOM_DETAIL_ROW2].find((t) => t.key === activeTab)?.label ?? '';
 
-  const tenantName = data?.roomInfo.tenant.tenantName?.trim() ?? '';
-  const hasTenant = tenantName !== '' && tenantName !== '—' && tenantName !== '-';
+  const tenantName = data?.roomInfo?.tenant?.tenantName?.trim() ?? '';
+  // 详情已返回但 roomInfo/tenant 尚未就绪时无法判定有无租客，保留 null 交给面板区分，
+  // 避免把「数据未就绪」误判成「无租客」而错误拦截。
+  const hasTenant =
+    data?.roomInfo?.tenant === undefined || data?.roomInfo?.tenant === null
+      ? null
+      : tenantName !== '' && tenantName !== '—' && tenantName !== '-';
   const otherPlanCount = data?.tabCounts?.other_plans ?? 0;
   const financeFlowCount = data?.tabCounts?.finance_flows ?? 0;
   const arrearsCount = data?.tabCounts?.arrears ?? 0;

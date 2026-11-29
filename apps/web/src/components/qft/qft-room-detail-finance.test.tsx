@@ -22,6 +22,8 @@ const apiRequest = vi.hoisted(() => vi.fn());
 
 const state = vi.hoisted(() => ({
   hasTenant: true,
+  roomInfoMissing: false,
+  tenantMissing: false,
   otherPlans: 0,
   financeFlows: 0,
   arrears: 0,
@@ -47,17 +49,21 @@ vi.mock('@tanstack/react-query', () => ({
         treatBarter: false,
         treatRenew: false,
       },
-      roomInfo: {
-        basic: {},
-        tenant: {
-          tenantNature: state.hasTenant ? 'PERSONAL' : '-',
-          tenantName: state.hasTenant ? '张三' : '—',
-        },
-        billReminder: { nextRentCollectionDate: '—' },
-        lease: null,
-        remark: '—',
-        internalRemark: '—',
-      },
+      roomInfo: state.roomInfoMissing
+        ? undefined
+        : {
+            basic: {},
+            tenant: state.tenantMissing
+              ? undefined
+              : {
+                  tenantNature: state.hasTenant ? 'PERSONAL' : '-',
+                  tenantName: state.hasTenant ? '张三' : '—',
+                },
+            billReminder: { nextRentCollectionDate: '—' },
+            lease: null,
+            remark: '—',
+            internalRemark: '—',
+          },
       tenantBills: state.maskedBill
         ? [
             {
@@ -118,6 +124,8 @@ function normalizeText(value: string | null | undefined) {
 
 function resetState() {
   state.hasTenant = true;
+  state.roomInfoMissing = false;
+  state.tenantMissing = false;
   state.otherPlans = 0;
   state.financeFlows = 0;
   state.arrears = 0;
@@ -328,6 +336,41 @@ describe('房间详情 · 欠款记录', () => {
     renderModal('arrears');
     expect(container.querySelector('[data-qft-pending="true"]')?.textContent?.trim()).toBe(
       '已采集到 4 条计数，明细字段待采集',
+    );
+  });
+});
+
+describe('房间详情 · roomInfo/tenant 未就绪', () => {
+  const missingRoomInfo = () => {
+    state.roomInfoMissing = true;
+  };
+  const missingTenant = () => {
+    state.tenantMissing = true;
+  };
+
+  it.each([
+    { label: '缺少 roomInfo', prepare: missingRoomInfo },
+    { label: '缺少 tenant', prepare: missingTenant },
+  ])('data 已返回但$label时打开弹窗不崩溃，也不误判无租客', ({ prepare }) => {
+    prepare();
+    state.arrears = 2;
+    renderModal('arrears');
+    expect(container.textContent).toContain('欠款类型');
+    expect(container.querySelector('[data-qft-empty="no-tenant"]')).toBeNull();
+    expect(container.textContent).not.toContain(QFT_NO_TENANT_ARREARS_TEXT);
+    expect(container.querySelector('[data-qft-pending="true"]')?.textContent?.trim()).toBe(
+      '已采集到 2 条计数，明细字段待采集',
+    );
+  });
+
+  it('缺少 roomInfo 时其他收支计划不展示无租客拦截，落回暂无数据', () => {
+    state.roomInfoMissing = true;
+    renderModal('other_plans');
+    expect(container.textContent).toContain(QFT_OTHER_PLAN_COLUMNS[0]);
+    expect(container.querySelector('[data-qft-empty="no-tenant"]')).toBeNull();
+    expect(container.textContent).not.toContain(QFT_NO_TENANT_OTHER_PLAN_TEXT);
+    expect(container.querySelector('[data-qft-empty="empty"]')?.textContent?.trim()).toBe(
+      QFT_FINANCE_EMPTY_TEXT,
     );
   });
 });
