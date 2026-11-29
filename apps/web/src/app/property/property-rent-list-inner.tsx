@@ -42,11 +42,16 @@ import {
   QftFilterBar,
   QftListPage,
   QftListTable,
-  QftRowActionGroup,
   QftRowActionMenu,
   QftRowActions,
   QftStatusPill,
 } from '@/components/qft/qft-list-page';
+import {
+  buildQftRoomMoreGroups,
+  getQftRoomMoreMenuWidth,
+  QftRoomMoreMenuGroups,
+  resolveQftRoomDepositColumnTarget,
+} from '@/components/qft/qft-room-more-menu';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
 import { buildExtendFormFromContract, buildRenewFormFromContract } from '@/lib/room-contract-renew-form';
 import {
@@ -1754,10 +1759,29 @@ export function PropertyContent() {
         setExchangeModalRoom(targetRoom);
         break;
       }
+      case 'original_exchange': {
+        const firstVacant = (vacantRoomsForPicker || []).find((x) => x.id !== targetRoom.id);
+        setExchangeForm({
+          targetRoomId: firstVacant?.id || '',
+          exchangeDate: new Date().toISOString().slice(0, 10),
+          mode: 'ORIGINAL_TERMS',
+          newRentPrice: targetRoom.pricingAmount,
+          newDepositMoney: targetRoom.pricingAmount,
+          paymentMethodCode: 'monthly',
+          serviceFee: '0.00',
+        });
+        setExchangeModalRoom(targetRoom);
+        break;
+      }
       case 'transfer':
         setSubleaseModalRoom(targetRoom);
         break;
       case 'cash_coupon':
+        setCouponForm((prev) => ({ ...prev, couponType: 'CASH' }));
+        setCouponModalRoom(targetRoom);
+        break;
+      case 'first_month_coupon':
+        setCouponForm((prev) => ({ ...prev, couponType: 'FIRST_MONTH' }));
         setCouponModalRoom(targetRoom);
         break;
       case 'add_arrears':
@@ -1767,6 +1791,26 @@ export function PropertyContent() {
           remark: `${targetRoom.houseCode}-${targetRoom.roomNumber} 追加欠费账单`,
         });
         setBillModalRoom(targetRoom);
+        break;
+      case 'follow_up':
+        openRoomDetail(targetRoom, 'follow_ups');
+        break;
+      case 'remark':
+        openRoomDetail(targetRoom, 'memos');
+        break;
+      case 'batch_salesman':
+        setBatchSalesmanInit({
+          oldSalesmanId: targetRoom.salesmanMemberId || undefined,
+          side: 'ROOM',
+        });
+        setBatchSalesmanOpen(true);
+        break;
+      case 'delete_room':
+        setModalError(null);
+        setDeleteRoomTarget(targetRoom);
+        break;
+      case 'create_delivery_order':
+        setDeliveryModalRoom(targetRoom);
         break;
       case 'edit_room':
         setEditRoomForm({
@@ -3366,7 +3410,7 @@ export function PropertyContent() {
                                 }
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (hasEarnest) {
+                                  if (resolveQftRoomDepositColumnTarget(hasEarnest) === 'view_records') {
                                     openRoomDetail(r, 'deposits');
                                   } else {
                                     runRoomAction(r, 'register_deposit');
@@ -3627,6 +3671,8 @@ export function PropertyContent() {
                             onMore={(e) => {
                                 e.stopPropagation();
                                 const rect = e.currentTarget.getBoundingClientRect();
+                                const menuWidth = getQftRoomMoreMenuWidth(r.leaseState);
+                                const maxLeft = Math.max(12, window.innerWidth - menuWidth - 12);
                                 setViewMenuOpen(false);
                                 setBatchMenuOpen(false);
                                 setLandlordActionMenu(null);
@@ -3635,8 +3681,8 @@ export function PropertyContent() {
                                     ? null
                                     : {
                                         room: r,
-                                        x: Math.min(Math.max(12, rect.right - 220), window.innerWidth - 232),
-                                        y: Math.min(rect.bottom + 4, window.innerHeight - 360),
+                                        x: Math.min(Math.max(12, rect.right - menuWidth), maxLeft),
+                                        y: Math.max(12, Math.min(rect.bottom + 4, window.innerHeight - 420)),
                                       },
                                 );
                               }}
@@ -3651,270 +3697,61 @@ export function PropertyContent() {
         </QftListPage>
 
         {/* 房间操作菜单 */}
-        {roomActionMenu && (
-          <QftRowActionMenu
-            style={{ left: roomActionMenu.x, top: roomActionMenu.y }}
-            className="w-[228px]"
-            title={
-              <>
-              <span className="truncate font-semibold text-[#191b2e]">
-                {roomActionMenu.room.doorNumber} · {roomActionMenu.room.roomNumber}
-              </span>
-              <span className="text-[10.5px] text-[#8b8fa3]">
-                {ROOM_LEASE_BADGES[roomActionMenu.room.leaseState]?.label}
-              </span>
-              </>
-            }
-          >
-              {(() => {
-                const mr = roomActionMenu.room;
-                const openRoomTab = (tab: DetailTabKey) => {
+        {roomActionMenu && (() => {
+          const mr = roomActionMenu.room;
+          const menuWidth = getQftRoomMoreMenuWidth(mr.leaseState);
+          const groups = buildQftRoomMoreGroups(mr, {
+            canEditSalesman: canEditSalesmanForBiz(mr.businessType),
+            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+          });
+          return (
+            <QftRowActionMenu
+              style={{
+                left: roomActionMenu.x,
+                top: roomActionMenu.y,
+                width: menuWidth,
+                maxWidth: 'calc(100vw - 24px)',
+              }}
+              bodyClassName={
+                mr.leaseState === 'VACANT'
+                  ? 'max-h-[70vh] space-y-1 overflow-y-auto'
+                  : 'max-h-[70vh] columns-2 gap-x-3 overflow-y-auto [column-fill:balance]'
+              }
+              title={
+                <>
+                <span className="truncate font-semibold text-[#191b2e]">
+                  {mr.doorNumber} · {mr.roomNumber}
+                </span>
+                <span className="text-[10.5px] text-[#8b8fa3]">
+                  {ROOM_LEASE_BADGES[mr.leaseState]?.label}
+                </span>
+                </>
+              }
+            >
+              {/* 交割单审批设置尚未接入，按未开启处理；空置房点击创建交割单时显示规格原文。 */}
+              <QftRoomMoreMenuGroups
+                room={mr}
+                groups={groups}
+                deliveryApprovalEnabled={false}
+                onAction={(action) => runRoomAction(mr, action)}
+                onNotice={(message) => {
                   setRoomActionMenu(null);
-                  openRoomDetail(mr, tab);
-                };
-                if (mr.leaseState === 'VACANT') {
-                  return (
-                    <>
-                      <QftRowActionGroup title="租客管理">
-                      <button type="button" onClick={() => runRoomAction(mr, 'register_tenant')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium text-[#245ce5] hover:bg-[#e4eeff]/60">
-                        <span>登记租客</span>
-                      </button>
-                      <button type="button" onClick={() => runRoomAction(mr, 'register_deposit')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#9a5b10] hover:bg-[#fef7ec]">
-                        <span>登记定金</span>
-                      </button>
-                      </QftRowActionGroup>
-                      <QftRowActionGroup title="维修/保洁">
-                      <button type="button" onClick={() => runRoomAction(mr, 'repair')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>登记维修</span>
-                      </button>
-                      <button type="button" onClick={() => runRoomAction(mr, 'clean')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>登记保洁</span>
-                      </button>
-                      </QftRowActionGroup>
-                      <QftRowActionGroup title="更多操作">
-                      <button type="button" onClick={() => runRoomAction(mr, 'quick_bill')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>快速做账</span>
-                      </button>
-                      <button type="button" onClick={() => openRoomTab('follow_ups')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>添加跟进</span>
-                      </button>
-                      <button type="button" onClick={() => openRoomTab('memos')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>添加备忘</span>
-                      </button>
-                      <button type="button" onClick={() => openRoomTab('info')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>查看房间</span>
-                      </button>
-                      {canAssignButlerForBiz(mr.businessType) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRoomActionMenu(null);
-                            setButlerModalState({
-                              open: true,
-                              mode: 'ROOM_BUTLER',
-                              target: {
-                                id: mr.id,
-                                housingId: mr.housingId,
-                                roomId: mr.id,
-                                businessType: mr.businessType,
-                                communityName: mr.communityName,
-                                houseCode: mr.houseCode,
-                                doorNumber: mr.doorNumber,
-                                roomNumber: mr.roomNumber,
-                                currentButlerId: mr.roomButlerMemberId ?? mr.butlerMemberId ?? null,
-                                currentButlerName: mr.roomButlerName ?? mr.butlerName ?? null,
-                              },
-                            });
-                          }}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
-                        >
-                          <span>添加出房管家</span>
-                          <UserCog className="h-3.5 w-3.5 text-[#245ce5]" />
-                        </button>
-                      )}
-                      {canEditSalesmanForBiz(mr.businessType) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRoomActionMenu(null);
-                            setBatchSalesmanInit({
-                              oldSalesmanId: mr.salesmanMemberId || undefined,
-                              side: 'ROOM',
-                            });
-                            setBatchSalesmanOpen(true);
-                          }}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
-                        >
-                          <span>批量修改业务员</span>
-                          <Users className="h-3.5 w-3.5 text-[#245ce5]" />
-                        </button>
-                      )}
-                      <button type="button" onClick={() => runRoomAction(mr, 'delivery_assets')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                        <span>交割物品清单</span>
-                      </button>
-                      {hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE) && mr.businessType === 'JOINT' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRoomActionMenu(null);
-                            setModalError(null);
-                            setDeleteRoomTarget(mr);
-                          }}
-                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]"
-                        >
-                          <span>移入回收站</span>
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                      </QftRowActionGroup>
-                      <QftRowActionGroup title="房态操作">
-                      <button type="button" onClick={() => { setRoomActionMenu(null); void toggleFlag(mr, 'isDirty'); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#526077] hover:bg-[#f3f6fa]">
-                        <span>{mr.isDirty ? '取消脏房' : '设为脏房'}</span>
-                      </button>
-                      <button type="button" onClick={() => { setRoomActionMenu(null); void toggleFlag(mr, 'isConfiguring'); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#526077] hover:bg-[#f3f6fa]">
-                        <span>{mr.isConfiguring ? '取消配置' : '设为配置'}</span>
-                      </button>
-                      <button type="button" onClick={() => { setRoomActionMenu(null); void toggleFlag(mr, 'isFrozen'); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#526077] hover:bg-[#f3f6fa]">
-                        <span>{mr.isFrozen ? '取消冻结' : '冻结房间'}</span>
-                      </button>
-                      </QftRowActionGroup>
-                    </>
-                  );
-                }
-                return (
-                  <>
-                    <QftRowActionGroup title="账单管理">
-                    <button type="button" onClick={() => openRoomTab('tenant_bills')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium text-[#245ce5] hover:bg-[#e4eeff]/60">
-                      <span>租客账单</span>
-                    </button>
-                    </QftRowActionGroup>
-                    <QftRowActionGroup title="生成合同">
-                    <button type="button" onClick={() => openRoomTab('contracts')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>电子合同</span>
-                    </button>
-                    </QftRowActionGroup>
-                    <QftRowActionGroup title="维修/保洁">
-                    <button type="button" onClick={() => runRoomAction(mr, 'repair')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>登记维修</span>
-                    </button>
-                    <button type="button" onClick={() => runRoomAction(mr, 'clean')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>登记保洁</span>
-                    </button>
-                    </QftRowActionGroup>
-                    <QftRowActionGroup title="退/转/换/移/续">
-                    <button type="button" onClick={() => runRoomAction(mr, 'checkout')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]">
-                      <span>退房</span>
-                    </button>
-                    <button type="button" onClick={() => runRoomAction(mr, 'transfer')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#9a5b10] hover:bg-[#fef7ec]">
-                      <span>转租</span>
-                    </button>
-                    <button type="button" onClick={() => runRoomAction(mr, 'exchange')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>换房</span>
-                    </button>
-                    <button type="button" onClick={() => runRoomAction(mr, 'renew')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>续约</span>
-                    </button>
-                    <button type="button" onClick={() => runRoomAction(mr, 'extend')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>延期</span>
-                    </button>
-                    </QftRowActionGroup>
-                    <QftRowActionGroup title="代金券">
-                    <button type="button" onClick={() => runRoomAction(mr, 'cash_coupon')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#9a5b10] hover:bg-[#fef7ec]">
-                      <span>现金抵用券</span>
-                    </button>
-                    </QftRowActionGroup>
-                    <QftRowActionGroup title="更多操作">
-                    <button type="button" onClick={() => runRoomAction(mr, 'quick_bill')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>快速做账</span>
-                    </button>
-                    <button type="button" onClick={() => runRoomAction(mr, 'add_arrears')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]">
-                      <span>添加欠费</span>
-                    </button>
-                    <button type="button" onClick={() => openRoomTab('follow_ups')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>添加跟进</span>
-                    </button>
-                    <button type="button" onClick={() => openRoomTab('memos')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>添加备忘</span>
-                    </button>
-                    {canAssignButlerForBiz(mr.businessType) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRoomActionMenu(null);
-                          setButlerModalState({
-                            open: true,
-                            mode: 'ROOM_BUTLER',
-                            target: {
-                              id: mr.id,
-                              housingId: mr.housingId,
-                              roomId: mr.id,
-                              businessType: mr.businessType,
-                              communityName: mr.communityName,
-                              houseCode: mr.houseCode,
-                              doorNumber: mr.doorNumber,
-                              roomNumber: mr.roomNumber,
-                              currentButlerId: mr.roomButlerMemberId ?? mr.butlerMemberId ?? null,
-                              currentButlerName: mr.roomButlerName ?? mr.butlerName ?? null,
-                            },
-                          });
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
-                      >
-                        <span>添加出房管家</span>
-                        <UserCog className="h-3.5 w-3.5 text-[#245ce5]" />
-                      </button>
-                    )}
-                    {canEditSalesmanForBiz(mr.businessType) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRoomActionMenu(null);
-                          setBatchSalesmanInit({
-                            oldSalesmanId: mr.salesmanMemberId || undefined,
-                            side: 'ROOM',
-                          });
-                          setBatchSalesmanOpen(true);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
-                      >
-                        <span>批量修改业务员</span>
-                        <Users className="h-3.5 w-3.5 text-[#245ce5]" />
-                      </button>
-                    )}
-                    <button type="button" onClick={() => runRoomAction(mr, 'delivery_assets')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
-                      <span>交割物品清单</span>
-                    </button>
-                    {hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE) && mr.leaseState === 'EXPIRED' && mr.businessType === 'JOINT' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRoomActionMenu(null);
-                          setModalError(null);
-                          setDeleteRoomTarget(mr);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]"
-                      >
-                        <span>移入回收站</span>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    </QftRowActionGroup>
-                    <QftRowActionGroup title="房态操作">
-                    <button type="button" onClick={() => { setRoomActionMenu(null); void toggleFlag(mr, 'isDirty'); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#526077] hover:bg-[#f3f6fa]">
-                      <span>{mr.isDirty ? '取消脏房' : '设为脏房'}</span>
-                    </button>
-                    <button type="button" onClick={() => { setRoomActionMenu(null); void toggleFlag(mr, 'isConfiguring'); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#526077] hover:bg-[#f3f6fa]">
-                      <span>{mr.isConfiguring ? '取消配置' : '设为配置'}</span>
-                    </button>
-                    <button type="button" onClick={() => { setRoomActionMenu(null); void toggleFlag(mr, 'isFrozen'); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#526077] hover:bg-[#f3f6fa]">
-                      <span>{mr.isFrozen ? '取消冻结' : '冻结房间'}</span>
-                    </button>
-                    </QftRowActionGroup>
-                  </>
-                );
-              })()}
-          </QftRowActionMenu>
-        )}
+                  setStatusNotice(null);
+                  setActionError(message);
+                }}
+                onToggleFlag={(field) => {
+                  setRoomActionMenu((prev) => {
+                    if (!prev || prev.room.id !== mr.id) return prev;
+                    const nextRoom = { ...prev.room };
+                    nextRoom[field] = !prev.room[field];
+                    return { ...prev, room: nextRoom };
+                  });
+                  void toggleFlag(mr, field);
+                }}
+              />
+            </QftRowActionMenu>
+          );
+        })()}
 
         {/* Landlord Row Action Popover (房东信息 更多 ▼) */}
         {landlordActionMenu && (

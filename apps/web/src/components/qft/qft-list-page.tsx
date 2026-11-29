@@ -151,12 +151,13 @@ export function QftRowActions({
 }
 
 export function QftRowActionMenu({
-  children, title, style, className = '',
+  children, title, style, className = '', bodyClassName,
 }: {
   children: ReactNode;
   title: ReactNode;
   style: React.CSSProperties;
   className?: string;
+  bodyClassName?: string;
 }) {
   return (
     <div
@@ -167,14 +168,20 @@ export function QftRowActionMenu({
       className={`mw-popover fixed z-50 p-2 text-[12px] ${className}`}
     >
       <div className="mb-1 flex items-center justify-between border-b border-[var(--mw-border)] px-2 pb-1.5">{title}</div>
-      <div className="max-h-72 space-y-1 overflow-y-auto">{children}</div>
+      <div className={bodyClassName ?? 'max-h-72 space-y-1 overflow-y-auto'}>{children}</div>
     </div>
   );
 }
 
-export function QftRowActionGroup({ title, children }: { title: string; children: ReactNode }) {
+export function QftRowActionGroup({
+  title, children, className = '',
+}: {
+  title: string;
+  children: ReactNode;
+  className?: string;
+}) {
   return (
-    <div role="group" aria-label={title}>
+    <div role="group" aria-label={title} className={className}>
       <div className="px-2 pt-1 text-[10.5px] font-medium text-[var(--mw-ink-3)]">{title}</div>
       {children}
     </div>
