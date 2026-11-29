@@ -44,45 +44,41 @@ const CORE_SLICE_ALL_VISIBLE = {
 };
 
 
-function plusMoney(
-  ...values: Array<string | number | { toString(): string } | null | undefined>
-): string {
+function plusMoney(...values: unknown[]): string {
   let total = toDecimal(0);
   for (const value of values) {
     if (value == null || value === '') continue;
-    total = total.plus(toDecimal(typeof value === 'object' ? value.toString() : value));
+    total = total.plus(toDecimal(value as Parameters<typeof toDecimal>[0]));
   }
   return toMoneyStr(total);
 }
 
-function withDepositAmount<T extends { receivableAmount?: string; debtAmount?: string }>(
-  bill: T | null | undefined,
-  deposit: { receivableAmount?: string | { toString(): string }; debtAmount?: string | { toString(): string } } | null | undefined,
-): T | null | undefined {
-  if (!bill) return bill;
-  const next = { ...bill };
-  if (bill.receivableAmount != null) {
-    next.receivableAmount = plusMoney(bill.receivableAmount, deposit?.receivableAmount);
+function withDepositAmount<T>(bill: T, deposit?: unknown): T {
+  if (bill == null) return bill;
+  const source = bill as { receivableAmount?: unknown; debtAmount?: unknown };
+  const dep = deposit as { receivableAmount?: unknown; debtAmount?: unknown } | null | undefined;
+  const next = { ...(bill as object) } as T & { receivableAmount?: string; debtAmount?: string };
+  if (source.receivableAmount != null) {
+    next.receivableAmount = plusMoney(source.receivableAmount, dep?.receivableAmount);
   }
-  if (bill.debtAmount != null) {
-    next.debtAmount = plusMoney(bill.debtAmount, deposit?.debtAmount ?? deposit?.receivableAmount);
+  if (source.debtAmount != null) {
+    next.debtAmount = plusMoney(source.debtAmount, dep?.debtAmount ?? dep?.receivableAmount);
   }
   return next;
 }
 
-function withDepositStage<T extends { depositAmount?: string; stageAmount?: string; netPayableOrReceivable?: string }>(
-  stage: T,
-  depositBill: { amount?: string } | null | undefined,
-): T {
+function withDepositStage<T>(stage: T, depositBill?: unknown): T {
+  const source = stage as { depositAmount?: unknown; stageAmount?: unknown; netPayableOrReceivable?: unknown };
+  const amount = (depositBill as { amount?: unknown } | null | undefined)?.amount;
   return {
-    ...stage,
-    depositAmount: plusMoney(stage.depositAmount, depositBill?.amount),
-    stageAmount: plusMoney(stage.stageAmount, depositBill?.amount),
-    netPayableOrReceivable: plusMoney(stage.netPayableOrReceivable, depositBill?.amount),
-  };
+    ...(stage as object),
+    depositAmount: plusMoney(source.depositAmount, amount),
+    stageAmount: plusMoney(source.stageAmount, amount),
+    netPayableOrReceivable: plusMoney(source.netPayableOrReceivable, amount),
+  } as T;
 }
 
-function findDepositBill<T extends { billTerm?: string | null }>(bills: T[] | undefined): T | undefined {
+function findDepositBill(bills?: readonly { billTerm?: string | null; [key: string]: unknown }[] | null) {
   return bills?.find((bill) => bill.billTerm === '押金');
 }
 
