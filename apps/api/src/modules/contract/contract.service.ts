@@ -163,6 +163,7 @@ import {
   assertHousingOperationalInScope,
   assertStoreIdInTenantScope,
   buildPrimaryRoomOperationalScopeWhere,
+  isContractOperationalInScope,
   isUnrestrictedScope,
 } from '../../common/data-scope.helper';
 import { buildQftExcelBuffer } from '../../common/excel.util';
@@ -457,6 +458,11 @@ function contractRoomReadScope(tenant: TenantContext): Prisma.RoomWhereInput {
     deletedAt: undefined,
     AND: [...visibility, { OR: [{ deletedAt: null }, { housing: { deletedAt: { not: null } } }] }],
   };
+}
+
+/** 续约起始日 = 原合同到期日次日；renewal-hint 与 renewContract 共用同一算法。 */
+function nextRenewContractStart(contractEnd: Date): Date {
+  return new Date(contractEnd.getTime() + 86_400_000);
 }
 
 function contractReadWhere(
@@ -2972,6 +2978,13 @@ export class ContractService {
       const coreCtx = await loadContractCoreFieldContext(tx, tenant.companyId, tenant.positionId);
       const access = this.computeContractFieldAccess(current, tenant, coreCtx);
       const canSeeLeaseStart = access.canSeeLeaseStart;
+      // 续约起始日属于办理续约所需信息：仅在「可读（上方范围校验已通过）且可写/运营范围内」且当前
+      // 合同允许续约时下发。读范围外仍由 assertContractInScope 统一 404，不泄露合同存在性。
+      const operationalInScope = await isContractOperationalInScope(tx, tenant, current.id);
+      const renewalStartDate =
+        operationalInScope && contractAllowedActions(current, new Date()).renew
+          ? nextRenewContractStart(current.contractEnd).toISOString().slice(0, 10)
+          : null;
 
       const chainIds: string[] = [];
       const seen = new Set<string>();
@@ -3044,6 +3057,7 @@ export class ContractService {
         totalRentPayments,
         overdueCount,
         maxOverdueDays,
+        renewalStartDate,
       };
     });
   }
@@ -3082,7 +3096,7 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
       }
 
-      const nextStart = new Date(parent.contractEnd.getTime() + 86_400_000);
+      const nextStart = nextRenewContractStart(parent.contractEnd);
       const nextEnd = new Date(`${input.newContractEnd}T00:00:00Z`);
       if (nextEnd < nextStart) {
         throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, 'newContractEnd must follow existing contractEnd');

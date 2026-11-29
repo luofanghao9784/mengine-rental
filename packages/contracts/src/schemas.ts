@@ -426,6 +426,7 @@ export const RenewalHintResponseSchema = z.object({
   creditRatingLabel: z.string(),
   creditReportConnected: z.boolean(),
   moveInDate: dateStringSchema.nullable(),
+  renewalStartDate: dateStringSchema.nullable(),
   totalRentPayments: z.number().int().min(0),
   overdueCount: z.number().int().min(0),
   maxOverdueDays: z.number().int().min(0),

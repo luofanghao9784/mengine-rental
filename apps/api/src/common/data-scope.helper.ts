@@ -413,19 +413,30 @@ function buildContractOperationalScopeConditions(tenant: TenantContext): Prisma.
   };
 }
 
+/**
+ * 合同是否在「写/运营范围」内。与 assertContractOperationalInScope 同口径，但用布尔返回，
+ * 供只读接口按权限决定是否下发敏感派生字段，避免把「不在范围」与「不存在」混在一起抛出。
+ */
+export async function isContractOperationalInScope(
+  tx: Prisma.TransactionClient,
+  tenant: TenantContext,
+  contractId: string,
+): Promise<boolean> {
+  if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return true;
+  const scopeWhere = buildContractOperationalScopeWhere(tenant);
+  const found = await tx.contractTreaty.findFirst({
+    where: { AND: [scopeWhere, { id: contractId }] },
+    select: { id: true },
+  });
+  return Boolean(found);
+}
+
 export async function assertContractOperationalInScope(
   tx: Prisma.TransactionClient,
   tenant: TenantContext,
   contractId: string,
   notFoundMessage = '合同不存在或超出数据权限范围',
 ): Promise<void> {
-  if (isUnrestrictedScope(tenant) && !tenant.workContextOptions) return;
-  const scopeWhere = buildContractOperationalScopeWhere(tenant);
-  const found = await tx.contractTreaty.findFirst({
-    where: { AND: [scopeWhere, { id: contractId }] },
-    select: { id: true },
-  });
-  if (!found) {
-    throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, notFoundMessage);
-  }
+  if (await isContractOperationalInScope(tx, tenant, contractId)) return;
+  throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, notFoundMessage);
 }

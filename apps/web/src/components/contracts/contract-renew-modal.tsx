@@ -49,6 +49,13 @@ export function nextRenewStartDate(contractEnd: string): string {
   return new Date(t).toISOString().slice(0, 10);
 }
 
+/** 由续约起始日倒推原合同到期日（原到期日 = 起始日前一天）。 */
+export function previousRenewContractEnd(renewalStartDate: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(renewalStartDate)) return '';
+  const t = new Date(`${renewalStartDate}T00:00:00Z`).getTime() - 86_400_000;
+  return new Date(t).toISOString().slice(0, 10);
+}
+
 /** 内部约定：今天 + 2 个日历月仍早于原到期日则弹出先确认框（全房通边界待采集）。 */
 export function shouldShowEarlyRenewConfirm(contractEnd: string, todayIso: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(contractEnd) || !/^\d{4}-\d{2}-\d{2}$/.test(todayIso)) return false;
@@ -110,7 +117,25 @@ export function ContractRenewModal({
   const [renewalHint, setRenewalHint] = useState<RenewalHintData | null>(null);
 
   const contractEnd = contract?.contractEnd ?? '';
-  const nextStart = useMemo(() => (contractEnd ? nextRenewStartDate(contractEnd) : ''), [contractEnd]);
+  const hintQuery = useQuery({
+    queryKey: ['contract-renewal-hint', contract?.id],
+    queryFn: async () =>
+      (await apiRequest<RenewalHintData>(`/api/v1/contracts/${contract!.id}/renewal-hint`)).data,
+    enabled: Boolean(contract),
+  });
+  const hintData = hintQuery.data ?? null;
+  const hintStart = hintData?.renewalStartDate ?? '';
+  // 合同列表/详情会给无租约时间权限的人打码；起始日优先用可见的 contractEnd 推算，否则回退到
+  // renewal-hint 按权限下发的续约起始日。
+  const nextStart = useMemo(() => {
+    const fromContractEnd = contractEnd ? nextRenewStartDate(contractEnd) : '';
+    return fromContractEnd || hintStart;
+  }, [contractEnd, hintStart]);
+  const startDateNotice = !nextStart
+    ? hintQuery.isPending
+      ? '正在获取续约起始日…'
+      : '无法获取原合同到期日，不能办理续约'
+    : null;
 
   const [form, setForm] = useState({
     newContractEnd: '',
@@ -129,6 +154,7 @@ export function ContractRenewModal({
   });
 
   const wasOpen = useRef(false);
+  const prevNextStart = useRef('');
 
   const templatesQuery = useQuery({
     queryKey: ['contract-templates', 'renew'],
@@ -162,13 +188,34 @@ export function ContractRenewModal({
         internalRemark: '',
         displayRemark: '',
       });
-      const needEarly =
-        !isMoneyRedacted(contract.contractEnd) &&
-        shouldShowEarlyRenewConfirm(contract.contractEnd, today);
-      setEarlyConfirmOpen(needEarly);
     }
     wasOpen.current = open;
   }, [contract, nextStart, today]);
+
+  // hint 晚到时起始日由空变为有值：按当前租期（默认 1 年）重算结束日；之后快捷年限和年月日仍走 syncEndFromTerm。
+  useEffect(() => {
+    const becameAvailable = prevNextStart.current === '' && nextStart !== '';
+    prevNextStart.current = nextStart;
+    if (!contract || !becameAvailable) return;
+    setForm((prev) => ({
+      ...prev,
+      newContractEnd: calculateEndDateByTerm(nextStart, prev.termYears, prev.termMonths, prev.termDays),
+    }));
+  }, [contract, nextStart]);
+
+  // 早续约确认框：contractEnd 被打码时用 renewalStartDate 前一天作为原到期日；显示仍用 nextStart。
+  const originalEndForEarly = contract
+    ? isMoneyRedacted(contract.contractEnd)
+      ? hintData?.renewalStartDate
+        ? previousRenewContractEnd(hintData.renewalStartDate)
+        : ''
+      : contract.contractEnd
+    : '';
+  useEffect(() => {
+    if (!contract || earlyConfirmOpen || earlyConfirmDismissed) return;
+    if (!originalEndForEarly || !shouldShowEarlyRenewConfirm(originalEndForEarly, today)) return;
+    setEarlyConfirmOpen(true);
+  }, [contract, originalEndForEarly, today, earlyConfirmOpen, earlyConfirmDismissed]);
 
   if (!contract) return null;
 
@@ -209,6 +256,10 @@ export function ContractRenewModal({
   });
 
   const handlePreviewBills = async () => {
+    if (!nextStart) {
+      setModalError('无法获取原合同到期日，不能办理续约');
+      return;
+    }
     if (moneyHidden) {
       setModalError('当前账号不可见租金押金，不能办理续约');
       return;
@@ -346,7 +397,7 @@ export function ContractRenewModal({
           <button
             type="button"
             className="mw-btn-primary px-4 py-2 text-[13px] font-medium disabled:opacity-50"
-            disabled={moneyHidden || loading}
+            disabled={moneyHidden || loading || !nextStart}
             onClick={() => void handlePreviewBills()}
           >
             核对账单
@@ -383,6 +434,7 @@ export function ContractRenewModal({
             />
           </div>
         </div>
+        {startDateNotice && <p className="text-[11px] text-[#a43e42]">{startDateNotice}</p>}
 
         <div>
           <span className="text-[12px] font-medium text-[#526077]">合同类型 *</span>

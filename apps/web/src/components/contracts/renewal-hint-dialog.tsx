@@ -6,6 +6,8 @@ export interface RenewalHintData {
   creditRatingLabel: string;
   creditReportConnected: boolean;
   moveInDate: string | null;
+  /** 续约起始日（原合同到期日次日）；无权限、不可续约或读取失败时为 null。 */
+  renewalStartDate?: string | null;
   totalRentPayments: number;
   overdueCount: number;
   maxOverdueDays: number;

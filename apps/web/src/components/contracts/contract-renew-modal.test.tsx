@@ -40,13 +40,64 @@ describe('租客续约弹窗 QFT', () => {
   let host: HTMLDivElement;
   let root: Root;
 
+  async function flush() {
+    for (let i = 0; i < 5; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  }
+
+  function inputByLabel(scope: ParentNode, label: string): HTMLInputElement {
+    const labelEl = Array.from(scope.querySelectorAll('label')).find((el) => el.textContent?.trim() === label);
+    const input = labelEl?.parentElement?.querySelector('input');
+    if (!(input instanceof HTMLInputElement)) throw new Error(`找不到输入框：${label}`);
+    return input;
+  }
+
+  function buttonByText(scope: ParentNode, name: string): HTMLButtonElement {
+    const found = Array.from(scope.querySelectorAll('button')).find((el) => el.textContent?.replace(/\s+/g, '') === name);
+    if (!found) throw new Error(`找不到按钮：${name}`);
+    return found as HTMLButtonElement;
+  }
+
+  const PREVIEW_RESPONSE = {
+    totalStages: 1,
+    billsToGenerateCount: 1,
+    totalAmount: '1500.00',
+    totalRentAmount: '1500.00',
+    depositAmount: '0.00',
+    earnestDeduction: '0.00',
+    couponDeduction: '0.00',
+    otherFeesTotal: '0.00',
+    stages: [
+      {
+        payCount: 1,
+        startDate: '2027-02-27',
+        endDate: '2028-02-26',
+        dueDate: '2027-02-27',
+        freeRentDays: 0,
+        willGenerateBill: true,
+        grossRentAmount: '1500.00',
+        netRentAmount: '1500.00',
+        depositAmount: '0.00',
+        earnestDeducted: '0.00',
+        couponDeducted: '0.00',
+        otherFeesAmount: '0.00',
+        otherFeeItems: [],
+        stageTotalAmount: '1500.00',
+      },
+    ],
+  };
+
   beforeEach(() => {
     Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value: vi.fn() });
     Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value: vi.fn() });
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
-    apiRequest.mockClear();
+    apiRequest.mockReset();
+    apiRequest.mockResolvedValue({ data: [] });
   });
 
   afterEach(() => {
@@ -128,5 +179,109 @@ describe('租客续约弹窗 QFT', () => {
     expect(amounts).toEqual(['***', '***']);
     const previewBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('核对账单'));
     expect(previewBtn?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('f contractEnd 打码时用 renewal-hint 的起始日，默认结束日与 2 年联动，试算请求体带该起始日', async () => {
+    const previewBodies: unknown[] = [];
+    apiRequest.mockImplementation(async (path: string, opts?: { method?: string; body?: unknown }) => {
+      const url = String(path);
+      if (url.includes('renewal-hint')) {
+        return {
+          data: {
+            creditRatingLabel: '-',
+            creditReportConnected: false,
+            moveInDate: null,
+            renewalStartDate: '2027-02-27',
+            totalRentPayments: 0,
+            overdueCount: 0,
+            maxOverdueDays: 0,
+          },
+        };
+      }
+      if (url.includes('contract-templates')) return { data: [] };
+      if (url.includes('preview-bills')) {
+        previewBodies.push(opts?.body);
+        return { data: PREVIEW_RESPONSE };
+      }
+      return { data: {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ContractRenewModal
+            contract={{ ...BASE, contractStart: '***', contractEnd: '***' }}
+            onClose={() => undefined}
+            onCompleted={() => undefined}
+            todayIso="2027-02-01"
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(inputByLabel(host, '合同时间 · 起始日').value).toBe('2027-02-27');
+    expect(inputByLabel(host, '结束日期 *').value).toBe('2028-02-26');
+    await act(async () => {
+      buttonByText(host, '2年').click();
+    });
+    expect(inputByLabel(host, '结束日期 *').value).toBe('2029-02-26');
+    await act(async () => {
+      buttonByText(host, '核对账单').click();
+    });
+    await flush();
+
+    expect(previewBodies).toHaveLength(1);
+    expect(previewBodies[0]).toMatchObject({ contractStart: '2027-02-27', contractEnd: '2029-02-26' });
+  });
+
+  it('g renewalStartDate 为 null 时起始日为空、核对账单禁用并提示，不发试算请求', async () => {
+    let previewCalls = 0;
+    apiRequest.mockImplementation(async (path: string) => {
+      const url = String(path);
+      if (url.includes('renewal-hint')) {
+        return {
+          data: {
+            creditRatingLabel: '-',
+            creditReportConnected: false,
+            moveInDate: null,
+            renewalStartDate: null,
+            totalRentPayments: 0,
+            overdueCount: 0,
+            maxOverdueDays: 0,
+          },
+        };
+      }
+      if (url.includes('contract-templates')) return { data: [] };
+      if (url.includes('preview-bills')) {
+        previewCalls += 1;
+        return { data: PREVIEW_RESPONSE };
+      }
+      return { data: {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ContractRenewModal
+            contract={{ ...BASE, contractStart: '***', contractEnd: '***' }}
+            onClose={() => undefined}
+            onCompleted={() => undefined}
+            todayIso="2027-02-01"
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(inputByLabel(host, '合同时间 · 起始日').value).toBe('');
+    expect(inputByLabel(host, '结束日期 *').value).toBe('');
+    const preview = buttonByText(host, '核对账单');
+    expect(preview.disabled).toBe(true);
+    expect(host.textContent).toContain('无法获取原合同到期日，不能办理续约');
+    await act(async () => {
+      preview.click();
+    });
+    expect(previewCalls).toBe(0);
   });
 });
