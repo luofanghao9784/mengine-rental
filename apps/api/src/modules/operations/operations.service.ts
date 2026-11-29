@@ -454,6 +454,29 @@ export class OperationsService {
       ]);
 
       const roomIds = items.map((o) => o.roomId);
+      const pendingPreAuditApprovals =
+        items.length === 0
+          ? []
+          : await tx.approvalInstance.findMany({
+              where: {
+                companyId: tenant.companyId,
+                bizEntityType: 'RepairWorkOrder',
+                bizScene: 'REPAIR_PRE_AUDIT',
+                bizEntityId: { in: items.map((o) => o.id) },
+                auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+              },
+              orderBy: { submittedAt: 'desc' },
+              select: { id: true, bizEntityId: true, version: true },
+            });
+      const pendingApprovalByOrder = new Map<string, { id: string; version: number }>();
+      for (const approval of pendingPreAuditApprovals) {
+        if (!pendingApprovalByOrder.has(approval.bizEntityId)) {
+          pendingApprovalByOrder.set(approval.bizEntityId, {
+            id: approval.id,
+            version: approval.version,
+          });
+        }
+      }
       const activeIds = items
         .map((o) => o.room.activeContractId)
         .filter((id): id is string => Boolean(id));
@@ -542,13 +565,21 @@ export class OperationsService {
             directEnterRepair: o.directEnterRepair,
             allowDirectEnterLabel: o.directEnterRepair ? '是' : '否',
             preAuditStatus: o.preAuditStatus,
+            preAuditApprovalId: pendingApprovalByOrder.get(o.id)?.id ?? null,
+            preAuditApprovalVersion: pendingApprovalByOrder.get(o.id)?.version ?? null,
             orderStatus: o.orderStatus,
             progressLabel: WORK_ORDER_STATUS_TEXT[o.orderStatus] ?? o.orderStatus,
             dispatcherName: o.dispatcher?.displayName ?? null,
             dispatchedAt: o.dispatchedAt?.toISOString() ?? null,
             assigneeName: o.assignee?.displayName ?? null,
+            assigneeMemberId: o.assigneeMemberId,
+            // 巡房转维修会先写入 dispatcherMemberId 表示转单人，但工单仍是 SUBMITTED。
+            // 只有真正发生派单/领取流转或写入派单时间，才显示已领取。
             taskClaimLabel:
-              o.dispatcherMemberId || o.dispatchedAt ? '已领取' : '未领取',
+              o.dispatchedAt ||
+              !['PRE_AUDIT_PENDING', 'SUBMITTED', 'CANCELLED'].includes(o.orderStatus)
+                ? '已领取'
+                : '未领取',
             confirmerName: o.confirmer?.displayName ?? null,
             butlerMemberId: o.butlerMemberId,
             butlerName: o.butler?.displayName ?? null,
@@ -623,12 +654,23 @@ export class OperationsService {
         { id: input.assigneeMemberId, label: '维修/保洁人员' },
       ]) {
         if (!member.id) continue;
+        // 与工单表单人员名单使用同一组条件：本门店、在职/试用、未停用。
         const found = await tx.companyMember.findFirst({
-          where: { id: member.id },
+          where: {
+            id: member.id,
+            companyId: tenant.companyId,
+            storeId: store.id,
+            employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
+            isDisabled: false,
+          },
           select: { id: true },
         });
         if (!found) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, `${member.label}成员不存在`);
+          throw new DomainHttpException(
+            HttpStatus.NOT_FOUND,
+            ERROR_CODES.NOT_FOUND,
+            `${member.label}不存在、已调店或已停用`,
+          );
         }
       }
 
@@ -940,7 +982,7 @@ export class OperationsService {
       }
 
       const allowedNext: Record<string, string[]> = {
-        PRE_AUDIT_PENDING: ['SUBMITTED', 'CANCELLED'],
+        PRE_AUDIT_PENDING: ['CANCELLED'],
         SUBMITTED: ['DISPATCHED', 'IN_PROGRESS', 'COMPLETED_WAIT_CONFIRM', 'POSTED_TO_FINANCE', 'CANCELLED'],
         DISPATCHED: ['IN_PROGRESS', 'COMPLETED_WAIT_CONFIRM', 'CANCELLED'],
         IN_PROGRESS: ['COMPLETED_WAIT_CONFIRM', 'CANCELLED'],
@@ -949,6 +991,13 @@ export class OperationsService {
         CLOSED_ARCHIVED: [],
         CANCELLED: [],
       };
+      if (existing.orderStatus === 'PRE_AUDIT_PENDING' && input.nextStatus === 'SUBMITTED') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '前置审核工单请通过统一审批决定审核通过，不能直接流转',
+        );
+      }
       const allowedTargets = allowedNext[existing.orderStatus] ?? [];
       if (!allowedTargets.includes(input.nextStatus)) {
         throw new DomainHttpException(
@@ -983,9 +1032,6 @@ export class OperationsService {
         ...(input.tenantCommentText !== undefined ? { tenantCommentText: input.tenantCommentText } : {}),
       };
 
-      if (input.nextStatus === 'SUBMITTED' && existing.preAuditStatus === 'PENDING') {
-        data.preAuditStatus = 'APPROVED';
-      }
       if (input.nextStatus === 'DISPATCHED') {
         data.dispatcher = { connect: { id: tenant.memberId } };
         if (!existing.assigneeMemberId && !input.assigneeMemberId) {

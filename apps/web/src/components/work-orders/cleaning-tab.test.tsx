@@ -181,8 +181,63 @@ describe('保洁 tab', () => {
     expect(items).toEqual(['修改', '删除', '批量删除']);
     expect(rowCellText(view.host, '客户电话')).toBe('138****0000');
     expect(rowCellText(view.host, '户型')).toBe('2室1厅');
+    expect(rowCellText(view.host, '收租客费')).toBe('*** 元');
     expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('***元');
     expect(view.host.textContent?.includes('0.00元')).toBe(false);
+    expect(view.host.textContent?.includes('0.00 元')).toBe(false);
+  });
+
+  it('保洁更多筛选打开时带顶栏最新店面，选全部店面才清空', () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    try {
+      const onFiltersChange = vi.fn();
+      const view = renderTab({
+        stores: [
+          { id: 'store-a', storeName: '测试-勿用 门店A' },
+          { id: 'store-b', storeName: '测试-勿用 门店B' },
+        ],
+        filters: { statMonth: '', storeId: 'store-a', categoryCode: '', doorNumber: '', keyword: '' },
+        moreFilters: { ...INITIAL_WORK_ORDER_MORE_FILTERS, storeId: 'store-b' },
+        onFiltersChange,
+      });
+      root = view.root;
+      const moreButton = [...view.host.querySelectorAll('button')].find(
+        (button) => button.textContent?.trim() === '更多筛选',
+      ) as HTMLButtonElement;
+      act(() => {
+        moreButton.click();
+      });
+      const drawerStore = view.host.querySelector('button[aria-label="筛选店面"]');
+      expect(normalizedText(drawerStore)).toBe('测试-勿用 门店A');
+      act(() => {
+        (drawerStore as HTMLButtonElement).click();
+      });
+      const all = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find(
+        (item) => item.textContent?.trim() === '全部店面',
+      ) as HTMLButtonElement;
+      act(() => {
+        all.click();
+      });
+      const dialog = view.host.querySelector('dialog');
+      const search = [...(dialog?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent?.trim() === '搜索',
+      ) as HTMLButtonElement;
+      act(() => {
+        search.click();
+      });
+      const last = onFiltersChange.mock.calls.at(-1)?.[0] as { storeId: string };
+      expect(last.storeId).toBe('');
+    } finally {
+      Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
+      Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
+    }
   });
 
   it('切到保洁时清掉维修类型，避免保洁列表被维修类型滤空', () => {

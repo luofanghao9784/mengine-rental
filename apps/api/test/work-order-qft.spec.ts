@@ -93,6 +93,7 @@ interface OrderRow {
   partsCost: string;
   progressLabel: string;
   taskClaimLabel: string;
+  dispatcherName?: string | null;
   assigneeName?: string | null;
   handbackLabel: string;
   visitResultLabel: string;
@@ -106,6 +107,8 @@ interface OrderRow {
   registrarLabel: string;
   completedAtLabel: string;
   preAuditStatus?: string;
+  preAuditApprovalId?: string | null;
+  preAuditApprovalVersion?: number | null;
   version: number;
 }
 
@@ -157,6 +160,7 @@ describe('维修保洁对齐全房通', () => {
   const roomIds: string[] = [];
   const contractIds: string[] = [];
   const orderIds: string[] = [];
+  const patrolTaskIds: string[] = [];
   const billIds: string[] = [];
   const stamp = Date.now().toString().slice(-6);
   const moneyTag = `测试-勿用 金额${stamp}`;
@@ -483,6 +487,13 @@ describe('维修保洁对齐全房通', () => {
       storeId: DEMO_IDS.storeXuhui,
       authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE, AUTH_CODES.FINANCE_BILL_VIEW],
     });
+    await createStaff({
+      key: 'r9',
+      roleName: '旧草稿人员',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
 
     const moneyHousing = await createHousing(DEMO_IDS.storePudong, `测试-勿用甲${stamp}`);
     moneyRoomId = moneyHousing.roomId;
@@ -618,6 +629,9 @@ describe('维修保洁对齐全房通', () => {
           await tx.approvalInstance.deleteMany({ where: { bizEntityId: { in: orderIds } } });
           await tx.repairWorkOrder.deleteMany({ where: { id: { in: orderIds } } });
         }
+        if (patrolTaskIds.length > 0) {
+          await tx.patrolTask.deleteMany({ where: { id: { in: patrolTaskIds } } });
+        }
         if (contractIds.length > 0) await tx.contractTreaty.deleteMany({ where: { id: { in: contractIds } } });
         if (roomIds.length > 0) await tx.room.deleteMany({ where: { id: { in: roomIds } } });
         if (housingIds.length > 0) await tx.housing.deleteMany({ where: { id: { in: housingIds } } });
@@ -720,6 +734,112 @@ describe('维修保洁对齐全房通', () => {
     expect(row.repairItemLabel).toBe('电器类/冰箱');
   });
 
+  it('创建时执行人和管家沿用名单门店与在职条件，旧草稿调店或停用不能提交', async () => {
+    const description = `${formTag} 旧草稿人员`;
+    try {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.companyMember.update({
+          where: { id: memberIds.r9 },
+          data: { storeId: DEMO_IDS.storeXuhui },
+        });
+      });
+      const moved = await req('POST', '/api/v1/work-orders', {
+        token: adminToken,
+        body: {
+          storeId: DEMO_IDS.storePudong,
+          roomId: moneyRoomId,
+          kind: 'REPAIR',
+          source: 'PC',
+          description: `${description} 调店`,
+          directEnterRepair: false,
+          responsibility: 'COMPANY',
+          collectCost: '0.00',
+          partsCost: '0.00',
+          assigneeMemberId: memberIds.r9,
+        },
+      });
+      expect(moved.status).toBe(404);
+      expect(moved.json?.error?.message).toContain('已调店或已停用');
+
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.companyMember.update({
+          where: { id: memberIds.r9 },
+          data: { storeId: DEMO_IDS.storePudong, employmentStatus: 'RESIGNED' },
+        });
+      });
+      const resigned = await req('POST', '/api/v1/work-orders', {
+        token: adminToken,
+        body: {
+          storeId: DEMO_IDS.storePudong,
+          roomId: moneyRoomId,
+          kind: 'REPAIR',
+          source: 'PC',
+          description: `${description} 停用`,
+          directEnterRepair: false,
+          responsibility: 'COMPANY',
+          collectCost: '0.00',
+          partsCost: '0.00',
+          butlerMemberId: memberIds.r9,
+        },
+      });
+      expect(resigned.status).toBe(404);
+      expect(resigned.json?.error?.message).toContain('已调店或已停用');
+      const listed = await listOrders(adminToken, `keyword=${encodeURIComponent(description)}&pageSize=20`);
+      expect(listed.status).toBe(200);
+      expect(rowsOf(listed)).toEqual([]);
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.companyMember.update({
+          where: { id: memberIds.r9 },
+          data: { storeId: DEMO_IDS.storePudong, employmentStatus: 'ACTIVE' },
+        });
+      });
+    }
+  });
+
+  it('巡房转维修写入的转单人不算任务已领取，真正派单后才显示已领取', async () => {
+    const patrol = await req('POST', '/api/v1/patrol/tasks', {
+      token: adminToken,
+      body: {
+        roomId: moneyRoomId,
+        roomAddress: `测试-勿用 巡房转单${stamp}`,
+        storeId: DEMO_IDS.storePudong,
+        butlerMemberId: memberIds.r5,
+        inspectorName: '测试-勿用 巡检员',
+        scheduledDate: '2026-11-30',
+        remark: '测试-勿用 巡房转维修',
+      },
+    });
+    expect(patrol.status).toBe(201);
+    const patrolTaskId = (patrol.json?.data as { id: string }).id;
+    patrolTaskIds.push(patrolTaskId);
+    const converted = await req('POST', `/api/v1/patrol/tasks/${patrolTaskId}/convert-repair`, {
+      token: adminToken,
+    });
+    expect(converted.status).toBe(200);
+    const convertedOrderId = (converted.json?.data as { workOrderId: string }).workOrderId;
+    orderIds.push(convertedOrderId);
+    const convertedOrderNo = (converted.json?.data as { orderNo: string }).orderNo;
+    const convertedRow = rowsOf(
+      await listOrders(adminToken, `keyword=${encodeURIComponent(convertedOrderNo)}&pageSize=20`),
+    ).find((row) => row.id === convertedOrderId);
+    expect(convertedRow?.dispatcherName).toBeTruthy();
+    expect(convertedRow?.dispatchedAt).toBeNull();
+    expect(convertedRow?.taskClaimLabel).toBe('未领取');
+    expect(convertedRow?.progressLabel).toBe('待派单');
+
+    const dispatched = await req('POST', `/api/v1/work-orders/${convertedOrderId}/transition`, {
+      token: adminToken,
+      body: { nextStatus: 'DISPATCHED', version: convertedRow?.version },
+    });
+    expect(dispatched.status).toBe(200);
+    const afterDispatch = rowsOf(
+      await listOrders(adminToken, `keyword=${encodeURIComponent(convertedOrderNo)}&pageSize=20`),
+    ).find((row) => row.id === convertedOrderId);
+    expect(afterDispatch?.taskClaimLabel).toBe('已领取');
+    expect(afterDispatch?.dispatchedAt).toBeNull();
+  });
+
   it('基础设置按键合并不覆盖其它审核门，且维修前审只作用于 PC/APP 维修保洁', async () => {
     const original = await readAuditGatePayload();
     const tag = `测试-勿用 前审${stamp}`;
@@ -779,14 +899,70 @@ describe('维修保洁对齐全房通', () => {
       expect(byId.get(wechatId)?.progressLabel).toBe('待客服审核');
       expect(byId.get(wechatId)?.preAuditStatus).toBe('PENDING');
 
-      const approved = await req('POST', `/api/v1/work-orders/${pcId}/transition`, {
+      const pendingPc = byId.get(pcId);
+      expect(pendingPc?.preAuditApprovalId).toBeTruthy();
+      expect(pendingPc?.preAuditApprovalVersion).toBe(1);
+
+      // 只有工单权限、没有审批决定权的人不能通过统一审批放行。
+      const deniedApprove = await req(
+        'POST',
+        `/api/v1/approvals/${pendingPc?.preAuditApprovalId}/decision`,
+        {
+          token: tokens.r5,
+          body: { decision: 'APPROVE', version: pendingPc?.preAuditApprovalVersion },
+        },
+      );
+      expect(deniedApprove.status).toBe(403);
+
+      // 工单流转接口也不能绕过统一审批。
+      const bypassed = await req('POST', `/api/v1/work-orders/${pcId}/transition`, {
         token: adminToken,
         body: { nextStatus: 'SUBMITTED', version: 1 },
       });
+      expect(bypassed.status).toBe(409);
+      expect(bypassed.json?.error?.message).toContain('统一审批决定');
+      const stillPending = rowsOf(
+        await listOrders(adminToken, `keyword=${encodeURIComponent(`${tag} PC维修`)}&pageSize=20`),
+      )[0];
+      expect(stillPending.progressLabel).toBe('待客服审核');
+      expect(stillPending.preAuditStatus).toBe('PENDING');
+
+      const approved = await req(
+        'POST',
+        `/api/v1/approvals/${pendingPc?.preAuditApprovalId}/decision`,
+        {
+          token: adminToken,
+          body: { decision: 'APPROVE', version: pendingPc?.preAuditApprovalVersion },
+        },
+      );
       expect(approved.status).toBe(200);
       const afterApprove = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`${tag} PC维修`)}&pageSize=20`))[0];
       expect(afterApprove.progressLabel).toBe('待派单');
+      expect(afterApprove.preAuditStatus).toBe('APPROVED');
       expect(afterApprove.taskClaimLabel).toBe('未领取');
+    } finally {
+      await putAuditGatePayload(original);
+    }
+  });
+
+  it('规则按键合并并发保存不同键后，repairPreAudit、tenantCheckout、repairCreditPost 都保留', async () => {
+    const original = await readAuditGatePayload();
+    try {
+      await putAuditGatePayload({
+        ...original,
+        tenantCheckout: true,
+        repairCreditPost: true,
+        repairPreAudit: false,
+      });
+      await Promise.all([
+        putAuditGatePayload({ repairPreAudit: true }, true),
+        putAuditGatePayload({ tenantCheckout: false }, true),
+        putAuditGatePayload({ repairCreditPost: false }, true),
+      ]);
+      const persisted = await readAuditGatePayload();
+      expect(persisted.repairPreAudit).toBe(true);
+      expect(persisted.tenantCheckout).toBe(false);
+      expect(persisted.repairCreditPost).toBe(false);
     } finally {
       await putAuditGatePayload(original);
     }

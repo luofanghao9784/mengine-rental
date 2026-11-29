@@ -175,6 +175,11 @@ export interface WorkOrderStoreOption {
   storeName: string;
 }
 
+/** 派单弹窗默认保留工单上已登记的执行人；只有用户明确改选时才替换。 */
+export function initialDispatchAssigneeId(row: { assigneeMemberId?: string | null }): string {
+  return row.assigneeMemberId ?? '';
+}
+
 export interface WorkOrderCommunityOption {
   id: string;
   communityName: string;
@@ -213,6 +218,13 @@ export function getFrozenWorkOrderConditions(
   push('assigneeMemberId', '人员', memberName(state.assigneeMemberId));
   push('allowDirectEnter', '是否允许直接进门', state.allowDirectEnter);
   push('dispatcherMemberId', '派单人', memberName(state.dispatcherMemberId));
+  push(
+    'dispatchedRange',
+    '派单时间',
+    state.dispatchedAtStart || state.dispatchedAtEnd
+      ? `${state.dispatchedAtStart || '不限'} 至 ${state.dispatchedAtEnd || '不限'}`
+      : '',
+  );
   push('butlerMemberId', '工单管家', memberName(state.butlerMemberId));
   push('taskClaim', '领取任务', state.taskClaim);
   push('registrarMemberId', '登记人', memberName(state.registrarMemberId));
@@ -426,10 +438,11 @@ export function FilterAndTools({
     : [];
   const drawerValue: WorkOrderMoreFilterState = {
     ...props.moreFilters,
-    statMonth: props.moreFilters.statMonth || props.filters.statMonth,
-    storeId: props.moreFilters.storeId || props.filters.storeId,
-    categoryCode: props.moreFilters.categoryCode || props.filters.categoryCode,
-    doorNumber: props.moreFilters.doorNumber || props.filters.doorNumber,
+    // 顶栏是当前生效条件；打开抽屉必须带上顶栏最新值，不能被上次抽屉留下的旧值盖住。
+    statMonth: props.filters.statMonth,
+    storeId: props.filters.storeId,
+    categoryCode: props.filters.categoryCode,
+    doorNumber: props.filters.doorNumber,
   };
   return (
     <>
@@ -528,16 +541,9 @@ export function FilterAndTools({
         communities={props.communities}
         members={props.members}
         onClose={() => setMoreOpen(false)}
-        onApply={(next, frozen, cleared) => {
-          const merged = cleared
-            ? next
-            : {
-                ...next,
-                statMonth: next.statMonth || props.filters.statMonth,
-                storeId: next.storeId || props.filters.storeId,
-                categoryCode: next.categoryCode || props.filters.categoryCode,
-                doorNumber: next.doorNumber || props.filters.doorNumber,
-              };
+        onApply={(next, frozen) => {
+          // 抽屉提交值已经以顶栏最新值为底稿；这里直接采用，只有用户明确选「全部」才清空对应条件。
+          const merged: WorkOrderMoreFilterState = { ...next };
           props.onMoreFiltersChange(merged);
           props.onFiltersChange({
             ...props.filters,

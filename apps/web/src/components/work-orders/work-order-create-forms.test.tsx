@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { act, createElement } from 'react';
+import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -382,6 +382,35 @@ describe('空置维修表单', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(second.host.querySelector('[data-testid="vacant-repair-dialog"]')).not.toBeNull();
   });
+it('严格模式重复挂载后提交成功仍会关闭，按钮不卡在提交中', async () => {
+    const onClose = vi.fn();
+    const view = render(
+      createElement(
+        StrictMode,
+        null,
+        createElement(VacantRepairDialog, {
+          roomId: 'room-a',
+          storeId: 'store-a',
+          onClose,
+        }),
+      ),
+    );
+    root = view.root;
+    setInputValue(view.host.querySelector('input[aria-label="期望日期"]') as HTMLInputElement, '2026-12-01');
+    chooseCombo(view.host, '维修人', '测试-勿用 员工A');
+    act(() => {
+      (view.host.querySelector('input[type="radio"][name="vacant-repair-responsibility"][value="COMPANY"]') as HTMLInputElement).click();
+    });
+    setInputValue(view.host.querySelector('textarea[aria-label="报修事件"]') as HTMLTextAreaElement, '冰箱不制冷');
+    await act(async () => {
+      buttonByText(view.host, '确认').click();
+      await Promise.resolve();
+    });
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(buttonByText(view.host, '确认').textContent).toBe('确认');
+    expect(buttonByText(view.host, '关闭').disabled).toBe(false);
+  });
 });
 
 describe('登记保洁表单', () => {
@@ -574,5 +603,33 @@ describe('登记保洁表单', () => {
     });
     expect(onClose).not.toHaveBeenCalled();
     expect(second.host.querySelector('[data-testid="cleaning-register-dialog"]')).not.toBeNull();
+  });
+
+  it('严格模式重复挂载后保洁提交成功仍会关闭，按钮不卡在提交中', async () => {
+    const onClose = vi.fn();
+    const view = render(
+      createElement(
+        StrictMode,
+        null,
+        createElement(CleaningRegisterDialog, {
+          roomId: 'room-a',
+          storeId: 'store-a',
+          onClose,
+        }),
+      ),
+    );
+    root = view.root;
+    setInputValue(view.host.querySelector('input[aria-label="期望日期"]') as HTMLInputElement, '2026-12-01');
+    chooseCombo(view.host, '保洁人员', '测试-勿用 员工A');
+    chooseCombo(view.host, '保洁类型', '空房保洁');
+    setInputValue(view.host.querySelector('textarea[aria-label="保洁详情"]') as HTMLTextAreaElement, '退房保洁');
+    await act(async () => {
+      buttonByText(view.host, '确认').click();
+      await Promise.resolve();
+    });
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(buttonByText(view.host, '确认').textContent).toBe('确认');
+    expect(buttonByText(view.host, '关闭').disabled).toBe(false);
   });
 });

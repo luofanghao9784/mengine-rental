@@ -3,9 +3,9 @@
 import type { ReactElement } from 'react';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { act, createElement } from 'react';
+import { act, createElement, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   INITIAL_WORK_ORDER_MORE_FILTERS,
   REPAIR_COLUMN_HEADERS,
@@ -15,6 +15,9 @@ import {
   WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT,
   WorkOrderAccessNotice,
   WorkOrderViewTabs,
+  initialDispatchAssigneeId,
+  type WorkOrderFilterState,
+  type WorkOrderMoreFilterState,
   type WorkOrderTabProps,
 } from './repair-tab';
 
@@ -69,6 +72,48 @@ function chooseCombo(host: HTMLElement, label: string, option: string) {
   });
 }
 
+function setInputValue(element: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(element, value);
+  act(() => {
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function ControlledRepairTab({
+  initialFilters,
+  initialMoreFilters,
+  onFiltersChangeSpy,
+  onMoreFiltersChangeSpy,
+}: {
+  initialFilters: WorkOrderFilterState;
+  initialMoreFilters: WorkOrderMoreFilterState;
+  onFiltersChangeSpy?: (next: WorkOrderFilterState) => void;
+  onMoreFiltersChangeSpy?: (next: WorkOrderMoreFilterState) => void;
+}) {
+  const [filters, setFilters] = useState(initialFilters);
+  const [moreFilters, setMoreFilters] = useState(initialMoreFilters);
+  return createElement(
+    RepairTab,
+    props({
+      stores: [
+        { id: 'store-a', storeName: '测试-勿用 门店A' },
+        { id: 'store-b', storeName: '测试-勿用 门店B' },
+      ],
+      filters,
+      moreFilters,
+      onFiltersChange: (next) => {
+        onFiltersChangeSpy?.(next);
+        setFilters(next);
+      },
+      onMoreFiltersChange: (next) => {
+        onMoreFiltersChangeSpy?.(next);
+        setMoreFilters(next);
+      },
+    }),
+  );
+}
+
 function props(overrides: Partial<WorkOrderTabProps> = {}): WorkOrderTabProps {
   return {
     rows: [],
@@ -102,12 +147,25 @@ function props(overrides: Partial<WorkOrderTabProps> = {}): WorkOrderTabProps {
 describe('维修 tab', () => {
   let root: Root | null = null;
 
+  beforeEach(() => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value: vi.fn(),
+    });
+  });
+
   afterEach(() => {
     act(() => {
       root?.unmount();
     });
     root = null;
     document.body.innerHTML = '';
+    Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
+    Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
   });
 
   it('顶部只有维修、保洁两个原文 tab，设置从工具栏进入', () => {
@@ -294,7 +352,10 @@ describe('维修 tab', () => {
     expect(summarySegments(view.host).join(' | ')).toBe(
       '微信报修：0条 | 员工报修：1条 | 收租客费：***元 | 配件花费：***元',
     );
+    expect(rowCellText(view.host, '收租客费')).toBe('*** 元');
+    expect(rowCellText(view.host, '配件花费')).toBe('*** 元');
     expect(view.host.textContent?.includes('0.00元')).toBe(false);
+    expect(view.host.textContent?.includes('0.00 元')).toBe(false);
   });
 
   it('进展列只读展示已有文本，点击不打开编辑器、不发改进展请求', () => {
@@ -490,6 +551,105 @@ describe('维修 tab', () => {
       Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
       Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
     }
+  });
+
+  it('打开抽屉带顶栏最新店面，直接搜索不回退旧抽屉值，明确选全部才清店面', () => {
+    const onFiltersChange = vi.fn();
+    const onMoreFiltersChange = vi.fn();
+    const view = render(
+      createElement(ControlledRepairTab, {
+        initialFilters: {
+          statMonth: '',
+          storeId: 'store-a',
+          categoryCode: '',
+          doorNumber: '',
+          keyword: '',
+        },
+        initialMoreFilters: INITIAL_WORK_ORDER_MORE_FILTERS,
+        onFiltersChangeSpy: onFiltersChange,
+        onMoreFiltersChangeSpy: onMoreFiltersChange,
+      }),
+    );
+    root = view.root;
+
+    const drawerSearch = () => {
+      const dialog = view.host.querySelector('dialog');
+      const search = [...(dialog?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent?.trim() === '搜索',
+      ) as HTMLButtonElement;
+      act(() => {
+        search.click();
+      });
+    };
+
+    // 抽屉先应用甲店。
+    act(() => {
+      buttonByText(view.host, '更多筛选').click();
+    });
+    chooseCombo(view.host, '筛选店面', '测试-勿用 门店A');
+    drawerSearch();
+    expect(onFiltersChange.mock.calls.at(-1)?.[0]).toMatchObject({ storeId: 'store-a' });
+
+    // 顶栏随后改成乙店。
+    chooseCombo(view.host, '店面', '测试-勿用 门店B');
+    expect(onFiltersChange.mock.calls.at(-1)?.[0]).toMatchObject({ storeId: 'store-b' });
+
+    // 再打开抽屉必须显示顶栏的乙店，而不是上次抽屉的甲店。
+    act(() => {
+      buttonByText(view.host, '更多筛选').click();
+    });
+    const drawerStore = view.host.querySelector('button[aria-label="筛选店面"]');
+    expect(normalizedText(drawerStore)).toBe('测试-勿用 门店B');
+    drawerSearch();
+    const afterDirectSearch = onFiltersChange.mock.calls.at(-1)?.[0] as WorkOrderFilterState;
+    expect(afterDirectSearch.storeId).toBe('store-b');
+    expect(onMoreFiltersChange.mock.calls.at(-1)?.[0]).toMatchObject({ storeId: 'store-b' });
+
+    // 用户在抽屉明确选「全部店面」时才清空店面。
+    act(() => {
+      buttonByText(view.host, '更多筛选').click();
+    });
+    chooseCombo(view.host, '筛选店面', '全部店面');
+    drawerSearch();
+    const afterExplicitAll = onFiltersChange.mock.calls.at(-1)?.[0] as WorkOrderFilterState;
+    expect(afterExplicitAll.storeId).toBe('');
+    expect(onMoreFiltersChange.mock.calls.at(-1)?.[0]).toMatchObject({ storeId: '' });
+  });
+
+  it('冻结派单时间等条件后生成冻结标签', () => {
+    const view = render(
+      createElement(
+        RepairTab,
+        props({
+          filters: { statMonth: '', storeId: '', categoryCode: '', doorNumber: '', keyword: '' },
+        }),
+      ),
+    );
+    root = view.root;
+    act(() => {
+      buttonByText(view.host, '更多筛选').click();
+    });
+    const dialog = view.host.querySelector('dialog');
+    setInputValue(dialog?.querySelector('input[aria-label="派单时间开始"]') as HTMLInputElement, '2026-12-01');
+    setInputValue(dialog?.querySelector('input[aria-label="派单时间结束"]') as HTMLInputElement, '2026-12-02');
+    const freeze = dialog?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    act(() => {
+      freeze.click();
+    });
+    const search = [...(dialog?.querySelectorAll('button') ?? [])].find(
+      (button) => button.textContent?.trim() === '搜索',
+    ) as HTMLButtonElement;
+    act(() => {
+      search.click();
+    });
+    const frozen = normalizedText(view.host.querySelector('[data-testid="work-order-frozen-conditions"]'));
+    expect(frozen).toContain('派单时间：2026-12-01 至 2026-12-02');
+  });
+
+  it('派单默认值保留工单原执行人，不回退到名单第一个人', () => {
+    expect(initialDispatchAssigneeId({ assigneeMemberId: 'member-b' })).toBe('member-b');
+    expect(initialDispatchAssigneeId({ assigneeMemberId: null })).toBe('');
+    expect(initialDispatchAssigneeId({})).toBe('');
   });
 
   it('无工单权限时页面提示无工单权限', () => {

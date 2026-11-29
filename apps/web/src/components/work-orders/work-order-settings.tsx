@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { MwSelect } from '@/components/mw-select';
 import { useAuth } from '@/components/auth-provider';
 import { apiRequest } from '@/lib/api';
@@ -361,6 +361,7 @@ function SmsSettings() {
 
 function BaseSettings() {
   const { profile } = useAuth();
+  const queryClient = useQueryClient();
   const [enabled, setEnabled] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -402,6 +403,8 @@ function BaseSettings() {
           mergeRulePayload: true,
         },
       });
+      // 保存后让规则查询缓存失效，切走再回来读到的是新值而不是旧快照。
+      await queryClient.invalidateQueries({ queryKey: ['work-order-audit-rule'] });
       setNotice('已保存，仅对新工单生效');
     } catch (err) {
       setError((err as Error).message);

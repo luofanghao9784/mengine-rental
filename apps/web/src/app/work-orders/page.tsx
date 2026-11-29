@@ -17,12 +17,14 @@ import {
   RepairTab,
   WorkOrderAccessNotice,
   WorkOrderViewTabs,
+  initialDispatchAssigneeId,
   type WorkOrderFilterState,
   type WorkOrderMoreFilterState,
   type WorkOrderPageTabId,
   type WorkOrderTableRow,
 } from '@/components/work-orders/repair-tab';
 import { WorkOrderSettings } from '@/components/work-orders/work-order-settings';
+import { expectedVisitAtInputValue, expectedVisitAtSubmitValue } from '@/components/work-orders/work-order-edit-date';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
@@ -50,9 +52,12 @@ interface WorkOrderRow {
   orderStatus: string;
   dispatcherName: string | null;
   assigneeName: string | null;
+  assigneeMemberId?: string | null;
   confirmerName: string | null;
   butlerMemberId?: string | null;
   butlerName?: string | null;
+  preAuditApprovalId?: string | null;
+  preAuditApprovalVersion?: number | null;
   responsibility: string;
   collectCost: string;
   partsCost: string;
@@ -190,6 +195,19 @@ function WorkOrdersContent() {
     },
   });
 
+  const { data: dispatchMembers } = useQuery({
+    queryKey: ['wo-dispatch-members', profile?.companyId, dispatchTarget?.storeId],
+    enabled: Boolean(profile && dispatchTarget?.storeId),
+    queryFn: async () => {
+      const query = dispatchTarget?.storeId ? `?storeId=${encodeURIComponent(dispatchTarget.storeId)}` : '';
+      return (
+        await apiRequest<Array<{ id: string; displayName: string }>>(
+          `/api/v1/work-orders/form-members${query}`,
+        )
+      ).data;
+    },
+  });
+
   const { data: orderPage } = useQuery({
     queryKey: ['work-orders', profile?.companyId, filterQuery.toString(), page, pageSize],
     enabled: Boolean(profile),
@@ -254,7 +272,7 @@ function WorkOrdersContent() {
           kind: editForm.kind,
           source: editForm.source,
           description: editForm.description,
-          expectedVisitAt: editForm.expectedVisitAt ? new Date(editForm.expectedVisitAt).toISOString() : null,
+          expectedVisitAt: expectedVisitAtSubmitValue(editForm.expectedVisitAt, editTarget.expectedVisitAt),
           directEnterRepair: editForm.directEnterRepair,
           responsibility: editForm.responsibility,
           butlerMemberId: editForm.butlerMemberId || null,
@@ -314,14 +332,20 @@ function WorkOrdersContent() {
     }
   };
 
-  const handleTransition = async (wo: WorkOrderRow, nextStatus: string) => {
+  const handleApprovePreAudit = async (wo: WorkOrderRow) => {
     setErrorMsg(null);
+    if (!wo.preAuditApprovalId || wo.preAuditApprovalVersion == null) {
+      setErrorMsg('未找到待审批实例，请刷新后重试');
+      return;
+    }
     try {
-      await apiRequest(`/api/v1/work-orders/${wo.id}/transition`, {
+      // 前置审核必须走统一审批决定，不能再用工单流转接口绕过 approval:business:decide。
+      await apiRequest(`/api/v1/approvals/${wo.preAuditApprovalId}/decision`, {
         method: 'POST',
-        body: { nextStatus, version: wo.version },
+        body: { decision: 'APPROVE', version: wo.preAuditApprovalVersion },
       });
-      setStatusNotice(`工单 ${wo.orderNo} 状态已推进`);
+      setDetailOrder(null);
+      setStatusNotice(`工单 ${wo.orderNo} 已审核通过`);
       await refreshOrders();
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -360,7 +384,8 @@ function WorkOrdersContent() {
         method: 'POST',
         body: {
           nextStatus: 'DISPATCHED',
-          assigneeMemberId: assigneeId || members?.[0]?.id || null,
+          // 未明确改选时不要覆盖登记时指定的执行人；后端会保留原执行人。
+          ...(assigneeId ? { assigneeMemberId: assigneeId } : {}),
           version: dispatchTarget.version,
         },
       });
@@ -412,7 +437,7 @@ function WorkOrdersContent() {
       kind: wo.kind as typeof editForm.kind,
       source: (wo.source === 'SYSTEM_AUTO' ? 'PC' : wo.source) as typeof editForm.source,
       butlerMemberId: wo.butlerMemberId || '',
-      expectedVisitAt: wo.expectedVisitAt ? wo.expectedVisitAt.slice(0, 16) : '',
+      expectedVisitAt: expectedVisitAtInputValue(wo.expectedVisitAt),
       description: wo.description,
       directEnterRepair: wo.directEnterRepair,
       responsibility: wo.responsibility as typeof editForm.responsibility,
@@ -676,11 +701,19 @@ function WorkOrdersContent() {
               )}
               <MwSelect
                 size="md"
-                value={assigneeId || members?.[0]?.id || ''}
+                aria-label="派单执行人"
+                value={assigneeId}
                 onChange={(e) => setAssigneeId(e.target.value)}
                 className="w-full"
               >
-                {members?.map((m) => (
+                <option value="">保留原执行人</option>
+                {dispatchTarget.assigneeMemberId &&
+                  !dispatchMembers?.some((m) => m.id === dispatchTarget.assigneeMemberId) && (
+                    <option value={dispatchTarget.assigneeMemberId}>
+                      {dispatchTarget.assigneeName || '原执行人'}
+                    </option>
+                  )}
+                {dispatchMembers?.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.displayName}
                   </option>
@@ -817,8 +850,7 @@ function WorkOrdersContent() {
                     type="button"
                     onClick={() => {
                       const wo = detailOrder;
-                      setDetailOrder(null);
-                      void handleTransition(wo, 'SUBMITTED');
+                      void handleApprovePreAudit(wo);
                     }}
                     className="mw-btn mw-btn-primary"
                   >
@@ -830,7 +862,7 @@ function WorkOrdersContent() {
                     type="button"
                     onClick={() => {
                       setModalError(null);
-                      setAssigneeId('');
+                      setAssigneeId(initialDispatchAssigneeId(detailOrder));
                       setDispatchTarget(detailOrder);
                     }}
                     className="mw-btn mw-btn-primary"

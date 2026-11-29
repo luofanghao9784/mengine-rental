@@ -775,13 +775,13 @@ describe('M3 Leasing Submenus Backend Parity (F10 + F11 + FORCE RLS + RBAC + PII
           description: `M3工单管家_${tag}`,
           collectCost: '100.00',
           partsCost: '40.00',
-          butlerMemberId: DEMO_IDS.memberAlphaMgr,
+          butlerMemberId: DEMO_IDS.memberAlphaAgent,
         },
       });
       expect(woRes.status).toBe(201);
       const woId = woRes.json.data.id as string;
       cleanupIds.workOrders.push(woId);
-      expect(woRes.json.data.butlerMemberId).toBe(DEMO_IDS.memberAlphaMgr);
+      expect(woRes.json.data.butlerMemberId).toBe(DEMO_IDS.memberAlphaAgent);
 
       // Patch butlerMemberId via extended schema
       const patchWo = await req('PATCH', `/api/v1/work-orders/${woId}`, {

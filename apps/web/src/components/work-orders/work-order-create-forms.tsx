@@ -127,12 +127,13 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
   const mountedRef = useRef(true);
   const itemOptions = REPAIR_ITEM_GROUPS.find((group) => group.label === itemGroup)?.items ?? [];
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // React 严格模式会先卸载再挂载；再次挂载时必须恢复，否则提交成功回调被当成已卸载。
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const submit = async () => {
     setError(null);
@@ -429,12 +430,13 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
   const [submitting, setSubmitting] = useState(false);
   const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // React 严格模式会先卸载再挂载；再次挂载时必须恢复，否则提交成功回调被当成已卸载。
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const submit = async () => {
     setError(null);

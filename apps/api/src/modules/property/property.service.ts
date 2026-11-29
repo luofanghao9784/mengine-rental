@@ -2365,35 +2365,53 @@ export class PropertyService {
       }
 
       // 权限与范围检查全部通过后才做逾期费校验/规范化，避免非法 payload 抢先返回 400。
-      const existingForMerge = input.mergeRulePayload
-        ? await tx.businessRuleConfig.findUnique({
-            where: {
-              companyId_scopeType_scopeId_ruleDomain_ruleKey: {
-                companyId: tenant.companyId,
-                scopeType,
-                scopeId,
-                ruleDomain: input.ruleDomain,
-                ruleKey: input.ruleKey,
-              },
-            },
-            select: { rulePayload: true },
-          })
-        : null;
-      const previousPayload =
-        existingForMerge?.rulePayload && typeof existingForMerge.rulePayload === 'object'
-          ? (existingForMerge.rulePayload as Record<string, unknown>)
-          : {};
-      const rulePayload: Record<string, unknown> = {
-        ...previousPayload,
-        ...input.rulePayload,
-      };
-      if (input.ruleKey === 'qft_lease_preferences' && rulePayload.overdueFee !== undefined) {
-        const overdueFeeMessage = validateOverdueFeeConfig(rulePayload.overdueFee);
+      const submittedPayload: Record<string, unknown> = { ...input.rulePayload };
+      if (input.ruleKey === 'qft_lease_preferences' && submittedPayload.overdueFee !== undefined) {
+        const overdueFeeMessage = validateOverdueFeeConfig(submittedPayload.overdueFee);
         if (overdueFeeMessage) {
           // 校验在写入之前完成，失败时不会把「启用应收账单逾期费」落库为开启。
           throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, overdueFeeMessage);
         }
-        rulePayload.overdueFee = normalizeOverdueFeeConfig(rulePayload.overdueFee) as unknown as Prisma.InputJsonValue;
+        submittedPayload.overdueFee = normalizeOverdueFeeConfig(
+          submittedPayload.overdueFee,
+        ) as unknown as Prisma.InputJsonValue;
+      }
+
+      if (input.mergeRulePayload) {
+        // 按键合并必须在数据库内原子完成：不先读旧快照再整包写回，避免覆盖并发保存的其它键。
+        const mergedRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            scope_type: string;
+            scope_id: string;
+            rule_domain: string;
+            rule_key: string;
+            rule_payload: Record<string, unknown>;
+          }>
+        >(Prisma.sql`
+          INSERT INTO "business_rule_configs"
+            ("company_id", "scope_type", "scope_id", "rule_domain", "business_type", "rule_key", "rule_payload", "updated_by_id", "updated_at")
+          VALUES
+            (${tenant.companyId}::uuid, ${scopeType}::"ConfigScopeType", ${scopeId}::uuid, ${input.ruleDomain}::"RuleDomain",
+             ${input.businessType ?? null}::"BusinessType", ${input.ruleKey}, ${JSON.stringify(submittedPayload)}::jsonb,
+             ${tenant.memberId}::uuid, now())
+          ON CONFLICT ("company_id", "scope_type", "scope_id", "rule_domain", "rule_key")
+          DO UPDATE SET
+            "business_type" = EXCLUDED."business_type",
+            "rule_payload" = "business_rule_configs"."rule_payload" || EXCLUDED."rule_payload",
+            "updated_by_id" = EXCLUDED."updated_by_id",
+            "updated_at" = now()
+          RETURNING "id", "scope_type", "scope_id", "rule_domain", "rule_key", "rule_payload"
+        `);
+        const saved = mergedRows[0];
+        return {
+          id: saved.id,
+          scopeType: saved.scope_type,
+          scopeId: saved.scope_id,
+          ruleDomain: saved.rule_domain,
+          ruleKey: saved.rule_key,
+          rulePayload: saved.rule_payload,
+        };
       }
 
       const saved = await tx.businessRuleConfig.upsert({
@@ -2413,12 +2431,12 @@ export class PropertyService {
           ruleDomain: input.ruleDomain,
           businessType: input.businessType ?? null,
           ruleKey: input.ruleKey,
-          rulePayload: rulePayload as Prisma.InputJsonValue,
+          rulePayload: submittedPayload as Prisma.InputJsonValue,
           updatedById: tenant.memberId,
         },
         update: {
           businessType: input.businessType ?? null,
-          rulePayload: rulePayload as Prisma.InputJsonValue,
+          rulePayload: submittedPayload as Prisma.InputJsonValue,
           updatedById: tenant.memberId,
         },
       });

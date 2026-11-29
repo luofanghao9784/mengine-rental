@@ -14,6 +14,7 @@ import {
 } from './work-order-settings';
 
 const apiRequest = vi.hoisted(() => vi.fn(async () => ({ data: {} })));
+const invalidateQueries = vi.hoisted(() => vi.fn(async () => undefined));
 const queryState = vi.hoisted(() => ({
   data: [] as unknown,
   isLoading: false,
@@ -28,6 +29,7 @@ vi.mock('@/components/auth-provider', () => ({
 
 vi.mock('@tanstack/react-query', () => ({
   useQuery: () => ({ data: queryState.data, isLoading: queryState.isLoading, error: queryState.error }),
+  useQueryClient: () => ({ invalidateQueries }),
 }));
 
 const stores = [
@@ -306,6 +308,7 @@ describe('维修保洁设置页', () => {
     expect(init.body.ruleKey).toBe('contract_gates');
     expect(init.body.rulePayload).toEqual({ repairPreAudit: true });
     expect(init.body.mergeRulePayload).toBe(true);
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['work-order-audit-rule'] });
   });
 
   it('基础设置读取失败或未就绪时明确提示并禁止保存', () => {
