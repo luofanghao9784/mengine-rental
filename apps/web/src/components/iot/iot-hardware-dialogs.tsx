@@ -41,19 +41,65 @@ export const SUPPLIER_BRANDS = [
   '华立',
 ] as const;
 
-const SUPPLIER_BRAND_OPTIONS = [{ value: '', label: '全部' }, ...SUPPLIER_BRANDS.map((brand) => ({ value: brand, label: brand }))];
+/**
+ * 采集记录里的供应商品牌中文名与种子品牌编号的对应关系。
+ * 接口返回的 brandName 带英文后缀（如「科技侠 (Sciener)」），不能拿中文名全等过滤。
+ */
+const SUPPLIER_BRAND_NO: Record<string, string> = {
+  云丁: '10001',
+  超仪: '10002',
+  智房: '10003',
+  科技侠: '10004',
+  蜂电: '10005',
+  智房门锁: '10006',
+  领虎: '10007',
+  辰域: '10013',
+  创佳门锁: '10012',
+  慧享佳: '10016',
+  宜管家: '10017',
+  集社: '10018',
+  乐开: '10019',
+  凯迪仕: '10020',
+  科德: '10024',
+  全民认证: '10025',
+  久婵物联: '10028',
+  小之物联: '10039',
+  合众致达: '10042',
+  汉光: '10043',
+  雷优: '10044',
+  威流: '10045',
+  若禅: '10046',
+  安科瑞: '10047',
+  亿玛: '10048',
+  杨格: '10049',
+  华立: '10053',
+};
+
+const SUPPLIER_BRAND_OPTIONS = [
+  { value: '', label: '全部' },
+  ...SUPPLIER_BRANDS.map((brand) => ({ value: SUPPLIER_BRAND_NO[brand] ?? brand, label: brand })),
+];
 
 const AUTH_COLUMNS = ['账号自定义名称', '供应商品牌', '供应商账号', '账号下设备数量', '授权日期', '授权状态', '操作'];
 
 interface VendorAccount {
   id: string;
+  brandNo?: string;
   brandName: string;
   accountAlias: string;
+  authStatus?: string | null;
+  createdAt?: string | null;
+}
+
+function vendorBrandMatches(row: VendorAccount, brandNo: string): boolean {
+  if (row.brandNo) return row.brandNo === brandNo;
+  // 兼容没有 brandNo 的历史数据：按品牌中文名前缀兜底，避免英文后缀导致漏筛。
+  return SUPPLIER_BRANDS.some((brand) => SUPPLIER_BRAND_NO[brand] === brandNo && row.brandName.startsWith(brand));
 }
 
 export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
   const { profile } = useAuth();
-  const [brand, setBrand] = useState('');
+  const [brandNo, setBrandNo] = useState('');
   const [aliasDraft, setAliasDraft] = useState('');
   const [alias, setAlias] = useState('');
   const [notice, setNotice] = useState('');
@@ -65,14 +111,18 @@ export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
     queryFn: async () => (await apiRequest<VendorAccount[]>('/api/v1/iot/vendor-accounts')).data,
   });
 
-  const rows = (vendors.data ?? []).filter((row) => {
-    if (brand && row.brandName !== brand) return false;
+  const accounts = vendors.data ?? [];
+  const rows = accounts.filter((row) => {
+    if (brandNo && !vendorBrandMatches(row, brandNo)) return false;
     if (alias && !row.accountAlias.includes(alias)) return false;
     return true;
   });
+  const loading = vendors.isLoading;
+  const failed = vendors.isError;
+  const noAccounts = vendors.isSuccess && accounts.length === 0;
 
   function reset() {
-    setBrand('');
+    setBrandNo('');
     setAliasDraft('');
     setAlias('');
     setNotice('');
@@ -95,15 +145,18 @@ export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
       onClose={onClose}
     >
       <div className="space-y-3 text-[13px]">
-        {(vendors.data?.length ?? 0) === 0 && (
+        {noAccounts && (
           <p className="text-[#526077]">当前还没有可用的授权账号，请先完成授权后再继续绑定门锁。</p>
+        )}
+        {failed && (
+          <p role="alert" className="text-[#a43e42]">授权账号加载失败，请稍后重试。</p>
         )}
         <div className="flex flex-wrap items-end gap-3">
           <SelectFilter
             label="供应商品牌"
-            value={brand}
+            value={brandNo}
             options={SUPPLIER_BRAND_OPTIONS}
-            onChange={(value) => { setBrand(value); setNotice(''); }}
+            onChange={(value) => { setBrandNo(value); setNotice(''); }}
           />
           <TextFilter
             label="账号自定义名称"
@@ -127,7 +180,15 @@ export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
               </tr>
             </thead>
             <tbody>
-              {rows.length === 0 ? (
+              {loading ? (
+                <tr>
+                  <td colSpan={AUTH_COLUMNS.length} className="px-4 py-10 text-center text-[#8b8fa3]">正在加载...</td>
+                </tr>
+              ) : failed ? (
+                <tr>
+                  <td colSpan={AUTH_COLUMNS.length} className="px-4 py-10 text-center text-[#a43e42]">加载失败</td>
+                </tr>
+              ) : rows.length === 0 ? (
                 <tr>
                   <td colSpan={AUTH_COLUMNS.length} className="px-4 py-10 text-center text-[#8b8fa3]">暂无数据</td>
                 </tr>
@@ -138,7 +199,7 @@ export function IotDeviceAuthDialog({ onClose }: { onClose: () => void }) {
                   <td>—</td>
                   <td>—</td>
                   <td>—</td>
-                  <td>—</td>
+                  <td>{row.authStatus?.trim() || '—'}</td>
                   <td>—</td>
                 </tr>
               ))}
@@ -247,6 +308,8 @@ export function IotHardwareConfigDialog({ onClose }: { onClose: () => void }) {
   const [hotWaterPrice, setHotWaterPrice] = useState('');
   const [waterPayModel, setWaterPayModel] = useState('');
   const [waterAbnormal, setWaterAbnormal] = useState('');
+  const [recordStart, setRecordStart] = useState('');
+  const [recordEnd, setRecordEnd] = useState('');
 
   function pending(message: string) {
     setNotice(message);
@@ -421,14 +484,20 @@ export function IotHardwareConfigDialog({ onClose }: { onClose: () => void }) {
               <div className="flex flex-wrap items-end gap-3">
                 <label className="flex items-center gap-1 text-[12px] text-[#526077]">
                   <span>操作日期</span>
-                  <input aria-label="操作日期开始" type="date" className="mw-input w-36" />
+                  <input aria-label="操作日期开始" type="date" value={recordStart} onChange={(event) => setRecordStart(event.target.value)} className="mw-input w-36" />
                   <span>至</span>
-                  <input aria-label="操作日期结束" type="date" className="mw-input w-36" />
+                  <input aria-label="操作日期结束" type="date" value={recordEnd} onChange={(event) => setRecordEnd(event.target.value)} className="mw-input w-36" />
                 </label>
                 <SelectFilter label="操作模块" value="" disabled placeholder="待采集" options={[]} />
                 <SelectFilter label="操作类型" value="" disabled placeholder="待采集" options={[]} />
                 <button type="button" className="mw-btn mw-btn-primary" onClick={() => pending('操作记录筛选待采集')}>搜索</button>
-                <button type="button" className="mw-btn mw-btn-outline" onClick={() => setNotice('')}>重置</button>
+                <button
+                  type="button"
+                  className="mw-btn mw-btn-outline"
+                  onClick={() => { setRecordStart(''); setRecordEnd(''); setNotice(''); }}
+                >
+                  重置
+                </button>
               </div>
               <div className="overflow-x-auto">
                 <table className="mw-qft-table">

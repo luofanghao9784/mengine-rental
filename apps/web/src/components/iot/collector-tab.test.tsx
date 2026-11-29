@@ -88,7 +88,7 @@ describe('采集器标签', () => {
     host.remove();
   });
 
-  it('药丸、筛选、列头和新增按钮按原文排列，品牌默认取列表第一项', async () => {
+  it('药丸、筛选、列头和新增按钮按原文排列，品牌默认全部，手选品牌带 brandNo', async () => {
     await act(async () => {
       root.render(<Harness />);
     });
@@ -109,5 +109,24 @@ describe('采集器标签', () => {
     expect(unified).toHaveLength(1);
     expect(unified[0].includes('brandNo=')).toBe(false);
     expect(unified[0]).not.toContain('智房');
+
+    const brandSelect = document.querySelector<HTMLButtonElement>('button[aria-label="设备品牌"]');
+    if (!brandSelect) throw new Error('找不到设备品牌下拉');
+    await act(async () => {
+      brandSelect.click();
+    });
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.trim() === '示例品牌乙');
+    if (!option) throw new Error('找不到品牌乙选项');
+    await act(async () => {
+      option.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const selected = apiRequest.mock.calls
+      .map((call) => String(call[0]))
+      .filter((path) => path.includes('/iot/unified/GATEWAY_COLLECTOR'))
+      .at(-1);
+    if (!selected) throw new Error('缺少手选品牌后的采集器查询');
+    expect(selected.includes('brandNo=B-2')).toBe(true);
+    expect(selected.includes('brandNo=B-1')).toBe(false);
   });
 });

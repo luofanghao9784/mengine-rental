@@ -54,7 +54,8 @@ export function IotSearchBox({
   onChange: (value: string) => void;
 }) {
   return (
-    <div data-qft-search="综合查询" className="relative">
+    <div data-qft-search="综合查询" className="relative flex items-center gap-1.5">
+      <span className="shrink-0 text-[12px] text-[#526077]">综合查询</span>
       <input
         aria-label="综合查询"
         value={value}

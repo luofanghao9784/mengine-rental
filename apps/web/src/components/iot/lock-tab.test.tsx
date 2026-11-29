@@ -116,6 +116,7 @@ describe('门锁标签', () => {
     expect(attrs('data-qft-filter')).toEqual(['联网状态', '业务类型', '物业地址', '座栋', '单元', '设备品牌', '管家', '搜索', '重置']);
     expect(attrs('data-qft-tool')).toEqual(['默认视图', '批量绑定', '设备异常', '设备授权', '硬件配置']);
     expect(attrs('data-qft-search')).toEqual(['综合查询']);
+    expect(document.querySelector('[data-qft-search] span')?.textContent).toBe('综合查询');
     expect(document.querySelector('[data-qft-search] input')?.getAttribute('placeholder')).toBe('搜索电表编号/物业地址/门牌号');
     expect(headers()).toEqual(['勾选', '联网状态', '绑定房源', '业务类型', '设备品牌', '门锁编号', '电量', '管家', '操作']);
     expect(document.body.textContent).toContain('暂无数据');
@@ -154,6 +155,50 @@ describe('门锁标签', () => {
     expect(sorted).toContain('sort=battery');
     expect(sorted).toContain('sortOrder=asc');
     expect(calls().some((call) => call.path.includes('/commands') || call.path.includes('/passwords'))).toBe(false);
+  });
+
+  it('联网状态筛选与状态卡互相同步，先离线再选在线并搜索时以筛选为准', async () => {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    await settle();
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-qft-pill="离线"]')?.click();
+    });
+    await settle();
+    const offline = calls().filter((call) => call.path.includes('/iot/unified/SMART_LOCK')).at(-1)?.path ?? '';
+    expect(offline.includes('onlineState=0')).toBe(true);
+
+    const select = document.querySelector<HTMLButtonElement>('button[aria-label="联网状态"]');
+    if (!select) throw new Error('找不到联网状态筛选');
+    await act(async () => {
+      select.click();
+    });
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.trim() === '在线');
+    if (!option) throw new Error('找不到在线选项');
+    await act(async () => {
+      option.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const online = calls().filter((call) => call.path.includes('/iot/unified/SMART_LOCK')).at(-1)?.path ?? '';
+    expect(online.includes('onlineState=1')).toBe(true);
+    expect(online.includes('onlineState=0')).toBe(false);
+    expect(document.querySelector('[data-qft-pill="在线"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelector('[data-qft-pill="离线"]')?.getAttribute('aria-pressed')).toBe('false');
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="联网状态"]')?.textContent?.trim()).toBe('在线');
+
+    const input = document.querySelector('input[placeholder="搜索电表编号/物业地址/门牌号"]');
+    if (!(input instanceof HTMLInputElement)) throw new Error('找不到综合查询');
+    await typeInto(input, '测试-勿用');
+    await act(async () => {
+      buttonByText('搜索').click();
+    });
+    await settle();
+    const searched = calls().filter((call) => call.path.includes('/iot/unified/SMART_LOCK')).at(-1)?.path ?? '';
+    const decoded = decodeURIComponent(searched);
+    expect(decoded.includes('keyword=测试-勿用')).toBe(true);
+    expect(decoded.includes('onlineState=1')).toBe(true);
+    expect(decoded.includes('onlineState=0')).toBe(false);
   });
 
   it('绑定门锁只在确定后提交本地设备记录', async () => {

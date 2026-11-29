@@ -38,7 +38,6 @@ const COLUMNS: IotColumn[] = [
 ];
 
 interface LockFilters {
-  onlineState: string;
   businessType: string;
   propertyKeyword: string;
   building: string;
@@ -48,7 +47,6 @@ interface LockFilters {
 }
 
 const EMPTY_FILTERS: LockFilters = {
-  onlineState: '',
   businessType: '',
   propertyKeyword: '',
   building: '',
@@ -67,6 +65,7 @@ export function LockTab() {
   const [applied, setApplied] = useState<LockFilters>(EMPTY_FILTERS);
   const [keywordDraft, setKeywordDraft] = useState('');
   const [keyword, setKeyword] = useState('');
+  const [onlineState, setOnlineState] = useState('');
   const [pill, setPill] = useState('all');
   const [sortOrder, setSortOrder] = useState<'' | 'asc' | 'desc'>('');
   const [notice, setNotice] = useState('');
@@ -85,7 +84,7 @@ export function LockTab() {
     unitName: canSeeHousing ? applied.unitName || undefined : undefined,
     brandNo: applied.brandNo || undefined,
     butlerKeyword: applied.butlerKeyword || undefined,
-    onlineState: pill === 'online' ? '1' : pill === 'offline' ? '0' : applied.onlineState || undefined,
+    onlineState: onlineState || undefined,
     lowBattery: pill === 'battery' ? 'true' : undefined,
     sort: sortOrder ? 'battery' : undefined,
     sortOrder: sortOrder || undefined,
@@ -102,6 +101,7 @@ export function LockTab() {
     setApplied(EMPTY_FILTERS);
     setKeywordDraft('');
     setKeyword('');
+    setOnlineState('');
     setPill('all');
     setSortOrder('');
     setSelectedIds([]);
@@ -141,9 +141,13 @@ export function LockTab() {
       <div className="mw-saas-sheet-filters flex flex-wrap items-center gap-3">
         <SelectFilter
           label="联网状态"
-          value={draft.onlineState}
+          value={onlineState}
           options={[{ value: '', label: '全部' }, { value: '1', label: '在线' }, { value: '0', label: '离线' }]}
-          onChange={(value) => setDraft((prev) => ({ ...prev, onlineState: value }))}
+          onChange={(value) => {
+            setPage(1);
+            setOnlineState(value);
+            setPill(value === '1' ? 'online' : value === '0' ? 'offline' : 'all');
+          }}
         />
         <SelectFilter label="业务类型" value={draft.businessType} options={BUSINESS_OPTIONS} onChange={(value) => setDraft((prev) => ({ ...prev, businessType: value }))} />
         <TextFilter label="物业地址" disabled={!canSeeHousing} value={draft.propertyKeyword} placeholder="物业地址" onChange={(value) => setDraft((prev) => ({ ...prev, propertyKeyword: value }))} />
@@ -160,7 +164,11 @@ export function LockTab() {
       </div>
       <DeviceStatusPills
         active={pill}
-        onChange={(value) => { setPage(1); setPill(value); }}
+        onChange={(value) => {
+          setPage(1);
+          setPill(value);
+          setOnlineState(value === 'online' ? '1' : value === 'offline' ? '0' : '');
+        }}
         pills={[
           { key: 'all', label: '全部', count: summary?.total ?? 0 },
           { key: 'online', label: '在线', count: summary?.onlineTotal ?? 0 },

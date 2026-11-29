@@ -92,6 +92,9 @@ describe('智能硬件未接入按钮', () => {
       if (url.startsWith('/api/v1/auth/work-context/stores')) {
         return { data: [{ id: 's1', storeName: '测试-勿用 门店A', cityId: 'c1', cityName: '上海' }] };
       }
+      if (url.startsWith('/api/v1/iot/vendor-accounts')) {
+        return { data: [] };
+      }
       const deviceType = url.includes('SMART_LOCK')
         ? 'SMART_LOCK'
         : url.includes('ELECTRICITY_METER')
@@ -146,5 +149,71 @@ describe('智能硬件未接入按钮', () => {
     const paths = apiRequest.mock.calls.map((call) => String(call[0]));
     expect(paths.some((path) => /\/commands|\/passwords|\/webhooks|\/utility-rules|batch-bind/.test(path))).toBe(false);
     expect(document.body.textContent).toContain('未接入真实设备');
+  });
+
+  it('门锁批量绑定、设备授权、硬件配置与电表批量设置入口不新增写请求', async () => {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    await settle();
+    const lock = document.querySelector('section[aria-label="门锁"]');
+    const meter = document.querySelector('section[aria-label="电表"]');
+    if (!(lock instanceof HTMLElement)) throw new Error('缺少门锁标签');
+    if (!(meter instanceof HTMLElement)) throw new Error('缺少电表标签');
+
+    const before = apiRequest.mock.calls.length;
+    const lockBatch = lock.querySelector<HTMLButtonElement>('[data-qft-tool="批量绑定"]');
+    expect(lockBatch).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => {
+      lockBatch?.click();
+    });
+    await settle();
+    expect(lock.querySelector('[role="status"]')?.textContent).toBe('至少选择一条数据！');
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    const auth = lock.querySelector<HTMLButtonElement>('[data-qft-tool="设备授权"]');
+    expect(auth).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => {
+      auth?.click();
+    });
+    await settle();
+    const authDialog = document.querySelector('[role="dialog"]');
+    expect(authDialog?.getAttribute('aria-label')).toBe('授权账号');
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('button[aria-label="关闭详情弹窗"]')?.click();
+    });
+    await settle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    const config = lock.querySelector<HTMLButtonElement>('[data-qft-tool="硬件配置"]');
+    expect(config).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => {
+      config?.click();
+    });
+    await settle();
+    expect(document.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe('智能硬件配置（支持科技侠、智房门锁、智房联网锁、创佳门锁、慧享佳，其他品牌将陆续支持，敬请期待）');
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="关闭详情弹窗"]')?.click();
+    });
+    await settle();
+
+    const meterBatch = meter.querySelector<HTMLButtonElement>('[data-qft-bottom="电表批量设置"]');
+    expect(meterBatch).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => {
+      meterBatch?.click();
+    });
+    await settle();
+    expect(meter.querySelector('[role="status"]')?.textContent).toBe('至少选择一条数据！');
+
+    const added = apiRequest.mock.calls.slice(before);
+    const writes = added.filter((call) => {
+      const method = String((call[1] as { method?: string } | undefined)?.method ?? 'GET').toUpperCase();
+      return method !== 'GET';
+    });
+    expect(writes).toEqual([]);
+    const paths = added.map((call) => String(call[0]));
+    expect(paths.some((path) => /\/commands|\/passwords|\/webhooks|batch-bind/.test(path))).toBe(false);
+    expect(paths.filter((path) => path.startsWith('/api/v1/iot/vendor-accounts'))).toEqual(['/api/v1/iot/vendor-accounts']);
+    expect(apiRequest.mock.calls.length).toBe(before + 1);
   });
 });
