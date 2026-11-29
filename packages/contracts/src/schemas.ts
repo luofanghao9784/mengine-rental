@@ -541,6 +541,37 @@ export const CreateFinanceBillRequestSchema = z.object({
   transactionAt: z.string().datetime().optional(),
   items: z.array(CreateFinanceBillItemInputSchema).min(1),
 });
+const LedgerEntryRowSchema = z.object({
+  direction: TradeDirectionSchema,
+  feeSubjectId: uuidSchema,
+  detailGroup: z.string().max(64).optional(),
+  detailItem: z.string().max(64).optional(),
+  reasonCategory: z.string().max(64).optional(),
+  reason: z.string().max(64).optional(),
+  receivableAmount: decimalMoneySchema,
+  realAmount: decimalMoneySchema.default('0.00'),
+});
+/** D22 财务页头「记账」弹窗：一次提交可含收/支多个明细。 */
+export const CreateLedgerEntryRequestSchema = z.object({
+  businessType: z.enum(['WHOLE', 'JOINT', 'CENTRALIZED', 'OTHER']).optional(),
+  counterpartyType: z.enum(['TENANT', 'LANDLORD', 'STAFF', 'STORE', 'OTHER']),
+  propertyAddress: z.string().min(1).max(255),
+  counterpartyName: z.string().min(1).max(120),
+  storeId: uuidSchema.optional(),
+  phone: z.string().max(32).optional(),
+  billPeriodStart: dateStringSchema.nullable().optional(),
+  billPeriodEnd: dateStringSchema.nullable().optional(),
+  bankCardNo: z.string().max(64).nullable().optional(),
+  bankName: z.string().max(120).nullable().optional(),
+  settled: z.boolean(),
+  tradeDate: dateStringSchema,
+  entryDate: dateStringSchema.optional(),
+  paymentMethodCode: z.string().max(64).optional(),
+  imageUrls: z.array(z.string().max(8_000_000)).max(30).default([]),
+  remark: z.string().max(5000).nullable().optional(),
+  rows: z.array(LedgerEntryRowSchema).min(1).max(50),
+  generateFlow: z.boolean().default(false),
+});
 export const ExcelImportPayloadSchema = z.object({
   fileName: z.string().min(1).max(200),
   dataBase64: z.string().min(4),

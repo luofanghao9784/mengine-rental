@@ -205,6 +205,10 @@ export interface QftBillBalanceRow {
   debtAmount: string;
   serviceFeeAmount?: string;
   offsetAmount?: string;
+  couponMoney?: string;
+  earnestMoney?: string;
+  companyOwed?: string;
+  thirdPartyOwed?: string;
 }
 
 export interface QftFinanceBalanceSummary {
@@ -214,6 +218,14 @@ export interface QftFinanceBalanceSummary {
     offset: string;
     serviceFee: string;
     received: string;
+    /** 代金券（符号待核：采集期真实数据为 0）。 */
+    coupon: string;
+    /** 定金抵扣（符号待核：采集期真实数据为 0）。 */
+    earnest: string;
+    /** 公司欠他人（往来项）。 */
+    companyOwed: string;
+    /** 汇总实收 = 实收 - 技术服务费结算 + 公司欠他人。 */
+    summaryReceived: string;
   };
   expense: {
     pendingPay: string;
@@ -221,21 +233,36 @@ export interface QftFinanceBalanceSummary {
     offset: string;
     serviceFee: string;
     paid: string;
+    /** 他人欠公司（往来项）。 */
+    companyOwed: string;
+    /** 汇总实付 = 实付 + 技术服务费结算 + 他人欠公司。 */
+    summaryPaid: string;
   };
 }
 
 export function computeQftFinanceBalanceSummary(rows: QftBillBalanceRow[]): QftFinanceBalanceSummary {
   const zero = new Decimal(0);
-  const income = { pending: zero, recv: zero, offset: zero, fee: zero, real: zero };
-  const expense = { pending: zero, recv: zero, offset: zero, fee: zero, real: zero };
+  const income = { pending: zero, recv: zero, offset: zero, fee: zero, real: zero, coupon: zero, earnest: zero, companyOwed: zero };
+  const expense = { pending: zero, recv: zero, offset: zero, fee: zero, real: zero, thirdPartyOwed: zero };
 
   for (const row of rows) {
-    const bucket = row.tradeDirection === 'RECEIVABLE' ? income : expense;
-    bucket.recv = bucket.recv.plus(row.receivableAmount || 0);
-    bucket.real = bucket.real.plus(row.realAmount || 0);
-    bucket.pending = bucket.pending.plus(row.debtAmount || 0);
-    bucket.fee = bucket.fee.plus(row.serviceFeeAmount || 0);
-    bucket.offset = bucket.offset.plus(row.offsetAmount || 0);
+    if (row.tradeDirection === 'RECEIVABLE') {
+      income.recv = income.recv.plus(row.receivableAmount || 0);
+      income.real = income.real.plus(row.realAmount || 0);
+      income.pending = income.pending.plus(row.debtAmount || 0);
+      income.fee = income.fee.plus(row.serviceFeeAmount || 0);
+      income.offset = income.offset.plus(row.offsetAmount || 0);
+      income.coupon = income.coupon.plus(row.couponMoney || 0);
+      income.earnest = income.earnest.plus(row.earnestMoney || 0);
+      income.companyOwed = income.companyOwed.plus(row.companyOwed || 0);
+    } else {
+      expense.recv = expense.recv.plus(row.receivableAmount || 0);
+      expense.real = expense.real.plus(row.realAmount || 0);
+      expense.pending = expense.pending.plus(row.debtAmount || 0);
+      expense.fee = expense.fee.plus(row.serviceFeeAmount || 0);
+      expense.offset = expense.offset.plus(row.offsetAmount || 0);
+      expense.thirdPartyOwed = expense.thirdPartyOwed.plus(row.thirdPartyOwed || 0);
+    }
   }
 
   return {
@@ -245,6 +272,16 @@ export function computeQftFinanceBalanceSummary(rows: QftBillBalanceRow[]): QftF
       offset: toMoneyStr(income.offset),
       serviceFee: toMoneyStr(income.fee),
       received: toMoneyStr(income.real),
+      coupon: toMoneyStr(income.coupon),
+      earnest: toMoneyStr(income.earnest),
+      companyOwed: toMoneyStr(income.companyOwed),
+      summaryReceived: toMoneyStr(
+        income.recv
+          .minus(income.coupon)
+          .minus(income.earnest)
+          .minus(income.fee)
+          .plus(income.companyOwed),
+      ),
     },
     expense: {
       pendingPay: toMoneyStr(expense.pending),
@@ -252,6 +289,8 @@ export function computeQftFinanceBalanceSummary(rows: QftBillBalanceRow[]): QftF
       offset: toMoneyStr(expense.offset),
       serviceFee: toMoneyStr(expense.fee),
       paid: toMoneyStr(expense.real),
+      companyOwed: toMoneyStr(expense.thirdPartyOwed),
+      summaryPaid: toMoneyStr(expense.recv.plus(expense.fee).plus(expense.thirdPartyOwed)),
     },
   };
 }

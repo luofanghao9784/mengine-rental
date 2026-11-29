@@ -7,6 +7,7 @@ import {
   CreateEntrustPayoutRequestSchema,
   CreateFinanceBillRequestSchema,
   CreateFinanceCollectionRecordRequestSchema,
+  CreateLedgerEntryRequestSchema,
   CreateInvoiceRequestSchema,
   CreateWalletRequestSchema,
   DeleteFinanceBillRequestSchema,
@@ -72,6 +73,16 @@ export class FinanceController {
     body: ReturnType<typeof CreateFinanceBillRequestSchema.parse>,
   ) {
     return this.financeService.createBill(tenant, body);
+  }
+
+  @Post('ledger-entries')
+  @RequirePermission(AUTH_CODES.FINANCE_BILL_CREATE)
+  createLedgerEntry(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(CreateLedgerEntryRequestSchema))
+    body: ReturnType<typeof CreateLedgerEntryRequestSchema.parse>,
+  ) {
+    return this.financeService.createLedgerEntry(tenant, body);
   }
 
   @Get('bills/export')
