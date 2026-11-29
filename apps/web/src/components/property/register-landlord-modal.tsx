@@ -84,8 +84,17 @@ interface ExpendBillPreviewStage {
   payableAmount?: string;
 }
 
+interface ExpendBillDepositBill {
+  name: '缴纳押金';
+  startDate: string;
+  endDate: string;
+  dueDate: string;
+  amount: string;
+}
+
 interface ExpendBillPreviewResp {
   stages: ExpendBillPreviewStage[];
+  depositBill?: ExpendBillDepositBill | null;
   totalRent: string;
   totalDeposit: string;
   totalFreeRentDeduction: string;
@@ -2246,6 +2255,21 @@ export function RegisterLandlordModal({
                     </tr>
                   </thead>
                   <tbody>
+                    {billPreview.depositBill ? (
+                      <tr className="bg-[#fffdf5]">
+                        <td className="font-semibold">{billPreview.depositBill.name}</td>
+                        <td className="font-mono text-[#526077]">
+                          {billPreview.depositBill.startDate} ~ {billPreview.depositBill.endDate}
+                        </td>
+                        <td className="font-mono text-[#526077]">{billPreview.depositBill.dueDate}</td>
+                        <td className="font-mono">—</td>
+                        <td className="text-right font-mono font-semibold text-[#191b2e] tabular-nums">
+                          {billPreview.depositBill.amount.includes('*')
+                            ? billPreview.depositBill.amount
+                            : `¥${billPreview.depositBill.amount}`}
+                        </td>
+                      </tr>
+                    ) : null}
                     {billPreview.stages.map((s) => (
                       <tr key={s.payCount}>
                         <td className="font-semibold">第 {s.payCount} 期</td>

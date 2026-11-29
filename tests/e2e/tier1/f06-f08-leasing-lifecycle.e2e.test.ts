@@ -509,9 +509,14 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     expect(preview.billsToGenerateCount).toBe(6);
     expect(Number(preview.depositAmount)).toBe(3000);
     expect(Array.isArray(preview.stages) && preview.stages.length).toBe(6);
-    // First stage dueDate reflects 10-day advance from 2026-12-01 (2026-11-21) and giveDays/freeRentDays deduction
-    expect(preview.stages[0].dueDate).toBe('2026-11-21');
+    // 4.2a：第 1 期 ADVANCE 应收日 = 合同起日；提前付租从第 2 期开始。赠送天数仍只作用于第 1 期房租（是否改预览属 6.5）。
+    expect(preview.stages[0].dueDate).toBe('2026-12-01');
     expect(Number(preview.stages[0].netRentAmount)).toBeLessThan(3000);
+    expect(preview.depositBill).toMatchObject({
+      name: '缴纳押金',
+      dueDate: '2026-12-01',
+      amount: '3000.00',
+    });
   });
 
   it('F7-04: modifies and enriches tenant contract via PATCH /contracts/:id (UPDATE & PERFECT modes)', async () => {
@@ -664,24 +669,29 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       }),
       200,
     );
-    const firstBill = bills.find((bill) => bill.contractId === contract.id && bill.billTerm?.startsWith('1/'));
+    const contractBills = bills.filter((bill) => bill.contractId === contract.id);
+    const firstBill = contractBills.find((bill) => bill.billTerm?.startsWith('1/'));
+    const depositBill = contractBills.find((bill) => bill.billTerm === '押金');
     expect(firstBill).toBeDefined();
+    expect(depositBill).toBeDefined();
 
-    // 首期账单包含租金和押金，全额收款确保押金明细也有实收分摊。
-    assertApiSuccess(
-      await client.post(
-        `/api/v1/finance/bills/${firstBill!.id}/settle`,
-        {
-          paymentMethodCode: 'wechat_pay',
-          tradeAmount: firstBill!.debtAmount,
-          transactionAt: '2026-11-01T12:00:00.000Z',
-          evidencePictureUrls: ['https://example.com/f7-06-test-receipt.png'],
-          version: firstBill!.version,
-        },
-        { headers: { 'Idempotency-Key': uniqueTag('f7-06-settle') } },
-      ),
-      200,
-    );
+    // 押金已拆成独立账单，需分别结清押金单和首期房租，押金实收后 checkout 的 depositHeld 才为合同押金。
+    for (const bill of [depositBill!, firstBill!]) {
+      assertApiSuccess(
+        await client.post(
+          `/api/v1/finance/bills/${bill.id}/settle`,
+          {
+            paymentMethodCode: 'wechat_pay',
+            tradeAmount: bill.debtAmount,
+            transactionAt: '2026-11-01T12:00:00.000Z',
+            evidencePictureUrls: ['https://example.com/f7-06-test-receipt.png'],
+            version: bill.version,
+          },
+          { headers: { 'Idempotency-Key': uniqueTag(`f7-06-settle-${bill.billTerm}`) } },
+        ),
+        200,
+      );
+    }
 
     const preview = await previewCheckout();
     expect(preview.contractId).toBe(contract.id);

@@ -384,25 +384,29 @@ describe('集中式租赁项目继续登记', () => {
         const rentTotal = text.match(/租金总额：¥([\d.*]+)/)?.[1] ?? null;
         const payableTotal = text.match(/应付合计：¥([\d.*]+)/)?.[1] ?? null;
         const rows = Array.from(document.querySelectorAll('dialog[open] table tbody tr'));
-        const stages = rows.map((tr, index) => {
+        const allRows = rows.map((tr) => {
           const cells = tr.querySelectorAll('td');
+          const term = (cells[0]?.textContent ?? '').trim();
           const amountText = cells[cells.length - 1]?.textContent ?? '';
           const stageAmount = amountText.replace(/[^\d.]/g, '').trim();
-          return { payCount: index + 1, stageAmount };
+          return { term, stageAmount };
         });
-        return { deposit, rentTotal, payableTotal, stages };
+        const depositRow = allRows.find((row) => row.term.includes('缴纳押金')) ?? null;
+        const stages = allRows
+          .filter((row) => /^第\s*\d+\s*期/.test(row.term))
+          .map((row, index) => ({ payCount: index + 1, stageAmount: row.stageAmount }));
+        return { deposit, rentTotal, payableTotal, depositRow, stages, allRows };
       });
       expect(previewAmounts.deposit).toBe(depositMoney);
+      expect(previewAmounts.depositRow?.stageAmount).toBe(depositMoney);
       expect(previewAmounts.rentTotal).toBeTruthy();
       expect(previewAmounts.payableTotal).toBeTruthy();
       expect(previewAmounts.stages.length).toBeGreaterThan(0);
-      const previewStageSum = previewAmounts.stages.reduce((sum, s) => sum + Number(s.stageAmount), 0);
-      expect(Number(previewAmounts.payableTotal)).toBeCloseTo(previewStageSum, 2);
+      const previewRowSum = previewAmounts.allRows.reduce((sum, s) => sum + Number(s.stageAmount), 0);
+      expect(Number(previewAmounts.payableTotal)).toBeCloseTo(previewRowSum, 2);
       const periodRentGross = (Number(joePrice) * paymentMonths!).toFixed(2);
-      const firstPeriodGross = (Number(joePrice) * paymentMonths! + Number(depositMoney)).toFixed(2);
       for (const st of previewAmounts.stages) {
-        const expectedPreviewGross = st.payCount === 1 ? firstPeriodGross : periodRentGross;
-        expect(st.stageAmount).toBe(expectedPreviewGross);
+        expect(st.stageAmount).toBe(periodRentGross);
       }
 
       await clickDialogButtonByText(browser, '确认登记并生成账单');
@@ -431,11 +435,12 @@ describe('集中式租赁项目继续登记', () => {
       const stages = detail.landlordContract?.rentStages ?? [];
       const bills = detail.landlordContract?.bills ?? [];
       expect(stages.length).toBeGreaterThan(0);
-      expect(bills.length).toBe(stages.length);
+      expect(bills.length).toBe(stages.length + 1);
       expect(stages.length).toBe(previewAmounts.stages.length);
       const previewApi = assertApiSuccess(
         await client.post<{
           stages: Array<{ payCount: number; stageAmount: string; netPayableOrReceivable: string }>;
+          depositBill?: { name: string; amount: string } | null;
         }>('/api/v1/housings/expend-bill-preview', {
           trustType: 'LEASED_FROM_LANDLORD',
           hostingStartTime: '2026-04-01',
@@ -446,21 +451,20 @@ describe('集中式租赁项目继续登记', () => {
         }),
         200,
       );
+      expect(previewApi.depositBill).toMatchObject({ name: '缴纳押金', amount: depositMoney });
       const billedTotal = bills.reduce((sum, b) => sum + Number(b.receivableAmount), 0);
       expect(billedTotal).toBeCloseTo(Number(previewAmounts.payableTotal), 2);
+      const persistedDeposit = bills.find((b) => b.billTerm === '押金');
+      expect(persistedDeposit).toBeTruthy();
+      expect(persistedDeposit!.receivableAmount).toBe(depositMoney);
       for (const st of stages) {
         const previewStage = previewAmounts.stages.find((s) => s.payCount === st.payCount);
         expect(previewStage).toBeTruthy();
-        const expectedPreviewNet =
-          st.payCount === 1 ? firstPeriodGross : periodRentGross;
-        expect(previewStage!.stageAmount).toBe(expectedPreviewNet);
+        expect(previewStage!.stageAmount).toBe(periodRentGross);
         expect(st.stageAmount).toBe(periodRentGross);
         const apiStage = previewApi.stages.find((s) => s.payCount === st.payCount);
         expect(apiStage).toBeTruthy();
-        expect(apiStage!.stageAmount).toBe(expectedPreviewNet);
-        if (st.payCount === 1) {
-          expect(st.stageAmount).not.toBe(apiStage!.stageAmount);
-        }
+        expect(apiStage!.stageAmount).toBe(periodRentGross);
         const bill = bills.find((b) => b.billTerm === `第${st.payCount}期`);
         expect(bill).toBeTruthy();
         expect(bill!.receivableAmount).toBe(apiStage!.netPayableOrReceivable);
