@@ -7,6 +7,9 @@ import { DEMO_IDS, WEB_BASE_URL } from '../lib/env.js';
 
 const ACTIVE_FORM_DIALOG = 'dialog[open]';
 const STRICT_CLICK = { strict: true as const };
+const OVERLAP_PROMPT_TITLE = '系统提示';
+const OVERLAP_PROMPT_BODY = '该物业地址在整租中已存相同门牌号';
+const BILL_PREVIEW_TEXT = '核对房东应付账单明细';
 
 async function strictClick(browser: CdpBrowser, selector: string): Promise<void> {
   await browser.click(selector, STRICT_CLICK);
@@ -192,7 +195,7 @@ async function waitForRemakeBillPrompt(browser: CdpBrowser, timeoutMs = 25000): 
 async function fillBuilding(browser: CdpBrowser, building: string): Promise<void> {
   const buildingSel = await browser.evaluate(() => {
     const dlg = document.querySelector('dialog[open]');
-    const label = Array.from(dlg?.querySelectorAll('label') ?? []).find((l) => (l.textContent ?? '').includes('楼栋'));
+    const label = Array.from(dlg?.querySelectorAll('label') ?? []).find((l) => (l.textContent ?? '').trim() === '楼栋');
     const input = label?.parentElement?.querySelector('input') as HTMLInputElement | null;
     if (!input) return null;
     input.setAttribute('data-e2e-building', '1');
@@ -205,25 +208,34 @@ async function fillBuilding(browser: CdpBrowser, building: string): Promise<void
 async function waitForOverlapDialog(browser: CdpBrowser, timeoutMs = 20000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const state = await browser.evaluate(() => {
-      const text = document.body?.innerText ?? '';
-      if (text.includes('检测到同址重叠托管房源')) return 'overlap';
-      if (text.includes('核对房东应付账单明细')) return 'preview';
-      const dlg = document.querySelector('dialog[open]');
-      const err = dlg?.querySelector('.bg-\\[\\#fff6f5\\] span')?.textContent?.trim();
-      if (err) return `error:${err}`;
-      return null;
-    });
+    const state = await browser.evaluate(
+      ({ title, body, previewText }) => {
+        const dlg = document.querySelector('dialog[open]');
+        const prompt = Array.from(dlg?.querySelectorAll('[role="dialog"]') ?? []).find((el) => {
+          const heading = el.querySelector('h1, h2, h3, h4, h5, h6');
+          return (heading?.textContent ?? '').trim() === title;
+        });
+        if (prompt) {
+          return (prompt.textContent ?? '').includes(body) ? 'overlap' : 'title';
+        }
+        const pageText = document.body?.innerText ?? '';
+        if (pageText.includes(previewText)) return 'preview';
+        const err = dlg?.querySelector('.bg-\\[\\#fff6f5\\] span')?.textContent?.trim();
+        if (err) return `error:${err}`;
+        return null;
+      },
+      { title: OVERLAP_PROMPT_TITLE, body: OVERLAP_PROMPT_BODY, previewText: BILL_PREVIEW_TEXT },
+    );
     if (state === 'overlap') return;
     if (state === 'preview') {
-      throw new Error('未出现同址重叠确认即进入账单预览（请检查小区/楼栋/门牌是否与种子一致）');
+      throw new Error(`未出现「${OVERLAP_PROMPT_TITLE}」即进入账单预览（请检查小区/楼栋/门牌是否与种子一致）`);
     }
     if (typeof state === 'string' && state.startsWith('error:')) {
       throw new Error(state.slice('error:'.length));
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error('核对账单后未出现同址重叠确认');
+  throw new Error(`核对账单后未出现「${OVERLAP_PROMPT_TITLE}」及正文「${OVERLAP_PROMPT_BODY}」`);
 }
 
 async function clickPropertySubTab(browser: CdpBrowser, label: string): Promise<void> {
@@ -303,7 +315,7 @@ async function assertNestedDialogClosed(
 }
 
 describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', () => {
-  it('S7b: 产权暂存、同住人暂存、同址重叠与重算账单确认', async () => {
+  it('S7b: 产权信息确认、同住人暂存、同址重叠与重算账单确认', async () => {
     const browser = await CdpBrowser.launch();
     const profileDir = browser.getUserDataDir();
     expect(existsSync(profileDir)).toBe(true);
@@ -379,7 +391,7 @@ describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', (
         if (scrollHost) scrollHost.scrollTop = scrollHost.scrollHeight;
       });
 
-      await clickDialogButtonByText(browser, '产权信息');
+      await clickDialogButtonByText(browser, '添加产权信息');
       await waitForNestedDialogTitle(browser, '产权信息', 8000);
 
       const ownerInputSel = await browser.evaluate(() => {
@@ -405,7 +417,7 @@ describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', (
       });
       const certNo = `E2E-CERT-${Date.now()}`;
       await browser.fill(certNoSel, certNo);
-      await clickDialogButtonByText(browser, '确认暂存');
+      await clickDialogButtonByText(browser, '确认');
       await assertNestedDialogClosed(browser, '产权信息', { titleOnly: true });
       await browser.waitForText('已录产权信息 (点击编辑)', 8000);
 
@@ -431,17 +443,56 @@ describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', (
 
       await clickDialogButtonByText(browser, '核对账单后保存');
       await waitForOverlapDialog(browser);
-      const overlapContinue = await browser.evaluate(() => {
-        const btn = Array.from(document.querySelectorAll('button')).find((b) =>
-          (b.textContent ?? '').includes('继续核对账单'),
+      const overlapPrompt = await browser.evaluate(
+        ({ title, body, previewText }) => {
+          const dlg = document.querySelector('dialog[open]');
+          const prompt = Array.from(dlg?.querySelectorAll('[role="dialog"]') ?? []).find((el) => {
+            const heading = el.querySelector('h1, h2, h3, h4, h5, h6');
+            return (heading?.textContent ?? '').trim() === title;
+          });
+          return {
+            titleMatched: Boolean(prompt),
+            bodyMatched: (prompt?.textContent ?? '').includes(body),
+            buttonTexts: Array.from(prompt?.querySelectorAll('button') ?? []).map((b) => (b.textContent ?? '').trim()),
+            mainDialogOpen: Boolean(dlg),
+            previewVisible: (document.body?.innerText ?? '').includes(previewText),
+          };
+        },
+        { title: OVERLAP_PROMPT_TITLE, body: OVERLAP_PROMPT_BODY, previewText: BILL_PREVIEW_TEXT },
+      );
+      expect(overlapPrompt.titleMatched, `同址重叠应出现「${OVERLAP_PROMPT_TITLE}」`).toBe(true);
+      expect(overlapPrompt.bodyMatched, `同址重叠提示正文应为「${OVERLAP_PROMPT_BODY}」`).toBe(true);
+      expect(overlapPrompt.buttonTexts, '同址重叠提示应只有「关闭」按钮').toEqual(['关闭']);
+      expect(overlapPrompt.mainDialogOpen, '同址重叠提示出现时主登记 dialog 应保持打开').toBe(true);
+      expect(overlapPrompt.previewVisible, '同址重叠时不应进入账单预览').toBe(false);
+
+      const overlapCloseSel = await browser.evaluate((title: string) => {
+        const dlg = document.querySelector('dialog[open]');
+        const prompt = Array.from(dlg?.querySelectorAll('[role="dialog"]') ?? []).find((el) => {
+          const heading = el.querySelector('h1, h2, h3, h4, h5, h6');
+          return (heading?.textContent ?? '').trim() === title;
+        });
+        const btn = Array.from(prompt?.querySelectorAll('button') ?? []).find(
+          (b) => (b.textContent ?? '').trim() === '关闭',
         ) as HTMLButtonElement | undefined;
         if (!btn) return null;
-        btn.setAttribute('data-e2e-overlap-continue', '1');
-        return 'button[data-e2e-overlap-continue]';
-      });
-      expect(overlapContinue, '同址重叠应出现「继续核对账单」').toBeTruthy();
-      await strictClick(browser, overlapContinue!);
-      await browser.waitForText('核对房东应付账单明细', 15000);
+        btn.setAttribute('data-e2e-overlap-close', '1');
+        return 'dialog[open] [role="dialog"] button[data-e2e-overlap-close]';
+      }, OVERLAP_PROMPT_TITLE);
+      expect(overlapCloseSel, '同址重叠提示应只有「关闭」按钮').toBeTruthy();
+      await strictClick(browser, overlapCloseSel!);
+      await assertNestedDialogClosed(browser, OVERLAP_PROMPT_TITLE, { titleOnly: true });
+      const afterOverlapClose = await browser.evaluate(
+        (previewText: string) => ({
+          mainDialogOpen: Boolean(document.querySelector('dialog[open]')),
+          previewVisible: (document.body?.innerText ?? '').includes(previewText),
+          promptVisible: (document.body?.innerText ?? '').includes('该物业地址在整租中已存相同门牌号'),
+        }),
+        BILL_PREVIEW_TEXT,
+      );
+      expect(afterOverlapClose.mainDialogOpen, '关闭同址重叠提示后主登记 dialog 仍应打开').toBe(true);
+      expect(afterOverlapClose.previewVisible, '关闭同址重叠提示后不应进入账单预览').toBe(false);
+      expect(afterOverlapClose.promptVisible, '关闭同址重叠提示后提示应消失').toBe(false);
 
       await closeTopRegisterDialog(browser);
       await browser.waitForSelector('.mw-qft-table', 8000);
