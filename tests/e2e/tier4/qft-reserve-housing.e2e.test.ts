@@ -142,7 +142,9 @@ describe('QFT 储备房源对齐全房通', () => {
           const headers = await browser.evaluate(() =>
             Array.from(document.querySelectorAll('.mw-qft-table thead th')).map((th) => th.textContent?.trim() ?? ''),
           );
-          // 第一列是表头全选框，其后按 batch-E 9.1 原文顺序锁定。
+          // 第一列是表头全选框（无文案），其后按 batch-E 9.1 原文顺序锁定。
+          expect(headers).toHaveLength(20);
+          expect(headers[0]).toBe('');
           expect(headers.slice(1)).toEqual([
             '店面',
             '区域',
