@@ -75,6 +75,47 @@ export type FinanceFlowListFilters = {
   endDate?: string;
 };
 
+export interface CreateBillInput {
+  storeId?: string;
+  housingId?: string | null;
+  roomId?: string | null;
+  contractId?: string | null;
+  tradeDirection: 'RECEIVABLE' | 'PAYABLE';
+  sourceType: 'CONTRACT_CYCLE' | 'DEPOSIT_EARNEST' | 'CHECKOUT_SETTLEMENT' | 'WORK_ORDER' | 'UTILITY_METER' | 'MANUAL_ENTRY' | 'OTHER_INCOME_EXPEND';
+  counterpartyType: string;
+  counterpartyName: string;
+  propertyAddressSnapshot?: string | null;
+  billPeriodStart?: string | null;
+  billPeriodEnd?: string | null;
+  billTerm?: string | null;
+  tradeDate: string;
+  settleImmediately?: boolean;
+  paymentMethodCode?: string;
+  transactionAt?: string;
+  items: Array<{
+    feeSubjectId: string;
+    itemTradeDate: string;
+    amount: string;
+    couponMoney: string;
+    earnestMoney: string;
+    discountMoney: string;
+    rentFreeMoney: string;
+    lateMoney: string;
+    costBearingParty: 'COMPANY' | 'TENANT' | 'LANDLORD' | 'SHARED';
+    remark?: string;
+  }>;
+}
+
+export interface SettleBillInput {
+  walletId?: string | null;
+  paymentMethodCode: string;
+  tradeAmount: string;
+  outTradeNo?: string | null;
+  transactionAt: string;
+  evidencePictureUrls: string[];
+  version: number;
+}
+
 const contractAuditSelect = {
   lifecycleVersion: true, contractStatus: true, signStatus: true, rentType: true,
   isRenewed: true, signedAt: true, beforeAuditStatus: true, afterAuditStatus: true,
@@ -883,167 +924,14 @@ export class FinanceService {
     }
   }
 
-  async createBill(
-    tenant: TenantContext,
-    input: {
-      storeId?: string;
-      housingId?: string | null;
-      roomId?: string | null;
-      contractId?: string | null;
-      tradeDirection: 'RECEIVABLE' | 'PAYABLE';
-      sourceType: 'CONTRACT_CYCLE' | 'DEPOSIT_EARNEST' | 'CHECKOUT_SETTLEMENT' | 'WORK_ORDER' | 'UTILITY_METER' | 'MANUAL_ENTRY' | 'OTHER_INCOME_EXPEND';
-      counterpartyType: string;
-      counterpartyName: string;
-      propertyAddressSnapshot?: string | null;
-      billPeriodStart?: string | null;
-      billPeriodEnd?: string | null;
-      billTerm?: string | null;
-      tradeDate: string;
-      settleImmediately?: boolean;
-      paymentMethodCode?: string;
-      transactionAt?: string;
-      items: Array<{
-        feeSubjectId: string;
-        itemTradeDate: string;
-        amount: string;
-        couponMoney: string;
-        earnestMoney: string;
-        discountMoney: string;
-        rentFreeMoney: string;
-        lateMoney: string;
-        costBearingParty: 'COMPANY' | 'TENANT' | 'LANDLORD' | 'SHARED';
-        remark?: string;
-      }>;
-    },
-  ) {
-    const storeId = input.storeId ?? defaultWorkStoreId(tenant);
-    const linkedStore = workStoreWhere(tenant, storeId);
-    assertWorkStoreWritable(tenant, storeId);
-
-    const billId = await this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
-      if (!store) {
-        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
-      }
-      if (input.roomId) {
-        const room = await tx.room.findFirst({
-          where: { id: input.roomId, ...linkedStore, deletedAt: null },
-          select: { id: true },
-        });
-        if (!room) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房间不存在');
-        }
-        await assertRoomOperationalInScope(tx, tenant, room.id);
-      }
-      if (input.housingId) {
-        const housing = await tx.housing.findFirst({
-          where: { id: input.housingId, ...linkedStore, deletedAt: null },
-          select: { id: true },
-        });
-        if (!housing) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房源不存在');
-        }
-        await assertHousingOperationalInScope(tx, tenant, housing.id);
-      }
-      const subjectIds = Array.from(new Set(input.items.map((i) => i.feeSubjectId)));
-      const subjects = await tx.feeSubject.findMany({ where: { id: { in: subjectIds } } });
-      const subjMap = new Map(subjects.map((s) => [s.id, s]));
-      if (input.contractId) {
-        const contract = await tx.contractTreaty.findFirst({
-          where: { id: input.contractId, ...linkedStore, deletedAt: null },
-          select: { ...contractAuditSelect, storeId: true, roomId: true, housingId: true },
-        });
-        if (!contract) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联合同不存在');
-        }
-        assertStoreIdInTenantScope(tenant, contract.storeId, '关联合同不存在或超出数据权限范围');
-        if (contract.roomId) {
-          await assertRoomOperationalInScope(tx, tenant, contract.roomId, '关联合同不存在或超出数据权限范围');
-        } else if (contract.housingId) {
-          await assertHousingOperationalInScope(tx, tenant, contract.housingId, '关联合同不存在或超出数据权限范围');
-        }
-        assertContractAllowsFinance(contract, subjects.map((subject) => subject.subjectCode));
-      }
-
-      let totalReceivable = toDecimal('0.00');
-      let totalLate = toDecimal('0.00');
-      for (const it of input.items) {
-        if (!subjMap.has(it.feeSubjectId)) {
-          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `Unknown feeSubjectId ${it.feeSubjectId}`);
-        }
-        const net = toDecimal(it.amount)
-          .minus(it.couponMoney)
-          .minus(it.earnestMoney)
-          .minus(it.discountMoney)
-          .minus(it.rentFreeMoney);
-        totalReceivable = totalReceivable.plus(net.isNegative() ? 0 : net);
-        totalLate = totalLate.plus(it.lateMoney);
-      }
-
-      const receivableStr = toMoneyStr(totalReceivable);
-      const bill = await tx.financeBill.create({
-        data: {
-          companyId: tenant.companyId,
-          billCode: `ZD-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
-          storeId,
-          housingId: input.housingId ?? null,
-          roomId: input.roomId ?? null,
-          contractId: input.contractId ?? null,
-          sourceType: input.sourceType,
-          tradeDirection: input.tradeDirection,
-          counterpartyType: input.counterpartyType,
-          counterpartyName: input.counterpartyName,
-          propertyAddressSnapshot: input.propertyAddressSnapshot ?? null,
-          billPeriodStart: input.billPeriodStart ? new Date(`${input.billPeriodStart}T00:00:00Z`) : null,
-          billPeriodEnd: input.billPeriodEnd ? new Date(`${input.billPeriodEnd}T00:00:00Z`) : null,
-          billTerm: input.billTerm ?? null,
-          tradeDate: new Date(`${input.tradeDate}T00:00:00Z`),
-          receivableAmount: receivableStr,
-          realAmount: '0.00',
-          debtAmount: receivableStr,
-          lateFeeAmount: toMoneyStr(totalLate),
-          billStatus: 'PENDING',
-          salesmanMemberId: tenant.memberId,
-        },
-      });
-
-      for (const it of input.items) {
-        const s = subjMap.get(it.feeSubjectId)!;
-        await tx.financeBillItem.create({
-          data: {
-            companyId: tenant.companyId,
-            billId: bill.id,
-            billItemCode: `ZDMX-${randomUUID().slice(0, 8).toUpperCase()}`,
-            feeSubjectId: s.id,
-            level1Code: s.groupCode,
-            level2Code: s.subjectCode,
-            tradeDirection: input.tradeDirection,
-            itemTradeDate: new Date(`${it.itemTradeDate}T00:00:00Z`),
-            periodStart: input.billPeriodStart ? new Date(`${input.billPeriodStart}T00:00:00Z`) : null,
-            periodEnd: input.billPeriodEnd ? new Date(`${input.billPeriodEnd}T00:00:00Z`) : null,
-            amount: it.amount,
-            couponMoney: it.couponMoney,
-            earnestMoney: it.earnestMoney,
-            discountMoney: it.discountMoney,
-            rentFreeMoney: it.rentFreeMoney,
-            lateMoney: it.lateMoney,
-            costBearingParty: it.costBearingParty,
-            remark: it.remark ?? null,
-          },
-        });
-      }
-
-      await appendOutboxEvent(tx, tenant.companyId, 'FinanceBill', bill.id, 'bill.created', {
-        billCode: bill.billCode,
-        receivableAmount: receivableStr,
-      });
-
-      return bill.id;
-    });
+  async createBill(tenant: TenantContext, input: CreateBillInput) {
+    const bill = await this.prisma.withTenant(tenant.companyId, (tx) =>
+      this.createBillInTx(tx, tenant, input),
+    );
 
     if (input.settleImmediately) {
-      const created = await this.getBillDetail(tenant, billId, { redactAmounts: false });
-      await this.settleBill(tenant, billId, `auto-settle-${billId}`, {
+      const created = await this.getBillDetail(tenant, bill.id, { redactAmounts: false });
+      await this.settleBill(tenant, bill.id, `auto-settle-${bill.id}`, {
         paymentMethodCode: input.paymentMethodCode || 'wechat_pay',
         tradeAmount: created.debtAmount,
         transactionAt: input.transactionAt || new Date().toISOString(),
@@ -1052,7 +940,140 @@ export class FinanceService {
       });
     }
 
-    return this.getBillDetail(tenant, billId);
+    return this.getBillDetail(tenant, bill.id);
+  }
+
+  /**
+   * 建账单的可复用实现：事务由调用方提供（快速记账需要与结算同事务）。
+   * 公开的 createBill 仍自行开事务，其它入口提交语义不变。
+   */
+  async createBillInTx(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    input: CreateBillInput,
+  ) {
+    const storeId = input.storeId ?? defaultWorkStoreId(tenant);
+    const linkedStore = workStoreWhere(tenant, storeId);
+    assertWorkStoreWritable(tenant, storeId);
+
+    const store = await tx.storeFront.findFirst({ where: { id: storeId, deletedAt: null }, select: { id: true } });
+    if (!store) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
+    }
+    if (input.roomId) {
+      const room = await tx.room.findFirst({
+        where: { id: input.roomId, ...linkedStore, deletedAt: null },
+        select: { id: true },
+      });
+      if (!room) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房间不存在');
+      }
+      await assertRoomOperationalInScope(tx, tenant, room.id);
+    }
+    if (input.housingId) {
+      const housing = await tx.housing.findFirst({
+        where: { id: input.housingId, ...linkedStore, deletedAt: null },
+        select: { id: true },
+      });
+      if (!housing) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房源不存在');
+      }
+      await assertHousingOperationalInScope(tx, tenant, housing.id);
+    }
+    const subjectIds = Array.from(new Set(input.items.map((i) => i.feeSubjectId)));
+    const subjects = await tx.feeSubject.findMany({ where: { id: { in: subjectIds } } });
+    const subjMap = new Map(subjects.map((s) => [s.id, s]));
+    if (input.contractId) {
+      const contract = await tx.contractTreaty.findFirst({
+        where: { id: input.contractId, ...linkedStore, deletedAt: null },
+        select: { ...contractAuditSelect, storeId: true, roomId: true, housingId: true },
+      });
+      if (!contract) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联合同不存在');
+      }
+      assertStoreIdInTenantScope(tenant, contract.storeId, '关联合同不存在或超出数据权限范围');
+      if (contract.roomId) {
+        await assertRoomOperationalInScope(tx, tenant, contract.roomId, '关联合同不存在或超出数据权限范围');
+      } else if (contract.housingId) {
+        await assertHousingOperationalInScope(tx, tenant, contract.housingId, '关联合同不存在或超出数据权限范围');
+      }
+      assertContractAllowsFinance(contract, subjects.map((subject) => subject.subjectCode));
+    }
+
+    let totalReceivable = toDecimal('0.00');
+    let totalLate = toDecimal('0.00');
+    for (const it of input.items) {
+      if (!subjMap.has(it.feeSubjectId)) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `Unknown feeSubjectId ${it.feeSubjectId}`);
+      }
+      const net = toDecimal(it.amount)
+        .minus(it.couponMoney)
+        .minus(it.earnestMoney)
+        .minus(it.discountMoney)
+        .minus(it.rentFreeMoney);
+      totalReceivable = totalReceivable.plus(net.isNegative() ? 0 : net);
+      totalLate = totalLate.plus(it.lateMoney);
+    }
+
+    const receivableStr = toMoneyStr(totalReceivable);
+    const bill = await tx.financeBill.create({
+      data: {
+        companyId: tenant.companyId,
+        billCode: `ZD-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
+        storeId,
+        housingId: input.housingId ?? null,
+        roomId: input.roomId ?? null,
+        contractId: input.contractId ?? null,
+        sourceType: input.sourceType,
+        tradeDirection: input.tradeDirection,
+        counterpartyType: input.counterpartyType,
+        counterpartyName: input.counterpartyName,
+        propertyAddressSnapshot: input.propertyAddressSnapshot ?? null,
+        billPeriodStart: input.billPeriodStart ? new Date(`${input.billPeriodStart}T00:00:00Z`) : null,
+        billPeriodEnd: input.billPeriodEnd ? new Date(`${input.billPeriodEnd}T00:00:00Z`) : null,
+        billTerm: input.billTerm ?? null,
+        tradeDate: new Date(`${input.tradeDate}T00:00:00Z`),
+        receivableAmount: receivableStr,
+        realAmount: '0.00',
+        debtAmount: receivableStr,
+        lateFeeAmount: toMoneyStr(totalLate),
+        billStatus: 'PENDING',
+        salesmanMemberId: tenant.memberId,
+      },
+    });
+
+    for (const it of input.items) {
+      const s = subjMap.get(it.feeSubjectId)!;
+      await tx.financeBillItem.create({
+        data: {
+          companyId: tenant.companyId,
+          billId: bill.id,
+          billItemCode: `ZDMX-${randomUUID().slice(0, 8).toUpperCase()}`,
+          feeSubjectId: s.id,
+          level1Code: s.groupCode,
+          level2Code: s.subjectCode,
+          tradeDirection: input.tradeDirection,
+          itemTradeDate: new Date(`${it.itemTradeDate}T00:00:00Z`),
+          periodStart: input.billPeriodStart ? new Date(`${input.billPeriodStart}T00:00:00Z`) : null,
+          periodEnd: input.billPeriodEnd ? new Date(`${input.billPeriodEnd}T00:00:00Z`) : null,
+          amount: it.amount,
+          couponMoney: it.couponMoney,
+          earnestMoney: it.earnestMoney,
+          discountMoney: it.discountMoney,
+          rentFreeMoney: it.rentFreeMoney,
+          lateMoney: it.lateMoney,
+          costBearingParty: it.costBearingParty,
+          remark: it.remark ?? null,
+        },
+      });
+    }
+
+    await appendOutboxEvent(tx, tenant.companyId, 'FinanceBill', bill.id, 'bill.created', {
+      billCode: bill.billCode,
+      receivableAmount: receivableStr,
+    });
+
+    return bill;
   }
 
   private assertIdempotencyKey(idempotencyKey?: string): string {
@@ -1070,211 +1091,230 @@ export class FinanceService {
     tenant: TenantContext,
     billId: string,
     idempotencyKeyHeader: string | undefined,
-    input: {
-      walletId?: string | null;
-      paymentMethodCode: string;
-      tradeAmount: string;
-      outTradeNo?: string | null;
-      transactionAt: string;
-      evidencePictureUrls: string[];
-      version: number;
-    },
+    input: SettleBillInput,
   ) {
     const idempotencyKey = this.assertIdempotencyKey(idempotencyKeyHeader);
 
-    return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const billScopeWhere = buildFinanceBillScopeWhere(tenant);
-      const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
-      const existingFlow = await tx.financeFlowRecord.findFirst({
-        where: { idempotencyKey },
-      });
-      if (existingFlow) {
-        if (tenant.workContextOptions || !isUnrestrictedScope(tenant)) {
-          const inScope = await tx.financeFlowRecord.findFirst({
-            where: { AND: [flowScopeWhere, { id: existingFlow.id }] },
-            select: { id: true },
-          });
-          if (!inScope) {
-            throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
-          }
-        }
-        const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
-          where: { id: existingFlow.id },
-          include: this.flowSerializeInclude,
+    return this.prisma.withTenant(tenant.companyId, (tx) =>
+      this.settleBillInTx(tx, tenant, billId, idempotencyKey, input),
+    );
+  }
+
+  /**
+   * 结算的可复用实现：事务由调用方提供，交易方式/凭证/金额/版本/状态校验保持不变。
+   * 公开的 settleBill 仍自行开事务，其它入口提交语义不变。
+   */
+  async settleBillInTx(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    billId: string,
+    idempotencyKey: string,
+    input: SettleBillInput,
+  ) {
+    const billScopeWhere = buildFinanceBillScopeWhere(tenant);
+    const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
+    const existingFlow = await tx.financeFlowRecord.findFirst({
+      where: { idempotencyKey },
+    });
+    if (existingFlow) {
+      if (tenant.workContextOptions || !isUnrestrictedScope(tenant)) {
+        const inScope = await tx.financeFlowRecord.findFirst({
+          where: { AND: [flowScopeWhere, { id: existingFlow.id }] },
+          select: { id: true },
         });
-        return this.serializeFlow(flowFull);
+        if (!inScope) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
+        }
       }
-
-      const bill = await tx.financeBill.findFirst({
-        where: { AND: [billScopeWhere, { id: billId }] },
-        include: { items: { include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
-      });
-      if (!bill) {
-        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
-      }
-      assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
-      if (bill.version !== input.version) {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
-      }
-      if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, `Cannot settle bill in status ${bill.billStatus}`);
-      }
-
-      const policy = await this.getFinancePolicyInTx(tx, tenant.companyId);
-      if (policy.pictureSet && input.evidencePictureUrls.length === 0) {
-        throw new DomainHttpException(
-          HttpStatus.BAD_REQUEST,
-          ERROR_CODES.VALIDATION_ERROR,
-          '企业财务风控规则已开启「记账/平账必填凭证图片」，请至少提供 1 张凭证 URL',
-        );
-      }
-
-      const payAmt = toDecimal(input.tradeAmount);
-      const currentDebt = toDecimal(bill.debtAmount);
-      if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
-        throw new DomainHttpException(
-          HttpStatus.BAD_REQUEST,
-          ERROR_CODES.VALIDATION_ERROR,
-          `tradeAmount (${payAmt.toFixed(2)}) must be > 0 and <= debtAmount (${currentDebt.toFixed(2)})`,
-        );
-      }
-
-      const flow = await tx.financeFlowRecord.create({
-        data: {
-          companyId: tenant.companyId,
-          serialNumber: `LS-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
-          outTradeNo: input.outTradeNo ?? null,
-          walletId: input.walletId ?? null,
-          storeId: bill.storeId,
-          tradeDirection: bill.tradeDirection,
-          paymentMethodCode: input.paymentMethodCode,
-          natureCode: 'NORMAL',
-          tradeAmount: toMoneyStr(payAmt),
-          idempotencyKey,
-          transactionAt: new Date(input.transactionAt),
-        },
-      });
-
-      await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, payAmt);
-
-      const nextReal = toDecimal(bill.realAmount).plus(payAmt);
-      const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
-      const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
-
-      await tx.financeBill.update({
-        where: { id: bill.id },
-        data: {
-          realAmount: toMoneyStr(nextReal),
-          debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
-          billStatus: nextStatus,
-          ...(input.evidencePictureUrls.length > 0 ? { evidencePictures: input.evidencePictureUrls } : {}),
-          version: { increment: 1 },
-        },
-      });
-
-      await appendAuditLog(tx, {
-        companyId: tenant.companyId,
-        entityType: 'FinanceBill',
-        entityId: bill.id,
-        actionCode: 'BILL_SETTLED',
-        actorMemberId: tenant.memberId,
-        requestId: tenant.requestId,
-        deltaAmount: toMoneyStr(payAmt),
-        afterState: { flowId: flow.id, nextStatus, debtAmount: toMoneyStr(nextDebt) },
-      });
-
-      await appendOutboxEvent(tx, tenant.companyId, 'FinanceFlowRecord', flow.id, 'flow.settled', {
-        billId: bill.id,
-        tradeAmount: toMoneyStr(payAmt),
-      });
-
       const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
-        where: { id: flow.id },
+        where: { id: existingFlow.id },
         include: this.flowSerializeInclude,
       });
       return this.serializeFlow(flowFull);
+    }
+
+    const bill = await tx.financeBill.findFirst({
+      where: { AND: [billScopeWhere, { id: billId }] },
+      include: { items: { include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
     });
-  }
+    if (!bill) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
+    }
+    assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
+    if (bill.version !== input.version) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
+    }
+    if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, `Cannot settle bill in status ${bill.billStatus}`);
+    }
 
-  async markBillReceivedWithoutFlow(tenant: TenantContext, billId: string, tradeAmount: string) {
-    return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const bill = await tx.financeBill.findFirst({
-        where: { AND: [buildFinanceBillScopeWhere(tenant), { id: billId }] },
-        include: { items: { orderBy: { id: 'asc' } } },
-      });
-      if (!bill) {
-        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
-      }
-      if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
-        throw new DomainHttpException(
-          HttpStatus.CONFLICT,
-          ERROR_CODES.STATE_TRANSITION_INVALID,
-          `Cannot settle bill in status ${bill.billStatus}`,
-        );
-      }
-      const payAmt = toDecimal(tradeAmount);
-      const currentDebt = toDecimal(bill.debtAmount);
-      if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
-        throw new DomainHttpException(
-          HttpStatus.BAD_REQUEST,
-          ERROR_CODES.VALIDATION_ERROR,
-          `tradeAmount (${payAmt.toFixed(2)}) must be > 0 and <= debtAmount (${currentDebt.toFixed(2)})`,
-        );
-      }
+    const policy = await this.getFinancePolicyInTx(tx, tenant.companyId);
+    if (policy.pictureSet && input.evidencePictureUrls.length === 0) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '企业财务风控规则已开启「记账/平账必填凭证图片」，请至少提供 1 张凭证 URL',
+      );
+    }
 
-      let remaining = payAmt;
-      for (const item of bill.items) {
-        if (remaining.lte(0)) break;
-        const itemAmount = toDecimal(item.amount)
-          .minus(item.couponMoney)
-          .minus(item.earnestMoney)
-          .minus(item.discountMoney)
-          .minus(item.rentFreeMoney);
-        const itemDebt = itemAmount.minus(item.realAmount);
-        if (itemDebt.lte(0)) continue;
-        const alloc = remaining.gt(itemDebt) ? itemDebt : remaining;
-        await tx.financeBillItem.update({
-          where: { id: item.id },
-          data: { realAmount: toMoneyStr(toDecimal(item.realAmount).plus(alloc)) },
-        });
-        remaining = remaining.minus(alloc);
-      }
+    const payAmt = toDecimal(input.tradeAmount);
+    const currentDebt = toDecimal(bill.debtAmount);
+    if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        `tradeAmount (${payAmt.toFixed(2)}) must be > 0 and <= debtAmount (${currentDebt.toFixed(2)})`,
+      );
+    }
 
-      const nextReal = toDecimal(bill.realAmount).plus(payAmt);
-      const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
-      const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
-      await tx.financeBill.update({
-        where: { id: bill.id },
-        data: {
-          realAmount: toMoneyStr(nextReal),
-          debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
-          billStatus: nextStatus,
-          version: { increment: 1 },
-        },
-      });
-
-      await appendAuditLog(tx, {
+    const flow = await tx.financeFlowRecord.create({
+      data: {
         companyId: tenant.companyId,
-        entityType: 'FinanceBill',
-        entityId: bill.id,
-        actionCode: 'BILL_RECEIVED_WITHOUT_FLOW',
-        actorMemberId: tenant.memberId,
-        requestId: tenant.requestId,
-        deltaAmount: toMoneyStr(payAmt),
-        afterState: { nextStatus, debtAmount: toMoneyStr(nextDebt) },
-      });
-      await appendOutboxEvent(tx, tenant.companyId, 'FinanceBill', bill.id, 'bill.received_without_flow', {
+        serialNumber: `LS-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
+        outTradeNo: input.outTradeNo ?? null,
+        walletId: input.walletId ?? null,
+        storeId: bill.storeId,
+        tradeDirection: bill.tradeDirection,
+        paymentMethodCode: input.paymentMethodCode,
+        natureCode: 'NORMAL',
         tradeAmount: toMoneyStr(payAmt),
-        nextStatus,
-      });
+        idempotencyKey,
+        transactionAt: new Date(input.transactionAt),
+      },
+    });
 
-      return {
-        billId: bill.id,
+    await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, payAmt);
+
+    const nextReal = toDecimal(bill.realAmount).plus(payAmt);
+    const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
+    const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
+
+    await tx.financeBill.update({
+      where: { id: bill.id },
+      data: {
         realAmount: toMoneyStr(nextReal),
         debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
         billStatus: nextStatus,
-      };
+        ...(input.evidencePictureUrls.length > 0 ? { evidencePictures: input.evidencePictureUrls } : {}),
+        version: { increment: 1 },
+      },
     });
+
+    await appendAuditLog(tx, {
+      companyId: tenant.companyId,
+      entityType: 'FinanceBill',
+      entityId: bill.id,
+      actionCode: 'BILL_SETTLED',
+      actorMemberId: tenant.memberId,
+      requestId: tenant.requestId,
+      deltaAmount: toMoneyStr(payAmt),
+      afterState: { flowId: flow.id, nextStatus, debtAmount: toMoneyStr(nextDebt) },
+    });
+
+    await appendOutboxEvent(tx, tenant.companyId, 'FinanceFlowRecord', flow.id, 'flow.settled', {
+      billId: bill.id,
+      tradeAmount: toMoneyStr(payAmt),
+    });
+
+    const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
+      where: { id: flow.id },
+      include: this.flowSerializeInclude,
+    });
+    return this.serializeFlow(flowFull);
+  }
+
+  async markBillReceivedWithoutFlow(tenant: TenantContext, billId: string, tradeAmount: string) {
+    return this.prisma.withTenant(tenant.companyId, (tx) =>
+      this.markBillReceivedWithoutFlowInTx(tx, tenant, billId, tradeAmount),
+    );
+  }
+
+  /**
+   * 标记实收（不生成流水）的可复用实现：事务由调用方提供。
+   * 公开的 markBillReceivedWithoutFlow 仍自行开事务，其它入口提交语义不变。
+   */
+  async markBillReceivedWithoutFlowInTx(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    billId: string,
+    tradeAmount: string,
+  ) {
+    const bill = await tx.financeBill.findFirst({
+      where: { AND: [buildFinanceBillScopeWhere(tenant), { id: billId }] },
+      include: { items: { orderBy: { id: 'asc' } } },
+    });
+    if (!bill) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
+    }
+    if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
+      throw new DomainHttpException(
+        HttpStatus.CONFLICT,
+        ERROR_CODES.STATE_TRANSITION_INVALID,
+        `Cannot settle bill in status ${bill.billStatus}`,
+      );
+    }
+    const payAmt = toDecimal(tradeAmount);
+    const currentDebt = toDecimal(bill.debtAmount);
+    if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        `tradeAmount (${payAmt.toFixed(2)}) must be > 0 and <= debtAmount (${currentDebt.toFixed(2)})`,
+      );
+    }
+
+    let remaining = payAmt;
+    for (const item of bill.items) {
+      if (remaining.lte(0)) break;
+      const itemAmount = toDecimal(item.amount)
+        .minus(item.couponMoney)
+        .minus(item.earnestMoney)
+        .minus(item.discountMoney)
+        .minus(item.rentFreeMoney);
+      const itemDebt = itemAmount.minus(item.realAmount);
+      if (itemDebt.lte(0)) continue;
+      const alloc = remaining.gt(itemDebt) ? itemDebt : remaining;
+      await tx.financeBillItem.update({
+        where: { id: item.id },
+        data: { realAmount: toMoneyStr(toDecimal(item.realAmount).plus(alloc)) },
+      });
+      remaining = remaining.minus(alloc);
+    }
+
+    const nextReal = toDecimal(bill.realAmount).plus(payAmt);
+    const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
+    const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
+    await tx.financeBill.update({
+      where: { id: bill.id },
+      data: {
+        realAmount: toMoneyStr(nextReal),
+        debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+        billStatus: nextStatus,
+        version: { increment: 1 },
+      },
+    });
+
+    await appendAuditLog(tx, {
+      companyId: tenant.companyId,
+      entityType: 'FinanceBill',
+      entityId: bill.id,
+      actionCode: 'BILL_RECEIVED_WITHOUT_FLOW',
+      actorMemberId: tenant.memberId,
+      requestId: tenant.requestId,
+      deltaAmount: toMoneyStr(payAmt),
+      afterState: { nextStatus, debtAmount: toMoneyStr(nextDebt) },
+    });
+    await appendOutboxEvent(tx, tenant.companyId, 'FinanceBill', bill.id, 'bill.received_without_flow', {
+      tradeAmount: toMoneyStr(payAmt),
+      nextStatus,
+    });
+
+    return {
+      billId: bill.id,
+      realAmount: toMoneyStr(nextReal),
+      debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+      billStatus: nextStatus,
+    };
   }
 
   async batchSettleBills(

@@ -2868,8 +2868,10 @@ export class PropertyService {
       generateFlow: boolean;
     },
   ) {
-    const room = await this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const found = await tx.room.findFirst({
+    // 建账单、结算 / 标记实收、发件箱事件放在同一个事务里：
+    // 任一环节失败都整体回滚，不会留下未结算账单或半套流水。
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const room = await tx.room.findFirst({
         where: { id: roomId, deletedAt: null },
         select: {
           id: true,
@@ -2880,135 +2882,138 @@ export class PropertyService {
           housing: { select: { doorNumber: true, community: { select: { communityName: true } } } },
         },
       });
-      if (!found) {
+      if (!room) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
       }
-      await this.assertRoomWriteInScope(tx, tenant, found.id);
-      return found;
-    });
+      await this.assertRoomWriteInScope(tx, tenant, room.id);
 
-    if (input.settled && input.generateFlow && !input.paymentMethodCode) {
-      throw new DomainHttpException(
-        HttpStatus.BAD_REQUEST,
-        ERROR_CODES.VALIDATION_ERROR,
-        '保存（生成流水）必须选择交易方式',
+      if (input.settled && input.generateFlow && !input.paymentMethodCode) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '保存（生成流水）必须选择交易方式',
+        );
+      }
+
+      const address =
+        input.propertyAddress?.trim() ||
+        `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
+      const directions = (['RECEIVABLE', 'PAYABLE'] as const).filter((direction) =>
+        input.rows.some((row) => row.direction === direction),
       );
-    }
 
-    const address =
-      input.propertyAddress?.trim() ||
-      `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
-    const directions = (['RECEIVABLE', 'PAYABLE'] as const).filter((direction) =>
-      input.rows.some((row) => row.direction === direction),
-    );
+      let totalReceivable = toDecimal(0);
+      let totalReal = toDecimal(0);
+      const billIds: string[] = [];
+      const billCodes: string[] = [];
+      const flowIds: string[] = [];
 
-    let totalReceivable = toDecimal(0);
-    let totalReal = toDecimal(0);
-    const billIds: string[] = [];
-    const billCodes: string[] = [];
-    const flowIds: string[] = [];
-
-    for (const direction of directions) {
-      const rows = input.rows.filter((row) => row.direction === direction);
-      let groupReceivable = toDecimal(0);
-      let groupReal = toDecimal(0);
-      for (const row of rows) {
-        const receivable = toDecimal(row.receivableAmount);
-        const real = toDecimal(row.realAmount);
-        if (receivable.lte(0)) {
-          throw new DomainHttpException(
-            HttpStatus.BAD_REQUEST,
-            ERROR_CODES.VALIDATION_ERROR,
-            '明细应收付金额必须大于 0',
-          );
+      for (const direction of directions) {
+        const rows = input.rows.filter((row) => row.direction === direction);
+        let groupReceivable = toDecimal(0);
+        let groupReal = toDecimal(0);
+        for (const row of rows) {
+          const receivable = toDecimal(row.receivableAmount);
+          const real = toDecimal(row.realAmount);
+          if (receivable.lte(0)) {
+            throw new DomainHttpException(
+              HttpStatus.BAD_REQUEST,
+              ERROR_CODES.VALIDATION_ERROR,
+              '明细应收付金额必须大于 0',
+            );
+          }
+          if (real.isNegative() || real.gt(receivable)) {
+            throw new DomainHttpException(
+              HttpStatus.BAD_REQUEST,
+              ERROR_CODES.VALIDATION_ERROR,
+              '明细实收付金额不能为负且不能大于应收付金额',
+            );
+          }
+          groupReceivable = groupReceivable.plus(receivable);
+          groupReal = groupReal.plus(real);
         }
-        if (real.isNegative() || real.gt(receivable)) {
-          throw new DomainHttpException(
-            HttpStatus.BAD_REQUEST,
-            ERROR_CODES.VALIDATION_ERROR,
-            '明细实收付金额不能为负且不能大于应收付金额',
-          );
+        totalReceivable = totalReceivable.plus(groupReceivable);
+        const settledReal = input.settled ? groupReal : toDecimal(0);
+        totalReal = totalReal.plus(settledReal);
+
+        const bill = await this.financeService.createBillInTx(tx, tenant, {
+          storeId: input.storeId || room.storeId,
+          housingId: room.housingId,
+          roomId: room.id,
+          tradeDirection: direction,
+          sourceType: 'MANUAL_ENTRY',
+          counterpartyType: input.counterpartyType,
+          counterpartyName: input.counterpartyName.trim(),
+          propertyAddressSnapshot: address,
+          billPeriodStart: null,
+          billPeriodEnd: null,
+          billTerm: input.billPeriod?.slice(0, 32) || input.remark?.slice(0, 32) || null,
+          tradeDate: input.tradeDate,
+          items: rows.map((row) => ({
+            feeSubjectId: row.feeSubjectId,
+            itemTradeDate: input.tradeDate,
+            amount: row.receivableAmount,
+            couponMoney: '0.00',
+            earnestMoney: '0.00',
+            discountMoney: '0.00',
+            rentFreeMoney: '0.00',
+            lateMoney: '0.00',
+            costBearingParty: 'TENANT',
+            remark: row.reason?.slice(0, 255) || input.remark?.slice(0, 255) || undefined,
+          })),
+        });
+
+        billIds.push(bill.id);
+        billCodes.push(bill.billCode);
+
+        const settleAmount = settledReal.gt(toDecimal(bill.debtAmount))
+          ? toDecimal(bill.debtAmount)
+          : settledReal;
+        if (settleAmount.gt(0)) {
+          if (input.generateFlow) {
+            const flow = await this.financeService.settleBillInTx(
+              tx,
+              tenant,
+              bill.id,
+              `quick-accounting-${bill.id}-${randomUUID()}`,
+              {
+                paymentMethodCode: input.paymentMethodCode || 'cash',
+                tradeAmount: toMoneyStr(settleAmount),
+                transactionAt: new Date(`${input.entryDate || input.tradeDate}T00:00:00.000Z`).toISOString(),
+                evidencePictureUrls: input.imageUrls ?? [],
+                version: bill.version,
+              },
+            );
+            flowIds.push(flow.id);
+          } else {
+            await this.financeService.markBillReceivedWithoutFlowInTx(
+              tx,
+              tenant,
+              bill.id,
+              toMoneyStr(settleAmount),
+            );
+          }
         }
-        groupReceivable = groupReceivable.plus(receivable);
-        groupReal = groupReal.plus(real);
       }
-      totalReceivable = totalReceivable.plus(groupReceivable);
-      const settledReal = input.settled ? groupReal : toDecimal(0);
-      totalReal = totalReal.plus(settledReal);
 
-      const bill = await this.financeService.createBill(tenant, {
-        storeId: input.storeId || room.storeId,
-        housingId: room.housingId,
-        roomId: room.id,
-        tradeDirection: direction,
-        sourceType: 'MANUAL_ENTRY',
-        counterpartyType: input.counterpartyType,
-        counterpartyName: input.counterpartyName.trim(),
-        propertyAddressSnapshot: address,
-        billPeriodStart: null,
-        billPeriodEnd: null,
-        billTerm: input.billPeriod?.slice(0, 32) || input.remark?.slice(0, 32) || null,
-        tradeDate: input.tradeDate,
-        items: rows.map((row) => ({
-          feeSubjectId: row.feeSubjectId,
-          itemTradeDate: input.tradeDate,
-          amount: row.receivableAmount,
-          couponMoney: '0.00',
-          earnestMoney: '0.00',
-          discountMoney: '0.00',
-          rentFreeMoney: '0.00',
-          lateMoney: '0.00',
-          costBearingParty: 'TENANT',
-          remark: row.reason?.slice(0, 255) || input.remark?.slice(0, 255) || undefined,
-        })),
-      });
-
-      billIds.push(bill.id);
-      billCodes.push(bill.billCode);
-
-      const settleAmount = settledReal.gt(toDecimal(bill.debtAmount))
-        ? toDecimal(bill.debtAmount)
-        : settledReal;
-      if (settleAmount.gt(0)) {
-        if (input.generateFlow) {
-          const flow = await this.financeService.settleBill(
-            tenant,
-            bill.id,
-            `quick-accounting-${bill.id}-${randomUUID()}`,
-            {
-              paymentMethodCode: input.paymentMethodCode || 'cash',
-              tradeAmount: toMoneyStr(settleAmount),
-              transactionAt: new Date(`${input.entryDate || input.tradeDate}T00:00:00.000Z`).toISOString(),
-              evidencePictureUrls: input.imageUrls ?? [],
-              version: bill.version,
-            },
-          );
-          flowIds.push(flow.id);
-        } else {
-          await this.financeService.markBillReceivedWithoutFlow(tenant, bill.id, toMoneyStr(settleAmount));
-        }
-      }
-    }
-
-    const remaining = input.settled ? totalReceivable.minus(totalReal) : totalReceivable;
-    await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const remaining = input.settled ? totalReceivable.minus(totalReal) : totalReceivable;
       await appendOutboxEvent(tx, tenant.companyId, 'Room', room.id, 'room.quick_accounting_created', {
         billIds,
         flowIds,
         totalReceivable: toMoneyStr(totalReceivable),
         totalReal: toMoneyStr(totalReal),
       });
-    });
 
-    return {
-      billIds,
-      billCodes,
-      flowIds,
-      totalReceivable: toMoneyStr(totalReceivable),
-      totalReal: toMoneyStr(totalReal),
-      remaining: toMoneyStr(remaining.isNegative() ? 0 : remaining),
-      generatedFlow: input.settled && input.generateFlow && flowIds.length > 0,
-    };
+      return {
+        billIds,
+        billCodes,
+        flowIds,
+        totalReceivable: toMoneyStr(totalReceivable),
+        totalReal: toMoneyStr(totalReal),
+        remaining: toMoneyStr(remaining.isNegative() ? 0 : remaining),
+        generatedFlow: input.settled && input.generateFlow && flowIds.length > 0,
+      };
+    });
   }
 
   async refundDeposit(

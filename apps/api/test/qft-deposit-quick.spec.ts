@@ -284,6 +284,102 @@ describe('第 6 批 6.4：添加定金 / 快速记账 / 跟进 / 备忘（D11）
     }
   });
 
+  it('快速记账：结算失败时整笔回滚，不残留账单、明细、流水与流水分摊', async () => {
+    const room = await createRoom('quick-rollback');
+    const ruleKey = `${TEST_PREFIX}-quick-rollback-picture-set`;
+    const failAmount = '6543.21';
+    const failDate = '2031-03-15';
+    const counterpartyName = `${TEST_PREFIX}回滚租客`;
+
+    // 使用真实的财务风控规则「记账/平账必填凭证图片」+ 空凭证，触发结算内部校验失败：
+    // 此时收/支两张账单与账单明细已在事务内写入，结算尚未成功提交。
+    const rule = await req('PUT', `/api/v1/rules/COMPANY/${DEMO_IDS.companyAlpha}`, {
+      token: adminToken,
+      body: { ruleDomain: 'FINANCE_POLICY', ruleKey, rulePayload: { pictureSet: true } },
+    });
+    expect([200, 201]).toContain(rule.status);
+
+    try {
+      const flowCountBefore = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financeFlowRecord.count({
+          where: { tradeAmount: failAmount, transactionAt: new Date(`${failDate}T00:00:00.000Z`) },
+        }),
+      );
+      expect(flowCountBefore).toBe(0);
+
+      const res = await req('POST', `/api/v1/rooms/${room.roomId}/quick-accounting`, {
+        token: adminToken,
+        body: {
+          businessType: 'JOINT',
+          counterpartyType: 'OTHER',
+          propertyAddress: `${TEST_PREFIX}小区 1栋 0201`,
+          counterpartyName,
+          storeId: room.storeId,
+          settled: true,
+          tradeDate: failDate,
+          entryDate: failDate,
+          paymentMethodCode: 'bank_transfer',
+          imageUrls: [],
+          remark: `${TEST_PREFIX}快速记账回滚`,
+          rows: [
+            {
+              direction: 'RECEIVABLE',
+              feeSubjectId,
+              reason: `${TEST_PREFIX}回滚收入`,
+              receivableAmount: '4000.00',
+              realAmount: '0.00',
+            },
+            {
+              direction: 'PAYABLE',
+              feeSubjectId,
+              reason: `${TEST_PREFIX}回滚支出`,
+              receivableAmount: failAmount,
+              realAmount: failAmount,
+            },
+          ],
+          generateFlow: true,
+        },
+      });
+      expect(res.status, JSON.stringify(res.json)).toBe(400);
+      expect(String(res.json.error?.message ?? '')).toContain('凭证');
+
+      // 两张账单、账单明细、流水与流水分摊都不得残留。
+      const bills = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financeBill.findMany({
+          where: { roomId: room.roomId, counterpartyName },
+          select: { id: true, tradeDirection: true },
+        }),
+      );
+      expect(bills).toEqual([]);
+
+      const billItemCount = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financeBillItem.count({ where: { bill: { roomId: room.roomId } } }),
+      );
+      expect(billItemCount).toBe(0);
+
+      const allocationCount = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financeFlowAllocation.count({ where: { bill: { roomId: room.roomId } } }),
+      );
+      expect(allocationCount).toBe(0);
+
+      const residualFlowCount = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financeFlowRecord.count({
+          where: {
+            OR: [
+              { allocations: { some: { bill: { roomId: room.roomId } } } },
+              { tradeAmount: failAmount, transactionAt: new Date(`${failDate}T00:00:00.000Z`) },
+            ],
+          },
+        }),
+      );
+      expect(residualFlowCount).toBe(0);
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.businessRuleConfig.deleteMany({ where: { ruleKey } }),
+      );
+    }
+  });
+
   it('添加跟进：400 字上限、六项事项、录音/图片附件落库', async () => {
     const room = await createRoom('follow');
     const tooLong = '测'.repeat(401);
