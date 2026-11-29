@@ -303,6 +303,8 @@ interface ContractListQuery {
   storeId?: string;
   startDate?: string;
   endDate?: string;
+  /** F2：日期类型默认合同开始，可切到合同结束。与 8.1 共用参数名。 */
+  dateType?: string;
   keyword?: string;
   isUploaded?: string;
   isSigned?: string;
@@ -316,7 +318,7 @@ function contractCategoryWhere(_category: string | undefined): Prisma.ContractTr
   return {};
 }
 
-/** 待与全房通核对：合同种类选项未采集。电子合同 / 纸质合同是合同类型，用 contractType。 */
+/** F2：合同种类选项为租赁合同 / 非租赁合同，但本库暂无合同种类字段，筛选能力待采集，不收窄结果。 */
 function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
   return {};
 }
@@ -452,7 +454,7 @@ function contractKeywordWhere(
   return { OR: or };
 }
 
-function contractStartWhere(
+function contractDateRangeWhere(
   tenant: TenantContext,
   coreCtx: ContractCoreFieldContext,
   filters: ContractListQuery,
@@ -460,10 +462,12 @@ function contractStartWhere(
   const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
   const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
   if (!start && !end) return {};
-  const range: Prisma.ContractTreatyWhereInput = {
-    contractStart: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) },
-  };
-  const branches = visibleFieldBranches(tenant, coreCtx, filters.rentType, 'start', range);
+  // F2：日期类型默认「合同开始」，可切到「合同结束」；日期范围按所选日期字段过滤。
+  const byEnd = filters.dateType === 'END';
+  const range: Prisma.ContractTreatyWhereInput = byEnd
+    ? { contractEnd: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } }
+    : { contractStart: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } };
+  const branches = visibleFieldBranches(tenant, coreCtx, filters.rentType, byEnd ? 'end' : 'start', range);
   if (branches.length === 0) return { id: { in: [] } };
   return { OR: branches };
 }
@@ -485,8 +489,8 @@ function contractListWhere(
   if (Object.keys(uploadedWhere).length > 0) and.push(uploadedWhere);
   const signedWhere = contractSignedWhere(filters.isSigned);
   if (Object.keys(signedWhere).length > 0) and.push(signedWhere);
-  const startWhere = contractStartWhere(tenant, coreCtx, filters);
-  if (Object.keys(startWhere).length > 0) and.push(startWhere);
+  const dateRangeWhere = contractDateRangeWhere(tenant, coreCtx, filters);
+  if (Object.keys(dateRangeWhere).length > 0) and.push(dateRangeWhere);
   return {
     ...contractReadWhere(tenant, filters.rentType, filters.storeId),
     ...(filters.businessType ? { businessType: filters.businessType as Prisma.EnumBusinessTypeFilter } : {}),
@@ -800,6 +804,7 @@ export class ContractService {
       createdAt?: Date | null;
       isFrozen: boolean;
       isRenewed: boolean;
+      paperFilesJson?: unknown;
       version: number;
     },
     tenant: TenantContext,
@@ -887,6 +892,7 @@ export class ContractService {
       createdAt: c.createdAt ? c.createdAt.toISOString().slice(0, 10) : null,
       isFrozen: c.isFrozen,
       isRenewed: c.isRenewed,
+      isUploaded: Array.isArray(c.paperFilesJson) && c.paperFilesJson.length > 0,
       _fieldPermissions: perms,
       fieldMasking: perms,
       version: c.version,
@@ -1094,7 +1100,7 @@ export class ContractService {
         return [
           c.store.storeName,
           displayStatus,
-          '租赁合同',
+          '待采集',
           typeMap[c.contractType] || '电子合同',
           natureCell,
           addr,

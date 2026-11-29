@@ -510,6 +510,7 @@ describe('全房通房东合同列表', () => {
     const item = res.json.data.find((row: { id: string }) => row.id === landlordId);
     expect(item?.rentPrice).toBe(LANDLORD_MONEY);
     expect(item?.depositMoney).toBe(LANDLORD_DEPOSIT);
+    expect(item?.isUploaded).toBe(false);
   });
 
   it('R1 超管可见房东合同全部金额字段', async () => {
@@ -722,6 +723,33 @@ describe('全房通房东合同列表', () => {
     expectOk(desc, 200);
     const descOrder = desc.json.data.filter((row: { id: string }) => tieIds.includes(row.id)).map((row: { id: string }) => row.id);
     expect(descOrder).toEqual([...tieIds].sort((a, b) => b.localeCompare(a)));
+  });
+
+  it('dateType=END 按合同结束过滤；START 与默认仍按合同开始', async () => {
+    const range = { startDate: '2027-11-26', endDate: '2027-11-26' };
+    const ended = await list(adminToken, 'LANDLORD_PAYABLE', { ...range, dateType: 'END' });
+    expectOk(ended, 200);
+    expect(ended.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(true);
+    const started = await list(adminToken, 'LANDLORD_PAYABLE', { ...range, dateType: 'START' });
+    expectOk(started, 200);
+    expect(started.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
+    const defaultStart = await list(adminToken, 'LANDLORD_PAYABLE', range);
+    expectOk(defaultStart, 200);
+    expect(defaultStart.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
+  });
+
+  it('房东导出合同种类为待采集，合同类型按 contractType', async () => {
+    const exp = await app.inject({
+      method: 'GET',
+      url: `/api/v1/contracts/export?rentType=LANDLORD_PAYABLE&keyword=${encodeURIComponent(landlordDoor)}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(exp.statusCode).toBe(200);
+    const wb = XLSX.read(exp.rawPayload, { type: 'buffer' });
+    const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, raw: false });
+    const headers = rows[0] ?? [];
+    expect(rows[1]?.[headers.indexOf('合同种类')]).toBe('待采集');
+    expect(rows[1]?.[headers.indexOf('合同类型')]).toBe('电子合同');
   });
 
   it('blast-radius：租客列表与导出 createdAt 倒序、平局 id desc（M3/M7）', async () => {
