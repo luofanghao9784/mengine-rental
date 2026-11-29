@@ -10,6 +10,11 @@ import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftAddDepositDialog } from './qft-add-deposit-dialog';
 import { QftAddFollowUpDialog } from './qft-add-follow-up-dialog';
 import { QftAddMemoDialog } from './qft-add-memo-dialog';
+import {
+  QftArrearsPanel,
+  QftFinanceFlowsPanel,
+  QftOtherPlansPanel,
+} from './qft-room-detail-finance';
 import { apiRequest } from '@/lib/api';
 import { CONTRACT_MEDIUM_LABELS, COUNTERPARTY_NATURE_LABELS } from '@/components/property/property-labels';
 import { BILL_STATUS_BADGES, CONTRACT_STATUS_BADGES, ROOM_FOLLOW_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
@@ -210,6 +215,12 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
 
   const activeTabLabel =
     [...QFT_ROOM_DETAIL_ROW1, ...QFT_ROOM_DETAIL_ROW2].find((t) => t.key === activeTab)?.label ?? '';
+
+  const tenantName = data?.roomInfo.tenant.tenantName?.trim() ?? '';
+  const hasTenant = tenantName !== '' && tenantName !== '—' && tenantName !== '-';
+  const otherPlanCount = data?.tabCounts?.other_plans ?? 0;
+  const financeFlowCount = data?.tabCounts?.finance_flows ?? 0;
+  const arrearsCount = data?.tabCounts?.arrears ?? 0;
 
   return (
     <QftDetailModal
@@ -650,6 +661,16 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
           </h3>
           <IotRoomMeterLink roomId={roomId} devices={data.rightRail.smartDevices} />
         </section>
+      )}
+
+      {data && activeTab === 'other_plans' && (
+        <QftOtherPlansPanel hasTenant={hasTenant} total={otherPlanCount} />
+      )}
+
+      {data && activeTab === 'finance_flows' && <QftFinanceFlowsPanel total={financeFlowCount} />}
+
+      {data && activeTab === 'arrears' && (
+        <QftArrearsPanel hasTenant={hasTenant} total={arrearsCount} />
       )}
 
       {data && !QFT_ROOM_DETAIL_IMPLEMENTED.includes(activeTab) && (
