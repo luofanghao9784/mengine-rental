@@ -73,8 +73,22 @@ describe('欠款统计页面：造账 → 部分收款 → 列表 → 标坏账'
           btn.click();
         });
         await browser.waitForText('坏账状态已更新', 45_000);
-        await browser.selectMwOption('欠费状态', '坏账');
+        // 「欠费状态」已由 MwSelect 改为单选「未还｜已还完｜坏账」，点击筛选区的坏账单选。
+        await browser.evaluate(() => {
+          const radio = document.querySelector<HTMLInputElement>(
+            'input[name="arrears-repayment-status"][value="BAD_DEBT"]',
+          );
+          if (!radio) throw new Error('未找到欠费状态「坏账」单选');
+          radio.click();
+          if (!radio.checked) throw new Error('欠费状态「坏账」单选未选中');
+        });
         await browser.waitForText(tag, 45_000);
+        await browser.evaluate((needle: string) => {
+          const row = Array.from(document.querySelectorAll('tr')).find((tr) => tr.textContent?.includes(needle));
+          if (!row) throw new Error('坏账筛选后未找到欠款行');
+          const status = Array.from(row.querySelectorAll('td')).find((td) => td.textContent?.trim() === '坏账');
+          if (!status) throw new Error('欠款行的还款状态不是坏账');
+        }, tag);
       } finally {
         await browser.close();
       }

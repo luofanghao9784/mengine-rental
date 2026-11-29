@@ -441,7 +441,7 @@ describe('财务页拆标签后的共享状态', () => {
     await clickText(document.body, '20条/页');
     await settle();
     expect(textIncludes(host, '未还欠款总金额')).toBe(true);
-    expect(host.querySelector('strong.font-mono')?.textContent).toBe('¥210.00');
+    expect(host.querySelector('strong.font-mono')?.textContent).toBe('210.00元');
     expect(textIncludes(host, '共 21 条')).toBe(true);
     expect(textIncludes(host, 'TEST-H-01')).toBe(true);
     expect(textIncludes(host, 'TEST-H-21')).toBe(false);
