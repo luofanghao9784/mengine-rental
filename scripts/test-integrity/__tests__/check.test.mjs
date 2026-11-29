@@ -200,6 +200,22 @@ test('业务改动 + 新增测试通过', () => {
   });
 });
 
+test('业务改动 + 测试文件只改注释也放行（规则无法判断覆盖度）', () => {
+  withRepo(
+    {
+      [BUSINESS]: 'export const value = 1;\n',
+      [TEST_FILE]: `// 旧注释\n${SIMPLE_TEST}`,
+    },
+    (root) => {
+      write(root, BUSINESS, 'export const value = 2;\n');
+      write(root, TEST_FILE, `// 新注释\n${SIMPLE_TEST}`);
+    },
+    (repo) => {
+      expectPass(runCli(repo));
+    },
+  );
+});
+
 test('业务改动 + 修改已有测试且断言数不降通过', () => {
   withRepo(
     {
