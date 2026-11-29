@@ -16,6 +16,7 @@ import {
   REDACTED_MONEY,
   redactAggregate,
   redactMoney,
+  redactSettlementCommentNumbers,
   resolveFieldVisible,
   subMoney,
   toDecimal,
@@ -42,6 +43,8 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
+import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
+import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   loadFinanceRedactionActor,
   redactBillAmount,
@@ -141,42 +144,57 @@ function assertContractAllowsFinance(
 export class FinanceService {
   constructor(private readonly prisma: TenantPrismaService) {}
 
-  private serializeBill(b: {
-    id: string;
-    billCode: string;
-    contractId: string | null;
-    storeId?: string;
-    sourceType?: string;
-    tradeDirection: string;
-    counterpartyName: string;
-    propertyAddressSnapshot: string | null;
-    houseCodeSnapshot?: string | null;
-    tradeDate: Date;
-    billPeriodStart?: Date | null;
-    billPeriodEnd?: Date | null;
-    receivableAmount: { toString(): string };
-    realAmount: { toString(): string };
-    debtAmount: { toString(): string };
-    lateFeeAmount: { toString(): string };
-    billStatus: string;
-    syncStatus: string;
-    version: number;
-    billTerm: string | null;
-    isOverdue: boolean;
-    overdueDays: number;
-    isBadDebt?: boolean;
-    badDebtRemark?: string | null;
-    isFrozen?: boolean;
-    evidencePictures?: Prisma.JsonValue;
-    store?: { storeName: string } | null;
-    housing?: {
-      businessType: string;
-      houseCode: string;
-      community?: { areaName: string | null } | null;
-    } | null;
-    salesman?: { displayName: string } | null;
-    butler?: { displayName: string } | null;
-  }) {
+  private serializeBill(
+    b: {
+      id: string;
+      billCode: string;
+      contractId: string | null;
+      storeId?: string;
+      sourceType?: string;
+      tradeDirection: string;
+      counterpartyName: string;
+      propertyAddressSnapshot: string | null;
+      houseCodeSnapshot?: string | null;
+      tradeDate: Date;
+      billPeriodStart?: Date | null;
+      billPeriodEnd?: Date | null;
+      receivableAmount: { toString(): string };
+      realAmount: { toString(): string };
+      debtAmount: { toString(): string };
+      lateFeeAmount: { toString(): string };
+      billStatus: string;
+      syncStatus: string;
+      version: number;
+      billTerm: string | null;
+      isOverdue: boolean;
+      overdueDays: number;
+      isBadDebt?: boolean;
+      badDebtRemark?: string | null;
+      isFrozen?: boolean;
+      evidencePictures?: Prisma.JsonValue;
+      contract?: { counterpartyPhoneMasked: string | null } | null;
+      flowAllocations?: Array<{
+        allocatedAmount?: { toString(): string };
+        flow?: { isReversed?: boolean; transactionAt?: Date } | null;
+      }>;
+      store?: { storeName: string } | null;
+      housing?: {
+        businessType: string;
+        houseCode: string;
+        community?: { areaName: string | null } | null;
+      } | null;
+      salesman?: { displayName: string } | null;
+      butler?: { displayName: string } | null;
+    },
+    options: { includeCounterpartyPhone?: boolean; includeReceivedWithoutFlow?: boolean } = {},
+  ) {
+    const receivedWithoutFlow =
+      options.includeReceivedWithoutFlow && b.flowAllocations !== undefined
+        ? isReceivedWithoutFlow(
+            toMoneyStr(b.realAmount),
+            b.flowAllocations.some((a) => a.flow && !a.flow.isReversed),
+          )
+        : undefined;
     return {
       id: b.id,
       billCode: b.billCode,
@@ -191,6 +209,9 @@ export class FinanceService {
       sourceType: b.sourceType ?? 'MANUAL_ENTRY',
       tradeDirection: b.tradeDirection,
       counterpartyName: b.counterpartyName,
+      ...(options.includeCounterpartyPhone
+        ? { counterpartyPhone: b.contract?.counterpartyPhoneMasked ?? null }
+        : {}),
       propertyAddressSnapshot: b.propertyAddressSnapshot,
       billTerm: b.billTerm,
       isOverdue: b.isOverdue,
@@ -199,6 +220,7 @@ export class FinanceService {
       badDebtRemark: b.badDebtRemark ?? null,
       isFrozen: b.isFrozen ?? false,
       evidencePictures: Array.isArray(b.evidencePictures) ? b.evidencePictures : [],
+      ...(receivedWithoutFlow === undefined ? {} : { receivedWithoutFlow }),
       billPeriodStart: b.billPeriodStart?.toISOString().slice(0, 10) ?? null,
       billPeriodEnd: b.billPeriodEnd?.toISOString().slice(0, 10) ?? null,
       tradeDate: b.tradeDate.toISOString().slice(0, 10),
@@ -216,7 +238,9 @@ export class FinanceService {
     b: Parameters<FinanceService['serializeBill']>[0],
     amountVisible: boolean,
   ) {
-    return redactBillAmounts(this.serializeBill(b), amountVisible);
+    const serialized = this.serializeBill(b, { includeReceivedWithoutFlow: true });
+    if (!amountVisible) delete serialized.receivedWithoutFlow;
+    return redactBillAmounts(serialized, amountVisible);
   }
 
   private resolveFinanceFlowAmountVisible(
@@ -635,6 +659,7 @@ export class FinanceService {
                 feeSubject: { select: { subjectName: true } },
               },
             },
+            flowAllocations: { select: { allocatedAmount: true, flow: { select: { isReversed: true } } } },
           },
           orderBy: [{ tradeDate: 'desc' }, { createdAt: 'desc' }],
           skip: (page - 1) * pageSize,
@@ -672,6 +697,7 @@ export class FinanceService {
           },
           salesman: { select: { displayName: true } },
           butler: { select: { displayName: true } },
+          contract: { select: { counterpartyPhoneMasked: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
           collectionRecords: {
@@ -685,6 +711,11 @@ export class FinanceService {
       }
       const actor = options.redactAmounts === false ? null : await loadFinanceRedactionActor(tx, tenant);
       const amountVisible = actor ? resolveFinanceBillAmountVisible(actor, tenant, bill) : true;
+      const serializedBill = this.serializeBill(bill, {
+        includeCounterpartyPhone: true,
+        includeReceivedWithoutFlow: true,
+      });
+      if (!amountVisible) delete serializedBill.receivedWithoutFlow;
       const feeAmount = toMoneyStr(bill.serviceFeeAmount);
       const detailItems = bill.items.map((it) => ({
         id: it.id,
@@ -692,6 +723,7 @@ export class FinanceService {
         feeSubjectId: it.feeSubjectId,
         subjectName: it.feeSubject?.subjectName ?? it.remark ?? it.level2Code,
         remark: it.remark ?? null,
+        itemTradeDate: it.itemTradeDate.toISOString().slice(0, 10),
         level1Code: it.level1Code,
         level2Code: it.level2Code,
         level3Code: it.level3Code,
@@ -711,6 +743,7 @@ export class FinanceService {
           feeSubjectId: '',
           subjectName: TECHNOLOGY_SERVICE_FEE_NAME,
           remark: '技术服务费比例3‰',
+          itemTradeDate: bill.tradeDate.toISOString().slice(0, 10),
           level1Code: '',
           level2Code: '',
           level3Code: null,
@@ -725,7 +758,7 @@ export class FinanceService {
         });
       }
       return {
-        ...redactBillAmounts(this.serializeBill(bill), amountVisible),
+        ...redactBillAmounts(serializedBill, amountVisible),
         items: detailItems,
         flows: bill.flowAllocations.map((al) => ({
           id: al.flow.id,
@@ -740,6 +773,11 @@ export class FinanceService {
           finalAuditStatus: al.flow.finalAuditStatus,
           isReversed: al.flow.isReversed,
           transactionAt: al.flow.transactionAt.toISOString(),
+          remark: al.flow.remark
+            ? amountVisible
+              ? al.flow.remark
+              : redactSettlementCommentNumbers(al.flow.remark)
+            : null,
         })),
         collectionRecords: bill.collectionRecords.map((record) => this.serializeCollectionRecord(record)),
       };
@@ -1366,7 +1404,10 @@ export class FinanceService {
     const bill = await tx.financeBill.findFirst({
       where: { AND: [billScopeWhere, { id: billId }] },
       include: {
-        items: { include: { feeSubject: { select: { subjectCode: true, subjectName: true } } } },
+        items: {
+          include: { feeSubject: { select: { subjectCode: true, subjectName: true } } },
+          orderBy: { createdAt: 'asc' },
+        },
         contract: { select: contractAuditSelect },
       },
     });
@@ -1400,6 +1441,13 @@ export class FinanceService {
       );
     }
 
+    const checkoutRemark =
+      bill.sourceType === 'CHECKOUT_SETTLEMENT'
+        ? buildCheckoutSettlementFlowRemark(
+            bill.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
+            bill.items,
+          )
+        : null;
     // D20：线上收款按收款总额 × 商户钱包费率（种子 3‰）计「信息技术服务费（商户）」，
     // 四舍五入到分。账单「已收金额」记原额（payAmt），流水「实收付金额」记扣费后净额。
     const isOnlineCollection =
@@ -1427,10 +1475,10 @@ export class FinanceService {
     const serviceFee = computeTechnologyServiceFee(payAmt, channelFeeRate);
     const netAmount = computeNetAfterTechnologyServiceFee(payAmt, channelFeeRate);
     const hasServiceFee = toDecimal(serviceFee).gt(0);
-    const flowRemark = hasServiceFee
+    const onlineRemark = hasServiceFee
       ? this.buildOnlineCollectionRemark(bill, input, netAmount, serviceFee)
       : null;
-
+    const flowRemark = checkoutRemark || onlineRemark;
     const flow = await tx.financeFlowRecord.create({
       data: {
         companyId: tenant.companyId,

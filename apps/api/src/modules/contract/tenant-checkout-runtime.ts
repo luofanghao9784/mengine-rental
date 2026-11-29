@@ -150,6 +150,9 @@ export async function createTenantV2CheckoutSettlementBill(
 
   let signedNet = '0.00';
   const itemCreates: Array<Promise<unknown>> = [];
+  // 明细同一事务内 createdAt 默认相同；显式递增 1ms，保证 7.3 备注按系统行顺序稳定输出。
+  const itemCreatedBase = Date.now();
+  let itemOrder = 0;
   for (const line of settlement.refundLines.filter((l) => toDecimal(l.amount).gt(0))) {
     const subj = await resolveFeeSubject(tx, line);
     if (!subj) throw new Error('缺少退房结算费用科目');
@@ -167,6 +170,7 @@ export async function createTenantV2CheckoutSettlementBill(
           amount: line.amount,
           costBearingParty: tradeDirection === 'PAYABLE' ? 'COMPANY' : counterpartyType,
           remark: `${line.feeName}：${line.comment}`.slice(0, 255),
+          createdAt: new Date(itemCreatedBase + itemOrder++),
         },
       }),
     );
@@ -193,6 +197,7 @@ export async function createTenantV2CheckoutSettlementBill(
           amount: line.amount,
           costBearingParty: deductDirection === 'PAYABLE' ? 'COMPANY' : counterpartyType,
           remark: `${line.feeName}：${line.comment}`.slice(0, 255),
+          createdAt: new Date(itemCreatedBase + itemOrder++),
         },
       }),
     );
