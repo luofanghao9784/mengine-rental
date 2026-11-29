@@ -16,6 +16,10 @@
     "./redacted-phone": {
       "types": "./src/redacted-phone.ts",
       "default": "./src/redacted-phone.ts"
+    },
+    "./overdue-fee": {
+      "types": "./src/overdue-fee.ts",
+      "default": "./src/overdue-fee.ts"
     }
   },
   "scripts": {

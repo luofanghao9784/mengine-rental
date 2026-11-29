@@ -3,6 +3,14 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, SlidersHorizontal, X } from 'lucide-react';
+import {
+  createDefaultOverdueFeeConfig,
+  normalizeOverdueFeeConfig,
+  validateOverdueFeeConfig,
+  type OverdueFeeBasis,
+  type OverdueFeeBlock,
+  type OverdueFeeConfig,
+} from '@mengine/domain-rules/overdue-fee';
 import { MwSelect } from '@/components/mw-select';
 import { apiRequest } from '@/lib/api';
 
@@ -17,6 +25,7 @@ export interface PreferenceTopicConfig {
   afterSignAudit: boolean;
   billPreGenerateDays: number;
   billGraceDays: number;
+  overdueFee: OverdueFeeConfig;
   pricingMode: 'FIXED' | 'TIERED';
   floorPriceGuardEnabled: boolean;
   leaseTermMinMonths: number;
@@ -49,6 +58,7 @@ const DEFAULT_PREF_CONFIG: PreferenceTopicConfig = {
   afterSignAudit: true,
   billPreGenerateDays: 7,
   billGraceDays: 3,
+  overdueFee: createDefaultOverdueFeeConfig(),
   pricingMode: 'FIXED',
   floorPriceGuardEnabled: true,
   leaseTermMinMonths: 1,
@@ -88,6 +98,95 @@ const QFT_15_TOPICS: Array<{ key: string; title: string }> = [
   { key: 'audit_logs', title: '操作记录' },
 ];
 
+const OVERDUE_FEE_EXPLAIN =
+  '如果选择了否，那么原有逾期费用按原有规则不变，新产生的逾期费用按新规则计算。如果选择了是，并且改动了原有规则的话，系统会按新规则重新计算逾期费用且减免费用会全部清零（例：原有逾期费用为5000元，修改后的逾期费用为3000元，原有减免费用1000元会被清零）请您谨慎操作！';
+
+const OVERDUE_FEE_TYPE_OPTIONS: Array<{ value: 'RENT' | 'OTHER_FEE' | 'ON_ACCOUNT'; label: string }> = [
+  { value: 'RENT', label: '房租' },
+  { value: 'OTHER_FEE', label: '其他费' },
+  { value: 'ON_ACCOUNT', label: '挂账' },
+];
+
+const OVERDUE_BASIS_OPTIONS: Array<{ value: Exclude<OverdueFeeBasis, ''>; label: string; rateKey: keyof OverdueFeeBlock['rates']; monthlyRentOnly: boolean }> = [
+  { value: 'OUTSTANDING', label: '按账单待收金额', rateKey: 'outstanding', monthlyRentOnly: false },
+  { value: 'RECEIVABLE', label: '按账单应收金额', rateKey: 'receivable', monthlyRentOnly: false },
+  { value: 'MONTHLY_RENT', label: '按当月租金', rateKey: 'monthlyRent', monthlyRentOnly: true },
+];
+
+function OverdueFeeBlockEditor({
+  block,
+  allowMonthlyRent,
+  namePrefix,
+  heading,
+  testId,
+  onChange,
+}: {
+  block: OverdueFeeBlock;
+  allowMonthlyRent: boolean;
+  namePrefix: string;
+  heading?: string;
+  testId: string;
+  onChange: (next: OverdueFeeBlock) => void;
+}) {
+  const options = OVERDUE_BASIS_OPTIONS.filter((option) => allowMonthlyRent || !option.monthlyRentOnly);
+  return (
+    <div className="space-y-2" data-testid={testId}>
+      {heading && <div className="text-[12px] font-semibold text-[#191b2e]">{heading}</div>}
+      <div className="flex flex-wrap items-center gap-2">
+        <span>超过</span>
+        <MwSelect
+          size="sm"
+          aria-label={`${heading ?? '逾期费'}起算时间`}
+          value={block.startFrom}
+          onChange={(e) => onChange({ ...block, startFrom: e.target.value as OverdueFeeBlock['startFrom'] })}
+          className="w-40"
+        >
+          <option value="VALIDITY_START">有效期开始时间</option>
+          <option value="RECEIVABLE_TIME">应收时间</option>
+        </MwSelect>
+        <input
+          type="number"
+          min={0}
+          step="1"
+          aria-label={`${heading ?? '逾期费'}起算天数`}
+          data-testid={`${testId}-days`}
+          value={block.days}
+          onChange={(e) => onChange({ ...block, days: e.target.value })}
+          className="h-[34px] w-20 rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
+        />
+        <span>天开始计算逾期费</span>
+      </div>
+      <div className="space-y-1">
+        {options.map((option) => (
+          <label key={option.value} className="flex flex-wrap items-center gap-2">
+            <input
+              type="radio"
+              name={`${namePrefix}-basis`}
+              value={option.value}
+              checked={block.basis === option.value}
+              onChange={() => onChange({ ...block, basis: option.value })}
+              data-testid={`${testId}-basis-${option.value}`}
+            />
+            <span>{option.label}</span>
+            <input
+              type="number"
+              min={0}
+              step="0.01"
+              aria-label={`${heading ?? '逾期费'}${option.label}费率`}
+              value={block.rates[option.rateKey]}
+              onChange={(e) =>
+                onChange({ ...block, rates: { ...block.rates, [option.rateKey]: e.target.value } })
+              }
+              className="h-[30px] w-20 rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+            />
+            <span>%/天计算</span>
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function PreferenceSettingsModal({
   open,
   companyId,
@@ -102,9 +201,11 @@ export function PreferenceSettingsModal({
   const queryClient = useQueryClient();
   const [activeTopic, setActiveTopic] = useState(QFT_15_TOPICS[0].key);
   const [form, setForm] = useState<PreferenceTopicConfig>(DEFAULT_PREF_CONFIG);
+  const [savedForm, setSavedForm] = useState<PreferenceTopicConfig>(DEFAULT_PREF_CONFIG);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [validationPrompt, setValidationPrompt] = useState<string | null>(null);
 
   const { data: effRules } = useQuery({
     queryKey: ['qft-pref-rules', companyId],
@@ -120,14 +221,50 @@ export function PreferenceSettingsModal({
   useEffect(() => {
     const found = effRules?.find((r) => r.ruleKey === 'qft_lease_preferences');
     if (found?.effectiveValue) {
-      setForm({ ...DEFAULT_PREF_CONFIG, ...(found.effectiveValue as Partial<PreferenceTopicConfig>) });
+      const raw = found.effectiveValue as Partial<PreferenceTopicConfig>;
+      const next: PreferenceTopicConfig = {
+        ...DEFAULT_PREF_CONFIG,
+        ...raw,
+        overdueFee: normalizeOverdueFeeConfig(raw.overdueFee),
+      };
+      setForm(next);
+      setSavedForm(next);
     }
   }, [effRules]);
 
+  // 关闭弹窗即丢弃未保存的更改；重新打开时回到最近一次已保存（或服务端加载）的配置。
+  useEffect(() => {
+    if (!open) {
+      setForm(savedForm);
+      setValidationPrompt(null);
+      setErrorMsg(null);
+      setNotice(null);
+    }
+  }, [open, savedForm]);
+
   if (!open) return null;
+
+  const handleClose = () => {
+    setForm(savedForm);
+    setValidationPrompt(null);
+    onClose();
+  };
 
   const handleSave = async () => {
     if (!companyId) return;
+    const next: PreferenceTopicConfig = {
+      ...form,
+      overdueFee: normalizeOverdueFeeConfig(form.overdueFee),
+    };
+    const validationMessage = validateOverdueFeeConfig(next.overdueFee);
+    if (validationMessage) {
+      // 采集到的「系统提示」原文；校验失败不写库，开关不会在刷新后保持开启。
+      setValidationPrompt(validationMessage);
+      setNotice(null);
+      setErrorMsg(null);
+      return;
+    }
+    setValidationPrompt(null);
     setSaving(true);
     setErrorMsg(null);
     setNotice(null);
@@ -137,17 +274,33 @@ export function PreferenceSettingsModal({
         body: {
           ruleDomain: 'RENTAL_DEFAULT',
           ruleKey: 'qft_lease_preferences',
-          rulePayload: form,
+          rulePayload: next,
         },
       });
+      setForm(next);
+      setSavedForm(next);
       await queryClient.invalidateQueries({ queryKey: ['qft-pref-rules'] });
-      onApplied?.(form);
+      onApplied?.(next);
       setNotice('已保存偏好设置（RENTAL_DEFAULT / qft_lease_preferences）');
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
       setSaving(false);
     }
+  };
+
+  const updateOverdueFee = (patch: Partial<OverdueFeeConfig>) => {
+    setForm((prev) => ({ ...prev, overdueFee: { ...prev.overdueFee, ...patch } }));
+  };
+
+  const updateSeparateBlock = (key: 'rent' | 'otherFee' | 'onAccount', next: OverdueFeeBlock) => {
+    setForm((prev) => ({
+      ...prev,
+      overdueFee: {
+        ...prev.overdueFee,
+        separate: { ...prev.overdueFee.separate, [key]: next },
+      },
+    }));
   };
 
   return (
@@ -160,7 +313,7 @@ export function PreferenceSettingsModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="rounded-lg p-1 text-[#647189] hover:bg-[#f2f5fb]"
             aria-label="关闭偏好设置"
           >
@@ -334,6 +487,216 @@ export function PreferenceSettingsModal({
                   />
                   <span>启用签约后置复核（签后审核）</span>
                 </label>
+
+                <div className="mt-4 border-t border-[#eef2f7] pt-3" data-testid="overdue-fee-settings">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h5 className="font-semibold text-[#191b2e]">逾期费设置</h5>
+                      <span className="text-[11.5px] font-medium text-[#d93025]">设置后第二天生效</span>
+                    </div>
+                    <label className="flex items-center gap-2">
+                      <span>启用应收账单逾期费</span>
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        aria-label="启用应收账单逾期费"
+                        data-testid="overdue-enabled"
+                        checked={form.overdueFee.enabled}
+                        onChange={(e) => updateOverdueFee({ enabled: e.target.checked })}
+                        className="h-4 w-4 rounded border-[#c9d3df]"
+                      />
+                    </label>
+                  </div>
+
+                  {form.overdueFee.enabled && (
+                    <div
+                      className="mt-3 space-y-3 rounded-[8px] border border-[#e6ebf2] bg-[#fbfcfe] p-3 text-[12px]"
+                      data-testid="overdue-fee-fields"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            aria-label="已收部分"
+                            data-testid="overdue-received-part"
+                            checked={form.overdueFee.receivedPart}
+                            onChange={(e) => updateOverdueFee({ receivedPart: e.target.checked })}
+                          />
+                          <span>已收部分</span>
+                        </label>
+                        <MwSelect
+                          size="sm"
+                          aria-label="已收部分账期口径"
+                          value={form.overdueFee.receivedPartPeriod}
+                          onChange={(e) =>
+                            updateOverdueFee({
+                              receivedPartPeriod: e.target.value as OverdueFeeConfig['receivedPartPeriod'],
+                            })
+                          }
+                          className="w-28"
+                        >
+                          <option value="ACCOUNT_PERIOD">账期</option>
+                          <option value="SUB_BILL">子帐单</option>
+                        </MwSelect>
+                        <span>不再产生逾期费</span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4">
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="radio"
+                            name="overdue-mode"
+                            value="UNIFIED"
+                            aria-label="统一设置"
+                            data-testid="overdue-mode-unified"
+                            checked={form.overdueFee.mode === 'UNIFIED'}
+                            onChange={() => updateOverdueFee({ mode: 'UNIFIED' })}
+                          />
+                          <span>统一设置</span>
+                        </label>
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="radio"
+                            name="overdue-mode"
+                            value="SEPARATE"
+                            aria-label="按账单类型单独设置"
+                            data-testid="overdue-mode-separate"
+                            checked={form.overdueFee.mode === 'SEPARATE'}
+                            onChange={() => updateOverdueFee({ mode: 'SEPARATE' })}
+                          />
+                          <span>按账单类型单独设置</span>
+                        </label>
+                      </div>
+
+                      {form.overdueFee.mode === 'UNIFIED' ? (
+                        <div className="space-y-2" data-testid="overdue-unified">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <span className="text-[#526077]">费用类型</span>
+                            {OVERDUE_FEE_TYPE_OPTIONS.map((type) => (
+                              <label key={type.value} className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  aria-label={type.label}
+                                  data-testid={`overdue-type-${type.value}`}
+                                  checked={form.overdueFee.feeTypes.includes(type.value)}
+                                  onChange={(e) =>
+                                    updateOverdueFee({
+                                      feeTypes: e.target.checked
+                                        ? [...form.overdueFee.feeTypes, type.value]
+                                        : form.overdueFee.feeTypes.filter((item) => item !== type.value),
+                                    })
+                                  }
+                                />
+                                <span>{type.label}</span>
+                              </label>
+                            ))}
+                          </div>
+                          <OverdueFeeBlockEditor
+                            block={form.overdueFee.unified}
+                            allowMonthlyRent
+                            namePrefix="overdue-unified"
+                            testId="overdue-unified-block"
+                            onChange={(next) => updateOverdueFee({ unified: next })}
+                          />
+                        </div>
+                      ) : (
+                        <div className="space-y-3" data-testid="overdue-separate">
+                          <OverdueFeeBlockEditor
+                            block={form.overdueFee.separate.rent}
+                            allowMonthlyRent
+                            heading="房租"
+                            namePrefix="overdue-rent"
+                            testId="overdue-separate-rent"
+                            onChange={(next) => updateSeparateBlock('rent', next)}
+                          />
+                          <OverdueFeeBlockEditor
+                            block={form.overdueFee.separate.otherFee}
+                            allowMonthlyRent={false}
+                            heading="其他费"
+                            namePrefix="overdue-other-fee"
+                            testId="overdue-separate-other-fee"
+                            onChange={(next) => updateSeparateBlock('otherFee', next)}
+                          />
+                          <OverdueFeeBlockEditor
+                            block={form.overdueFee.separate.onAccount}
+                            allowMonthlyRent={false}
+                            heading="挂账"
+                            namePrefix="overdue-on-account"
+                            testId="overdue-separate-on-account"
+                            onChange={(next) => updateSeparateBlock('onAccount', next)}
+                          />
+                        </div>
+                      )}
+
+                      <div
+                        className="flex flex-wrap items-center gap-2 border-t border-dashed border-[#e6ebf2] pt-2"
+                        data-testid="overdue-pending-mapping"
+                      >
+                        <MwSelect
+                          size="sm"
+                          aria-label="对应账期"
+                          value={form.overdueFee.accountPeriod}
+                          onChange={(e) =>
+                            updateOverdueFee({
+                              accountPeriod: e.target.value as OverdueFeeConfig['accountPeriod'],
+                            })
+                          }
+                          className="w-36"
+                        >
+                          <option value="CORRESPONDING">对应账期</option>
+                          <option value="LATEST_UNPAID">最近未收账期</option>
+                        </MwSelect>
+                        <MwSelect
+                          size="sm"
+                          aria-label="押金口径"
+                          value={form.overdueFee.depositScope}
+                          onChange={(e) =>
+                            updateOverdueFee({
+                              depositScope: e.target.value as OverdueFeeConfig['depositScope'],
+                            })
+                          }
+                          className="w-28"
+                        >
+                          <option value="EXCLUDE_DEPOSIT">不含押金</option>
+                          <option value="INCLUDE_DEPOSIT">包含押金</option>
+                        </MwSelect>
+                        <span className="text-[11px] text-[#8b8fa3]">这两个下拉与费用块的对应关系：待采集</span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span>原有未收账单逾期费是否按新规则计算</span>
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="radio"
+                            name="overdue-recalc-existing"
+                            value="NO"
+                            aria-label="原有未收账单逾期费按新规则计算：否"
+                            checked={form.overdueFee.recalcExisting === 'NO'}
+                            onChange={() => updateOverdueFee({ recalcExisting: 'NO' })}
+                          />
+                          <span>否</span>
+                        </label>
+                        <label className="flex items-center gap-1.5">
+                          <input
+                            type="radio"
+                            name="overdue-recalc-existing"
+                            value="YES"
+                            aria-label="原有未收账单逾期费按新规则计算：是"
+                            data-testid="overdue-recalc-yes"
+                            checked={form.overdueFee.recalcExisting === 'YES'}
+                            onChange={() => updateOverdueFee({ recalcExisting: 'YES' })}
+                          />
+                          <span>是</span>
+                        </label>
+                      </div>
+
+                      <div className="text-[11.5px] leading-5 text-[#647189]" data-testid="overdue-fee-explain">
+                        <span className="font-medium text-[#526077]">功能说明：</span>
+                        {OVERDUE_FEE_EXPLAIN}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -573,7 +936,7 @@ export function PreferenceSettingsModal({
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-[#e2e8f0] bg-[#f8fafc] px-5 py-3">
-          <button type="button" onClick={onClose} className="mw-btn-secondary px-4 py-1.5 text-[12px]">
+          <button type="button" onClick={handleClose} className="mw-btn-secondary px-4 py-1.5 text-[12px]">
             关闭
           </button>
           <button
@@ -585,6 +948,27 @@ export function PreferenceSettingsModal({
             {saving ? '保存中...' : '保存'}
           </button>
         </div>
+
+        {validationPrompt && (
+          <div
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-[#191b2e]/35 p-4"
+            data-testid="overdue-validation-prompt"
+          >
+            <div className="w-full max-w-sm rounded-[10px] bg-white p-5 shadow-2xl">
+              <h4 className="mb-3 text-[14px] font-semibold text-[#191b2e]">系统提示</h4>
+              <p className="mb-4 text-[12.5px] leading-5 text-[#4f5368]">{validationPrompt}</p>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setValidationPrompt(null)}
+                  className="mw-btn-primary px-5 py-1.5 text-[12px] font-medium"
+                >
+                  确定
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
