@@ -1,0 +1,205 @@
+// @vitest-environment jsdom
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+import React from 'react';
+import { act } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  buildQftRoomMoreGroups,
+  QFT_ROOM_MORE_DELIVERY_APPROVAL_DISABLED_NOTICE,
+  QftRoomMoreMenuGroups,
+  resolveQftRoomDepositColumnTarget,
+} from './qft-room-more-menu';
+
+const OPTIONS = { canEditSalesman: true, canDeleteRoom: true };
+
+function labelsOf(groups: ReturnType<typeof buildQftRoomMoreGroups>): string[] {
+  return groups.flatMap((group) => group.items.map((item) => item.label));
+}
+
+function clickButton(text: string) {
+  const button = [...document.querySelectorAll('button')].find((item) => item.textContent?.includes(text));
+  if (!button) throw new Error(`未找到按钮：${text}`);
+  button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+}
+
+function renderMenu(props: Partial<React.ComponentProps<typeof QftRoomMoreMenuGroups>> = {}) {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(
+      <QftRoomMoreMenuGroups
+        room={{ leaseState: 'VACANT' }}
+        groups={buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS)}
+        deliveryApprovalEnabled={false}
+        onAction={vi.fn()}
+        onNotice={vi.fn()}
+        onToggleFlag={vi.fn()}
+        {...props}
+      />,
+    );
+  });
+  return { host, root };
+}
+
+describe('房间「更多」菜单分组', () => {
+  let root: Root | null = null;
+
+  afterEach(() => {
+    act(() => {
+      root?.unmount();
+    });
+    root = null;
+    document.body.innerHTML = '';
+  });
+
+  it('集中已租按规格 DOM 顺序输出九个分组与全部项', () => {
+    const groups = buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS);
+    expect(groups.map((group) => group.title)).toEqual([
+      '账单管理',
+      '维修/保洁',
+      '代金券',
+      '更多操作',
+      '合同',
+      '退/续/延/换/原/转',
+      '物品增减',
+      '装修管理',
+      '运营状态',
+    ]);
+    expect(groups.map((group) => group.items.map((item) => item.label))).toEqual([
+      ['租客账单'],
+      ['登记维修', '登记保洁'],
+      ['首月代金券', '现金抵用券'],
+      ['批量修改业务员', '快速做账', '添加欠费', '添加跟进', '删除房间', '添加备注', '发送短信'],
+      ['电子合同', '纸质合同', '创建交割单'],
+      ['续约', '延期', '退房', '换房', '原条件换房', '转租'],
+      ['物品搬出', '物品增配', '批量增配'],
+      ['添加进展', '装修结束'],
+      ['设为脏房', '设为配置', '冻结房间'],
+    ]);
+    const items = groups.flatMap((group) => group.items);
+    expect(items.find((item) => item.label === '发送短信')).toMatchObject({ kind: 'unwired' });
+    expect(items.find((item) => item.label === '电子合同')).toMatchObject({ kind: 'unwired' });
+    expect(items.find((item) => item.label === '纸质合同')).toMatchObject({ kind: 'pending' });
+    expect(items.find((item) => item.label === '物品增配')).toMatchObject({ kind: 'pending' });
+    expect(items.find((item) => item.label === '添加进展')).toMatchObject({ kind: 'pending' });
+  });
+
+  it('空置菜单只有已采四组，不含登记定金、物品增配、装修、代金券、纸质合同', () => {
+    const groups = buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS);
+    expect(groups.map((group) => group.title)).toEqual(['维修/保洁', '更多操作', '交割单', '运营状态']);
+    expect(groups.map((group) => group.items.map((item) => item.label))).toEqual([
+      ['登记维修', '登记保洁'],
+      ['添加跟进', '快速做账', '添加备注'],
+      ['创建交割单'],
+      ['设为脏房', '设为配置', '冻结房间'],
+    ]);
+    const labels = labelsOf(groups);
+    for (const absent of ['登记定金', '登记租客', '物品搬出', '物品增配', '批量增配', '添加进展', '装修结束', '首月代金券', '现金抵用券', '电子合同', '纸质合同']) {
+      expect(labels).not.toContain(absent);
+    }
+  });
+
+  it('运营状态项渲染为复选框，并随房间标记显示勾选状态', () => {
+    const html = renderToStaticMarkup(
+      <QftRoomMoreMenuGroups
+        room={{ leaseState: 'VACANT', isDirty: true, isConfiguring: false, isFrozen: true }}
+        groups={buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS)}
+        deliveryApprovalEnabled={false}
+        onAction={vi.fn()}
+        onNotice={vi.fn()}
+        onToggleFlag={vi.fn()}
+      />,
+    );
+    expect(html.match(/type="checkbox"/g)).toHaveLength(3);
+    expect(html).toContain('设为脏房');
+    expect(html).toContain('设为配置');
+    expect(html).toContain('冻结房间');
+    expect(html).toContain('checked=""');
+  });
+
+  it('发送短信与电子合同显示未接入，未采表单显示待采集', () => {
+    const html = renderToStaticMarkup(
+      <QftRoomMoreMenuGroups
+        room={{ leaseState: 'LEASED' }}
+        groups={buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS)}
+        deliveryApprovalEnabled={false}
+        onAction={vi.fn()}
+        onNotice={vi.fn()}
+        onToggleFlag={vi.fn()}
+      />,
+    );
+    expect(html).toContain('发送短信');
+    expect(html).toContain('电子合同');
+    expect(html.match(/>未接入</g)).toHaveLength(2);
+    expect(html).toContain('>待采集<');
+  });
+
+  it('无批量修改业务员或删除权限时不渲染对应菜单项', () => {
+    const groups = buildQftRoomMoreGroups(
+      { leaseState: 'LEASED' },
+      { canEditSalesman: false, canDeleteRoom: false },
+    );
+    const labels = labelsOf(groups);
+    expect(labels).not.toContain('批量修改业务员');
+    expect(labels).not.toContain('删除房间');
+    expect(labels).toContain('快速做账');
+    expect(labels).toContain('添加备注');
+    expect(labels).toContain('发送短信');
+  });
+
+  it('勾选运营状态复选框触发对应标记切换', () => {
+    const onToggleFlag = vi.fn();
+    const rendered = renderMenu({
+      room: { leaseState: 'VACANT', isDirty: false, isConfiguring: false, isFrozen: false },
+      onToggleFlag,
+    });
+    root = rendered.root;
+    const firstFlag = rendered.host.querySelector('input[type="checkbox"]');
+    expect(firstFlag).not.toBeNull();
+    act(() => {
+      firstFlag?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onToggleFlag).toHaveBeenCalledWith('isDirty');
+  });
+
+  it('空置房未开启交割单审批时点击创建交割单，提示规格原文', () => {
+    const onAction = vi.fn();
+    const onNotice = vi.fn();
+    const rendered = renderMenu({ onAction, onNotice });
+    root = rendered.root;
+    act(() => {
+      clickButton('创建交割单');
+    });
+    expect(onNotice).toHaveBeenCalledWith(QFT_ROOM_MORE_DELIVERY_APPROVAL_DISABLED_NOTICE);
+    expect(onNotice.mock.calls[0]?.[0]).toBe('您未开启交割单审批设置，未租房间不能登记交割单');
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it('已租房点击创建交割单进入现有交割入口', () => {
+    const onAction = vi.fn();
+    const onNotice = vi.fn();
+    const rendered = renderMenu({
+      room: { leaseState: 'LEASED' },
+      groups: buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS),
+      onAction,
+      onNotice,
+    });
+    root = rendered.root;
+    act(() => {
+      clickButton('创建交割单');
+    });
+    expect(onAction).toHaveBeenCalledWith('create_delivery_order');
+    expect(onNotice).not.toHaveBeenCalled();
+  });
+
+  it('定金入口走列表定金列图标：无定金时添加，有定金时查看记录', () => {
+    expect(resolveQftRoomDepositColumnTarget(false)).toBe('add_deposit');
+    expect(resolveQftRoomDepositColumnTarget(true)).toBe('view_records');
+    expect(labelsOf(buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS))).not.toContain('登记定金');
+  });
+});
