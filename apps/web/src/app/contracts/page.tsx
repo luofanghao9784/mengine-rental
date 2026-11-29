@@ -639,6 +639,7 @@ function ContractsContent() {
         <ContractExchangeModal
           contract={exchangeTarget}
           companyId={profile?.companyId ?? null}
+          showLegacyOriginalTerms
           onClose={() => setExchangeTarget(null)}
           onCompleted={completeContractModal}
           onBeforeSubmit={clearContractModalBanner}
