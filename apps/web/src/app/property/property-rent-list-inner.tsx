@@ -1773,7 +1773,9 @@ export function PropertyContent() {
         setExchangeModalRoom(targetRoom);
         break;
       }
+      // 新版「更多」菜单用 sublease，旧版房间详情「办理转租换签」仍传 transfer，二者共用转租办理弹窗。
       case 'transfer':
+      case 'sublease':
         setSubleaseModalRoom(targetRoom);
         break;
       case 'cash_coupon':
