@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, RotateCcw } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
@@ -52,8 +53,17 @@ export interface ArrearsBillRow {
 }
 
 type ArrearsSubTab = 'OTHER_TO_US' | 'US_TO_OTHER' | 'INTER_BRANCH';
-type ArrearsStatusFilter = 'ALL' | 'UNPAID' | 'SETTLED' | 'BAD_DEBT';
+type ArrearsStatusFilter = 'UNPAID' | 'SETTLED' | 'BAD_DEBT';
 type ArrearsOverdueFilter = 'ALL' | 'OVERDUE' | 'NOT_OVERDUE';
+
+/** 全房通财务报表路由（已采：statistical-statements/financial-statements?arrearsJump=1）。 */
+export const ARREARS_FINANCIAL_STATEMENTS_HREF = '/statistical-statements/financial-statements?arrearsJump=1';
+
+const REPAYMENT_STATUS_OPTIONS: Array<{ value: ArrearsStatusFilter; label: string }> = [
+  { value: 'UNPAID', label: '未还' },
+  { value: 'SETTLED', label: '已还完' },
+  { value: 'BAD_DEBT', label: '坏账' },
+];
 
 interface ArrearsRecordsPayload {
   summary: { totalCount: number; unpaidDebtTotal: string };
@@ -149,7 +159,7 @@ export function ArrearsTabRoot({
 }: ArrearsTabRootProps) {
   const queryClient = useQueryClient();
   const [subTab, setSubTab] = useState<ArrearsSubTab>('OTHER_TO_US');
-  const [statusFilter, setStatusFilter] = useState<ArrearsStatusFilter>('ALL');
+  const [statusFilter, setStatusFilter] = useState<ArrearsStatusFilter>('UNPAID');
   const [counterparty, setCounterparty] = useState('');
   const [overdueFilter, setOverdueFilter] = useState<ArrearsOverdueFilter>('ALL');
   const [statMonth, setStatMonth] = useState('');
@@ -277,24 +287,24 @@ export function ArrearsTabSubTabs() {
 
 export function ArrearsTabToolbar() {
   const { active, downloadExcel } = useArrearsTabContext();
+  const router = useRouter();
   if (!active) return null;
   return (
-  <div className="flex items-center gap-2">
-      <button
-        type="button"
-        disabled
-        title="待采集：全房通「应收账单收部分」行为尚未核对"
-        className="mw-btn-primary inline-flex h-[32px] cursor-not-allowed items-center px-2.5 text-[12px] opacity-60"
-      >
-        应收账单收部分（待采集）
-      </button>
+    <div className="flex items-center gap-2">
       <button
         type="button"
         onClick={() => void downloadExcel()}
-        className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
+        className="inline-flex h-[32px] items-center gap-1 rounded-[8px] bg-[#216c54] px-2.5 text-[12px] text-white transition hover:bg-[#18573f]"
       >
-        <Download className="h-3.5 w-3.5 text-[#245ce5]" />
+        <Download className="h-3.5 w-3.5" />
         <span>导出欠款</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => router.push(ARREARS_FINANCIAL_STATEMENTS_HREF)}
+        className="mw-btn-primary inline-flex h-[32px] items-center px-2.5 text-[12px]"
+      >
+        应收账单收部分
       </button>
     </div>
   );
@@ -315,6 +325,12 @@ const REPAYMENT_LABEL: Record<string, string> = {
   SETTLED: '已还完',
   BAD_DEBT: '坏账',
 };
+
+/** 底栏汇总按已采格式展示「0.00元」；服务端掩码原样保留。 */
+function formatArrearsSummaryAmount(value: string | null | undefined): string {
+  if (!value) return '0.00元';
+  return /^\d+(\.\d+)?$/.test(value) ? `${value}元` : value;
+}
 
 export function ArrearsTabPanel() {
   const {
@@ -339,21 +355,18 @@ export function ArrearsTabPanel() {
     onPageSizeChange,
     onViewBill,
     onSettleBill,
-    subTab,
     onMarkBadDebt,
   } = useArrearsTabContext();
   if (!active) return null;
-
-  const emptyBranch = subTab === 'INTER_BRANCH';
-  const emptyText = emptyBranch ? '暂无分公司借款数据' : '列表中无数据存在！';
 
   return (
     <div className="flex flex-1 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
         <p className="text-[#647189]">
           未还欠款总金额：
-          <strong className="ml-1 font-mono text-[#a43e42]">{formatMoneyCell(arrearsData?.summary.unpaidDebtTotal ?? '0.00')}</strong>
-          <span className="ml-2 text-[#8b8fa3]">（共 {filteredCount} 条）</span>
+          <strong className="ml-1 font-mono text-[#a43e42]">
+            {formatArrearsSummaryAmount(arrearsData?.summary.unpaidDebtTotal)}
+          </strong>
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <input
@@ -401,25 +414,29 @@ export function ArrearsTabPanel() {
             }}
             className="min-w-[100px]"
           >
-            <option value="ALL">全部期限</option>
+            <option value="ALL">请选择</option>
             <option value="OVERDUE">逾期</option>
             <option value="NOT_OVERDUE">未逾期</option>
           </MwSelect>
-          <MwSelect
-            aria-label="欠费状态"
-            size="xs"
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value as ArrearsStatusFilter);
-              onPageChange(1);
-            }}
-            className="min-w-[110px]"
-          >
-            <option value="ALL">全部状态</option>
-            <option value="UNPAID">未还</option>
-            <option value="SETTLED">已还完</option>
-            <option value="BAD_DEBT">坏账</option>
-          </MwSelect>
+          <fieldset className="inline-flex items-center gap-2 rounded-[9px] border border-[#dce4ec] bg-white px-2.5 py-1">
+            <legend className="sr-only">欠费状态</legend>
+            {REPAYMENT_STATUS_OPTIONS.map((option) => (
+              <label key={option.value} className="inline-flex cursor-pointer items-center gap-1 text-[12px] text-[#4f5368]">
+                <input
+                  type="radio"
+                  name="arrears-repayment-status"
+                  value={option.value}
+                  checked={statusFilter === option.value}
+                  onChange={(e) => {
+                    setStatusFilter(e.target.value as ArrearsStatusFilter);
+                    onPageChange(1);
+                  }}
+                  className="h-3 w-3 accent-[#245ce5]"
+                />
+                <span>{option.label}</span>
+              </label>
+            ))}
+          </fieldset>
           <button
             type="button"
             onClick={onResetFilters}
@@ -458,7 +475,7 @@ export function ArrearsTabPanel() {
             {pagedArrears.length === 0 ? (
               <tr>
                 <td colSpan={17} className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]">
-                  {emptyText}
+                  列表中无数据存在！
                 </td>
               </tr>
             ) : (
