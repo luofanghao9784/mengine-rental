@@ -53,38 +53,12 @@ import {
 import { enqueueContractSignAudit, loadContractAuditGates } from '../contract/contract-audit.helper';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
 import { parseHostingBillPeriodIndex } from './hosting-bill-term';
-
-function maskIdCard(val: string): string {
-  const trimmed = val.trim();
-  if (trimmed.length >= 8) {
-    return `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}`;
-  }
-  return '****';
-}
-
-/**
- * 产权信息可多组产权人：对 additionalOwners 中的电话/证件号逐组加密，
- * 避免把明文 PII 直接写进 propertyOwnershipMeta JSON。
- */
-function encryptAdditionalOwners(rows: unknown): unknown {
-  if (!Array.isArray(rows)) return rows;
-  return rows.map((raw) => {
-    const row = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
-    if (typeof row.ownerIdCard === 'string' && row.ownerIdCard.trim() && !row.ownerIdCard.includes('*')) {
-      const rawId = row.ownerIdCard.trim();
-      row.ownerIdCardEncrypted = encryptPii(rawId);
-      row.ownerIdCardMasked = maskIdCard(rawId);
-    }
-    delete row.ownerIdCard;
-    if (typeof row.ownerPhone === 'string' && row.ownerPhone.trim() && !row.ownerPhone.includes('*')) {
-      const rawPhone = row.ownerPhone.trim();
-      row.ownerPhoneEncrypted = encryptPii(rawPhone);
-      row.ownerPhoneMasked = maskPhone(rawPhone);
-    }
-    delete row.ownerPhone;
-    return row;
-  });
-}
+import {
+  encryptAdditionalOwnerRows,
+  ensureOwnerRowKeys,
+  maskIdCard,
+  mergeAdditionalOwnerRows,
+} from './property-owner-rows';
 
 const LANDLORD_EXPEND_PREVIEW_AMOUNT_MASK = '***';
 
@@ -3151,7 +3125,7 @@ export class PropertyRegistrationService {
         delete ownershipInfo.ownerPhone;
       }
       if (ownershipInfo.additionalOwners !== undefined) {
-        ownershipInfo.additionalOwners = encryptAdditionalOwners(ownershipInfo.additionalOwners);
+        ownershipInfo.additionalOwners = encryptAdditionalOwnerRows(ownershipInfo.additionalOwners);
       }
 
       if (!housing) {
@@ -4195,16 +4169,7 @@ export class PropertyRegistrationService {
           }
           if (mergedMeta.additionalOwners !== undefined) {
             const prevRows = Array.isArray(prevMeta.additionalOwners) ? prevMeta.additionalOwners : [];
-            if (Array.isArray(mergedMeta.additionalOwners)) {
-              mergedMeta.additionalOwners = mergedMeta.additionalOwners.map((row, idx) => {
-                const prevRow = prevRows[idx];
-                return {
-                  ...(prevRow && typeof prevRow === 'object' ? (prevRow as Record<string, unknown>) : {}),
-                  ...(row && typeof row === 'object' ? (row as Record<string, unknown>) : {}),
-                };
-              });
-            }
-            mergedMeta.additionalOwners = encryptAdditionalOwners(mergedMeta.additionalOwners);
+            mergedMeta.additionalOwners = mergeAdditionalOwnerRows(prevRows, mergedMeta.additionalOwners);
           }
           nextOwnershipMeta = mergedMeta as Prisma.InputJsonValue;
         }
@@ -5476,6 +5441,7 @@ export class PropertyRegistrationService {
             if (!canViewLandlordPhone && 'ownerPhoneMasked' in item) item.ownerPhoneMasked = null;
             return item;
           });
+          rawMeta.additionalOwners = ensureOwnerRowKeys(rawMeta.additionalOwners);
         }
         projectedOwnershipMeta = rawMeta;
       }
