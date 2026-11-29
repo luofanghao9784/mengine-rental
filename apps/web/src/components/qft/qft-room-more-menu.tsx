@@ -55,6 +55,16 @@ export interface QftRoomMoreOptions {
   canDeleteRoom: boolean;
 }
 
+/**
+ * 全房通表单尚未采集的办理项：菜单照常可点进现有占位流程，但必须标「待采集」，
+ * 与已采集的「租客换房」区分开。原条件换房只打开待采集占位，不得走旧换房办理。
+ */
+const PENDING_COLLECTION_ACTIONS: ReadonlySet<QftRoomMoreAction> = new Set([
+  'sublease',
+  'original_exchange',
+  'extend',
+]);
+
 const action = (id: QftRoomMoreAction, label: string): QftRoomMoreItem => ({ kind: 'action', action: id, label });
 const pending = (label: string): QftRoomMoreItem => ({ kind: 'pending', label });
 const unwired = (label: string): QftRoomMoreItem => ({ kind: 'unwired', label });
@@ -246,7 +256,17 @@ export function QftRoomMoreMenuGroups({
                 onClick={() => handleAction(item.action)}
                 className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left ${itemTone(item)}`}
               >
-                <span>{item.label}</span>
+                <span className="flex items-center gap-1.5">
+                  {item.label}{' '}
+                  {PENDING_COLLECTION_ACTIONS.has(item.action) && (
+                    <span
+                      data-pending-collection
+                      className="rounded border border-[#f3d9a8] bg-[#fef7ec] px-1 py-0 text-[10px] font-normal text-[#9a5b10]"
+                    >
+                      待采集
+                    </span>
+                  )}
+                </span>
               </button>
             );
           })}
