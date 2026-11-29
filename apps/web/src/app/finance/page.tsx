@@ -26,11 +26,11 @@ import { AppShell } from '@/components/app-shell';
 import { ArrearsTabPanel, ArrearsTabRoot, ArrearsTabSubTabs, ArrearsTabToolbar } from '@/components/finance/arrears-tab';
 import { PlanTabPanel, PlanTabRoot, PlanTabSubTabs, PlanTabToolbar } from '@/components/finance/plan-tab';
 import { PayoutsTabPanel, PayoutsTabRoot, PayoutsTabSubTabs, PayoutsTabToolbar } from '@/components/finance/payouts-tab';
+import { LedgerEntryDialog } from '@/components/finance/ledger-entry-dialog';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
 import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
-import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftPagination } from '@/components/qft-pagination';
 import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
@@ -55,6 +55,19 @@ const BILL_SOURCE_LABELS: Record<string, string> = {
   MANUAL_ENTRY: '手工记账',
   OTHER_INCOME_EXPEND: '其他收支',
 };
+
+const FLOW_PAYMENT_METHOD_LABELS: Record<string, string> = {
+  ...PAYMENT_METHOD_LABELS,
+  online_collect: '线上收款',
+  online_payment: '线上付款',
+  other: '其他',
+  qr_code: '二维码',
+  file_payout: '文件代付',
+};
+
+function flowPaymentMethodLabel(code: string): string {
+  return FLOW_PAYMENT_METHOD_LABELS[code] || code;
+}
 
 const COST_BEARING_LABELS: Record<string, string> = {
   TENANT: '租客',
@@ -279,6 +292,13 @@ const DEFAULT_BILL_COLUMNS: Array<{ key: string; label: string; visible: boolean
   { key: 'billStatus', label: '收付状态', visible: true },
 ];
 
+function signedBalanceAmount(value: string, negative = false): string {
+  if (value === REDACTED_MONEY) return REDACTED_MONEY;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric === 0) return '0.00';
+  return `${negative || numeric < 0 ? '-' : '+'}${Math.abs(numeric).toFixed(2)}`;
+}
+
 function FinanceContent() {
   const { profile, hasPermission } = useAuth();
   const router = useRouter();
@@ -306,6 +326,7 @@ function FinanceContent() {
   const [flowMethodFilter, setFlowMethodFilter] = useState('');
   const [flowAuditFilter, setFlowAuditFilter] = useState('');
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [closeLedgerOpen, setCloseLedgerOpen] = useState(false);
   const [billColumns, setBillColumns] = useState(DEFAULT_BILL_COLUMNS);
   const [billColModalOpen, setBillColModalOpen] = useState(false);
   const [selectedFlowIds, setSelectedFlowIds] = useState<string[]>([]);
@@ -406,20 +427,7 @@ function FinanceContent() {
     isLedgerEnabled: true,
   });
 
-  const [createBillOpen, setCreateBillOpen] = useState(false);
-  const [billCreateForm, setBillCreateForm] = useState({
-    tradeDirection: 'RECEIVABLE' as 'RECEIVABLE' | 'PAYABLE',
-    counterpartyType: 'TENANT' as 'TENANT' | 'LANDLORD' | 'OTHER',
-    counterpartyName: '手工记账对象',
-    propertyAddressSnapshot: '',
-    feeSubjectId: '',
-    amount: '300.00',
-    tradeDate: new Date().toISOString().slice(0, 10),
-    billPeriodStart: new Date().toISOString().slice(0, 10),
-    billPeriodEnd: new Date().toISOString().slice(0, 10),
-    paymentMethodCode: 'wechat_pay',
-    remark: '物业代垫费用',
-  });
+  const [ledgerEntryOpen, setLedgerEntryOpen] = useState(false);
 
   const [importModalKind, setImportModalKind] = useState<null | 'bills' | 'flowRemarks' | 'payouts'>(null);
   const [importUploading, setImportUploading] = useState(false);
@@ -497,13 +505,6 @@ function FinanceContent() {
     queryFn: async () => (await apiRequest<BillDetail>(`/api/v1/finance/bills/${billDetailId}`)).data,
   });
 
-  const { data: feeSubjects } = useQuery({
-    queryKey: ['fee-subjects', profile?.companyId],
-    enabled: Boolean(profile && createBillOpen),
-    queryFn: async () =>
-      (await apiRequest<{ id: string; groupCode: string; subjectCode: string; subjectName: string }[]>('/api/v1/finance/fee-subjects')).data,
-  });
-
   const flowFilterQueryString = useMemo(() => {
     const qs = new URLSearchParams();
     if (tab === 'reversals') qs.set('natureCode', 'REVERSAL');
@@ -573,21 +574,50 @@ function FinanceContent() {
       (await apiRequest<{ id: string; subjectName: string }[]>('/api/v1/legal-subjects')).data,
   });
 
+  const balanceSummaryQueryString = useMemo(() => {
+    if (tab !== 'flows') return billFilterQueryString;
+    const qs = new URLSearchParams();
+    if (storeFilter) qs.set('storeId', storeFilter);
+    if (flowDirectionFilter) qs.set('tradeDirection', flowDirectionFilter);
+    if (keyword.trim()) qs.set('keyword', keyword.trim());
+    if (startDate) qs.set('startDate', startDate);
+    if (endDate) qs.set('endDate', endDate);
+    return qs.toString();
+  }, [tab, billFilterQueryString, storeFilter, flowDirectionFilter, keyword, startDate, endDate]);
+
   const { data: billBalanceSummary, isError: billBalanceSummaryFailed } = useQuery({
-    queryKey: ['finance-bill-balance-summary', profile?.companyId, billFilterQueryString],
-    enabled: Boolean(profile && (tab === 'bills' || tab === 'flows' || tab === 'unposted') && summaryExpanded),
+    queryKey: ['finance-bill-balance-summary', profile?.companyId, balanceSummaryQueryString],
+    enabled: Boolean(profile && (tab === 'bills' || tab === 'flows') && summaryExpanded),
     queryFn: async () =>
       (
         await apiRequest<{
-          income: { pendingRecv: string; receivable: string; offset: string; serviceFee: string; received: string };
-          expense: { pendingPay: string; payable: string; offset: string; serviceFee: string; paid: string };
-        }>(`/api/v1/finance/bills/balance-summary?${billFilterQueryString}`)
+          income: {
+            pendingRecv: string;
+            receivable: string;
+            offset: string;
+            serviceFee: string;
+            received: string;
+            coupon: string;
+            earnest: string;
+            companyOwed: string;
+            summaryReceived: string;
+          };
+          expense: {
+            pendingPay: string;
+            payable: string;
+            offset: string;
+            serviceFee: string;
+            paid: string;
+            companyOwed: string;
+            summaryPaid: string;
+          };
+        }>(`/api/v1/finance/bills/balance-summary?${balanceSummaryQueryString}`)
       ).data,
   });
 
   const { data: flowListSummary, isError: flowListSummaryFailed } = useQuery({
     queryKey: ['finance-flow-summary', profile?.companyId, flowFilterQueryString],
-    enabled: Boolean(profile && (tab === 'flows' || tab === 'unposted' || tab === 'reversals') && summaryExpanded),
+    enabled: Boolean(profile && (tab === 'unposted' || tab === 'reversals') && summaryExpanded),
     queryFn: async () =>
       (
         await apiRequest<{ incomeTotal: string; expenseTotal: string; balance: string; totalCount: number }>(
@@ -987,53 +1017,6 @@ function FinanceContent() {
     }
   };
 
-  const handleCreateManualBill = async (generateFlow: boolean) => {
-    if (!profile) return;
-    const subjId = billCreateForm.feeSubjectId || feeSubjects?.[0]?.id;
-    if (!subjId) return;
-    setModalError(null);
-    try {
-      await apiRequest('/api/v1/finance/bills', {
-        method: 'POST',
-        withIdempotency: true,
-        body: {
-          storeId: profile.workContext?.currentWorkStoreId ?? undefined,
-          tradeDirection: billCreateForm.tradeDirection,
-          sourceType: 'MANUAL_ENTRY',
-          counterpartyType: billCreateForm.counterpartyType,
-          counterpartyName: billCreateForm.counterpartyName.trim(),
-          propertyAddressSnapshot: billCreateForm.propertyAddressSnapshot.trim() || null,
-          billPeriodStart: billCreateForm.billPeriodStart || null,
-          billPeriodEnd: billCreateForm.billPeriodEnd || null,
-          tradeDate: billCreateForm.tradeDate,
-          settleImmediately: generateFlow,
-          paymentMethodCode: billCreateForm.paymentMethodCode,
-          items: [
-            {
-              feeSubjectId: subjId,
-              itemTradeDate: billCreateForm.tradeDate,
-              amount: normalizeMoneyInput(billCreateForm.amount),
-              costBearingParty:
-                billCreateForm.counterpartyType === 'LANDLORD'
-                  ? 'LANDLORD'
-                  : billCreateForm.tradeDirection === 'RECEIVABLE'
-                    ? 'TENANT'
-                    : 'COMPANY',
-              remark: billCreateForm.remark,
-            },
-          ],
-        },
-      });
-      setCreateBillOpen(false);
-      setStatusNotice(
-        generateFlow ? '手工记账已保存并生成实收付流水' : '手工记账已保存（不生成流水）',
-      );
-      await refreshFinance();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
   const advanceFlowStage = async (flow: FlowRow) => {
     setErrorMsg(null);
     const stage =
@@ -1389,7 +1372,7 @@ function FinanceContent() {
                   type="button"
                   onClick={() => {
                     setModalError(null);
-                    setCreateBillOpen(true);
+                    setLedgerEntryOpen(true);
                   }}
                   className="mw-btn-primary inline-flex h-[32px] items-center gap-1 px-3 text-[12px] font-medium"
                 >
@@ -1799,12 +1782,21 @@ function FinanceContent() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {tab === 'flows' && (
+                  {(tab === 'flows' || tab === 'unposted' || tab === 'reversals') && (
                     <button
                       type="button"
                       disabled
                       title="待采集"
                       className="mw-btn-secondary inline-flex h-[28px] cursor-not-allowed items-center gap-1 px-2.5 text-[11.5px] opacity-45"
+                    >
+                      全部展开
+                    </button>
+                  )}
+                  {tab === 'flows' && (
+                    <button
+                      type="button"
+                      onClick={() => setCloseLedgerOpen(true)}
+                      className="mw-btn-primary inline-flex h-[28px] items-center gap-1 px-2.5 text-[11.5px] font-medium"
                     >
                       关账
                     </button>
@@ -2079,14 +2071,18 @@ function FinanceContent() {
                     {billBalanceSummary ? (
                       <>
                         <div>
-                          收入汇总：待收 ¥{billBalanceSummary.income.pendingRecv} / 应收 ¥{billBalanceSummary.income.receivable} / 抵
-                          ¥{billBalanceSummary.income.offset} / 技术服务费 ¥{billBalanceSummary.income.serviceFee} / 实收 ¥
-                          {billBalanceSummary.income.received}
+                          收入汇总：应收 {signedBalanceAmount(billBalanceSummary.income.receivable)}｜代金券{' '}
+                          {signedBalanceAmount(billBalanceSummary.income.coupon)}｜定金抵扣{' '}
+                          {signedBalanceAmount(billBalanceSummary.income.earnest)}｜技术服务费结算{' '}
+                          {signedBalanceAmount(billBalanceSummary.income.serviceFee, true)}｜公司欠他人{' '}
+                          {signedBalanceAmount(billBalanceSummary.income.companyOwed)}｜汇总实收{' '}
+                          {signedBalanceAmount(billBalanceSummary.income.summaryReceived)}
                         </div>
                         <div>
-                          支出汇总：待付 ¥{billBalanceSummary.expense.pendingPay} / 应付 ¥{billBalanceSummary.expense.payable} / 抵
-                          ¥{billBalanceSummary.expense.offset} / 技术服务费 ¥{billBalanceSummary.expense.serviceFee} / 实付 ¥
-                          {billBalanceSummary.expense.paid}
+                          支出汇总：应付 {signedBalanceAmount(billBalanceSummary.expense.payable, true)}｜技术服务费结算{' '}
+                          {signedBalanceAmount(billBalanceSummary.expense.serviceFee, true)}｜他人欠公司{' '}
+                          {signedBalanceAmount(billBalanceSummary.expense.companyOwed)}｜汇总实付{' '}
+                          {signedBalanceAmount(billBalanceSummary.expense.summaryPaid, true)}
                         </div>
                       </>
                     ) : billBalanceSummaryFailed ? (
@@ -2299,7 +2295,7 @@ function FinanceContent() {
                               {f.createdAt ? String(f.createdAt).slice(0, 16).replace('T', ' ') : '—'}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                              {PAYMENT_METHOD_LABELS[f.paymentMethodCode] || f.paymentMethodCode}
+                              {flowPaymentMethodLabel(f.paymentMethodCode)}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{f.walletName || '-'}</td>
                             <td
@@ -2398,7 +2394,30 @@ function FinanceContent() {
                 </button>
                 {summaryExpanded && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-5 font-mono text-[12px] tabular-nums">
-                    {flowListSummary ? (
+                    {tab === 'flows' ? (
+                      billBalanceSummary ? (
+                        <div className="w-full space-y-1">
+                          <div>
+                            收入汇总：应收 {signedBalanceAmount(billBalanceSummary.income.receivable)}｜代金券{' '}
+                            {signedBalanceAmount(billBalanceSummary.income.coupon)}｜定金抵扣{' '}
+                            {signedBalanceAmount(billBalanceSummary.income.earnest)}｜技术服务费结算{' '}
+                            {signedBalanceAmount(billBalanceSummary.income.serviceFee, true)}｜公司欠他人{' '}
+                            {signedBalanceAmount(billBalanceSummary.income.companyOwed)}｜汇总实收{' '}
+                            {signedBalanceAmount(billBalanceSummary.income.summaryReceived)}
+                          </div>
+                          <div>
+                            支出汇总：应付 {signedBalanceAmount(billBalanceSummary.expense.payable, true)}｜技术服务费结算{' '}
+                            {signedBalanceAmount(billBalanceSummary.expense.serviceFee, true)}｜他人欠公司{' '}
+                            {signedBalanceAmount(billBalanceSummary.expense.companyOwed)}｜汇总实付{' '}
+                            {signedBalanceAmount(billBalanceSummary.expense.summaryPaid, true)}
+                          </div>
+                        </div>
+                      ) : billBalanceSummaryFailed ? (
+                        <span>收支余额统计加载失败：—</span>
+                      ) : (
+                        <span>收支余额统计加载中…</span>
+                      )
+                    ) : flowListSummary ? (
                       <>
                         <span className="text-[#216c54]">收入流水合计：<strong>¥{flowListSummary.incomeTotal}</strong></span>
                         <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowListSummary.expenseTotal}</strong></span>
@@ -2594,7 +2613,7 @@ function FinanceContent() {
                               {it.flow.counterpartyName || it.flow.linkedBills?.[0]?.counterpartyName || '—'}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                              {PAYMENT_METHOD_LABELS[it.flow.paymentMethodCode] || it.flow.paymentMethodCode}
+                              {flowPaymentMethodLabel(it.flow.paymentMethodCode)}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums">
                               ¥{it.allocatedAmount}
@@ -3437,7 +3456,7 @@ function FinanceContent() {
                     </div>
                     <div className="flex justify-between">
                       <span>支付方式</span>
-                      <span className="text-[#191b2e]">{PAYMENT_METHOD_LABELS[flowDetail.paymentMethodCode] || flowDetail.paymentMethodCode}</span>
+                      <span className="text-[#191b2e]">{flowPaymentMethodLabel(flowDetail.paymentMethodCode)}</span>
                     </div>
                     <div className="flex justify-between">
                       <span>商户账号</span>
@@ -3588,126 +3607,36 @@ function FinanceContent() {
           </div>
         )}
 
-        <QftFormDialog
-          open={createBillOpen}
-          title="记账"
-          dirty={false}
-          onClose={() => setCreateBillOpen(false)}
-          actions={(requestClose) => (
-            <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" onClick={requestClose} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCreateManualBill(false)}
-                className="mw-btn-secondary px-3.5 py-2 text-[13px] font-medium"
-              >
-                保存（不生成流水）
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCreateManualBill(true)}
-                className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
-              >
-                保存（生成流水）
-              </button>
-            </div>
-          )}
-        >
-          <div className="space-y-3 px-1">
-          {renderModalError()}
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">收付方向</label>
-                  <MwSelect
-                    size="md"
-                    value={billCreateForm.tradeDirection}
-                    onChange={(e) => setBillCreateForm({ ...billCreateForm, tradeDirection: e.target.value as 'RECEIVABLE' | 'PAYABLE' })}
-                    className="mt-1 w-full"
-                  >
-                    <option value="RECEIVABLE">应收账单</option>
-                    <option value="PAYABLE">应付账单</option>
-                  </MwSelect>
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">对象类型</label>
-                  <MwSelect
-                    size="md"
-                    value={billCreateForm.counterpartyType}
-                    onChange={(e) => setBillCreateForm({ ...billCreateForm, counterpartyType: e.target.value as 'TENANT' | 'LANDLORD' | 'OTHER' })}
-                    className="mt-1 w-full"
-                  >
-                    <option value="TENANT">租客</option>
-                    <option value="LANDLORD">房东</option>
-                    <option value="OTHER">其他</option>
-                  </MwSelect>
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">费用科目</label>
-                  <MwSelect
-                    size="md"
-                    value={billCreateForm.feeSubjectId || feeSubjects?.[0]?.id || ''}
-                    onChange={(e) => setBillCreateForm({ ...billCreateForm, feeSubjectId: e.target.value })}
-                    className="mt-1 w-full"
-                  >
-                    {feeSubjects?.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        [{s.groupCode}] {s.subjectName}
-                      </option>
-                    ))}
-                  </MwSelect>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">收付款人姓名</label>
-                  <input required value={billCreateForm.counterpartyName} onChange={(e) => setBillCreateForm({ ...billCreateForm, counterpartyName: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">关联房源/地址摘要</label>
-                  <input placeholder="如：云栖公馆 1栋302室" value={billCreateForm.propertyAddressSnapshot} onChange={(e) => setBillCreateForm({ ...billCreateForm, propertyAddressSnapshot: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">金额 (元)</label>
-                  <input required value={billCreateForm.amount} onChange={(e) => setBillCreateForm({ ...billCreateForm, amount: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px] font-mono" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">应收付日期</label>
-                  <input type="date" required value={billCreateForm.tradeDate} onChange={(e) => setBillCreateForm({ ...billCreateForm, tradeDate: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">费用备注</label>
-                  <input value={billCreateForm.remark} onChange={(e) => setBillCreateForm({ ...billCreateForm, remark: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">账期开始</label>
-                  <input type="date" value={billCreateForm.billPeriodStart} onChange={(e) => setBillCreateForm({ ...billCreateForm, billPeriodStart: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">账期结束</label>
-                  <input type="date" value={billCreateForm.billPeriodEnd} onChange={(e) => setBillCreateForm({ ...billCreateForm, billPeriodEnd: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-              </div>
-              <div>
-                <label className="text-[12px] font-medium text-[#526077]">交易方式（保存并生成流水时使用）</label>
-                <MwSelect
-                  size="md"
-                  value={billCreateForm.paymentMethodCode}
-                  onChange={(e) => setBillCreateForm({ ...billCreateForm, paymentMethodCode: e.target.value })}
-                  className="mt-1 w-full"
+        <LedgerEntryDialog
+          open={ledgerEntryOpen}
+          defaultStoreId={profile?.workContext?.currentWorkStoreId ?? undefined}
+          onClose={() => setLedgerEntryOpen(false)}
+          onSuccess={(message) => {
+            setLedgerEntryOpen(false);
+            setStatusNotice(message);
+            void refreshFinance();
+          }}
+        />
+
+        {closeLedgerOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
+            <div role="dialog" aria-label="关账" className="w-full max-w-md space-y-4 rounded-[20px] bg-white p-6 shadow-2xl">
+              <h3 className="text-[16px] font-semibold text-[#191b2e]">关账</h3>
+              <p className="text-[12.5px] leading-6 text-[#526077]">
+                关账流程的写库与出纳结转尚未采集。本次仅展示界面，不会关账，也不会修改流水或账单状态。
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCloseLedgerOpen(false)}
+                  className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
                 >
-                  {PAYMENT_METHOD_OPTIONS.map(({ value, label }) => (
-                    <option key={value} value={value}>{label}</option>
-                  ))}
-                </MwSelect>
+                  知道了
+                </button>
               </div>
+            </div>
           </div>
-        </QftFormDialog>
+        )}
 
         {/* Excel Import Modal (Bills / Flow Remarks / Payouts) */}
         {importModalKind && (

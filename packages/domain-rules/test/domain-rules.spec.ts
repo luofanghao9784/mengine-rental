@@ -7,6 +7,8 @@ import {
   encryptPii,
   applyQftCashierAutoFinalSkip,
   computeQftFinanceBalanceSummary,
+  computeNetAfterTechnologyServiceFee,
+  computeTechnologyServiceFee,
   evaluateFlowAuditTransition,
   evaluateRoomAvailableActions,
   generateContractRentStages,
@@ -282,6 +284,18 @@ describe('@mengine/domain-rules', () => {
     expect(summary.income.offset).toBe('50.00');
     expect(summary.expense.pendingPay).toBe('200.00');
     expect(summary.expense.paid).toBe('100.00');
+  });
+
+  it('computes 3‰ technology service fee with half-up rounding to cents', () => {
+    expect(computeTechnologyServiceFee('2712.80', '0.0030')).toBe('8.14');
+    expect(computeTechnologyServiceFee('610.40', '0.0030')).toBe('1.83');
+    expect(computeTechnologyServiceFee('20.00', '0.0030')).toBe('0.06');
+    expect(computeTechnologyServiceFee('775.51', '0.0030')).toBe('2.33');
+    expect(computeNetAfterTechnologyServiceFee('2712.80', '0.0030')).toBe('2704.66');
+    expect(computeNetAfterTechnologyServiceFee('775.51', '0.0030')).toBe('773.18');
+    // 0.005 边界：0.50 分按四舍五入进到 1 分，而不是浮点截断。
+    expect(computeTechnologyServiceFee('1.50', '0.0030')).toBe('0.00');
+    expect(computeTechnologyServiceFee('1.83', '0.0030')).toBe('0.01');
   });
 
   it('supports checkout extra adjustments, power-off protection windows, and full QFT room action matrices', () => {

@@ -25,6 +25,9 @@ export type FinanceBillRedactionShape = {
   items?: Array<{
     level2Code?: string | null;
     remark?: string | null;
+    couponMoney?: { toString(): string } | null;
+    earnestMoney?: { toString(): string } | null;
+    discountMoney?: { toString(): string } | null;
     feeSubject?: { subjectName?: string | null } | null;
   }>;
 };

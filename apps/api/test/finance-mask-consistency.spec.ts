@@ -474,6 +474,8 @@ describe('Issue #47 账单汇总与明细遮蔽口径统一', () => {
       offset: REDACTED_MONEY,
       serviceFee: REDACTED_MONEY,
       paid: REDACTED_MONEY,
+      companyOwed: REDACTED_MONEY,
+      summaryPaid: REDACTED_MONEY,
     });
     expect(summary.json.data.income).toEqual({
       pendingRecv: '1200.00',
@@ -481,6 +483,10 @@ describe('Issue #47 账单汇总与明细遮蔽口径统一', () => {
       offset: '0.00',
       serviceFee: '0.00',
       received: '0.00',
+      coupon: '0.00',
+      earnest: '0.00',
+      companyOwed: '0.00',
+      summaryReceived: '1200.00',
     });
 
     const exportSummary = await req(
@@ -605,6 +611,8 @@ describe('Issue #47 账单汇总与明细遮蔽口径统一', () => {
       offset: '0.00',
       serviceFee: '0.00',
       paid: '0.00',
+      companyOwed: '0.00',
+      summaryPaid: '5200.00',
     });
     expect(summary.json.data.income.receivable).toBe('1200.00');
 

@@ -11,6 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
+import { AUTH_CODES } from '@mengine/contracts';
 import FinancePage from '@/app/finance/page';
 
 const nav = vi.hoisted(() => ({ tab: 'arrears' }));
@@ -178,6 +179,16 @@ function textIncludes(scope: ParentNode, fragment: string): boolean {
   return (scope.textContent ?? '').includes(fragment);
 }
 
+function summaryRowTexts(scope: ParentNode): string[] {
+  return Array.from(scope.querySelectorAll('div'))
+    .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
+    .filter(
+      (text) =>
+        (text.startsWith('收入汇总：') && !text.includes('支出汇总')) ||
+        (text.startsWith('支出汇总：') && !text.includes('收入汇总')),
+    );
+}
+
 async function settle() {
   for (let i = 0; i < 8; i += 1) {
     await act(async () => {
@@ -334,6 +345,10 @@ describe('财务页拆标签后的共享状态', () => {
               offset: '0.00',
               serviceFee: '0.00',
               received: '0.00',
+              coupon: '0.00',
+              earnest: '0.00',
+              companyOwed: '0.00',
+              summaryReceived: '0.00',
             },
             expense: {
               pendingPay: '0.00',
@@ -341,6 +356,8 @@ describe('财务页拆标签后的共享状态', () => {
               offset: '0.00',
               serviceFee: '0.00',
               paid: '0.00',
+              companyOwed: '0.00',
+              summaryPaid: '0.00',
             },
           },
         };
@@ -583,7 +600,29 @@ describe('财务页拆标签后的共享状态', () => {
     expect(Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '批量代付导入')).toHaveLength(1);
   });
 
-  it('流水翻页取服务端 total，展开汇总时请求 flows/summary 并展示合计', async () => {
+  it('关账只出现在流水账工具栏，且位于全部展开之后、导入备注之前', async () => {
+    const toolbarLabels = () =>
+      Array.from(host.querySelectorAll('button'))
+        .map((button) => button.textContent?.trim() ?? '')
+        .filter((label) => ['全部展开', '关账', '导入备注', '导出汇总', '导出明细'].includes(label));
+
+    await mount();
+    expect(toolbarLabels().includes('关账')).toBe(false);
+
+    await goto('unposted');
+    expect(toolbarLabels()).toEqual(['全部展开', '导入备注', '导出汇总', '导出明细']);
+
+    await goto('flows');
+    expect(toolbarLabels()).toEqual(['全部展开', '关账', '导入备注', '导出汇总', '导出明细']);
+
+    await goto('reversals');
+    expect(toolbarLabels().includes('关账')).toBe(false);
+
+    await goto('bills');
+    expect(toolbarLabels().includes('关账')).toBe(false);
+  });
+
+  it('流水翻页取服务端 total，展开汇总时请求 bills/balance-summary 并展示六项/四项原文', async () => {
     await mount();
     await goto('flows');
     await settle();
@@ -605,12 +644,20 @@ describe('财务页拆标签后的共享状态', () => {
     await settle();
     const filters = 'keyword=%E6%B5%8B%E8%AF%95-%E5%8B%BF%E7%94%A8+FLOW&startDate=2026-11-01';
     expect(paths()).toContain(`/api/v1/finance/flows?${filters}&page=1&pageSize=30`);
-    expect(paths().filter((path) => path.startsWith('/api/v1/finance/flows/summary'))).toEqual([
-      `/api/v1/finance/flows/summary?${filters}`,
+    expect(paths().filter((path) => path.startsWith('/api/v1/finance/bills/balance-summary'))).toEqual([
+      `/api/v1/finance/bills/balance-summary?${filters}`,
     ]);
-    expect(host.textContent).toContain('收入流水合计：¥400.00');
-    expect(host.textContent).toContain('净流入额：¥400.00');
-    expect(host.textContent).toContain('总笔数：40');
+    const summaryRows = Array.from(host.querySelectorAll('div'))
+      .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
+      .filter(
+        (text) =>
+          (text.startsWith('收入汇总：') && !text.includes('支出汇总')) ||
+          (text.startsWith('支出汇总：') && !text.includes('收入汇总')),
+      );
+    expect(summaryRows).toEqual([
+      '收入汇总：应收 +350.00｜代金券 0.00｜定金抵扣 0.00｜技术服务费结算 0.00｜公司欠他人 0.00｜汇总实收 0.00',
+      '支出汇总：应付 0.00｜技术服务费结算 0.00｜他人欠公司 0.00｜汇总实付 0.00',
+    ]);
   });
 
   it('日期筛选变化时账单与流水都重置到第 1 页', async () => {
@@ -663,8 +710,19 @@ describe('财务页拆标签后的共享状态', () => {
           },
         };
       }
-      if (url.startsWith('/api/v1/finance/flows/summary?')) {
-        return { data: { incomeTotal: '***', expenseTotal: '***', balance: '***', totalCount: 40 } };
+      if (url.startsWith('/api/v1/finance/bills/balance-summary?')) {
+        return {
+          data: {
+            income: {
+              pendingRecv: '***', receivable: '***', offset: '***', serviceFee: '***', received: '***',
+              coupon: '***', earnest: '***', companyOwed: '***', summaryReceived: '***',
+            },
+            expense: {
+              pendingPay: '***', payable: '***', offset: '***', serviceFee: '***', paid: '***',
+              companyOwed: '***', summaryPaid: '***',
+            },
+          },
+        };
       }
       if (url.startsWith('/api/v1/finance/arrears-records')) {
         return { data: mockArrearsRecords(url) };
@@ -687,7 +745,12 @@ describe('财务页拆标签后的共享状态', () => {
     await settle();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(host.textContent).toContain('净流入额：¥***');
+    expect(
+      textIncludes(
+        host,
+        '收入汇总：应收 ***｜代金券 ***｜定金抵扣 ***｜技术服务费结算 ***｜公司欠他人 ***｜汇总实收 ***',
+      ),
+    ).toBe(true);
     expect(host.textContent).not.toContain('NaN');
   });
 
@@ -708,7 +771,12 @@ describe('财务页拆标签后的共享状态', () => {
     expect(paths().filter((path) => path.startsWith('/api/v1/finance/bills/balance-summary'))).toEqual([
       `/api/v1/finance/bills/balance-summary?${filters}`,
     ]);
-    expect(host.textContent).toContain('¥350.00');
+    expect(
+      textIncludes(
+        host,
+        '收入汇总：应收 +350.00｜代金券 0.00｜定金抵扣 0.00｜技术服务费结算 0.00｜公司欠他人 0.00｜汇总实收 0.00',
+      ),
+    ).toBe(true);
   });
 
   it('未删除的作废账单显示已作废并禁用核销', async () => {
@@ -1039,6 +1107,10 @@ describe('财务页拆标签后的共享状态', () => {
                 offset: '0.00',
                 serviceFee: '0.00',
                 received: '0.00',
+                coupon: '0.00',
+                earnest: '0.00',
+                companyOwed: '0.00',
+                summaryReceived: '0.00',
               },
               expense: {
                 pendingPay: '0.00',
@@ -1046,6 +1118,8 @@ describe('财务页拆标签后的共享状态', () => {
                 offset: '0.00',
                 serviceFee: '0.00',
                 paid: '0.00',
+                companyOwed: '0.00',
+                summaryPaid: '0.00',
               },
             },
           };
@@ -1058,7 +1132,7 @@ describe('财务页拆标签后的共享状态', () => {
     await mount();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(textIncludes(host, '应收 ¥350.00')).toBe(true);
+    expect(textIncludes(host, '应收 +350.00')).toBe(true);
 
     const search = inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人');
     await act(async () => {
@@ -1081,7 +1155,7 @@ describe('财务页拆标签后的共享状态', () => {
           .map((flow) => ({ ...flow, tradeAmount: '***' }));
         return { data, meta: { pagination: { page: 1, pageSize: 30, total: 40 } } };
       }
-      if (url.startsWith('/api/v1/finance/flows/summary?')) {
+      if (url.startsWith('/api/v1/finance/bills/balance-summary?')) {
         return new Promise(() => {});
       }
       return defaultRequest(path);
@@ -1090,9 +1164,9 @@ describe('财务页拆标签后的共享状态', () => {
     await mount();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(textIncludes(host, '流水合计加载中…')).toBe(true);
+    expect(textIncludes(host, '收支余额统计加载中…')).toBe(true);
     expect(host.textContent).not.toContain('NaN');
-    expect(host.textContent).not.toContain('收入流水合计');
+    expect(summaryRowTexts(host)).toEqual([]);
   });
 
   it('流水汇总请求失败时显示破折号而不是本页求和', async () => {
@@ -1100,7 +1174,7 @@ describe('财务页拆标签后的共享状态', () => {
     const defaultRequest = apiRequest.getMockImplementation()!;
     apiRequest.mockImplementation(async (path: string) => {
       const url = String(path);
-      if (url.startsWith('/api/v1/finance/flows/summary?')) {
+      if (url.startsWith('/api/v1/finance/bills/balance-summary?')) {
         throw new Error('测试-勿用 汇总失败');
       }
       return defaultRequest(path);
@@ -1109,9 +1183,9 @@ describe('财务页拆标签后的共享状态', () => {
     await mount();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(textIncludes(host, '流水合计加载失败：—')).toBe(true);
+    expect(textIncludes(host, '收支余额统计加载失败：—')).toBe(true);
     expect(host.textContent).not.toContain('NaN');
-    expect(host.textContent).not.toContain('收入流水合计');
+    expect(summaryRowTexts(host)).toEqual([]);
   });
 
   it('流水换筛选后新汇总未返回时不显示旧值或本页求和', async () => {
@@ -1120,10 +1194,21 @@ describe('财务页拆标签后的共享状态', () => {
     let summaryCalls = 0;
     apiRequest.mockImplementation(async (path: string) => {
       const url = String(path);
-      if (url.startsWith('/api/v1/finance/flows/summary?')) {
+      if (url.startsWith('/api/v1/finance/bills/balance-summary?')) {
         summaryCalls += 1;
         if (summaryCalls === 1) {
-          return { data: { incomeTotal: '400.00', expenseTotal: '0.00', balance: '400.00', totalCount: 40 } };
+          return {
+            data: {
+              income: {
+                pendingRecv: '0.00', receivable: '400.00', offset: '0.00', serviceFee: '0.00', received: '400.00',
+                coupon: '0.00', earnest: '0.00', companyOwed: '0.00', summaryReceived: '400.00',
+              },
+              expense: {
+                pendingPay: '0.00', payable: '0.00', offset: '0.00', serviceFee: '0.00', paid: '0.00',
+                companyOwed: '0.00', summaryPaid: '0.00',
+              },
+            },
+          };
         }
         return new Promise(() => {});
       }
@@ -1133,16 +1218,21 @@ describe('财务页拆标签后的共享状态', () => {
     await mount();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(textIncludes(host, '收入流水合计：¥400.00')).toBe(true);
+    expect(textIncludes(host, '收入汇总：应收 +400.00')).toBe(true);
 
     const search = inputByPlaceholder(host, '综合查询：物业地址/门牌号/房源编号/收付款人');
     await act(async () => {
       setInputValue(search, '测试-勿用 FLOW');
     });
     await settle();
-    expect(textIncludes(host, '流水合计加载中…')).toBe(true);
-    expect(host.textContent).not.toContain('¥400.00');
-    expect(host.textContent).not.toContain('收入流水合计');
+    expect(textIncludes(host, '收支余额统计加载中…')).toBe(true);
+    expect(
+      textIncludes(
+        host,
+        '收入汇总：应收 +400.00｜代金券 0.00｜定金抵扣 0.00｜技术服务费结算 0.00｜公司欠他人 0.00｜汇总实收 400.00',
+      ),
+    ).toBe(false);
+    expect(summaryRowTexts(host)).toEqual([]);
   });
 
   it('单笔核销弹窗的收支方式含现金，选现金后请求体 paymentMethodCode 为 cash', async () => {
@@ -1197,7 +1287,17 @@ describe('财务页拆标签后的共享状态', () => {
     );
   });
 
-  it('记账弹窗的交易方式选项与单笔核销完全一致', async () => {
+  it('记账双权限：有 finance:bill:create 显示记账，无权限不显示且不发请求', async () => {
+    nav.tab = 'bills';
+    await mount();
+    expect(buttonByText(host, '记账').disabled).toBe(false);
+
+    deniedPermissions.add(AUTH_CODES.FINANCE_BILL_CREATE);
+    await mount();
+    expect(Array.from(host.querySelectorAll('button')).some((button) => button.textContent?.trim() === '记账')).toBe(false);
+  });
+
+  it('记账弹窗的交易方式覆盖线上收款且支模式含采集到的 8 项', async () => {
     nav.tab = 'bills';
     Object.defineProperties(HTMLDialogElement.prototype, {
       showModal: { configurable: true, value: () => undefined },
@@ -1210,10 +1310,30 @@ describe('财务页拆标签后的共享状态', () => {
 
     const dialog = document.querySelector('dialog');
     if (!(dialog instanceof HTMLDialogElement)) throw new Error('未打开记账弹窗');
-    const trigger = comboboxByLabel(dialog, '交易方式');
-    const options = await openOptionList(trigger);
-    expect(optionValues(options)).toEqual(['wechat_pay', 'alipay', 'bank_transfer', 'cash']);
-    expect(optionLabels(options)).toEqual(['微信线上支付', '支付宝', '银行对公/对私转账', '现金收讫']);
+    const trigger = dialog.querySelector('select[aria-label="交易方式"]');
+    if (!(trigger instanceof HTMLSelectElement)) throw new Error('找不到交易方式下拉');
+    expect(Array.from(trigger.options).map((option) => option.value)).toEqual([
+      '',
+      'online_collect',
+      'bank_transfer',
+      'cash',
+      'wechat_pay',
+      'alipay',
+      'other',
+      'qr_code',
+      'file_payout',
+    ]);
+    expect(Array.from(trigger.options).map((option) => option.textContent?.trim())).toEqual([
+      '请选择交易方式',
+      '线上收款',
+      '银行渠道收付',
+      '现金',
+      '微信',
+      '支付宝',
+      '其他',
+      '二维码',
+      '文件代付',
+    ]);
   });
 
   it('批量核销弹窗的收付款方式选项与单笔核销完全一致', async () => {
@@ -1456,13 +1576,17 @@ describe('财务页拆标签后的共享状态', () => {
 
     await goto('flows');
     const closeButton = buttonByText(host, '关账');
-    expect(closeButton.disabled).toBe(true);
-    expect(closeButton.title).toBe('待采集');
+    expect(closeButton.disabled).toBe(false);
+    expect(closeButton.title).toBe('');
+    expect(closeButton.className).toBe(
+      'mw-btn-primary inline-flex h-[28px] items-center gap-1 px-2.5 text-[11.5px] font-medium',
+    );
     const flowsBefore = apiRequest.mock.calls.length;
     await act(async () => {
       closeButton.click();
     });
     expect(apiRequest.mock.calls.length).toBe(flowsBefore);
+    expect(host.querySelector('[role="dialog"][aria-label="关账"]')).not.toBeNull();
   });
 
   it('批量审核在未出纳财务 tab 可用并提交审核阶段，在流水账 tab 不存在', async () => {

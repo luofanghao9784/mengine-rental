@@ -380,6 +380,69 @@ describe('第 6 批 6.4：添加定金 / 快速记账 / 跟进 / 备忘（D11）
     }
   });
 
+  it('快速记账「保存（不生成流水）」中途失败时整笔回滚，不残留账单、明细与流水', async () => {
+    const room = await createRoom('quick-no-flow-rollback');
+    const missingFeeSubjectId = '00000000-0000-4000-8000-000000000099';
+
+    // 第一张应收账单及其实收标记已写入事务，第二张应付账单用不存在的费用科目触发失败。
+    const res = await req('POST', `/api/v1/rooms/${room.roomId}/quick-accounting`, {
+      token: adminToken,
+      body: {
+        businessType: 'JOINT',
+        counterpartyType: 'OTHER',
+        propertyAddress: `${TEST_PREFIX}小区 1栋 0301`,
+        counterpartyName: `${TEST_PREFIX}不生成流水回滚`,
+        storeId: room.storeId,
+        settled: true,
+        tradeDate: '2031-04-20',
+        entryDate: '2031-04-20',
+        paymentMethodCode: 'cash',
+        imageUrls: [],
+        remark: `${TEST_PREFIX}不生成流水回滚`,
+        rows: [
+          {
+            direction: 'RECEIVABLE',
+            feeSubjectId,
+            reason: `${TEST_PREFIX}回滚收入`,
+            receivableAmount: '3000.00',
+            realAmount: '3000.00',
+          },
+          {
+            direction: 'PAYABLE',
+            feeSubjectId: missingFeeSubjectId,
+            reason: `${TEST_PREFIX}回滚支出`,
+            receivableAmount: '1200.00',
+            realAmount: '1200.00',
+          },
+        ],
+        generateFlow: false,
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(400);
+    expect(res.json.error?.message).toBe(
+      'Unknown feeSubjectId 00000000-0000-4000-8000-000000000099',
+    );
+
+    const bills = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeBill.findMany({ where: { roomId: room.roomId }, select: { id: true } }),
+    );
+    expect(bills).toEqual([]);
+    const billItemCount = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeBillItem.count({ where: { bill: { roomId: room.roomId } } }),
+    );
+    expect(billItemCount).toBe(0);
+    const flowCount = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeFlowRecord.count({
+        where: { allocations: { some: { bill: { roomId: room.roomId } } } },
+      }),
+    );
+    expect(flowCount).toBe(0);
+    const allocationCount = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeFlowAllocation.count({ where: { bill: { roomId: room.roomId } } }),
+    );
+    expect(allocationCount).toBe(0);
+  });
+
   it('添加跟进：400 字上限、六项事项、录音/图片附件落库', async () => {
     const room = await createRoom('follow');
     const tooLong = '测'.repeat(401);

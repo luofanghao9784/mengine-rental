@@ -5,10 +5,13 @@ import { Prisma } from '@mengine/database';
 import {
   addMoney,
   computeAndValidateFourStagePayout,
+  computeNetAfterTechnologyServiceFee,
+  computeTechnologyServiceFee,
   contractAuditRestriction,
   encryptPii,
   applyQftCashierAutoFinalSkip,
   evaluateFlowAuditTransition,
+  TECHNOLOGY_SERVICE_FEE_NAME,
   maskBankAccount,
   REDACTED_MONEY,
   redactAggregate,
@@ -328,7 +331,14 @@ export class FinanceService {
         realAmount: { toString(): string };
         debtAmount: { toString(): string };
         serviceFeeAmount?: { toString(): string };
-        items?: Array<{ couponMoney: { toString(): string }; discountMoney: { toString(): string } }>;
+        items?: Array<{
+          couponMoney: { toString(): string };
+          earnestMoney?: { toString(): string };
+          discountMoney: { toString(): string };
+          level2Code?: string | null;
+          remark?: string | null;
+          feeSubject?: { subjectName?: string | null } | null;
+        }>;
       }
     >,
     visibility: Map<string, boolean>,
@@ -342,31 +352,63 @@ export class FinanceService {
 
     const offsetOf = (b: (typeof bills)[number]) => {
       const offset = (b.items || []).reduce((sum, it) => {
-        const line = it as { couponMoney?: { toString(): string }; discountMoney?: { toString(): string } };
-        return sum
-          .plus(toDecimal(line.couponMoney ?? 0))
-          .plus(toDecimal(line.discountMoney ?? 0));
+        return sum.plus(toDecimal(it.couponMoney ?? 0)).plus(toDecimal(it.discountMoney ?? 0));
       }, toDecimal(0));
       return toMoneyStr(offset);
     };
+    const couponOf = (b: (typeof bills)[number]) =>
+      toMoneyStr((b.items || []).reduce((sum, it) => sum.plus(toDecimal(it.couponMoney ?? 0)), toDecimal(0)));
+    const earnestOf = (b: (typeof bills)[number]) =>
+      toMoneyStr((b.items || []).reduce((sum, it) => sum.plus(toDecimal(it.earnestMoney ?? 0)), toDecimal(0)));
 
     const isRecv = (b: (typeof bills)[number]) => b.tradeDirection === 'RECEIVABLE';
     const isPay = (b: (typeof bills)[number]) => b.tradeDirection === 'PAYABLE';
 
+    const incomeReal = pick(isRecv, (b) => toMoneyStr(b.realAmount));
+    const incomeReceivable = pick(isRecv, (b) => toMoneyStr(b.receivableAmount));
+    const incomeCoupon = pick(isRecv, couponOf);
+    const incomeEarnest = pick(isRecv, earnestOf);
+    const incomeFee = pick(isRecv, (b) => toMoneyStr(b.serviceFeeAmount ?? 0));
+    const expenseReal = pick(isPay, (b) => toMoneyStr(b.realAmount));
+    const expensePayable = pick(isPay, (b) => toMoneyStr(b.receivableAmount));
+    const expenseFee = pick(isPay, (b) => toMoneyStr(b.serviceFeeAmount ?? 0));
+    const redacted = [incomeReceivable, incomeCoupon, incomeEarnest, incomeFee].includes(REDACTED_MONEY);
+    const companyOwed = redacted ? REDACTED_MONEY : '0.00';
+    const summaryReceived = redacted
+      ? REDACTED_MONEY
+      : toMoneyStr(
+          toDecimal(incomeReceivable)
+            .minus(toDecimal(incomeCoupon))
+            .minus(toDecimal(incomeEarnest))
+            .minus(toDecimal(incomeFee))
+            .plus(toDecimal(companyOwed)),
+        );
+    const expenseRedacted = [expensePayable, expenseFee].includes(REDACTED_MONEY);
+    const thirdPartyOwed = expenseRedacted ? REDACTED_MONEY : '0.00';
+    const summaryPaid = expenseRedacted
+      ? REDACTED_MONEY
+      : toMoneyStr(toDecimal(expensePayable).plus(toDecimal(expenseFee)).plus(toDecimal(thirdPartyOwed)));
+
     return {
       income: {
         pendingRecv: pick(isRecv, (b) => toMoneyStr(b.debtAmount)),
-        receivable: pick(isRecv, (b) => toMoneyStr(b.receivableAmount)),
+        receivable: incomeReceivable,
         offset: pick(isRecv, offsetOf),
-        serviceFee: pick(isRecv, (b) => toMoneyStr(b.serviceFeeAmount ?? 0)),
-        received: pick(isRecv, (b) => toMoneyStr(b.realAmount)),
+        serviceFee: incomeFee,
+        received: incomeReal,
+        coupon: incomeCoupon,
+        earnest: incomeEarnest,
+        companyOwed,
+        summaryReceived,
       },
       expense: {
         pendingPay: pick(isPay, (b) => toMoneyStr(b.debtAmount)),
-        payable: pick(isPay, (b) => toMoneyStr(b.receivableAmount)),
+        payable: expensePayable,
         offset: pick(isPay, offsetOf),
-        serviceFee: pick(isPay, (b) => toMoneyStr(b.serviceFeeAmount ?? 0)),
-        paid: pick(isPay, (b) => toMoneyStr(b.realAmount)),
+        serviceFee: expenseFee,
+        paid: expenseReal,
+        companyOwed: thirdPartyOwed,
+        summaryPaid,
       },
     };
   }
@@ -674,27 +716,50 @@ export class FinanceService {
         includeReceivedWithoutFlow: true,
       });
       if (!amountVisible) delete serializedBill.receivedWithoutFlow;
+      const feeAmount = toMoneyStr(bill.serviceFeeAmount);
+      const detailItems = bill.items.map((it) => ({
+        id: it.id,
+        billItemCode: it.billItemCode,
+        feeSubjectId: it.feeSubjectId,
+        subjectName: it.feeSubject?.subjectName ?? it.remark ?? it.level2Code,
+        remark: it.remark ?? null,
+        itemTradeDate: it.itemTradeDate.toISOString().slice(0, 10),
+        level1Code: it.level1Code,
+        level2Code: it.level2Code,
+        level3Code: it.level3Code,
+        amount: redactBillAmount(toMoneyStr(it.amount), amountVisible),
+        realAmount: redactBillAmount(toMoneyStr(it.realAmount), amountVisible),
+        couponMoney: redactBillAmount(toMoneyStr(it.couponMoney), amountVisible),
+        earnestMoney: redactBillAmount(toMoneyStr(it.earnestMoney), amountVisible),
+        discountMoney: redactBillAmount(toMoneyStr(it.discountMoney), amountVisible),
+        rentFreeMoney: redactBillAmount(toMoneyStr(it.rentFreeMoney), amountVisible),
+        lateMoney: redactBillAmount(toMoneyStr(it.lateMoney), amountVisible),
+        costBearingParty: it.costBearingParty,
+      }));
+      if (toDecimal(feeAmount).gt(0)) {
+        detailItems.push({
+          id: `service-fee-${bill.id}`,
+          billItemCode: '',
+          feeSubjectId: '',
+          subjectName: TECHNOLOGY_SERVICE_FEE_NAME,
+          remark: '技术服务费比例3‰',
+          itemTradeDate: bill.tradeDate.toISOString().slice(0, 10),
+          level1Code: '',
+          level2Code: '',
+          level3Code: null,
+          amount: redactBillAmount(`-${feeAmount}`, amountVisible),
+          realAmount: redactBillAmount(`-${feeAmount}`, amountVisible),
+          couponMoney: '0.00',
+          earnestMoney: '0.00',
+          discountMoney: '0.00',
+          rentFreeMoney: '0.00',
+          lateMoney: '0.00',
+          costBearingParty: 'TENANT',
+        });
+      }
       return {
         ...redactBillAmounts(serializedBill, amountVisible),
-        items: bill.items.map((it) => ({
-          id: it.id,
-          billItemCode: it.billItemCode,
-          feeSubjectId: it.feeSubjectId,
-          subjectName: it.feeSubject?.subjectName ?? it.remark ?? it.level2Code,
-          remark: it.remark ?? null,
-          itemTradeDate: it.itemTradeDate.toISOString().slice(0, 10),
-          level1Code: it.level1Code,
-          level2Code: it.level2Code,
-          level3Code: it.level3Code,
-          amount: redactBillAmount(toMoneyStr(it.amount), amountVisible),
-          realAmount: redactBillAmount(toMoneyStr(it.realAmount), amountVisible),
-          couponMoney: redactBillAmount(toMoneyStr(it.couponMoney), amountVisible),
-          earnestMoney: redactBillAmount(toMoneyStr(it.earnestMoney), amountVisible),
-          discountMoney: redactBillAmount(toMoneyStr(it.discountMoney), amountVisible),
-          rentFreeMoney: redactBillAmount(toMoneyStr(it.rentFreeMoney), amountVisible),
-          lateMoney: redactBillAmount(toMoneyStr(it.lateMoney), amountVisible),
-          costBearingParty: it.costBearingParty,
-        })),
+        items: detailItems,
         flows: bill.flowAllocations.map((al) => ({
           id: al.flow.id,
           billItemId: al.billItemId,
@@ -981,6 +1046,172 @@ export class FinanceService {
   }
 
   /**
+   * D22 财务页头「记账」弹窗：按收/支分组各生成一张账单，明细写入同一账单。
+   * - 已收付 + 保存（生成流水）：按实收付金额结算，线上收款按 D20 计服务费；
+   * - 已收付 + 保存（不生成流水）：只把实收付金额落到账单，不生成流水；
+   * - 未收付：只建账单，实收付金额按 0。
+   */
+  async createLedgerEntry(
+    tenant: TenantContext,
+    input: {
+      businessType?: 'WHOLE' | 'JOINT' | 'CENTRALIZED' | 'OTHER';
+      counterpartyType: 'TENANT' | 'LANDLORD' | 'STAFF' | 'STORE' | 'OTHER';
+      propertyAddress: string;
+      counterpartyName: string;
+      storeId?: string;
+      phone?: string;
+      billPeriodStart?: string | null;
+      billPeriodEnd?: string | null;
+      bankCardNo?: string | null;
+      bankName?: string | null;
+      settled: boolean;
+      tradeDate: string;
+      entryDate?: string;
+      paymentMethodCode?: string;
+      imageUrls: string[];
+      remark?: string | null;
+      rows: Array<{
+        direction: 'RECEIVABLE' | 'PAYABLE';
+        feeSubjectId: string;
+        detailGroup?: string;
+        detailItem?: string;
+        reasonCategory?: string;
+        reason?: string;
+        receivableAmount: string;
+        realAmount: string;
+      }>;
+      generateFlow: boolean;
+    },
+  ) {
+    if (input.settled && input.generateFlow && !input.paymentMethodCode) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '保存（生成流水）必须选择交易方式',
+      );
+    }
+
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const storeId = input.storeId || defaultWorkStoreId(tenant);
+      const directions = (['RECEIVABLE', 'PAYABLE'] as const).filter((direction) =>
+        input.rows.some((row) => row.direction === direction),
+      );
+      let totalReceivable = toDecimal(0);
+      let totalReal = toDecimal(0);
+      let totalNetReal = toDecimal(0);
+      const billIds: string[] = [];
+      const billCodes: string[] = [];
+      const flowIds: string[] = [];
+
+      for (const direction of directions) {
+        const rows = input.rows.filter((row) => row.direction === direction);
+        let groupReceivable = toDecimal(0);
+        let groupReal = toDecimal(0);
+        for (const row of rows) {
+          const receivable = toDecimal(row.receivableAmount);
+          const real = input.settled ? toDecimal(row.realAmount) : toDecimal(0);
+          if (receivable.lte(0)) {
+            throw new DomainHttpException(
+              HttpStatus.BAD_REQUEST,
+              ERROR_CODES.VALIDATION_ERROR,
+              '明细应收付金额必须大于 0',
+            );
+          }
+          if (real.isNegative() || real.gt(receivable)) {
+            throw new DomainHttpException(
+              HttpStatus.BAD_REQUEST,
+              ERROR_CODES.VALIDATION_ERROR,
+              '明细实收付金额不能为负且不能大于应收付金额',
+            );
+          }
+          groupReceivable = groupReceivable.plus(receivable);
+          groupReal = groupReal.plus(real);
+        }
+
+        const bill = await this.createBillInTx(tx, tenant, {
+          storeId,
+          tradeDirection: direction,
+          sourceType: 'MANUAL_ENTRY',
+          counterpartyType: input.counterpartyType,
+          counterpartyName: input.counterpartyName.trim(),
+          propertyAddressSnapshot: input.propertyAddress.trim(),
+          billPeriodStart: input.billPeriodStart || null,
+          billPeriodEnd: input.billPeriodEnd || null,
+          billTerm: input.remark?.slice(0, 32) || null,
+          tradeDate: input.tradeDate,
+          items: rows.map((row) => ({
+            feeSubjectId: row.feeSubjectId,
+            itemTradeDate: input.tradeDate,
+            amount: row.receivableAmount,
+            couponMoney: '0.00',
+            earnestMoney: '0.00',
+            discountMoney: '0.00',
+            rentFreeMoney: '0.00',
+            lateMoney: '0.00',
+            costBearingParty: input.counterpartyType === 'LANDLORD' ? 'LANDLORD' : 'TENANT',
+            remark:
+              [row.detailGroup, row.detailItem, row.reasonCategory, row.reason, input.remark]
+                .filter(Boolean)
+                .join(' / ')
+                .slice(0, 255) || undefined,
+          })),
+        });
+
+        billIds.push(bill.id);
+        billCodes.push(bill.billCode);
+        totalReceivable = totalReceivable.plus(groupReceivable);
+        totalReal = totalReal.plus(groupReal);
+
+        const settleAmount = groupReal.gt(toDecimal(bill.debtAmount))
+          ? toDecimal(bill.debtAmount)
+          : groupReal;
+        if (input.settled && settleAmount.gt(0)) {
+          if (input.generateFlow) {
+            const flow = await this.settleBillInTx(
+              tx,
+              tenant,
+              bill.id,
+              `ledger-entry-${bill.id}-${randomUUID()}`,
+              {
+                paymentMethodCode: input.paymentMethodCode || 'cash',
+                tradeAmount: toMoneyStr(settleAmount),
+                transactionAt: new Date(`${input.entryDate || input.tradeDate}T00:00:00.000Z`).toISOString(),
+                evidencePictureUrls: input.imageUrls,
+                version: bill.version,
+              },
+            );
+            flowIds.push(flow.id);
+            // 线上收款时流水 tradeAmount 是扣服务费后的净额，弹窗「实收付」按净额回显。
+            totalNetReal = totalNetReal.plus(toDecimal(flow.tradeAmount));
+          } else {
+            await this.markBillReceivedWithoutFlowInTx(tx, tenant, bill.id, toMoneyStr(settleAmount));
+            totalNetReal = totalNetReal.plus(settleAmount);
+          }
+        }
+      }
+
+      const remaining = input.settled ? totalReceivable.minus(totalReal) : totalReceivable;
+      await appendOutboxEvent(tx, tenant.companyId, 'Company', tenant.companyId, 'finance.ledger_entry_created', {
+        billIds,
+        flowIds,
+        totalReceivable: toMoneyStr(totalReceivable),
+        totalReal: toMoneyStr(totalReal),
+        totalNetReal: toMoneyStr(totalNetReal),
+      });
+
+      return {
+        billIds,
+        billCodes,
+        flowIds,
+        totalReceivable: toMoneyStr(totalReceivable),
+        totalReal: toMoneyStr(totalNetReal),
+        remaining: toMoneyStr(remaining.isNegative() ? 0 : remaining),
+        generatedFlow: input.settled && input.generateFlow && flowIds.length > 0,
+      };
+    });
+  }
+
+  /**
    * 建账单的可复用实现：事务由调用方提供（快速记账需要与结算同事务）。
    * 公开的 createBill 仍自行开事务，其它入口提交语义不变。
    */
@@ -1210,31 +1441,63 @@ export class FinanceService {
       );
     }
 
-    const flowRemark =
+    const checkoutRemark =
       bill.sourceType === 'CHECKOUT_SETTLEMENT'
         ? buildCheckoutSettlementFlowRemark(
             bill.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
             bill.items,
           )
         : null;
+    // D20：线上收款按收款总额 × 商户钱包费率（种子 3‰）计「信息技术服务费（商户）」，
+    // 四舍五入到分。账单「已收金额」记原额（payAmt），流水「实收付金额」记扣费后净额。
+    const isOnlineCollection =
+      bill.tradeDirection === 'RECEIVABLE' &&
+      (input.paymentMethodCode === 'online_collect' ||
+        (Boolean(input.walletId) && ['wechat_pay', 'alipay'].includes(input.paymentMethodCode)));
+    let walletId = input.walletId ?? null;
+    let channelFeeRate = '0';
+    if (isOnlineCollection) {
+      const wallet = walletId
+        ? await tx.paymentMerchantWallet.findFirst({
+            where: { id: walletId, companyId: tenant.companyId, isActive: true },
+            select: { id: true, channelFeeRate: true },
+          })
+        : await tx.paymentMerchantWallet.findFirst({
+            where: { companyId: tenant.companyId, isActive: true, channelFeeRate: { gt: 0 } },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            select: { id: true, channelFeeRate: true },
+          });
+      if (wallet) {
+        walletId = wallet.id;
+        channelFeeRate = wallet.channelFeeRate.toString();
+      }
+    }
+    const serviceFee = computeTechnologyServiceFee(payAmt, channelFeeRate);
+    const netAmount = computeNetAfterTechnologyServiceFee(payAmt, channelFeeRate);
+    const hasServiceFee = toDecimal(serviceFee).gt(0);
+    const onlineRemark = hasServiceFee
+      ? this.buildOnlineCollectionRemark(bill, input, netAmount, serviceFee)
+      : null;
+    const flowRemark = checkoutRemark || onlineRemark;
     const flow = await tx.financeFlowRecord.create({
       data: {
         companyId: tenant.companyId,
         serialNumber: `LS-${Date.now().toString().slice(-8)}-${randomUUID().slice(0, 4).toUpperCase()}`,
         outTradeNo: input.outTradeNo ?? null,
-        walletId: input.walletId ?? null,
+        walletId,
         storeId: bill.storeId,
         tradeDirection: bill.tradeDirection,
         paymentMethodCode: input.paymentMethodCode,
         natureCode: 'NORMAL',
-        tradeAmount: toMoneyStr(payAmt),
+        tradeAmount: netAmount,
+        companyServiceFee: serviceFee,
+        remark: flowRemark,
         idempotencyKey,
         transactionAt: new Date(input.transactionAt),
-        // 7.3：退房结算流水备注按系统明细顺序编号，退还类为负、收费类为正，不按正负重排。
-        ...(flowRemark ? { remark: flowRemark } : {}),
       },
     });
 
+    // 分摊按账单原额，保证账单明细「实收」为未扣服务费的原额。
     await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, payAmt);
 
     const nextReal = toDecimal(bill.realAmount).plus(payAmt);
@@ -1247,6 +1510,9 @@ export class FinanceService {
         realAmount: toMoneyStr(nextReal),
         debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
         billStatus: nextStatus,
+        ...(hasServiceFee
+          ? { serviceFeeAmount: addMoney(bill.serviceFeeAmount, serviceFee) }
+          : {}),
         ...(input.evidencePictureUrls.length > 0 ? { evidencePictures: input.evidencePictureUrls } : {}),
         version: { increment: 1 },
       },
@@ -1260,12 +1526,18 @@ export class FinanceService {
       actorMemberId: tenant.memberId,
       requestId: tenant.requestId,
       deltaAmount: toMoneyStr(payAmt),
-      afterState: { flowId: flow.id, nextStatus, debtAmount: toMoneyStr(nextDebt) },
+      afterState: {
+        flowId: flow.id,
+        nextStatus,
+        debtAmount: toMoneyStr(nextDebt),
+        ...(hasServiceFee ? { serviceFeeAmount: serviceFee } : {}),
+      },
     });
 
     await appendOutboxEvent(tx, tenant.companyId, 'FinanceFlowRecord', flow.id, 'flow.settled', {
       billId: bill.id,
-      tradeAmount: toMoneyStr(payAmt),
+      tradeAmount: netAmount,
+      ...(hasServiceFee ? { serviceFeeAmount: serviceFee } : {}),
     });
 
     const flowFull = await tx.financeFlowRecord.findUniqueOrThrow({
@@ -1273,6 +1545,35 @@ export class FinanceService {
       include: this.flowSerializeInclude,
     });
     return this.serializeFlow(flowFull);
+  }
+
+  /**
+   * D20：线上收款流水备注。费用项按账单顺序编号，最后一项固定为负数的
+   * 「信息技术服务费（商户）」，与采集样例
+   * 「【应收账单】日期收取{姓名}{净额}元,1:【房租】...;N:【信息技术服务费（商户）】-x元;」一致。
+   */
+  private buildOnlineCollectionRemark(
+    bill: Prisma.FinanceBillGetPayload<{
+      include: { items: { include: { feeSubject: { select: { subjectCode: true; subjectName: true } } } } };
+    }>,
+    input: SettleBillInput,
+    netAmount: string,
+    serviceFee: string,
+  ): string {
+    const paidAt = input.transactionAt.slice(0, 10);
+    const itemLines = bill.items
+      .map(
+        (item, index) =>
+          `${index + 1}:【${item.feeSubject?.subjectName ?? item.remark ?? '费用'}】${toMoneyStr(item.amount)}元;`,
+      )
+      .join('');
+    const feeLine = `${bill.items.length + 1}:【${TECHNOLOGY_SERVICE_FEE_NAME}】-${serviceFee}元;`;
+    const prefix = `【应收账单】${paidAt}收取${bill.counterpartyName}${netAmount}元,`;
+    const full = `${prefix}${itemLines}${feeLine}`;
+    if (full.length <= 255) return full;
+    // 备注字段上限 255：优先保留首句与末尾服务费行，避免服务费被截掉。
+    const keep = Math.max(0, 255 - feeLine.length - 1);
+    return `${full.slice(0, keep)}…${feeLine}`;
   }
 
   async markBillReceivedWithoutFlow(tenant: TenantContext, billId: string, tradeAmount: string) {
@@ -1461,6 +1762,7 @@ export class FinanceService {
           items: {
             select: {
               couponMoney: true,
+              earnestMoney: true,
               discountMoney: true,
               level2Code: true,
               remark: true,
