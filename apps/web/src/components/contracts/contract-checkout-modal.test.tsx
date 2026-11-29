@@ -162,6 +162,37 @@ function dateInput(host: ParentNode): HTMLInputElement {
   return inputByLabel(host, '实际退房时间（必填）');
 }
 
+/** 结算区折叠标题（含服务端合计），例如「收 应退还租客：¥2289.96」。 */
+function settlementSectionTitle(host: ParentNode, title: string): string {
+  const button = Array.from(host.querySelectorAll('button')).find((el) =>
+    el.textContent?.trim().startsWith(title),
+  );
+  if (!button) throw new Error(`找不到结算区标题：${title}`);
+  return button.textContent?.trim() ?? '';
+}
+
+/** 组件实际渲染的「退房结算合计」整行文本。 */
+function settlementTotalText(host: ParentNode): string {
+  const row = Array.from(host.querySelectorAll('div'))
+    .filter((el) => el.textContent?.trim().startsWith('退房结算合计 ⓘ：'))
+    .pop();
+  if (!row) throw new Error('找不到退房结算合计');
+  return row.textContent?.trim() ?? '';
+}
+
+/** 结算行数量（两段折叠区合计）。 */
+function settlementRowCount(host: ParentNode): number {
+  return host.querySelectorAll('div.mb-1').length;
+}
+
+function feeNameText(host: ParentNode, feeName: string): string {
+  const span = Array.from(host.querySelectorAll('span')).find(
+    (el) => el.textContent?.trim() === feeName,
+  );
+  if (!span) throw new Error(`找不到费用名：${feeName}`);
+  return span.textContent ?? '';
+}
+
 function Harness({ children }: { children: React.ReactNode }) {
   const [client] = React.useState(
     () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -260,8 +291,93 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     expect(dateInput(host).value).toBe('2026-12-01');
   }
 
-  it('a1. 合同自带 lifecycleVersion:2 时，改日期等待试算期间不切旧版、日期输入框不重挂', async () => {
-    await expectStaysV2WhilePreviewPending(CONTRACT_V2);
+  it('a1. 合同自带 lifecycleVersion:2 时首屏即 v2、全程只发带 checkoutNature 的试算，改日期挂起期间保留上次结算', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-15T08:00:00Z'));
+    let releaseFirstPreview: (() => void) | null = null;
+    let releaseNextPreview: (() => void) | null = null;
+    let v2RequestCount = 0;
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
+      record(path, init);
+      if (path.includes('checkout-preview')) {
+        if (!searchParams(path).has('checkoutNature')) throw new Error(`不应发只带日期的试探请求：${path}`);
+        v2RequestCount += 1;
+        if (v2RequestCount === 1) {
+          return new Promise((resolve) => {
+            releaseFirstPreview = () => resolve({ data: makePreview() });
+          });
+        }
+        return new Promise((resolve) => {
+          releaseNextPreview = () =>
+            resolve({ data: makePreview({ settlement: previewSettlement('120.00') }) });
+        });
+      }
+      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      return { data: {} };
+    });
+
+    await renderModal(CONTRACT_V2);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 首次渲染、任何试算返回前，合同自带版本就直接是 v2 标题。
+    expect(host.querySelector('h3')?.textContent?.trim()).toBe('租客退房 — HT-测试-勿用-049');
+    expect(v2RequestCount).toBe(1);
+    expect(typeof releaseFirstPreview).toBe('function');
+    expect(host.textContent).not.toContain('正在加载退房试算');
+
+    await act(async () => {
+      releaseFirstPreview?.();
+      await Promise.resolve();
+    });
+    await settle();
+
+    // 上一次试算的基线：两条折叠标题、合计文案、结算行数量。
+    expect(settlementSectionTitle(host, '收 应退还租客')).toBe('收 应退还租客：¥2289.96');
+    expect(settlementSectionTitle(host, '收 应扣除租客')).toBe('收 应扣除租客：¥0.00');
+    expect(settlementTotalText(host)).toBe('退房结算合计 ⓘ：-2289.96元（应退给租客2289.96元）');
+    expect(settlementRowCount(host)).toBe(2);
+
+    const date = dateInput(host);
+    expect(date.value).toBe('2026-03-15');
+    await setInputValue(date, '2026-12-01');
+    // 等待日期防抖窗口过去，新的 v2 试算请求发出并挂起。
+    await wait(450);
+
+    // 挂起期间必须仍是上一次试算结果，不能回退成空数据/0.00。
+    expect(v2RequestCount).toBe(2);
+    expect(typeof releaseNextPreview).toBe('function');
+    expect(settlementSectionTitle(host, '收 应退还租客')).toBe('收 应退还租客：¥2289.96');
+    expect(settlementSectionTitle(host, '收 应扣除租客')).toBe('收 应扣除租客：¥0.00');
+    expect(settlementTotalText(host)).toBe('退房结算合计 ⓘ：-2289.96元（应退给租客2289.96元）');
+    expect(settlementRowCount(host)).toBe(2);
+    expect(buttonByText(host, '确定').disabled).toBe(true);
+    expect(dateInput(host)).toBe(date);
+    expect(dateInput(host).value).toBe('2026-12-01');
+
+    // 新试算返回不同 settlement 后，标题、合计与行数一起更新。
+    await act(async () => {
+      releaseNextPreview?.();
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(settlementSectionTitle(host, '收 应退还租客')).toBe('收 应退还租客：¥2389.96');
+    expect(settlementSectionTitle(host, '收 应扣除租客')).toBe('收 应扣除租客：¥0.00');
+    expect(settlementTotalText(host)).toBe('退房结算合计 ⓘ：-2389.96元（应退给租客2389.96元）');
+    expect(settlementRowCount(host)).toBe(2);
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    // 全程请求路径精确比较：没有任何只带日期的试探请求。
+    expect(calls.map((call) => call.path)).toEqual([
+      `/api/v1/contracts/${CONTRACT.id}/checkout-preview?actualCheckoutDate=2026-03-15&checkoutNature=NORMAL`,
+      `/api/v1/contracts/${CONTRACT.id}/checkout-preview?actualCheckoutDate=2026-12-01&checkoutNature=NORMAL`,
+    ]);
+    expect(previewCalls().map((call) => searchParams(call.path).has('checkoutNature'))).toEqual([
+      true,
+      true,
+    ]);
   });
 
   it('a2. 合同未带版本时靠首次试算锁存 v2，改日期等待试算期间不切旧版、日期输入框不重挂', async () => {
@@ -460,5 +576,122 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     await settle();
 
     expect(host.querySelector('h3')?.textContent?.trim()).toBe('租客退房 — HT-测试-勿用-049');
+  });
+
+  it('g. 实际退房日、违约金、预存电量各自单独改动：防抖窗口内「确定」禁用，试算返回后启用', async () => {
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
+      record(path, init);
+      if (path.includes('checkout-preview')) return { data: makePreview() };
+      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      return { data: {} };
+    });
+
+    await renderModal(CONTRACT_V2);
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    // 只改实际退房日，其余输入不动。
+    await setInputValue(dateInput(host), '2026-12-01');
+    expect(buttonByText(host, '确定').disabled).toBe(true);
+    await wait(450);
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    // 违约金输入框只在违约退房时出现；先切过去并等这次性质试算返回。
+    await clickText(host, '违约退房');
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    // 只改违约金，其余输入不动。
+    await setInputValue(inputByLabel(host, '违约盈利（元）'), '600');
+    expect(buttonByText(host, '确定').disabled).toBe(true);
+    await wait(450);
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    // 只改预存电量，其余输入不动。
+    await setInputValue(inputByLabel(host, '预存电量剩余（度）'), '99');
+    expect(buttonByText(host, '确定').disabled).toBe(true);
+    await wait(450);
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    const lastPreview = previewCalls().at(-1);
+    expect(searchParams(lastPreview!.path).get('prepaidElectricityQuantity')).toBe('99.00');
+  });
+
+  it('h. 防抖窗口过后试算请求挂起期间「确定」保持禁用，resolve 后启用', async () => {
+    let hangNextPreview = false;
+    let releasePendingPreview: (() => void) | null = null;
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
+      record(path, init);
+      if (path.includes('checkout-preview')) {
+        if (hangNextPreview) {
+          return new Promise((resolve) => {
+            releasePendingPreview = () => resolve({ data: makePreview() });
+          });
+        }
+        return { data: makePreview() };
+      }
+      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      return { data: {} };
+    });
+
+    await renderModal(CONTRACT_V2);
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+
+    // 防抖窗口过后才发出的这次试算请求挂起，期间「确定」应保持禁用。
+    hangNextPreview = true;
+    await setInputValue(dateInput(host), '2026-12-02');
+    await wait(450);
+    expect(typeof releasePendingPreview).toBe('function');
+    expect(buttonByText(host, '确定').disabled).toBe(true);
+
+    await act(async () => {
+      releasePendingPreview?.();
+      await Promise.resolve();
+    });
+    await settle();
+    expect(buttonByText(host, '确定').disabled).toBe(false);
+  });
+
+  it('i. 用户新增的结算行在服务端返回不同 settlement 后仍保留费用名与金额', async () => {
+    apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
+      record(path, init);
+      if (path.includes('checkout-preview')) {
+        const prepaid = searchParams(path).get('prepaidElectricityQuantity');
+        return {
+          data: makePreview({
+            settlement: previewSettlement(prepaid === '99.00' ? '120.00' : '100.00'),
+          }),
+        };
+      }
+      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      return { data: {} };
+    });
+
+    await renderModal(CONTRACT_V2);
+    await settle();
+
+    // 在「应退还」区新增一行并改金额。
+    await clickText(host, '+ 添加退还费用');
+    await settle();
+    expect(settlementRowCount(host)).toBe(3);
+    const customAmount = settlementAmountInput(host, '其他退还');
+    await setInputValue(customAmount, '66.00');
+    expect(settlementAmountInput(host, '其他退还').value).toBe('66.00');
+    expect(feeNameText(host, '其他退还')).toBe('其他退还');
+
+    // 改预存电量让服务端返回不同 settlement，新增行必须保留。
+    await setInputValue(inputByLabel(host, '预存电量剩余（度）'), '99');
+    await wait(450);
+    await settle();
+
+    expect(feeNameText(host, '其他退还')).toBe('其他退还');
+    expect(settlementAmountInput(host, '其他退还').value).toBe('66.00');
+    expect(settlementRowCount(host)).toBe(3);
+    // 用户没改过的服务端行照常更新。
+    expect(settlementAmountInput(host, '测试-勿用 租金').value).toBe('120.00');
   });
 });
