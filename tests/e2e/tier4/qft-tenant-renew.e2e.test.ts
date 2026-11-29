@@ -157,6 +157,8 @@ describe('全房通租客续约 E2E', () => {
     );
     // 假合同只登记未收款核销，链上已结清租金账单为 0，所以三项统计精确为 0；
     // 入住日取链上最早合同（原合同）的起始日 2026-11-27；信用评级待采集，固定占位「-」。
+    // 续约起始日来自 renewal-hint 的 renewalStartDate：超管在运营范围内且新合同可续约，
+    // 取新合同到期日 2028-11-26（见上一用例）的次日，即 2028-11-27。
     expect(hint).toEqual({
       creditRatingLabel: '-',
       creditReportConnected: false,
@@ -164,6 +166,7 @@ describe('全房通租客续约 E2E', () => {
       totalRentPayments: 0,
       overdueCount: 0,
       maxOverdueDays: 0,
+      renewalStartDate: '2028-11-27',
     });
   });
 });
