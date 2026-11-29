@@ -400,8 +400,9 @@ export class FinanceController {
   getPayoutSummary(
     @CurrentTenant() tenant: TenantContext,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('successOnly') successOnly?: string,
   ) {
-    return this.financeService.getPayoutSummary(tenant, storeId);
+    return this.financeService.getPayoutSummary(tenant, storeId, successOnly === 'true' || successOnly === '1');
   }
 
   @Get('payouts/export')
