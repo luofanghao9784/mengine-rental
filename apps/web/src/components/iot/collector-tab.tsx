@@ -3,19 +3,17 @@
 import React, { useState } from 'react';
 import { IotDetailDialog, IotUnbindDialog } from './iot-device-details';
 import { DeviceStatusPills } from './device-status-pills';
-import { IotToolbar, type IotToolItem } from './iot-toolbar';
+import { IotDeviceAuthDialog, IotHardwareConfigDialog } from './iot-hardware-dialogs';
+import { IotSearchBox, IotToolbar, type IotToolItem } from './iot-toolbar';
 import {
+  FilterField,
   IotBindDialog,
   IotDataTable,
   IotNotice,
   IotPagination,
   SelectFilter,
-  TextFilter,
   brandOptions,
-  downloadIotCsv,
-  fetchIotExport,
   onlineLabel,
-  iotExportNotice,
   useIotBrands,
   useIotPagination,
   useIotPermissions,
@@ -41,20 +39,20 @@ export function CollectorTab() {
   const refresh = useRefreshIotList();
   const pagination = useIotPagination();
   const { setPage } = pagination;
+  const [keywordDraft, setKeywordDraft] = useState('');
   const [keyword, setKeyword] = useState('');
   const [onlineState, setOnlineState] = useState('');
-  const [brandOverride, setBrandOverride] = useState<string | null>(null);
+  const [brandNo, setBrandNo] = useState('');
   const [linkState, setLinkState] = useState('');
   const [pill, setPill] = useState('all');
   const [notice, setNotice] = useState('');
   const [bindOpen, setBindOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
   const [detail, setDetail] = useState<IotDeviceRow | null>(null);
   const [unbindTarget, setUnbindTarget] = useState<IotDeviceRow | null>(null);
 
   const brandList = brands.data ?? [];
-  const defaultBrand = brandList[0]?.brandNo ?? '';
-  const brandNo = brandOverride ?? defaultBrand;
-  const brandsReady = brands.isSuccess || brands.isError;
   const params = {
     keyword: keyword || undefined,
     onlineState: pill === 'online' ? '1' : pill === 'offline' ? '0' : onlineState || undefined,
@@ -63,50 +61,47 @@ export function CollectorTab() {
   };
   const query = useIotUnified('GATEWAY_COLLECTOR', {
     ...params, page: String(pagination.page), pageSize: String(pagination.pageSize),
-  }, brandsReady);
+  });
   const summary = query.data?.summary;
   const rows = query.data?.items ?? [];
   const visibleColumns = COLUMNS;
 
   function resetAll() {
     setPage(1);
+    setKeywordDraft('');
     setKeyword('');
     setOnlineState('');
-    setBrandOverride(null);
+    setBrandNo('');
     setLinkState('');
     setPill('all');
+    setNotice('');
+  }
+
+  function search() {
+    setPage(1);
+    setKeyword(keywordDraft);
   }
 
   const tools: IotToolItem[] = [
-    { label: '新增采集器', onClick: () => setBindOpen(true) },
-    { label: '默认视图', onClick: resetAll },
-    { label: '导出', onClick: () => { void exportCollector().catch((error: Error) => setNotice(error.message)); } },
+    { label: '设备异常', disabled: true, title: '弹窗内容待采集' },
+    { label: '设备授权', onClick: () => setAuthOpen(true) },
+    { label: '硬件配置', onClick: () => setConfigOpen(true) },
   ];
-
-  async function exportCollector() {
-    const payload = await fetchIotExport('GATEWAY_COLLECTOR', params);
-    setNotice(iotExportNotice(payload));
-    await downloadIotCsv(
-      '智能硬件-采集器.csv',
-      ['联网状态', '设备品牌', '采集器名称', '采集器编号', '关联设备数', '最近上报'],
-      payload.items.map((row) => [
-        onlineLabel(row.onlineState),
-        row.brandName,
-        row.deviceName ?? '',
-        row.deviceSerialNo,
-        String(row.linkedDeviceCount ?? 0),
-        row.lastSyncedAt ?? '',
-      ]),
-    );
-  }
 
   return (
     <section aria-label="采集器">
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3">
         <IotToolbar tools={tools} />
+        <div className="flex flex-wrap items-center gap-2">
+          <IotSearchBox
+            value={keywordDraft}
+            placeholder="搜索电表编号/物业地址/门牌号"
+            onChange={setKeywordDraft}
+          />
+          <button type="button" className="mw-btn mw-btn-primary" onClick={() => setBindOpen(true)}>新增采集器</button>
+        </div>
       </div>
       <div className="mw-saas-sheet-filters flex flex-wrap items-center gap-3">
-        <TextFilter label="采集器" value={keyword} placeholder="采集器编号/名称" onChange={(value) => { setPage(1); setKeyword(value); }} />
         <SelectFilter
           label="联网状态"
           value={onlineState}
@@ -116,9 +111,9 @@ export function CollectorTab() {
         <SelectFilter
           label="设备品牌"
           value={brandNo}
-          options={brandOptions(brandList, false)}
-          placeholder={brandsReady ? '暂无品牌' : '正在加载品牌'}
-          onChange={(value) => { setPage(1); setBrandOverride(value); }}
+          options={brandOptions(brandList, true)}
+          placeholder="全部"
+          onChange={(value) => { setPage(1); setBrandNo(value); }}
         />
         <SelectFilter
           label="关联状态"
@@ -126,6 +121,12 @@ export function CollectorTab() {
           options={[{ value: '', label: '全部' }, { value: 'LINKED', label: '已关联' }, { value: 'UNLINKED', label: '未关联' }]}
           onChange={(value) => { setPage(1); setLinkState(value); }}
         />
+        <FilterField label="搜索">
+          <button type="button" className="mw-btn mw-btn-primary" onClick={search}>搜索</button>
+        </FilterField>
+        <FilterField label="重置">
+          <button type="button" className="mw-btn mw-btn-outline" onClick={resetAll}>重置</button>
+        </FilterField>
       </div>
       <DeviceStatusPills
         active={pill}
@@ -142,7 +143,7 @@ export function CollectorTab() {
       <IotDataTable
         columns={visibleColumns}
         rows={rows}
-        loading={!brandsReady || query.isLoading}
+        loading={query.isLoading}
         showCheckbox={false}
         selectedIds={[]}
         sortOrder=""
@@ -151,6 +152,8 @@ export function CollectorTab() {
         renderCell={(row, key) => renderCollectorCell(row, key, () => setDetail(row), canManage ? () => setUnbindTarget(row) : undefined)}
       />
       <IotPagination pagination={pagination} summary={summary} total={query.data?.pagination?.total ?? 0} />
+      {authOpen && <IotDeviceAuthDialog onClose={() => setAuthOpen(false)} />}
+      {configOpen && <IotHardwareConfigDialog onClose={() => setConfigOpen(false)} />}
       {detail && <IotDetailDialog row={detail} onClose={() => setDetail(null)} />}
       {unbindTarget && (
         <IotUnbindDialog

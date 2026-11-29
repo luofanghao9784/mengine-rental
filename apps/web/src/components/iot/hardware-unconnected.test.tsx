@@ -126,13 +126,13 @@ describe('智能硬件未接入按钮', () => {
     await settle();
     const buttons = Array.from(document.querySelectorAll('button')).filter((el) => el.textContent?.includes('未接入'));
     expect(buttons.map((el) => (el.textContent ?? '').replace(/\s+/g, ''))).toEqual([
-      '批量设置未接入',
-      '设备授权未接入',
-      '硬件配置未接入',
       '远程开锁未接入',
       '电表设置未接入',
-      '电表批量设置未接入真实设备',
-      '关闭勾选的房间配置未接入真实设备',
+      '关闭勾选的房间配置（0）未接入真实设备',
+      '关闭全部房间配置未接入真实设备',
+      '关闭勾选的房间配置（0）未接入真实设备',
+      '关闭全部房间配置未接入真实设备',
+      '关闭勾选的房间配置（0）未接入真实设备',
       '关闭全部房间配置未接入真实设备',
     ]);
     const before = apiRequest.mock.calls.length;

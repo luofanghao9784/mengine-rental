@@ -88,17 +88,20 @@ describe('采集器标签', () => {
     });
     await settle();
     expect(attrs('data-qft-pill')).toEqual(['全部', '在线', '离线', '未关联', '已关联']);
-    expect(attrs('data-qft-filter')).toEqual(['采集器', '联网状态', '设备品牌', '关联状态']);
-    expect(attrs('data-qft-tool')).toEqual(['新增采集器', '默认视图', '导出']);
+    expect(attrs('data-qft-filter')).toEqual(['联网状态', '设备品牌', '关联状态', '搜索', '重置']);
+    expect(attrs('data-qft-tool')).toEqual(['设备异常', '设备授权', '硬件配置']);
+    expect(attrs('data-qft-search')).toEqual(['综合查询']);
+    expect(document.querySelector('[data-qft-search] input')?.getAttribute('placeholder')).toBe('搜索电表编号/物业地址/门牌号');
     expect(headers()).toEqual(['联网状态', '设备品牌', '采集器名称', '采集器编号', '关联设备数', '最近上报', '操作']);
-    expect(document.querySelector('input')?.getAttribute('placeholder')).toBe('采集器编号/名称');
     expect(document.body.textContent).toContain('暂无数据');
+    expect(document.body.textContent).toContain('新增采集器');
+    expect(document.body.textContent).not.toContain('批量绑定');
     expect(document.body.textContent).not.toContain('智房PRO');
     const unified = apiRequest.mock.calls
       .map((call) => String(call[0]))
       .filter((path) => path.includes('/iot/unified/GATEWAY_COLLECTOR'));
     expect(unified).toHaveLength(1);
-    expect(decodeURIComponent(unified[0] ?? '')).toContain('brandNo=B-1');
+    expect(unified[0]).not.toContain('brandNo=');
     expect(unified[0]).not.toContain('智房');
   });
 });

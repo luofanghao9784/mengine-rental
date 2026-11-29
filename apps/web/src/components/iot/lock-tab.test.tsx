@@ -113,16 +113,15 @@ describe('门锁标签', () => {
     await settle();
     expect(attrs('data-qft-pill')).toEqual(['全部', '在线', '离线', '电量预警']);
     expect(document.querySelector('[data-qft-pill="电量预警"]')?.className).toContain('text-[#a43e42]');
-    expect(attrs('data-qft-filter')).toEqual(['业务类型', '物业地址', '座栋', '单元', '设备品牌', '管家', '搜索', '重置']);
-    expect(attrs('data-qft-tool')).toEqual([
-      '综合查询', '默认视图', '批量设置', '设备异常', '设备授权', '硬件配置', '+ 绑定门锁', '导出', '列设置',
-    ]);
-    expect(document.querySelector('input')?.getAttribute('placeholder')).toBe('搜索门锁编号/物业地址/门…');
+    expect(attrs('data-qft-filter')).toEqual(['联网状态', '业务类型', '物业地址', '座栋', '单元', '设备品牌', '管家', '搜索', '重置']);
+    expect(attrs('data-qft-tool')).toEqual(['默认视图', '批量绑定', '设备异常', '设备授权', '硬件配置']);
+    expect(attrs('data-qft-search')).toEqual(['综合查询']);
+    expect(document.querySelector('[data-qft-search] input')?.getAttribute('placeholder')).toBe('搜索电表编号/物业地址/门牌号');
     expect(headers()).toEqual(['勾选', '联网状态', '绑定房源', '业务类型', '设备品牌', '门锁编号', '电量', '管家', '操作']);
     expect(document.body.textContent).toContain('暂无数据');
     expect(document.body.textContent).not.toContain('暂无设备数据');
-    expect(document.body.textContent).not.toContain('批量绑定');
-    expect(document.body.textContent).toContain('批量设置');
+    expect(document.body.textContent).toContain('批量绑定');
+    expect(document.body.textContent).not.toContain('批量设置');
   });
 
   it('搜索、离线药丸和电量排序只改统一列表参数', async () => {
@@ -130,7 +129,7 @@ describe('门锁标签', () => {
       root.render(<Harness />);
     });
     await settle();
-    const input = document.querySelector('input[placeholder="搜索门锁编号/物业地址/门…"]');
+    const input = document.querySelector('input[placeholder="搜索电表编号/物业地址/门牌号"]');
     if (!(input instanceof HTMLInputElement)) throw new Error('找不到综合查询');
     await typeInto(input, '测试-勿用');
     await act(async () => {
@@ -163,7 +162,7 @@ describe('门锁标签', () => {
     });
     await settle();
     await act(async () => {
-      buttonByText('+绑定门锁').click();
+      buttonByText('绑定门锁').click();
     });
     await settle();
     expect(calls().some((call) => call.method === 'POST')).toBe(false);

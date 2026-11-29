@@ -120,13 +120,13 @@ describe('电表与水表标签', () => {
       root.render(<Harness kind="ELECTRICITY_METER" />);
     });
     await settle();
-    expect(attrs('data-qft-pill')).toEqual(['通电', '断电', '低电量']);
+    expect(attrs('data-qft-pill')).toEqual(['全部', '通电', '断电', '低电量']);
     expect(attrs('data-qft-filter')).toEqual(['联网状态', '店面', '业务类型', '物业地址', '设备品牌', '管家', '通电状态', '单表配置']);
-    expect(attrs('data-qft-tool')).toEqual(['绑定电表', '导出']);
-    expect(attrs('data-qft-bottom')).toEqual(['电表批量设置', '关闭勾选的房间配置', '关闭全部房间配置']);
+    expect(attrs('data-qft-tool')).toEqual(['默认视图', '批量绑定', '设备异常', '设备授权', '硬件配置']);
+    expect(attrs('data-qft-bottom')).toEqual(['电表批量设置', '关闭勾选的房间配置（0）', '关闭全部房间配置']);
     expect(headers()).toEqual([
       '勾选', '通电状态', '联网状态', '店面', '绑定房源', '业务类型', '设备品牌', '电表编号', '付费模式',
-      '单价（元/度）', '待结算电量（度）', '剩余电量（度）', '管家', '操作',
+      '单价(元/度)', '待结算电量(度)', '剩余电量(度)', '管家', '操作',
     ]);
     expect(METER_SINGLE_TABLE_CONFIG_OPTIONS).toEqual([]);
     const single = document.querySelector('[aria-label="单表配置"]');
@@ -146,16 +146,17 @@ describe('电表与水表标签', () => {
       root.render(<Harness kind="COLD_WATER_METER" />);
     });
     await settle();
-    expect(attrs('data-qft-pill')).toEqual(['通水', '断水', '低水量']);
-    expect(attrs('data-qft-tool')).toEqual(['绑定冷水表', '导出']);
-    expect(attrs('data-qft-bottom')).toEqual([]);
+    expect(attrs('data-qft-pill')).toEqual(['全部', '通水', '断水', '低水量']);
+    expect(attrs('data-qft-tool')).toEqual(['默认视图', '批量绑定', '设备异常', '设备授权', '硬件配置']);
+    expect(attrs('data-qft-bottom')).toEqual(['水表批量设置', '关闭勾选的房间配置（0）', '关闭全部房间配置']);
     expect(headers()).toEqual([
-      '通水状态', '联网状态', '店面', '绑定房源', '业务类型', '设备品牌', '水表编号', '付费模式',
-      '单价（元/吨）', '待结算水量（吨）', '剩余水量（吨）', '管家', '操作',
+      '勾选', '通水状态', '联网状态', '店面', '绑定房源', '业务类型', '设备品牌', '水表编号', '付费模式',
+      '单价(元/吨)', '待结算水量(吨)', '剩余水量(吨)', '管家', '操作',
     ]);
     expect(document.body.textContent).toContain('暂无数据');
     expect(document.body.textContent).not.toContain('电表设置');
     expect(document.body.textContent).not.toContain('电表批量设置');
+    expect(document.body.textContent).toContain('水表批量设置');
 
     act(() => root.unmount());
     host.remove();
@@ -166,8 +167,9 @@ describe('电表与水表标签', () => {
       root.render(<Harness kind="HOT_WATER_METER" />);
     });
     await settle();
-    expect(attrs('data-qft-tool')).toEqual(['绑定热水表', '导出']);
-    expect(attrs('data-qft-pill')).toEqual(['通水', '断水', '低水量']);
-    expect(headers()[0]).toBe('通水状态');
+    expect(attrs('data-qft-tool')).toEqual(['默认视图', '批量绑定', '设备异常', '设备授权', '硬件配置']);
+    expect(attrs('data-qft-pill')).toEqual(['全部', '通水', '断水', '低水量']);
+    expect(headers()[0]).toBe('勾选');
+    expect(headers()[1]).toBe('通水状态');
   });
 });
