@@ -91,6 +91,7 @@ interface ShiftPlanRow {
   startTime: string;
   endTime: string;
   workOrderKinds: string[];
+  isActive: boolean;
 }
 
 interface ShiftPlanListData {
@@ -132,12 +133,18 @@ function ScheduleSettings({ stores }: { stores: WorkOrderStoreOption[] }) {
   const shownStores = storeId ? stores.filter((store) => store.id === storeId) : stores;
 
   const cellText = (store: WorkOrderStoreOption, date: string) => {
-    const hit = plans.find(
+    const hits = plans.filter(
       (plan) =>
-        plan.storeId === store.id &&
+        (plan.storeId === store.id || plan.storeId == null) &&
         plan.shiftDate === date &&
         (plan.workOrderKinds ?? []).includes(kind),
     );
+    // 全公司通用排班（storeId = null）也要落到每个店面；有效班次优先，停用班次不得盖住有效班次。
+    const hit =
+      hits.find((plan) => plan.isActive && plan.storeId === store.id) ??
+      hits.find((plan) => plan.isActive) ??
+      hits.find((plan) => plan.storeId === store.id) ??
+      hits[0];
     if (!hit) return '暂未设置';
     return `${SHIFT_TYPE_LABELS[hit.shiftType] ?? hit.shiftType} ${hit.startTime}-${hit.endTime}`;
   };
@@ -355,22 +362,23 @@ function SmsSettings() {
 function BaseSettings() {
   const { profile } = useAuth();
   const [enabled, setEnabled] = useState(false);
-  const [savedPayload, setSavedPayload] = useState<Record<string, unknown>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { data } = useQuery({
+  const { data, isLoading, error: queryError } = useQuery({
     queryKey: ['work-order-audit-rule', profile?.companyId],
     enabled: Boolean(profile?.companyId),
     queryFn: async () =>
       (await apiRequest<EffectiveRule[]>('/api/v1/rules/effective?ruleDomain=AUDIT_GATE')).data,
   });
-  const rule = Array.isArray(data) ? data.find((item) => item.ruleKey === 'contract_gates') : undefined;
+  const dataReady = Array.isArray(data);
+  const notReady = Boolean(isLoading) || !dataReady;
+  const rule = dataReady ? data.find((item) => item.ruleKey === 'contract_gates') : undefined;
 
   useEffect(() => {
+    if (!dataReady) return;
     const payload = rule?.effectiveValue ?? {};
-    setSavedPayload(payload);
     setEnabled(payload.repairPreAudit === true);
-  }, [rule]);
+  }, [dataReady, rule]);
 
   const save = async () => {
     setNotice(null);
@@ -379,13 +387,19 @@ function BaseSettings() {
       setError('缺少公司信息，无法保存');
       return;
     }
+    if (notReady || queryError) {
+      setError('审核规则未就绪或无权读取，暂不可保存');
+      return;
+    }
     try {
+      // 只提交本页负责的 repairPreAudit，由服务端按键合并，避免整包覆盖 contract_gates。
       await apiRequest(`/api/v1/rules/COMPANY/${profile.companyId}`, {
         method: 'PUT',
         body: {
           ruleDomain: 'AUDIT_GATE',
           ruleKey: 'contract_gates',
-          rulePayload: { ...savedPayload, repairPreAudit: enabled },
+          rulePayload: { repairPreAudit: enabled },
+          mergeRulePayload: true,
         },
       });
       setNotice('已保存，仅对新工单生效');
@@ -405,6 +419,7 @@ function BaseSettings() {
               type="checkbox"
               aria-label={WORK_ORDER_BASE_SETTING_TEXTS.switch}
               checked={enabled}
+              disabled={notReady || Boolean(queryError)}
               onChange={(event) => setEnabled(event.target.checked)}
             />
             <span className="text-[#191b2e]">{WORK_ORDER_BASE_SETTING_TEXTS.switch}</span>
@@ -416,10 +431,35 @@ function BaseSettings() {
         </div>
         <p className="text-[#526077]">{WORK_ORDER_BASE_SETTING_TEXTS.effect}</p>
         <p className="text-[#526077]">{WORK_ORDER_BASE_SETTING_TEXTS.scope}</p>
+        {isLoading && (
+          <p className="text-[#8b8fa3]" role="status">
+            规则读取中（未就绪），暂不可保存
+          </p>
+        )}
+        {!isLoading && !queryError && !dataReady && (
+          <p className="text-[#8b8fa3]" role="status">
+            规则未就绪，暂不可保存
+          </p>
+        )}
+        {queryError && (
+          <p className="text-[#a43e42]" role="alert">
+            无权读取或读取失败，暂不可保存
+          </p>
+        )}
+        {!isLoading && !queryError && dataReady && (
+          <p className="text-[#526077]" data-testid="work-order-audit-rule-state">
+            当前规则：{rule ? (enabled ? '开启' : '关闭') : '关闭（未配置）'}
+          </p>
+        )}
         {notice && <p className="text-[#216c54]" role="status">{notice}</p>}
         {error && <p className="text-[#a43e42]" role="alert">{error}</p>}
         <div>
-          <button type="button" className="mw-btn mw-btn-primary" onClick={() => void save()}>
+          <button
+            type="button"
+            className="mw-btn mw-btn-primary disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={notReady || Boolean(queryError)}
+            onClick={() => void save()}
+          >
             保存
           </button>
         </div>

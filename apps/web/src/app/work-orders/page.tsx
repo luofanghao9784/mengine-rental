@@ -121,6 +121,7 @@ function WorkOrdersContent() {
     categoryCode: '',
     doorNumber: '',
     keyword: '',
+    butlerMemberId: '',
   });
   const [moreFilters, setMoreFilters] = useState<WorkOrderMoreFilterState>(INITIAL_WORK_ORDER_MORE_FILTERS);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -170,17 +171,23 @@ function WorkOrdersContent() {
     if (filters.statMonth) params.set('statMonth', filters.statMonth);
     if (filters.categoryCode.trim()) params.set('categoryCode', filters.categoryCode.trim());
     if (filters.doorNumber.trim()) params.set('doorNumber', filters.doorNumber.trim());
+    if (filters.butlerMemberId) params.set('butlerMemberId', filters.butlerMemberId);
     return params;
   }, [filters, listKind]);
 
   const { data: stores } = useWorkStores();
 
   const { data: members } = useQuery({
-    queryKey: ['wo-members', profile?.companyId],
+    queryKey: ['wo-members', profile?.companyId, filters.storeId],
     enabled: Boolean(profile),
-    queryFn: async () =>
-      (await apiRequest<Array<{ id: string; displayName: string; positionName: string }>>('/api/v1/org/members?pageSize=100'))
-        .data,
+    queryFn: async () => {
+      const query = filters.storeId ? `?storeId=${encodeURIComponent(filters.storeId)}` : '';
+      return (
+        await apiRequest<Array<{ id: string; displayName: string; positionName?: string }>>(
+          `/api/v1/work-orders/form-members${query}`,
+        )
+      ).data;
+    },
   });
 
   const { data: orderPage } = useQuery({
@@ -204,7 +211,7 @@ function WorkOrdersContent() {
   });
 
   const resetFilters = () => {
-    setFilters({ statMonth: '', storeId: '', categoryCode: '', doorNumber: '', keyword: '' });
+    setFilters({ statMonth: '', storeId: '', categoryCode: '', doorNumber: '', keyword: '', butlerMemberId: '' });
     setMoreFilters(INITIAL_WORK_ORDER_MORE_FILTERS);
     setPage(1);
   };
@@ -500,6 +507,8 @@ function WorkOrdersContent() {
                 active={pageTab}
                 onChange={(id) => {
                   setPageTab(id);
+                  setFilters((prev) => ({ ...prev, categoryCode: '' }));
+                  setMoreFilters((prev) => ({ ...prev, categoryCode: '' }));
                   setPage(1);
                   setSelectedOrderIds([]);
                 }}
@@ -673,7 +682,7 @@ function WorkOrdersContent() {
               >
                 {members?.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.displayName} ({m.positionName})
+                    {m.displayName}
                   </option>
                 ))}
               </MwSelect>

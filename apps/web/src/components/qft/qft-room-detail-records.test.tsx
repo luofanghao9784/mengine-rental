@@ -333,6 +333,7 @@ describe('房间详情 · 代金券', () => {
     renderModal('coupons');
     expect(emptyText('empty')).toBe('暂无数据');
     expect(emptyText('no-tenant')).toBeUndefined();
+    expect(container.textContent?.includes(QFT_COUPON_NO_TENANT_TEXT)).toBe(false);
     expect(container.querySelector('[data-qft-records-panel="coupons"] [data-qft-records-action]')).toBeNull();
   });
 
@@ -352,6 +353,7 @@ describe('房间详情 · 代金券', () => {
     expect(columnLabels('coupons')).toEqual([...QFT_COUPON_COLUMNS]);
     expect(container.querySelector('[data-qft-empty="no-tenant"]')).toBeNull();
     expect(emptyText('no-tenant')).toBeUndefined();
+    expect(container.textContent?.includes(QFT_COUPON_NO_TENANT_TEXT)).toBe(false);
     expect(pendingText()).toBe('已采集到 1 条计数，明细字段待采集');
   });
 });

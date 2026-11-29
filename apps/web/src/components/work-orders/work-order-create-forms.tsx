@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { MwSelect } from '@/components/mw-select';
 import { useAuth } from '@/components/auth-provider';
@@ -64,15 +64,22 @@ function RequiredStar() {
   return <span className="mr-0.5 text-[#a43e42]">*</span>;
 }
 
-function useFormMembers(enabled: boolean) {
-  const { data } = useQuery({
-    queryKey: ['work-order-form-members'],
+function useFormMembers(enabled: boolean, storeId: string) {
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['work-order-form-members', storeId],
     enabled,
-    queryFn: async () =>
-      (await apiRequest<MemberOption[]>('/api/v1/org/members?pageSize=100')).data,
+    queryFn: async () => {
+      const query = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
+      return (await apiRequest<MemberOption[]>(`/api/v1/work-orders/form-members${query}`)).data;
+    },
   });
   // 房间详情单测的 useQuery 会返回房间弹窗对象；这里必须防御，不能把未就绪当成无员工。
-  return Array.isArray(data) ? (data as MemberOption[]) : [];
+  const members = Array.isArray(data) ? (data as MemberOption[]) : [];
+  return {
+    members,
+    loading: Boolean(isLoading),
+    failed: Boolean(error),
+  };
 }
 
 function DialogShell({
@@ -104,7 +111,7 @@ function DialogShell({
 export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCreated }: WorkOrderFormDialogProps) {
   const { profile } = useAuth();
   const queryClient = useQueryClient();
-  const members = useFormMembers(true);
+  const { members, loading: membersLoading, failed: membersFailed } = useFormMembers(true, storeId);
   const [registeredAt] = useState(nowStamp);
   const [expectedDate, setExpectedDate] = useState('');
   const [timeSlot, setTimeSlot] = useState('');
@@ -114,12 +121,18 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
   const [responsibility, setResponsibility] = useState('');
   const [butlerId, setButlerId] = useState('');
   const [description, setDescription] = useState('');
-  const [imageNames, setImageNames] = useState<string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const fileRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
   const itemOptions = REPAIR_ITEM_GROUPS.find((group) => group.label === itemGroup)?.items ?? [];
+
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
 
   const submit = async () => {
     setError(null);
@@ -168,12 +181,13 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
       });
       await queryClient.invalidateQueries({ queryKey: ['work-orders'] });
       await queryClient.invalidateQueries({ queryKey: ['work-orders-summary'] });
+      if (!mountedRef.current) return;
       onCreated?.(res.data?.orderNo ?? '');
       onClose();
     } catch (err) {
-      setError((err as Error).message);
+      if (mountedRef.current) setError((err as Error).message);
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -183,7 +197,12 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
       testId="vacant-repair-dialog"
       footer={
         <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="mw-btn mw-btn-outline">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="mw-btn mw-btn-outline disabled:cursor-not-allowed disabled:opacity-60"
+          >
             关闭
           </button>
           <button type="button" disabled={submitting} onClick={() => void submit()} className="mw-btn mw-btn-primary">
@@ -260,7 +279,14 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
           <RequiredStar />
           维修人
         </span>
-        <MwSelect size="md" aria-label="维修人" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)} className="w-full">
+        <MwSelect
+          size="md"
+          aria-label="维修人"
+          value={assigneeId}
+          onChange={(event) => setAssigneeId(event.target.value)}
+          disabled={membersLoading || membersFailed}
+          className="w-full"
+        >
           <option value="">请选择</option>
           {members.map((member) => (
             <option key={member.id} value={member.id}>
@@ -268,6 +294,10 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
             </option>
           ))}
         </MwSelect>
+        {membersFailed && <span className="text-[11.5px] text-[#a43e42]">人员加载失败，请稍后重试</span>}
+        {!membersLoading && !membersFailed && members.length === 0 && (
+          <span className="text-[11.5px] text-[#8b8fa3]">暂无可选人员</span>
+        )}
       </label>
 
       <div className="space-y-1" data-wo-field="报修物品">
@@ -360,26 +390,19 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
       <div className="space-y-1.5" data-wo-field="维修图片">
         <span className="text-[#526077]">维修图片</span>
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            aria-label="选择维修图片"
-            onChange={(event) => {
-              const names = Array.from(event.target.files ?? []).map((file) => file.name);
-              if (names.length > 0) setImageNames(names);
-            }}
-          />
-          <button type="button" onClick={() => fileRef.current?.click()} className="mw-btn mw-btn-outline">
+          <button
+            type="button"
+            disabled
+            title="上传协议待采集"
+            className="mw-btn mw-btn-outline disabled:cursor-not-allowed disabled:opacity-60"
+          >
             点击上传
           </button>
           <span className="text-[11.5px] text-[#8b8fa3]">拍照/至相上传</span>
+          <span className="text-[11.5px] text-[#9a5b10]">上传协议待采集，暂不可选择图片</span>
           <button type="button" disabled title="待采集" className="mw-btn mw-btn-outline disabled:cursor-not-allowed disabled:opacity-60">
             扫码微信上传
           </button>
-          {imageNames.length > 0 && <span className="text-[11.5px] text-[#526077]">已选 {imageNames.length} 张</span>}
         </div>
       </div>
 
@@ -393,7 +416,7 @@ export function VacantRepairDialog({ roomId, storeId, roomLabel, onClose, onCrea
 export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, onCreated }: WorkOrderFormDialogProps) {
   const { profile } = useAuth();
   const queryClient = useQueryClient();
-  const members = useFormMembers(true);
+  const { members, loading: membersLoading, failed: membersFailed } = useFormMembers(true, storeId);
   const [registeredAt] = useState(nowStamp);
   const [expectedDate, setExpectedDate] = useState('');
   const [timeSlot, setTimeSlot] = useState('');
@@ -402,10 +425,16 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
   const [responsibility, setResponsibility] = useState('TENANT');
   const [butlerId, setButlerId] = useState('');
   const [description, setDescription] = useState('');
-  const [imageNames, setImageNames] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const fileRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
 
   const submit = async () => {
     setError(null);
@@ -456,12 +485,13 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
       });
       await queryClient.invalidateQueries({ queryKey: ['work-orders'] });
       await queryClient.invalidateQueries({ queryKey: ['work-orders-summary'] });
+      if (!mountedRef.current) return;
       onCreated?.(res.data?.orderNo ?? '');
       onClose();
     } catch (err) {
-      setError((err as Error).message);
+      if (mountedRef.current) setError((err as Error).message);
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -471,7 +501,12 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
       testId="cleaning-register-dialog"
       footer={
         <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="mw-btn mw-btn-outline">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={submitting}
+            className="mw-btn mw-btn-outline disabled:cursor-not-allowed disabled:opacity-60"
+          >
             关闭
           </button>
           <button type="button" disabled={submitting} onClick={() => void submit()} className="mw-btn mw-btn-primary">
@@ -533,7 +568,14 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
           <RequiredStar />
           保洁人员
         </span>
-        <MwSelect size="md" aria-label="保洁人员" value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)} className="w-full">
+        <MwSelect
+          size="md"
+          aria-label="保洁人员"
+          value={assigneeId}
+          onChange={(event) => setAssigneeId(event.target.value)}
+          disabled={membersLoading || membersFailed}
+          className="w-full"
+        >
           <option value="">请选择</option>
           {members.map((member) => (
             <option key={member.id} value={member.id}>
@@ -541,6 +583,10 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
             </option>
           ))}
         </MwSelect>
+        {membersFailed && <span className="text-[11.5px] text-[#a43e42]">人员加载失败，请稍后重试</span>}
+        {!membersLoading && !membersFailed && members.length === 0 && (
+          <span className="text-[11.5px] text-[#8b8fa3]">暂无可选人员</span>
+        )}
       </label>
 
       <label className="block space-y-1" data-wo-field="保洁类型" data-required="true">
@@ -610,26 +656,19 @@ export function CleaningRegisterDialog({ roomId, storeId, roomLabel, onClose, on
       <div className="space-y-1.5" data-wo-field="保洁图片">
         <span className="text-[#526077]">保洁图片</span>
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            aria-label="选择保洁图片"
-            onChange={(event) => {
-              const names = Array.from(event.target.files ?? []).map((file) => file.name);
-              if (names.length > 0) setImageNames(names);
-            }}
-          />
-          <button type="button" onClick={() => fileRef.current?.click()} className="mw-btn mw-btn-outline">
+          <button
+            type="button"
+            disabled
+            title="上传协议待采集"
+            className="mw-btn mw-btn-outline disabled:cursor-not-allowed disabled:opacity-60"
+          >
             点击上传
           </button>
           <span className="text-[11.5px] text-[#8b8fa3]">拍照/至相上传</span>
+          <span className="text-[11.5px] text-[#9a5b10]">上传协议待采集，暂不可选择图片</span>
           <button type="button" disabled title="待采集" className="mw-btn mw-btn-outline disabled:cursor-not-allowed disabled:opacity-60">
             扫码微信上传
           </button>
-          {imageNames.length > 0 && <span className="text-[11.5px] text-[#526077]">已选 {imageNames.length} 张</span>}
         </div>
       </div>
 

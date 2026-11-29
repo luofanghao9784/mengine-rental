@@ -63,6 +63,14 @@ import { normalizeRoomListPage, normalizeRoomListPageSize } from './room-list-pa
 const FlexibleBodySchema = z.object({}).passthrough();
 
 /**
+ * 规则保存默认仍是整份替换；工单基础设置只需要改一个键，
+ * 用 mergeRulePayload 让服务端把提交里的键合并进现有 payload，避免清掉同表其它开关。
+ */
+const UpsertRuleBodySchema = UpsertRuleRequestSchema.extend({
+  mergeRulePayload: z.boolean().optional(),
+});
+
+/**
  * 列表与统计共用的一层：把 query 上的字符串原样搬进服务层筛选对象。
  * 不做转换、不做缺省，转换（page / pageSize 夹取）只在 `normalizeRoomList*` 里。
  * 加新筛选项时两处都在这里改一次，避免列表有、统计没有。
@@ -1354,7 +1362,7 @@ export class PropertyController {
     @Param('scopeType', new ZodValidationPipe(ConfigScopeTypeSchema))
     scopeType: ReturnType<typeof ConfigScopeTypeSchema.parse>,
     @Param('scopeId', ParseUUIDPipe) scopeId: string,
-    @Body(new ZodValidationPipe(UpsertRuleRequestSchema)) body: ReturnType<typeof UpsertRuleRequestSchema.parse>,
+    @Body(new ZodValidationPipe(UpsertRuleBodySchema)) body: ReturnType<typeof UpsertRuleBodySchema.parse>,
   ) {
     return this.propertyService.upsertScopedRule(tenant, scopeType, scopeId, body);
   }

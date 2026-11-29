@@ -26,6 +26,7 @@ export function WorkOrderMoreFiltersDrawer({
   stores,
   communities,
   members,
+  frozen = false,
   onApply,
   onClose,
 }: {
@@ -35,7 +36,8 @@ export function WorkOrderMoreFiltersDrawer({
   stores: WorkOrderStoreOption[];
   communities: WorkOrderCommunityOption[];
   members: WorkOrderMemberOption[];
-  onApply: (next: WorkOrderMoreFilterState) => void;
+  frozen?: boolean;
+  onApply: (next: WorkOrderMoreFilterState, frozen: boolean, cleared: boolean) => void;
   onClose: () => void;
 }) {
   const isCleaning = kind === 'CLEANING';
@@ -53,8 +55,8 @@ export function WorkOrderMoreFiltersDrawer({
       open={open}
       value={value}
       emptyValue={INITIAL_WORK_ORDER_MORE_FILTERS}
-      frozen={false}
-      onApply={(next) => onApply(next)}
+      frozen={frozen}
+      onApply={onApply}
       onClose={onClose}
     >
       {(draft, onChange) => {

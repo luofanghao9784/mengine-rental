@@ -114,6 +114,19 @@ describe('房间「更多」菜单 action 接线', () => {
     }
   });
 
+  it('登记维修/保洁从列表「更多」进入房间详情同款补采表单', () => {
+    const repairBody = caseBodyThroughBreak('repair');
+    expect(repairBody.includes("setWorkOrderForm({ room: targetRoom, kind: 'REPAIR' })")).toBe(true);
+    expect(repairBody.includes('setWorkOrderModal')).toBe(false);
+    const cleanBody = caseBodyThroughBreak('clean');
+    expect(cleanBody.includes("setWorkOrderForm({ room: targetRoom, kind: 'CLEANING' })")).toBe(true);
+    expect(cleanBody.includes('setWorkOrderModal')).toBe(false);
+    expect(PAGE_SOURCE.includes('<VacantRepairDialog')).toBe(true);
+    expect(PAGE_SOURCE.includes('<CleaningRegisterDialog')).toBe(true);
+    expect(PAGE_SOURCE.includes('工单问题描述')).toBe(false);
+    expect(PAGE_SOURCE.includes('canManageWorkOrders')).toBe(true);
+  });
+
   it('菜单全部 action id 在 runRoomAction 里都有对应 case，不会落到 default 房间详情', () => {
     const ids = allMenuActionIds();
     expect(ids).toHaveLength(18);

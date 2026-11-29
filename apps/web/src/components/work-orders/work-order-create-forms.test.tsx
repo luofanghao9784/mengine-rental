@@ -14,6 +14,12 @@ import {
 } from './work-order-create-forms';
 
 const apiRequest = vi.hoisted(() => vi.fn(async () => ({ data: { orderNo: 'GD-WX-000001' } })));
+const queryState = vi.hoisted(() => ({
+  data: [{ id: 'member-a', displayName: '测试-勿用 员工A' }] as unknown,
+  isLoading: false,
+  error: null as Error | null,
+  lastOptions: null as null | { queryKey?: unknown[]; queryFn?: () => Promise<unknown> },
+}));
 
 vi.mock('@/lib/api', () => ({ apiRequest }));
 
@@ -22,7 +28,10 @@ vi.mock('@/components/auth-provider', () => ({
 }));
 
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({ data: [{ id: 'member-a', displayName: '测试-勿用 员工A' }] }),
+  useQuery: (options: { queryKey?: unknown[]; queryFn?: () => Promise<unknown> }) => {
+    queryState.lastOptions = options;
+    return { data: queryState.data, isLoading: queryState.isLoading, error: queryState.error };
+  },
   useQueryClient: () => ({ invalidateQueries: vi.fn(async () => undefined) }),
 }));
 
@@ -83,11 +92,19 @@ function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
   return button as HTMLButtonElement;
 }
 
+function resetQueryState() {
+  queryState.data = [{ id: 'member-a', displayName: '测试-勿用 员工A' }];
+  queryState.isLoading = false;
+  queryState.error = null;
+  queryState.lastOptions = null;
+}
+
 describe('空置维修表单', () => {
   let root: Root | null = null;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetQueryState();
   });
 
   afterEach(() => {
@@ -244,6 +261,127 @@ describe('空置维修表单', () => {
     expect(String(url)).not.toContain('sms');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('人员选项走工单专用接口并带门店，不走要求 system:org:manage 的 org/members', async () => {
+    apiRequest.mockImplementationOnce(async () => ({
+      data: [{ id: 'member-a', displayName: '测试-勿用 员工A' }],
+    }) as unknown as { data: { orderNo: string } });
+    render(
+      createElement(VacantRepairDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose: () => undefined,
+      }),
+    );
+    expect(queryState.lastOptions?.queryKey).toEqual(['work-order-form-members', 'store-a']);
+    const members = await queryState.lastOptions?.queryFn?.();
+    expect(members).toEqual([{ id: 'member-a', displayName: '测试-勿用 员工A' }]);
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    const [url] = (apiRequest as unknown as { mock: { calls: Array<[string]> } }).mock.calls[0];
+    expect(url).toBe('/api/v1/work-orders/form-members?storeId=store-a');
+    expect(url).not.toContain('/api/v1/org/members');
+  });
+
+  it('人员加载失败与确实无人可选分开提示', () => {
+    queryState.data = undefined;
+    queryState.error = new Error('403 Forbidden');
+    const failed = render(
+      createElement(VacantRepairDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose: () => undefined,
+      }),
+    );
+    expect(failed.host.textContent).toContain('人员加载失败，请稍后重试');
+    expect(failed.host.textContent).not.toContain('暂无可选人员');
+    const select = failed.host.querySelector('button[aria-label="维修人"]') as HTMLButtonElement;
+    expect(select.disabled).toBe(true);
+    act(() => {
+      failed.root.unmount();
+    });
+    queryState.data = [];
+    queryState.error = null;
+    const empty = render(
+      createElement(VacantRepairDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose: () => undefined,
+      }),
+    );
+    expect(empty.host.textContent).toContain('暂无可选人员');
+    expect(empty.host.textContent).not.toContain('人员加载失败');
+    act(() => {
+      empty.root.unmount();
+    });
+    document.body.innerHTML = '';
+  });
+
+  it('上传协议未采集时选择前禁用，不显示已选张数', () => {
+    const view = render(
+      createElement(VacantRepairDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose: () => undefined,
+      }),
+    );
+    root = view.root;
+    const upload = buttonByText(view.host, '点击上传');
+    expect(upload.disabled).toBe(true);
+    expect(upload.getAttribute('title')).toBe('上传协议待采集');
+    expect(view.host.querySelector('input[type="file"]')).toBeNull();
+    expect(view.host.textContent).toContain('上传协议待采集，暂不可选择图片');
+    expect(view.host.textContent).not.toContain('已选');
+  });
+
+  it('提交中禁用关闭，且第一次请求成功不关闭重开的第二次草稿', async () => {
+    const onClose = vi.fn();
+    let resolveFirst: ((value: { data: { orderNo: string } }) => void) | null = null;
+    apiRequest.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve as (value: { data: { orderNo: string } }) => void;
+        }),
+    );
+    const first = render(
+      createElement(VacantRepairDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose,
+      }),
+    );
+    setInputValue(first.host.querySelector('input[aria-label="期望日期"]') as HTMLInputElement, '2026-12-01');
+    chooseCombo(first.host, '维修人', '测试-勿用 员工A');
+    act(() => {
+      (first.host.querySelector('input[type="radio"][name="vacant-repair-responsibility"][value="COMPANY"]') as HTMLInputElement).click();
+    });
+    setInputValue(first.host.querySelector('textarea[aria-label="报修事件"]') as HTMLTextAreaElement, '冰箱不制冷');
+    await act(async () => {
+      buttonByText(first.host, '确认').click();
+      await Promise.resolve();
+    });
+    expect(buttonByText(first.host, '关闭').disabled).toBe(true);
+    act(() => {
+      buttonByText(first.host, '关闭').click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => {
+      first.root.unmount();
+    });
+    const second = render(
+      createElement(VacantRepairDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose,
+      }),
+    );
+    root = second.root;
+    await act(async () => {
+      resolveFirst?.({ data: { orderNo: 'GD-WX-OLD' } });
+      await Promise.resolve();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(second.host.querySelector('[data-testid="vacant-repair-dialog"]')).not.toBeNull();
+  });
 });
 
 describe('登记保洁表单', () => {
@@ -251,6 +389,7 @@ describe('登记保洁表单', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetQueryState();
   });
 
   afterEach(() => {
@@ -370,5 +509,70 @@ describe('登记保洁表单', () => {
     expect(init.body.timeSlot).toBeNull();
     expect(init.body.responsibility).toBe('TENANT');
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('保洁图片上传同样在协议未采集时禁用并明确提示', () => {
+    const view = render(
+      createElement(CleaningRegisterDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose: () => undefined,
+      }),
+    );
+    root = view.root;
+    const upload = buttonByText(view.host, '点击上传');
+    expect(upload.disabled).toBe(true);
+    expect(upload.getAttribute('title')).toBe('上传协议待采集');
+    expect(view.host.querySelector('input[type="file"]')).toBeNull();
+    expect(view.host.textContent).toContain('上传协议待采集，暂不可选择图片');
+    expect(view.host.textContent).not.toContain('已选');
+  });
+
+  it('保洁提交中禁用关闭，且过期请求成功不关闭重开草稿', async () => {
+    const onClose = vi.fn();
+    let resolveFirst: ((value: { data: { orderNo: string } }) => void) | null = null;
+    apiRequest.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve as (value: { data: { orderNo: string } }) => void;
+        }),
+    );
+    const first = render(
+      createElement(CleaningRegisterDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose,
+      }),
+    );
+    setInputValue(first.host.querySelector('input[aria-label="期望日期"]') as HTMLInputElement, '2026-12-01');
+    chooseCombo(first.host, '保洁人员', '测试-勿用 员工A');
+    chooseCombo(first.host, '保洁类型', '空房保洁');
+    setInputValue(first.host.querySelector('textarea[aria-label="保洁详情"]') as HTMLTextAreaElement, '退房保洁');
+    await act(async () => {
+      buttonByText(first.host, '确认').click();
+      await Promise.resolve();
+    });
+    expect(buttonByText(first.host, '关闭').disabled).toBe(true);
+    act(() => {
+      buttonByText(first.host, '关闭').click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => {
+      first.root.unmount();
+    });
+    const second = render(
+      createElement(CleaningRegisterDialog, {
+        roomId: 'room-a',
+        storeId: 'store-a',
+        onClose,
+      }),
+    );
+    root = second.root;
+    await act(async () => {
+      resolveFirst?.({ data: { orderNo: 'GD-BJ-OLD' } });
+      await Promise.resolve();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(second.host.querySelector('[data-testid="cleaning-register-dialog"]')).not.toBeNull();
   });
 });

@@ -368,6 +368,40 @@ export class OperationsService {
     });
   }
 
+  /**
+   * 工单表单人员选项：权限跟工单管理走，不复用要求 system:org:manage 的 /org/members。
+   * 必须同时受租户与门店/数据范围约束；只返回在职与试用人员。
+   */
+  async listWorkOrderFormMembers(tenant: TenantContext, storeId?: string) {
+    if (storeId) {
+      assertStoreIdInTenantScope(tenant, storeId, '门店不存在或超出数据权限范围');
+    }
+    const allowedStores = storeId ? [storeId] : resolveAllowedStoreIds(tenant);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const members = await tx.companyMember.findMany({
+        where: {
+          companyId: tenant.companyId,
+          employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
+          isDisabled: false,
+          ...(allowedStores === null ? {} : { storeId: { in: allowedStores } }),
+        },
+        select: {
+          id: true,
+          displayName: true,
+          storeId: true,
+          store: { select: { storeName: true } },
+        },
+        orderBy: [{ storeId: 'asc' }, { displayName: 'asc' }],
+      });
+      return members.map((member) => ({
+        id: member.id,
+        displayName: member.displayName,
+        storeId: member.storeId,
+        storeName: member.store.storeName,
+      }));
+    });
+  }
+
   async listWorkOrders(
     tenant: TenantContext,
     filters: WorkOrderListFilters,
@@ -513,7 +547,8 @@ export class OperationsService {
             dispatcherName: o.dispatcher?.displayName ?? null,
             dispatchedAt: o.dispatchedAt?.toISOString() ?? null,
             assigneeName: o.assignee?.displayName ?? null,
-            taskClaimLabel: o.assigneeMemberId ? '已领取' : '未领取',
+            taskClaimLabel:
+              o.dispatcherMemberId || o.dispatchedAt ? '已领取' : '未领取',
             confirmerName: o.confirmer?.displayName ?? null,
             butlerMemberId: o.butlerMemberId,
             butlerName: o.butler?.displayName ?? null,
@@ -614,7 +649,13 @@ export class OperationsService {
       const gatePayload = (gateConfig?.rulePayload || {}) as { repairPreAudit?: boolean };
       const prefix = input.kind === 'CLEANING' ? 'GD-BJ' : input.kind === 'PATROL' ? 'GD-XF' : 'GD-WX';
       const orderNo = `${prefix}-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
-      const needPreAudit = input.source === 'WECHAT_TENANT' || Boolean(gatePayload.repairPreAudit);
+      // 基础设置里的「维修、保洁登记后需审核」只作用于 PC/APP 的维修/保洁登记，
+      // 不把巡房转维修、系统自动单等一并拉进前置审批；微信报修原本强制前审保持不变。
+      const staffRepairOrCleaning =
+        (input.kind === 'REPAIR' || input.kind === 'CLEANING') &&
+        (input.source === 'PC' || input.source === 'APP');
+      const needPreAudit =
+        input.source === 'WECHAT_TENANT' || (staffRepairOrCleaning && Boolean(gatePayload.repairPreAudit));
 
       const created = await tx.repairWorkOrder.create({
         data: {

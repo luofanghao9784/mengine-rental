@@ -186,6 +186,15 @@ export class OperationsController {
   // ============================================================================
   // Omni-channel Work Orders (Repair / Cleaning / Patrol)
   // ============================================================================
+  @Get('work-orders/form-members')
+  @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
+  listWorkOrderFormMembers(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    return this.operationsService.listWorkOrderFormMembers(tenant, storeId);
+  }
+
   @Get('work-orders/summary')
   @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
   getWorkOrderSummary(

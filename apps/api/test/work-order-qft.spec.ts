@@ -93,6 +93,7 @@ interface OrderRow {
   partsCost: string;
   progressLabel: string;
   taskClaimLabel: string;
+  assigneeName?: string | null;
   handbackLabel: string;
   visitResultLabel: string;
   visitRatingAt: string | null;
@@ -104,6 +105,7 @@ interface OrderRow {
   timeSlot: string | null;
   registrarLabel: string;
   completedAtLabel: string;
+  preAuditStatus?: string;
   version: number;
 }
 
@@ -332,8 +334,8 @@ describe('维修保洁对齐全房通', () => {
   async function createOrder(input: {
     roomId: string;
     storeId: string;
-    kind?: 'REPAIR' | 'CLEANING';
-    source?: 'PC' | 'WECHAT_TENANT';
+    kind?: 'REPAIR' | 'CLEANING' | 'PATROL';
+    source?: 'PC' | 'WECHAT_TENANT' | 'SYSTEM_AUTO';
     description: string;
     collectCost: string;
     partsCost?: string;
@@ -379,6 +381,27 @@ describe('维修保洁对齐全房通', () => {
     const res = await req('GET', `/api/v1/work-orders/summary?${query}`, { token });
     expect(res.status).toBe(200);
     return res.json?.data as SummaryBody;
+  }
+
+  async function readAuditGatePayload(): Promise<Record<string, unknown>> {
+    const res = await req('GET', '/api/v1/rules/effective?ruleDomain=AUDIT_GATE', { token: adminToken });
+    expect(res.status).toBe(200);
+    const rules = res.json?.data as Array<{ ruleKey: string; effectiveValue?: Record<string, unknown> }>;
+    return (rules.find((rule) => rule.ruleKey === 'contract_gates')?.effectiveValue ?? {}) as Record<string, unknown>;
+  }
+
+  async function putAuditGatePayload(payload: Record<string, unknown>, merge = false) {
+    const res = await req('PUT', `/api/v1/rules/COMPANY/${DEMO_IDS.companyAlpha}`, {
+      token: adminToken,
+      body: {
+        ruleDomain: 'AUDIT_GATE',
+        ruleKey: 'contract_gates',
+        rulePayload: payload,
+        ...(merge ? { mergeRulePayload: true } : {}),
+      },
+    });
+    expect(res.status).toBe(200);
+    return (res.json?.data as { rulePayload: Record<string, unknown> }).rulePayload;
   }
 
   function rowsOf(res: { json: { data?: unknown } | null }): OrderRow[] {
@@ -647,8 +670,126 @@ describe('维修保洁对齐全房通', () => {
     expect(row.repairItemLabel).toBe('电器类/冰箱');
     expect(row.timeSlot).toBe('上午都可以');
     expect(row.progressLabel).toBe('待派单');
-    expect(row.taskClaimLabel).toBe('已领取');
+    expect(row.taskClaimLabel).toBe('未领取');
     expect(row.collectCost).toBe('0.00');
+  });
+
+  it('仅工单管理权限即可拉取范围内表单人员并提交，不依赖 system:org:manage', async () => {
+    const storeScoped = await req('GET', `/api/v1/work-orders/form-members?storeId=${DEMO_IDS.storePudong}`, {
+      token: tokens.r5,
+    });
+    expect(storeScoped.status).toBe(200);
+    const memberRows = storeScoped.json?.data as Array<{ id: string; displayName: string; storeId: string }>;
+    expect(memberRows.some((member) => member.id === memberIds.r5)).toBe(true);
+    expect(memberRows.every((member) => member.storeId === DEMO_IDS.storePudong)).toBe(true);
+    expect(memberRows.some((member) => member.id === memberIds.r8)).toBe(false);
+    const denied = await req('GET', `/api/v1/work-orders/form-members?storeId=${DEMO_IDS.storePudong}`, {
+      token: tokens.r7,
+    });
+    expect(denied.status).toBe(403);
+    const outOfScope = await req('GET', `/api/v1/work-orders/form-members?storeId=${DEMO_IDS.storePudong}`, {
+      token: tokens.r8,
+    });
+    expect(outOfScope.status).toBe(404);
+
+    const description = `${formTag} 工单权限提交`;
+    const created = await req('POST', '/api/v1/work-orders', {
+      token: tokens.r5,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        roomId: phoneRoomId,
+        kind: 'REPAIR',
+        source: 'PC',
+        categoryCode: '空置维修',
+        repairItemLabel: '电器类/冰箱',
+        timeSlot: '上午都可以',
+        description,
+        directEnterRepair: false,
+        responsibility: 'COMPANY',
+        collectCost: '0.00',
+        partsCost: '0.00',
+        assigneeMemberId: memberIds.r5,
+      },
+    });
+    expect(created.status).toBe(201);
+    orderIds.push((created.json?.data as { id: string }).id);
+    const rows = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(description)}&pageSize=20`));
+    const row = rows.find((item) => item.id === (created.json?.data as { id: string }).id) as OrderRow;
+    expect(row.assigneeName).toBe('测试-勿用 管家');
+    expect(row.taskClaimLabel).toBe('未领取');
+    expect(row.repairItemLabel).toBe('电器类/冰箱');
+  });
+
+  it('基础设置按键合并不覆盖其它审核门，且维修前审只作用于 PC/APP 维修保洁', async () => {
+    const original = await readAuditGatePayload();
+    const tag = `测试-勿用 前审${stamp}`;
+    try {
+      await putAuditGatePayload({
+        ...original,
+        tenantCheckout: true,
+        repairCreditPost: true,
+        repairPreAudit: false,
+      });
+      const merged = await putAuditGatePayload({ repairPreAudit: true }, true);
+      expect(merged.repairPreAudit).toBe(true);
+      expect(merged.tenantCheckout).toBe(true);
+      expect(merged.repairCreditPost).toBe(true);
+      const persisted = await readAuditGatePayload();
+      expect(persisted.repairPreAudit).toBe(true);
+      expect(persisted.tenantCheckout).toBe(true);
+      expect(persisted.repairCreditPost).toBe(true);
+
+      const pcId = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${tag} PC维修`,
+        collectCost: '0.00',
+        assigneeMemberId: memberIds.r5,
+      });
+      const systemId = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        source: 'SYSTEM_AUTO',
+        description: `${tag} 系统自动`,
+        collectCost: '0.00',
+      });
+      const patrolId = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        kind: 'PATROL',
+        description: `${tag} 巡房`,
+        collectCost: '0.00',
+      });
+      const wechatId = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        source: 'WECHAT_TENANT',
+        description: `${tag} 微信报修`,
+        collectCost: '0.00',
+      });
+      const listed = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}&pageSize=20`));
+      const byId = new Map(listed.map((row) => [row.id, row]));
+      expect(byId.get(pcId)?.progressLabel).toBe('待客服审核');
+      expect(byId.get(pcId)?.preAuditStatus).toBe('PENDING');
+      expect(byId.get(pcId)?.taskClaimLabel).toBe('未领取');
+      expect(byId.get(systemId)?.progressLabel).toBe('待派单');
+      expect(byId.get(systemId)?.preAuditStatus).toBe('NOT_REQUIRED');
+      expect(byId.get(patrolId)?.progressLabel).toBe('待派单');
+      expect(byId.get(patrolId)?.preAuditStatus).toBe('NOT_REQUIRED');
+      expect(byId.get(wechatId)?.progressLabel).toBe('待客服审核');
+      expect(byId.get(wechatId)?.preAuditStatus).toBe('PENDING');
+
+      const approved = await req('POST', `/api/v1/work-orders/${pcId}/transition`, {
+        token: adminToken,
+        body: { nextStatus: 'SUBMITTED', version: 1 },
+      });
+      expect(approved.status).toBe(200);
+      const afterApprove = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`${tag} PC维修`)}&pageSize=20`))[0];
+      expect(afterApprove.progressLabel).toBe('待派单');
+      expect(afterApprove.taskClaimLabel).toBe('未领取');
+    } finally {
+      await putAuditGatePayload(original);
+    }
   });
 
   it('金额核对：维修含 A+B 为 350.50/80.00，保洁为 60.00，只剩 B 为 150.50/0.00', async () => {

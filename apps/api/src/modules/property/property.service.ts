@@ -2302,6 +2302,8 @@ export class PropertyService {
       businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT' | null;
       ruleKey: string;
       rulePayload: Record<string, unknown>;
+      /** 为 true 时把提交的键合并到现有 payload，而不是整份替换。 */
+      mergeRulePayload?: boolean;
     },
   ) {
     if (scopeType === 'COMPANY') {
@@ -2363,7 +2365,28 @@ export class PropertyService {
       }
 
       // 权限与范围检查全部通过后才做逾期费校验/规范化，避免非法 payload 抢先返回 400。
-      const rulePayload: Record<string, unknown> = { ...input.rulePayload };
+      const existingForMerge = input.mergeRulePayload
+        ? await tx.businessRuleConfig.findUnique({
+            where: {
+              companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+                companyId: tenant.companyId,
+                scopeType,
+                scopeId,
+                ruleDomain: input.ruleDomain,
+                ruleKey: input.ruleKey,
+              },
+            },
+            select: { rulePayload: true },
+          })
+        : null;
+      const previousPayload =
+        existingForMerge?.rulePayload && typeof existingForMerge.rulePayload === 'object'
+          ? (existingForMerge.rulePayload as Record<string, unknown>)
+          : {};
+      const rulePayload: Record<string, unknown> = {
+        ...previousPayload,
+        ...input.rulePayload,
+      };
       if (input.ruleKey === 'qft_lease_preferences' && rulePayload.overdueFee !== undefined) {
         const overdueFeeMessage = validateOverdueFeeConfig(rulePayload.overdueFee);
         if (overdueFeeMessage) {

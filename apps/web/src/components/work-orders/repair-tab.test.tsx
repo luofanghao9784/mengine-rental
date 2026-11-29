@@ -5,7 +5,7 @@ import type { ReactElement } from 'react';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   INITIAL_WORK_ORDER_MORE_FILTERS,
   REPAIR_COLUMN_HEADERS,
@@ -32,6 +32,12 @@ function normalizedText(element: Element | null | undefined) {
   return (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
 }
 
+function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
+  const button = [...host.querySelectorAll('button')].find((item) => item.textContent?.trim() === text);
+  if (!button) throw new Error(`button ${text} not found`);
+  return button as HTMLButtonElement;
+}
+
 function rowCellText(host: HTMLElement, header: string, rowIndex = 0) {
   const headers = [...host.querySelectorAll('thead th')].map((cell) => normalizedText(cell));
   const columnIndex = headers.indexOf(header);
@@ -47,6 +53,21 @@ function summarySegments(host: HTMLElement) {
 }
 
 const noop = () => undefined;
+
+function chooseCombo(host: HTMLElement, label: string, option: string) {
+  const trigger = host.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
+  if (!trigger) throw new Error(`combobox ${label} not found`);
+  act(() => {
+    trigger.click();
+  });
+  const target = [...document.querySelectorAll('[role="listbox"] [role="option"]')].find(
+    (item) => item.textContent?.trim() === option,
+  ) as HTMLButtonElement | undefined;
+  if (!target) throw new Error(`option ${option} not found in ${label}`);
+  act(() => {
+    target.click();
+  });
+}
 
 function props(overrides: Partial<WorkOrderTabProps> = {}): WorkOrderTabProps {
   return {
@@ -368,6 +389,14 @@ describe('维修 tab', () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     expect(document.querySelector('[role="menu"][aria-label="其他操作"]')).toBeNull();
+    act(() => {
+      more?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelector('[role="menu"][aria-label="其他操作"]')).not.toBeNull();
+    act(() => {
+      document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(document.querySelector('[role="menu"][aria-label="其他操作"]')).toBeNull();
     expect(rowCellText(view.host, '任务领取')).toBe('未领取');
     expect(rowCellText(view.host, '进展')).toBe('待派单');
     expect(rowCellText(view.host, '是否交差')).toBe('未交差');
@@ -401,6 +430,66 @@ describe('维修 tab', () => {
     );
     root = view.root;
     expect(rowCellText(view.host, '期望时间')).toBe('2026-12-01 00:00 上午都可以');
+  });
+
+  it('更多筛选空店面不清顶栏店面，工单管家进入筛选，冻结条件展示不丢弃', () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value: vi.fn(),
+    });
+    try {
+      const onFiltersChange = vi.fn();
+      const onMoreFiltersChange = vi.fn();
+      const view = render(
+        createElement(
+          RepairTab,
+          props({
+            filters: { statMonth: '', storeId: 'store-a', categoryCode: '', doorNumber: '', keyword: '' },
+            onFiltersChange,
+            onMoreFiltersChange,
+          }),
+        ),
+      );
+      root = view.root;
+      act(() => {
+        buttonByText(view.host, '更多筛选').click();
+      });
+      const dialog = view.host.querySelector('dialog');
+      expect(dialog).not.toBeNull();
+      chooseCombo(view.host, '工单管家', '测试-勿用 员工A');
+      const freeze = dialog?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      act(() => {
+        freeze.click();
+      });
+      const search = [...(dialog?.querySelectorAll('button') ?? [])].find(
+        (button) => button.textContent?.trim() === '搜索',
+      ) as HTMLButtonElement;
+      act(() => {
+        search.click();
+      });
+      const lastFilters = onFiltersChange.mock.calls[onFiltersChange.mock.calls.length - 1][0] as {
+        storeId: string;
+        butlerMemberId?: string;
+      };
+      expect(lastFilters.storeId).toBe('store-a');
+      expect(lastFilters.butlerMemberId).toBe('member-a');
+      const lastMore = onMoreFiltersChange.mock.calls[onMoreFiltersChange.mock.calls.length - 1][0] as {
+        storeId: string;
+        butlerMemberId?: string;
+      };
+      expect(lastMore.storeId).toBe('store-a');
+      expect(lastMore.butlerMemberId).toBe('member-a');
+      const frozen = normalizedText(view.host.querySelector('[data-testid="work-order-frozen-conditions"]'));
+      expect(frozen.includes('店面：测试-勿用 门店A')).toBe(true);
+      expect(frozen.includes('工单管家：测试-勿用 员工A')).toBe(true);
+    } finally {
+      Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
+      Reflect.deleteProperty(HTMLDialogElement.prototype, 'close');
+    }
   });
 
   it('无工单权限时页面提示无工单权限', () => {

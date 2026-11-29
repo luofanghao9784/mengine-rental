@@ -14,6 +14,11 @@ import {
 } from './work-order-settings';
 
 const apiRequest = vi.hoisted(() => vi.fn(async () => ({ data: {} })));
+const queryState = vi.hoisted(() => ({
+  data: [] as unknown,
+  isLoading: false,
+  error: null as Error | null,
+}));
 
 vi.mock('@/lib/api', () => ({ apiRequest }));
 
@@ -22,7 +27,7 @@ vi.mock('@/components/auth-provider', () => ({
 }));
 
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({ data: [] }),
+  useQuery: () => ({ data: queryState.data, isLoading: queryState.isLoading, error: queryState.error }),
 }));
 
 const stores = [
@@ -46,11 +51,29 @@ function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
   return button as HTMLButtonElement;
 }
 
+function mondayKey(): string {
+  const now = new Date();
+  const day = now.getDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + diff);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${monday.getFullYear()}-${pad(monday.getMonth() + 1)}-${pad(monday.getDate())}`;
+}
+
+function scheduleCell(host: HTMLElement, rowIndex: number, dayIndex: number): string {
+  const row = host.querySelectorAll('[data-testid="work-order-schedule-settings"] tbody tr')[rowIndex];
+  const cells = [...(row?.querySelectorAll('td') ?? [])];
+  return (cells[dayIndex + 1]?.textContent ?? '').trim();
+}
+
 describe('维修保洁设置页', () => {
   let root: Root | null = null;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    queryState.data = [];
+    queryState.isLoading = false;
+    queryState.error = null;
   });
 
   afterEach(() => {
@@ -111,6 +134,58 @@ describe('维修保洁设置页', () => {
     expect(view.host.textContent).toContain('班次设置待采集');
     expect(view.host.querySelector('dialog')).toBeNull();
     expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('排班周历显示全公司通用班次，且有效班次优先于停用班次', () => {
+    const monday = mondayKey();
+    queryState.data = {
+      items: [
+        {
+          id: 'plan-global',
+          storeId: null,
+          shiftDate: monday,
+          shiftType: 'MORNING',
+          startTime: '08:00',
+          endTime: '10:00',
+          workOrderKinds: ['REPAIR'],
+          isActive: true,
+        },
+        {
+          id: 'plan-store-inactive',
+          storeId: 'store-a',
+          shiftDate: monday,
+          shiftType: 'NIGHT',
+          startTime: '20:00',
+          endTime: '22:00',
+          workOrderKinds: ['REPAIR'],
+          isActive: false,
+        },
+        {
+          id: 'plan-store-active',
+          storeId: 'store-a',
+          shiftDate: monday,
+          shiftType: 'AFTERNOON',
+          startTime: '12:00',
+          endTime: '18:00',
+          workOrderKinds: ['REPAIR'],
+          isActive: true,
+        },
+        {
+          id: 'plan-store-b-inactive',
+          storeId: 'store-b',
+          shiftDate: monday,
+          shiftType: 'NIGHT',
+          startTime: '20:00',
+          endTime: '22:00',
+          workOrderKinds: ['REPAIR'],
+          isActive: false,
+        },
+      ],
+    };
+    const view = renderSettings();
+    root = view.root;
+    expect(scheduleCell(view.host, 0, 0)).toBe('午班 12:00-18:00');
+    expect(scheduleCell(view.host, 1, 0)).toBe('早班 08:00-10:00');
   });
 
   it('短信设置逐字铺 8 个模板、触发模式、状态开关与预览/修改/还原/模拟发送', () => {
@@ -230,5 +305,72 @@ describe('维修保洁设置页', () => {
     expect(init.body.ruleDomain).toBe('AUDIT_GATE');
     expect(init.body.ruleKey).toBe('contract_gates');
     expect(init.body.rulePayload).toEqual({ repairPreAudit: true });
+    expect(init.body.mergeRulePayload).toBe(true);
+  });
+
+  it('基础设置读取失败或未就绪时明确提示并禁止保存', () => {
+    queryState.isLoading = true;
+    const loading = renderSettings();
+    act(() => {
+      buttonByText(loading.host, '基础设置').click();
+    });
+    const loadingSave = buttonByText(loading.host, '保存');
+    expect(loading.host.textContent).toContain('规则读取中（未就绪），暂不可保存');
+    expect(loadingSave.disabled).toBe(true);
+    act(() => {
+      loading.root.unmount();
+    });
+    document.body.innerHTML = '';
+
+    queryState.isLoading = false;
+    queryState.error = new Error('403 Forbidden');
+    const failed = renderSettings();
+    root = failed.root;
+    act(() => {
+      buttonByText(failed.host, '基础设置').click();
+    });
+    const failedSave = buttonByText(failed.host, '保存');
+    expect(failed.host.textContent).toContain('无权读取或读取失败，暂不可保存');
+    expect(failedSave.disabled).toBe(true);
+    act(() => {
+      failedSave.click();
+    });
+    expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('基础设置只提交 repairPreAudit 并让服务端合并，不把旧快照其它键写回', async () => {
+    queryState.data = [
+      {
+        ruleKey: 'contract_gates',
+        effectiveValue: { tenantCheckout: true, repairCreditPost: true, repairPreAudit: true },
+      },
+    ];
+    const view = renderSettings();
+    root = view.root;
+    act(() => {
+      buttonByText(view.host, '基础设置').click();
+    });
+    expect(view.host.querySelector('[data-testid="work-order-audit-rule-state"]')?.textContent).toBe(
+      '当前规则：开启',
+    );
+    const toggle = view.host.querySelector(
+      `input[aria-label="${WORK_ORDER_BASE_SETTING_TEXTS.switch}"]`,
+    ) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    act(() => {
+      toggle.click();
+    });
+    await act(async () => {
+      buttonByText(view.host, '保存').click();
+      await Promise.resolve();
+    });
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    const [, init] = (apiRequest as unknown as {
+      mock: { calls: Array<[string, { method: string; body: Record<string, unknown> }]> };
+    }).mock.calls[0];
+    expect(init.body.rulePayload).toEqual({ repairPreAudit: false });
+    expect(init.body.mergeRulePayload).toBe(true);
+    expect(JSON.stringify(init.body)).not.toContain('tenantCheckout');
+    expect(JSON.stringify(init.body)).not.toContain('repairCreditPost');
   });
 });

@@ -3,7 +3,7 @@
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CLEANING_COLUMN_HEADERS, CleaningTab } from './cleaning-tab';
 import {
   CLEANING_TYPE_OPTIONS,
@@ -182,5 +182,21 @@ describe('保洁 tab', () => {
     expect(rowCellText(view.host, '客户电话')).toBe('138****0000');
     expect(rowCellText(view.host, '户型')).toBe('2室1厅');
     expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('***元');
+    expect(view.host.textContent?.includes('0.00元')).toBe(false);
+  });
+
+  it('切到保洁时清掉维修类型，避免保洁列表被维修类型滤空', () => {
+    const onFiltersChange = vi.fn();
+    const onMoreFiltersChange = vi.fn();
+    renderTab({
+      filters: { statMonth: '', storeId: 'store-a', categoryCode: '租客报修', doorNumber: '', keyword: '' },
+      onFiltersChange,
+      onMoreFiltersChange,
+    });
+    const calls = onFiltersChange.mock.calls as unknown as Array<[Record<string, unknown>]>;
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    const last = calls[calls.length - 1][0];
+    expect(last.categoryCode).toBe('');
+    expect(last.storeId).toBe('store-a');
   });
 });

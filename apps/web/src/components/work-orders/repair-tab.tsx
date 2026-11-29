@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, RotateCcw, Search } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import { QftPagination } from '@/components/qft-pagination';
@@ -106,6 +106,7 @@ export interface WorkOrderFilterState {
   categoryCode: string;
   doorNumber: string;
   keyword: string;
+  butlerMemberId?: string;
 }
 
 /** 更多筛选抽屉里已采到的字段。未接后端筛选的字段先保留在本地状态，不编服务端行为。 */
@@ -184,6 +185,61 @@ export interface WorkOrderCommunityOption {
 export interface WorkOrderMemberOption {
   id: string;
   displayName: string;
+}
+
+/** 把「全选条件冻结到列表」的非空条件转成可展示的标签，空抽屉直接搜索时不丢顶栏条件。 */
+export function getFrozenWorkOrderConditions(
+  state: WorkOrderMoreFilterState,
+  stores: WorkOrderStoreOption[],
+  members: WorkOrderMemberOption[],
+): Array<{ key: string; label: string; value: string }> {
+  const storeName = stores.find((store) => store.id === state.storeId)?.storeName ?? '';
+  const memberName = (id: string) => members.find((member) => member.id === id)?.displayName ?? '';
+  const conditions: Array<{ key: string; label: string; value: string }> = [];
+  const push = (key: string, label: string, value: string | null | undefined) => {
+    if (value && value.trim()) conditions.push({ key, label, value });
+  };
+  push('statMonth', '统计月份', state.statMonth);
+  push('storeId', '店面', storeName);
+  push('categoryCode', '类型', state.categoryCode === '全部' ? '' : state.categoryCode);
+  push('doorNumber', '门牌号', state.doorNumber);
+  push('handback', '是否交差', state.handback);
+  push('areaName', '区域', state.areaName);
+  push('communityId', '物业地址', state.communityId);
+  push('building', '座幢', state.building);
+  push('unit', '单元', state.unit);
+  push('visitStatus', '是否回访', state.visitStatus);
+  push('businessType', '业务类型', state.businessType);
+  push('assigneeMemberId', '人员', memberName(state.assigneeMemberId));
+  push('allowDirectEnter', '是否允许直接进门', state.allowDirectEnter);
+  push('dispatcherMemberId', '派单人', memberName(state.dispatcherMemberId));
+  push('butlerMemberId', '工单管家', memberName(state.butlerMemberId));
+  push('taskClaim', '领取任务', state.taskClaim);
+  push('registrarMemberId', '登记人', memberName(state.registrarMemberId));
+  push(
+    'expectedRange',
+    '时间段',
+    state.expectedAtStart || state.expectedAtEnd
+      ? `${state.expectedAtStart || '不限'} 至 ${state.expectedAtEnd || '不限'}`
+      : '',
+  );
+  push(
+    'completedRange',
+    '完成时间',
+    state.completedAtStart || state.completedAtEnd
+      ? `${state.completedAtStart || '不限'} 至 ${state.completedAtEnd || '不限'}`
+      : '',
+  );
+  push(
+    'visitRange',
+    '回访时间',
+    state.visitAtStart || state.visitAtEnd
+      ? `${state.visitAtStart || '不限'} 至 ${state.visitAtEnd || '不限'}`
+      : '',
+  );
+  push('houseCode', '房源编号', state.houseCode);
+  push('orderNo', '编号', state.orderNo);
+  return conditions;
 }
 
 export interface WorkOrderSummaryNumbers {
@@ -344,13 +400,42 @@ export function FilterAndTools({
   props: WorkOrderTabProps;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
+  const [frozenFilters, setFrozenFilters] = useState<WorkOrderMoreFilterState | null>(null);
   const patch = (partial: Partial<WorkOrderFilterState>) => props.onFiltersChange({ ...props.filters, ...partial });
   const options = typeOptionsOf(typeLabel);
+  const filterState = props.filters;
+  const moreFilterState = props.moreFilters;
+  const { onFiltersChange, onMoreFiltersChange } = props;
+
+  // 维修类型与保洁类型的选项不同，切换 tab 后不能把上一类的类型继续带到另一类，避免把列表滤空。
+  useEffect(() => {
+    const current = filterState.categoryCode;
+    if (!current || current === '全部') return;
+    if (!options.includes(current)) {
+      onFiltersChange({ ...filterState, categoryCode: '' });
+      onMoreFiltersChange({ ...moreFilterState, categoryCode: '' });
+    }
+  }, [options, filterState, moreFilterState, onFiltersChange, onMoreFiltersChange]);
+
+  const reset = () => {
+    setFrozenFilters(null);
+    props.onReset();
+  };
+  const frozenConditions = frozenFilters
+    ? getFrozenWorkOrderConditions(frozenFilters, props.stores, props.members)
+    : [];
+  const drawerValue: WorkOrderMoreFilterState = {
+    ...props.moreFilters,
+    statMonth: props.moreFilters.statMonth || props.filters.statMonth,
+    storeId: props.moreFilters.storeId || props.filters.storeId,
+    categoryCode: props.moreFilters.categoryCode || props.filters.categoryCode,
+    doorNumber: props.moreFilters.doorNumber || props.filters.doorNumber,
+  };
   return (
     <>
       <div className="mw-saas-sheet-toolbar">
         <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className="mw-btn mw-btn-outline" onClick={props.onReset}>
+          <button type="button" className="mw-btn mw-btn-outline" onClick={reset}>
             默认视图
           </button>
           <button type="button" className="mw-btn mw-btn-outline" onClick={props.onOpenSettings}>
@@ -415,29 +500,54 @@ export function FilterAndTools({
           <button type="button" className="mw-btn mw-btn-outline" onClick={() => setMoreOpen(true)}>
             更多筛选
           </button>
-          <button type="button" className="mw-btn mw-btn-outline" onClick={props.onReset}>
+          <button type="button" className="mw-btn mw-btn-outline" onClick={reset}>
             <RotateCcw className="h-3 w-3" />
             重置
           </button>
         </div>
       </div>
+      {frozenConditions.length > 0 && (
+        <div
+          data-testid="work-order-frozen-conditions"
+          className="flex flex-wrap items-center gap-1.5 px-4 pt-2 text-[11.5px] text-[#526077]"
+        >
+          <span className="text-[#8b8fa3]">已冻结条件：</span>
+          {frozenConditions.map((condition) => (
+            <span key={condition.key} className="rounded-full border border-[#dce4ec] bg-[#f7f9fc] px-2 py-0.5">
+              {condition.label}：{condition.value}
+            </span>
+          ))}
+        </div>
+      )}
       <WorkOrderMoreFiltersDrawer
         open={moreOpen}
         kind={typeLabel === '保洁类型' ? 'CLEANING' : 'REPAIR'}
-        value={props.moreFilters}
+        value={drawerValue}
+        frozen={Boolean(frozenFilters)}
         stores={props.stores}
         communities={props.communities}
         members={props.members}
         onClose={() => setMoreOpen(false)}
-        onApply={(next) => {
-          props.onMoreFiltersChange(next);
+        onApply={(next, frozen, cleared) => {
+          const merged = cleared
+            ? next
+            : {
+                ...next,
+                statMonth: next.statMonth || props.filters.statMonth,
+                storeId: next.storeId || props.filters.storeId,
+                categoryCode: next.categoryCode || props.filters.categoryCode,
+                doorNumber: next.doorNumber || props.filters.doorNumber,
+              };
+          props.onMoreFiltersChange(merged);
           props.onFiltersChange({
             ...props.filters,
-            statMonth: next.statMonth,
-            storeId: next.storeId,
-            categoryCode: next.categoryCode === '全部' ? '' : next.categoryCode,
-            doorNumber: next.doorNumber,
+            statMonth: merged.statMonth,
+            storeId: merged.storeId,
+            categoryCode: merged.categoryCode === '全部' ? '' : merged.categoryCode,
+            doorNumber: merged.doorNumber,
+            butlerMemberId: merged.butlerMemberId,
           });
+          setFrozenFilters(frozen ? merged : null);
           setMoreOpen(false);
         }}
       />
