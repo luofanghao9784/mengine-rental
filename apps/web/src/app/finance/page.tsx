@@ -1265,10 +1265,6 @@ function FinanceContent() {
           setPageSize(size);
           setPage(1);
         }}
-        onAddPlan={() => {
-          setModalError(null);
-          setCreateBillOpen(true);
-        }}
         onNotice={setStatusNotice}
         onError={setErrorMsg}
       >

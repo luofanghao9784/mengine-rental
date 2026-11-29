@@ -9,8 +9,14 @@ import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
+import {
+  PAYABLE_PLAN_KIND_CODES,
+  RECEIVABLE_PLAN_KIND_CODES,
+  planReasonOptions,
+} from '@/lib/income-plan-ui-constants';
 import { IncomePlanFormDialog, type IncomePlanFormValues } from './income-plan-form-dialog';
 import { IncomePlanHelpDialog } from './income-plan-help-dialog';
+import { IncomePlanReportDialog } from './income-plan-report-dialog';
 
 export interface PlanMonthRow {
   month: string;
@@ -56,7 +62,6 @@ export interface PlanTabRootProps {
   pageSize: number;
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: number) => void;
-  onAddPlan: () => void;
   onNotice: (message: string) => void;
   onError: (message: string | null) => void;
   children: React.ReactNode;
@@ -75,6 +80,8 @@ interface PlanTabContextValue extends Omit<PlanTabRootProps, 'children' | 'compa
   setFilters: React.Dispatch<React.SetStateAction<UnrelatedFilters>>;
   openForm: () => void;
   openHelp: () => void;
+  openReport: () => void;
+  openHousingAddNotice: () => void;
   exportUnrelated: () => Promise<void>;
   canCreateBill: boolean;
 }
@@ -106,7 +113,6 @@ export function PlanTabRoot({
   pageSize,
   onPageChange,
   onPageSizeChange,
-  onAddPlan,
   onNotice,
   onError,
   children,
@@ -123,6 +129,8 @@ export function PlanTabRoot({
   });
   const [formOpen, setFormOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(false);
+  const [housingAddNoticeOpen, setHousingAddNoticeOpen] = useState(false);
   const queryClient = useQueryClient();
   const { data: stores } = useWorkStores();
   const { profile } = useAuth();
@@ -201,7 +209,6 @@ export function PlanTabRoot({
     pageSize,
     onPageChange,
     onPageSizeChange,
-    onAddPlan,
     onNotice,
     onError,
     housingFilter,
@@ -216,6 +223,8 @@ export function PlanTabRoot({
     setFilters,
     openForm: () => setFormOpen(true),
     openHelp: () => setHelpOpen(true),
+    openReport: () => setReportOpen(true),
+    openHousingAddNotice: () => setHousingAddNoticeOpen(true),
     exportUnrelated,
   };
 
@@ -223,6 +232,30 @@ export function PlanTabRoot({
     <PlanTabContext.Provider value={value}>
       {children}
       <IncomePlanHelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
+      <IncomePlanReportDialog
+        open={reportOpen}
+        onClose={() => setReportOpen(false)}
+        onNotice={onNotice}
+      />
+      {housingAddNoticeOpen && (
+        <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/40 p-4">
+          <div className="mw-qft-modal w-full max-w-md bg-white p-5 shadow-xl">
+            <h2 className="mb-3 text-[15px] font-semibold text-[#191b2e]">系统提示</h2>
+            <p className="text-[13px] leading-relaxed text-[#526077]">
+              添加与房源有关的计划需到对应的房源下面进行操作
+            </p>
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                className="mw-btn-secondary h-8 px-4 text-[12px]"
+                onClick={() => setHousingAddNoticeOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <IncomePlanFormDialog
         open={formOpen}
         defaultStoreId={defaultStoreId}
@@ -269,8 +302,17 @@ export function PlanTabSubTabs() {
 }
 
 export function PlanTabToolbar() {
-  const { active, housingFilter, canCreateBill, onAddPlan, downloadExcel, openForm, openHelp, exportUnrelated, onNotice } =
-    usePlanTabContext();
+  const {
+    active,
+    housingFilter,
+    canCreateBill,
+    downloadExcel,
+    openForm,
+    openHelp,
+    openReport,
+    openHousingAddNotice,
+    exportUnrelated,
+  } = usePlanTabContext();
   if (!active) return null;
   if (housingFilter === 'true') {
     return (
@@ -278,7 +320,7 @@ export function PlanTabToolbar() {
         {canCreateBill && (
           <button
             type="button"
-            onClick={onAddPlan}
+            onClick={openHousingAddNotice}
             className="mw-btn-primary inline-flex h-[32px] items-center gap-1 px-3 text-[12px] font-medium"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -313,7 +355,7 @@ export function PlanTabToolbar() {
       </button>
       <button
         type="button"
-        onClick={() => onNotice('收支计划统计报表：未接入')}
+        onClick={openReport}
         className="mw-btn-secondary h-[32px] px-2.5 text-[12px]"
       >
         收支计划统计报表
@@ -333,59 +375,127 @@ export function PlanTabToolbar() {
 function UnrelatedFiltersRow() {
   const { filters, setFilters, onPageChange } = usePlanTabContext();
   const { data: stores } = useWorkStores();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const kindOptions =
+    filters.planDirection === 'RECEIVABLE'
+      ? RECEIVABLE_PLAN_KIND_CODES
+      : filters.planDirection === 'PAYABLE'
+        ? PAYABLE_PLAN_KIND_CODES
+        : [...RECEIVABLE_PLAN_KIND_CODES, ...PAYABLE_PLAN_KIND_CODES];
+  const reasonOptions = filters.kindCode
+    ? [
+        ...planReasonOptions('RECEIVABLE', filters.kindCode),
+        ...planReasonOptions('PAYABLE', filters.kindCode),
+      ]
+    : [];
   return (
-    <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-[#eef2f7] pb-2 text-[12px]">
-      <input
-        type="month"
-        className="mw-input h-8"
-        value={filters.month}
-        onChange={(e) => {
-          setFilters((f) => ({ ...f, month: e.target.value }));
-          onPageChange(1);
-        }}
-      />
-      <MwSelect
-        value={filters.storeId}
-        onChange={(e) => {
-          setFilters((f) => ({ ...f, storeId: e.target.value }));
-          onPageChange(1);
-        }}
-        options={[{ value: '', label: '全部店面' }, ...(stores || []).map((s) => ({ value: s.id, label: s.storeName }))]}
-      />
-      <MwSelect
-        value={filters.planDirection}
-        onChange={(e) => {
-          setFilters((f) => ({ ...f, planDirection: e.target.value }));
-          onPageChange(1);
-        }}
-        options={[
-          { value: '', label: '全部' },
-          { value: 'RECEIVABLE', label: '应收' },
-          { value: 'PAYABLE', label: '应支' },
-        ]}
-      />
-      <input
-        className="mw-input h-8 min-w-[140px]"
-        placeholder="搜索"
-        value={filters.keyword}
-        onChange={(e) => setFilters((f) => ({ ...f, keyword: e.target.value }))}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') onPageChange(1);
-        }}
-      />
-      <MwSelect
-        value={filters.auditStatus}
-        onChange={(e) => {
-          setFilters((f) => ({ ...f, auditStatus: e.target.value }));
-          onPageChange(1);
-        }}
-        options={[
-          { value: '', label: '审核状态' },
-          { value: 'PENDING', label: '未审核' },
-          { value: 'APPROVED', label: '已审核' },
-          { value: 'REJECTED', label: '驳回' },
-        ]}
-      />
+    <div className="mb-2 border-b border-[#eef2f7] pb-2 text-[12px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="month"
+          aria-label="月份"
+          className="mw-input h-8"
+          value={filters.month}
+          onChange={(e) => {
+            setFilters((f) => ({ ...f, month: e.target.value }));
+            onPageChange(1);
+          }}
+        />
+        <MwSelect
+          aria-label="店面"
+          value={filters.storeId}
+          onChange={(e) => {
+            setFilters((f) => ({ ...f, storeId: e.target.value }));
+            onPageChange(1);
+          }}
+          options={[
+            { value: '', label: '请选择' },
+            ...(stores || []).map((s) => ({ value: s.id, label: s.storeName })),
+          ]}
+        />
+        <MwSelect
+          aria-label="计划类型"
+          value={filters.planDirection}
+          onChange={(e) => {
+            const planDirection = e.target.value;
+            setFilters((f) => ({ ...f, planDirection, kindCode: '', reasonText: '' }));
+            onPageChange(1);
+          }}
+          options={[
+            { value: '', label: '全部' },
+            { value: 'PAYABLE', label: '应支' },
+            { value: 'RECEIVABLE', label: '应收' },
+          ]}
+        />
+        <input
+          aria-label="搜索"
+          className="mw-input h-8 min-w-[140px]"
+          placeholder="搜索"
+          value={filters.keyword}
+          onChange={(e) => setFilters((f) => ({ ...f, keyword: e.target.value }))}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') onPageChange(1);
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => onPageChange(1)}
+          className="mw-btn-secondary h-8 px-3 text-[12px]"
+        >
+          搜索
+        </button>
+        <button
+          type="button"
+          onClick={() => setMoreOpen((value) => !value)}
+          className="mw-btn-secondary h-8 px-3 text-[12px]"
+        >
+          {moreOpen ? '收起' : '更多'}
+        </button>
+      </div>
+      {moreOpen && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <MwSelect
+            aria-label="款项种类"
+            value={filters.kindCode}
+            onChange={(e) => {
+              const kindCode = e.target.value;
+              setFilters((f) => ({ ...f, kindCode, reasonText: '' }));
+              onPageChange(1);
+            }}
+            options={[
+              { value: '', label: '请选择' },
+              ...kindOptions.map((kind) => ({ value: kind, label: kind })),
+            ]}
+          />
+          <MwSelect
+            aria-label="款项原因"
+            value={filters.reasonText}
+            onChange={(e) => {
+              setFilters((f) => ({ ...f, reasonText: e.target.value }));
+              onPageChange(1);
+            }}
+            options={[
+              { value: '', label: '请选择' },
+              ...reasonOptions.map((reason) => ({ value: reason, label: reason })),
+            ]}
+            disabled={reasonOptions.length === 0}
+          />
+          <MwSelect
+            aria-label="审核状态"
+            value={filters.auditStatus}
+            onChange={(e) => {
+              setFilters((f) => ({ ...f, auditStatus: e.target.value }));
+              onPageChange(1);
+            }}
+            options={[
+              { value: '', label: '请选择' },
+              { value: 'PENDING', label: '未审核' },
+              { value: 'APPROVED', label: '已审核' },
+              { value: 'REJECTED', label: '驳回' },
+            ]}
+          />
+        </div>
+      )}
     </div>
   );
 }
