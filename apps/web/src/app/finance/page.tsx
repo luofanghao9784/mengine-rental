@@ -399,7 +399,7 @@ function FinanceContent() {
     platformFee: '5.00',
     channelFee: '3.00',
     payeeName: '示例房东收款人',
-    bankAccountNo: '6222021001112228888',
+    bankAccountNo: '6222000000000000',
     bankName: '中国工商银行',
   });
 
@@ -1238,6 +1238,7 @@ function FinanceContent() {
         profileReady={Boolean(profile)}
         canManagePayout={hasPermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE)}
         stores={stores}
+        operators={orgMembers}
         page={page}
         pageSize={pageSize}
         onPageChange={setPage}

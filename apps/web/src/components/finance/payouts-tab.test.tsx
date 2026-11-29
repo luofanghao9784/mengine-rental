@@ -35,6 +35,14 @@ interface PayoutFixture {
   orderStatus: string;
   actualPaidAt?: string | null;
   createdAt?: string;
+  propertyAddress: string;
+  operatorName: string;
+  flowSerialNumber: string;
+  payeeServiceFee: string;
+  billAmount: string;
+  payableAmount: string;
+  serviceFee: string;
+  actualAmount: string;
 }
 
 interface SummaryFixture {
@@ -43,6 +51,11 @@ interface SummaryFixture {
   totalPlatformFee: string;
   totalChannelFee: string;
   totalFinalNetAmount: string;
+  totalBillAmount: string;
+  totalPayableAmount: string;
+  totalPayeeServiceFee: string;
+  totalServiceFee: string;
+  totalActualAmount: string;
 }
 
 const ZERO_SUMMARY: SummaryFixture = {
@@ -51,10 +64,87 @@ const ZERO_SUMMARY: SummaryFixture = {
   totalPlatformFee: '0.00',
   totalChannelFee: '0.00',
   totalFinalNetAmount: '0.00',
+  totalBillAmount: '0.00',
+  totalPayableAmount: '0.00',
+  totalPayeeServiceFee: '0.00',
+  totalServiceFee: '0.00',
+  totalActualAmount: '0.00',
 };
 
+const SUCCESS_SUMMARY: SummaryFixture = {
+  totalCount: 1,
+  totalShouldAmount: '1005.00',
+  totalPlatformFee: '3.00',
+  totalChannelFee: '2.00',
+  totalFinalNetAmount: '1000.00',
+  totalBillAmount: '1000.00',
+  totalPayableAmount: '1000.00',
+  totalPayeeServiceFee: '0.00',
+  totalServiceFee: '5.00',
+  totalActualAmount: '1005.00',
+};
+
+function successRow(overrides: Partial<PayoutFixture> = {}): PayoutFixture {
+  return {
+    id: 'p-success',
+    orderNo: 'PO-SUCCESS',
+    batchNo: 'BATCH-1',
+    financeFlowId: 'flow-1',
+    storeName: '测试-勿用 门店A',
+    publicTag: 'PRIVATE_PERSON',
+    merchantNo: 'MCH-TEST-1',
+    shouldAmount: '1005.00',
+    platformFee: '3.00',
+    channelFee: '2.00',
+    finalNetAmount: '1000.00',
+    payeeName: '测试-勿用 张三',
+    bankAccountMasked: '6222****0001',
+    bankName: '测试银行',
+    orderStatus: 'SUCCESS',
+    actualPaidAt: '2026-11-28T09:15:00.000Z',
+    createdAt: '2026-11-27T08:10:00.000Z',
+    propertyAddress: '测试-勿用 小区A 1-101',
+    operatorName: '测试-勿用 操作员甲',
+    flowSerialNumber: 'FLOW-0001',
+    payeeServiceFee: '0.00',
+    billAmount: '1000.00',
+    payableAmount: '1000.00',
+    serviceFee: '5.00',
+    actualAmount: '1005.00',
+    ...overrides,
+  };
+}
+
+function failedRow(overrides: Partial<PayoutFixture> = {}): PayoutFixture {
+  return successRow({
+    id: 'p-failed',
+    orderNo: 'PO-FAILED',
+    batchNo: 'BATCH-2',
+    publicTag: 'CORPORATE_PUBLIC',
+    shouldAmount: '800.00',
+    platformFee: '0.00',
+    channelFee: '0.00',
+    finalNetAmount: '800.00',
+    payeeName: '测试-勿用 李四',
+    bankAccountMasked: '6222****0002',
+    bankName: '测试农业银行',
+    orderStatus: 'BANK_RETURNED_FAILED',
+    actualPaidAt: null,
+    createdAt: '2026-11-26T07:30:00.000Z',
+    propertyAddress: '测试-勿用 小区B 2-202',
+    operatorName: '测试-勿用 操作员乙',
+    flowSerialNumber: 'FLOW-0002',
+    payeeServiceFee: '0.00',
+    billAmount: '800.00',
+    payableAmount: '800.00',
+    serviceFee: '0.00',
+    actualAmount: '800.00',
+    ...overrides,
+  });
+}
+
 let rows: PayoutFixture[] = [];
-let summary: SummaryFixture | null = ZERO_SUMMARY;
+let summary: SummaryFixture = ZERO_SUMMARY;
 
 function payoutPaths(): string[] {
   return apiRequest.mock.calls
@@ -76,6 +166,10 @@ function buttonByText(scope: ParentNode, name: string): HTMLButtonElement {
   return found as HTMLButtonElement;
 }
 
+function buttonsByText(scope: ParentNode, name: string): HTMLButtonElement[] {
+  return Array.from(scope.querySelectorAll('button')).filter((el) => el.textContent?.trim() === name) as HTMLButtonElement[];
+}
+
 async function clickText(scope: ParentNode, name: string) {
   await act(async () => {
     buttonByText(scope, name).click();
@@ -88,20 +182,50 @@ function setInputValue(input: HTMLInputElement, value: string) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+function rowByText(scope: ParentNode, needle: string): HTMLTableRowElement {
+  const found = Array.from(scope.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes(needle));
+  if (!found) throw new Error(`找不到行：${needle}`);
+  return found as HTMLTableRowElement;
+}
+
+function cellTexts(row: HTMLTableRowElement): string[] {
+  return Array.from(row.querySelectorAll('td')).map((cell) => cell.textContent?.trim() ?? '');
+}
+
+async function openSelect(ariaLabel: string) {
+  const trigger = document.querySelector(`button[aria-label="${ariaLabel}"]`) as HTMLButtonElement | null;
+  if (!trigger) throw new Error(`找不到下拉：${ariaLabel}`);
+  await act(async () => {
+    trigger.click();
+  });
+}
+
+function optionLabels(): string[] {
+  return Array.from(document.querySelectorAll('[role="option"]')).map((el) => el.textContent?.trim() ?? '');
+}
+
+async function clickOption(label: string) {
+  const option = Array.from(document.querySelectorAll('[role="option"]')).find(
+    (el) => el.textContent?.trim() === label,
+  ) as HTMLButtonElement | undefined;
+  if (!option) throw new Error(`找不到选项：${label}`);
+  await act(async () => {
+    option.click();
+  });
+}
+
 function Harness({
   active = true,
   profileReady = true,
   companyId = 'company-a',
   canManagePayout = true,
-  onOpenImport = () => undefined,
-  onOpenPayout = () => undefined,
+  onNotice,
 }: {
   active?: boolean;
   profileReady?: boolean;
   companyId?: string;
   canManagePayout?: boolean;
-  onOpenImport?: () => void;
-  onOpenPayout?: () => void;
+  onNotice?: (message: string) => void;
 }) {
   const [client] = useState(() => new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -119,6 +243,7 @@ function Harness({
         profileReady={profileReady}
         canManagePayout={canManagePayout}
         stores={[{ id: 'store-a', storeName: '测试-勿用 门店A' }]}
+        operators={[{ id: 'operator-a', displayName: '测试-勿用 操作员甲' }]}
         page={page}
         pageSize={pageSize}
         onPageChange={setPage}
@@ -133,9 +258,12 @@ function Harness({
         onRegisterReset={(reset) => {
           resetRef.current = reset;
         }}
-        onOpenImport={onOpenImport}
-        onOpenPayout={onOpenPayout}
-        onNotice={setNotice}
+        onOpenImport={() => undefined}
+        onOpenPayout={() => undefined}
+        onNotice={(message) => {
+          setNotice(message);
+          onNotice?.(message);
+        }}
         onError={(message) => setError(message ?? '')}
       >
         <div data-probe="payout-subtabs">
@@ -150,7 +278,7 @@ function Harness({
   );
 }
 
-describe('代付管理标签（改前快照）', () => {
+describe('代付管理两个 tab', () => {
   let host: HTMLDivElement;
   let root: Root;
 
@@ -187,257 +315,279 @@ describe('代付管理标签（改前快照）', () => {
     await settle();
   }
 
-  it('有代付权限时子标签、筛选、空态、表头、按钮和零汇总与改前逐字相同', async () => {
+  it('账单批量代付默认 tab、17 列表头、筛选、按钮、零汇总与请求路径精确', async () => {
     await mount(<Harness />);
     const subTabGroup = host.querySelector('[data-probe="payout-subtabs"]');
     expect(Array.from(subTabGroup?.querySelectorAll('button') ?? []).map((el) => el.textContent?.trim())).toEqual([
       '账单批量代付',
       '文件批量代付',
     ]);
-    expect(buttonByText(host, '账单批量代付').className).toContain('font-semibold');
-    expect(buttonByText(host, '文件批量代付').className).not.toContain('font-semibold');
-    expect(host.textContent).not.toContain('导入文件批次');
-    expect(host.textContent).not.toContain('委托付款授权');
-    expect(host.textContent).toContain('店面：');
-    expect(buttonByText(document.body, '全部店面')).toBeInstanceOf(HTMLButtonElement);
-    expect(host.querySelector('input[placeholder="收款人姓名"]')).not.toBeNull();
-    expect(host.querySelector('input[placeholder="收款银行名称"]')).not.toBeNull();
-    expect(host.textContent).toContain('批量代付导入');
-    expect(host.textContent).toContain('导出报表');
-    expect(host.textContent).toContain('发起代付出款单');
+    expect(buttonByText(host, '账单批量代付').className.includes('font-semibold')).toBe(true);
+    expect(buttonByText(host, '文件批量代付').className.includes('font-semibold')).toBe(false);
+
+    const text = host.textContent ?? '';
+    for (const label of ['店面：', '物业地址：', '转款姓名：', '银行名称：', '搜索', '更多']) {
+      expect(text.includes(label)).toBe(true);
+    }
+    expect(host.querySelector('input[placeholder="物业地址"]')).not.toBeNull();
+    expect(host.querySelector('input[placeholder="转款姓名"]')).not.toBeNull();
+    expect(host.querySelector('input[placeholder="银行名称"]')).not.toBeNull();
+    expect(document.querySelector('button[aria-label="代付店面筛选"]')?.textContent?.trim()).toBe('全部');
+
+    expect(buttonsByText(host, '导出报表')).toHaveLength(1);
+    expect(buttonsByText(host, '批量下载(保存为1份)')).toHaveLength(1);
+    expect(buttonsByText(host, '批量下载(自定义勾选)')).toHaveLength(1);
+    expect(buttonsByText(host, '批量代付导入')).toHaveLength(0);
+    expect(buttonsByText(host, '导入记录')).toHaveLength(0);
+    expect(buttonsByText(host, '发起代付出款单')).toHaveLength(0);
+
     expect(Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim())).toEqual([
-      '代付单号',
-      '批次号',
       '店面',
-      '收款人',
-      '公私标识',
-      '收款银行',
-      '银行账号',
+      '物业地址',
+      '收款人户名',
+      '银行卡号',
+      '银行名称',
+      '代付金额',
+      '收款方承担服务费',
+      '应付金额',
+      '服务费',
+      '实付金额',
+      '卡类型',
       '商户号',
-      '应代付金额',
-      '平台服务费',
-      '通道手续费',
-      '实际到账净额',
-      '出款状态',
-      '出款/创建时间',
+      '操作人',
+      '操作日期',
+      '操作日期',
+      '支付状态',
+      '操作',
     ]);
-    expect(host.textContent).toContain('暂无匹配的代付流水记录');
-    expect(host.textContent).toContain('应代付：');
-    expect(host.textContent).toContain('¥0.00');
-    expect(host.textContent).toContain('平台费：');
-    expect(host.textContent).toContain('-¥0.00');
-    expect(host.textContent).toContain('通道费：');
-    expect(host.textContent).toContain('实到净额：');
+    expect(Array.from(host.querySelectorAll('thead th')).filter((th) => th.textContent?.trim() === '操作日期')).toHaveLength(2);
+    expect(host.textContent?.includes('暂无匹配的代付流水记录')).toBe(true);
+    expect(host.querySelector('[data-probe="payout-summary"]')?.textContent?.trim()).toBe(
+      '总笔数：0笔 | 总账单：0.00元 | 总应付：0.00元(扣服务费0.00元) | 总实付：0.00元(含服务费0.00元) 【注：此处只统计成功的订单】',
+    );
+    expect(host.textContent?.includes('当前显示 0 到 0 条数据，共 0 条数据')).toBe(true);
     expect(payoutPaths()).toEqual([
       '/api/v1/finance/payouts?pageSize=100',
-      '/api/v1/finance/payouts/summary',
+      '/api/v1/finance/payouts/summary?successOnly=true',
     ]);
   });
 
-  it('无代付权限时不渲染操作按钮，也不请求列表和汇总', async () => {
+  it('无代付权限时不渲染按钮、不请求列表和汇总；不在代付 tab 或无档案时也不请求', async () => {
     await mount(<Harness canManagePayout={false} />);
-    expect(host.textContent).toContain('账单批量代付');
-    expect(host.textContent).toContain('暂无匹配的代付流水记录');
-    expect(host.textContent).not.toContain('批量代付导入');
-    expect(host.textContent).not.toContain('导出报表');
-    expect(host.textContent).not.toContain('发起代付出款单');
-    expect(host.textContent).not.toContain('应代付：');
+    expect(host.textContent?.includes('账单批量代付')).toBe(true);
+    expect(host.textContent?.includes('暂无匹配的代付流水记录')).toBe(true);
+    expect(buttonsByText(host, '导出报表')).toHaveLength(0);
+    expect(buttonsByText(host, '批量下载(保存为1份)')).toHaveLength(0);
+    expect(buttonsByText(host, '批量下载(自定义勾选)')).toHaveLength(0);
     expect(payoutPaths()).toEqual([]);
-  });
-
-  it('子标签只改角标文案，筛选在本地，重置清三个筛选但留下子标签', async () => {
-    rows = [
-      {
-        id: 'p1',
-        orderNo: 'PO-ZHANG',
-        batchNo: null,
-        financeFlowId: 'flow-1',
-        storeName: '测试-勿用 门店A',
-        publicTag: 'PRIVATE_PERSON',
-        merchantNo: 'MCH-1',
-        shouldAmount: '10.00',
-        platformFee: '1.00',
-        channelFee: '1.00',
-        finalNetAmount: '8.00',
-        payeeName: '测试-勿用 Zhang',
-        bankAccountMasked: '6222****1111',
-        bankName: 'ICBC',
-        orderStatus: 'SUCCESS',
-        createdAt: '2026-11-02T01:02:03.000Z',
-      },
-      {
-        id: 'p2',
-        orderNo: 'PO-LI',
-        batchNo: 'B-9',
-        financeFlowId: 'flow-2',
-        storeName: '测试-勿用 门店A',
-        publicTag: 'CORPORATE_PUBLIC',
-        merchantNo: null,
-        shouldAmount: '20.00',
-        platformFee: '0.00',
-        channelFee: '0.00',
-        finalNetAmount: '20.00',
-        payeeName: '测试-勿用 李四',
-        bankAccountMasked: '6222****2222',
-        bankName: '中国农业银行',
-        orderStatus: 'QUEUED',
-        actualPaidAt: '2026-11-28T09:15:00.000Z',
-      },
-    ];
-    await mount(<Harness />);
-    expect(host.textContent).toContain('PO-ZHANG');
-    expect(host.textContent).toContain('PO-LI');
-    expect(host.textContent).toContain('对私');
-    expect(host.textContent).toContain('对公');
-    expect(host.textContent).toContain('代付成功');
-    expect(host.textContent).toContain('2026-11-02 01:02');
-    expect(host.textContent).toContain('2026-11-28 09:15');
-    expect(host.textContent).toContain('—');
-
-    await clickText(host, '文件批量代付');
-    expect(host.textContent).toContain('导入文件批次');
-    expect(host.textContent).toContain('PO-ZHANG');
-    expect(host.textContent).toContain('PO-LI');
-    expect(payoutPaths()).toEqual([
-      '/api/v1/finance/payouts?pageSize=100',
-      '/api/v1/finance/payouts/summary',
-    ]);
-
-    const payee = host.querySelector('input[placeholder="收款人姓名"]') as HTMLInputElement;
-    const bank = host.querySelector('input[placeholder="收款银行名称"]') as HTMLInputElement;
-    await act(async () => {
-      setInputValue(payee, 'zhang');
-    });
-    expect(host.textContent).toContain('PO-ZHANG');
-    expect(host.textContent).not.toContain('PO-LI');
-    await act(async () => {
-      setInputValue(payee, '');
-      setInputValue(bank, 'icbc');
-    });
-    expect(host.textContent).toContain('PO-ZHANG');
-    expect(host.textContent).not.toContain('PO-LI');
-
-    await clickText(document.body, '全部店面');
-    await clickText(document.body, '测试-勿用 门店A');
-    await settle();
-    expect(payoutPaths()).toContain('/api/v1/finance/payouts?pageSize=100&storeId=store-a');
-    expect(payoutPaths()).toContain('/api/v1/finance/payouts/summary?storeId=store-a');
-
-    await clickText(host, '重置');
-    expect((host.querySelector('input[placeholder="收款人姓名"]') as HTMLInputElement).value).toBe('');
-    expect((host.querySelector('input[placeholder="收款银行名称"]') as HTMLInputElement).value).toBe('');
-    expect(buttonByText(document.body, '全部店面')).toBeInstanceOf(HTMLButtonElement);
-    expect(buttonByText(host, '文件批量代付').className).toContain('font-semibold');
-    expect(host.textContent).toContain('导入文件批次');
-
-    const subTabGroup = host.querySelector('[data-probe="payout-subtabs"]');
-    expect(Array.from(subTabGroup?.querySelectorAll('button') ?? []).map((el) => el.textContent?.trim())).toEqual([
-      '账单批量代付',
-      '文件批量代付',
-    ]);
-    expect(host.textContent).not.toContain('轻托管代付');
-    expect(host.textContent).not.toContain('委托付款授权');
 
     await mount(<Harness active={false} />);
     expect(host.querySelector('thead')).toBeNull();
-    await mount(<Harness active />);
-    expect(buttonByText(host, '文件批量代付').className).toContain('font-semibold');
-    expect(host.textContent).toContain('导入文件批次');
-  });
-
-  it('金额列和底栏按接口字符串原样拼接，星号不显示成 0', async () => {
-    rows = [
-      {
-        id: 'cash',
-        orderNo: 'PO-CASH',
-        batchNo: 'B-1',
-        financeFlowId: 'flow-cash',
-        storeName: '测试-勿用 门店A',
-        publicTag: 'PRIVATE_PERSON',
-        merchantNo: 'MCH-A',
-        shouldAmount: '1000.00',
-        platformFee: '5.00',
-        channelFee: '3.00',
-        finalNetAmount: '992.00',
-        payeeName: '测试-勿用 张三',
-        bankAccountMasked: '6222****8888',
-        bankName: '中国工商银行',
-        orderStatus: 'SUCCESS',
-        actualPaidAt: '2026-11-28T09:15:00.000Z',
-      },
-    ];
-    summary = {
-      totalCount: 1,
-      totalShouldAmount: '1000.00',
-      totalPlatformFee: '5.00',
-      totalChannelFee: '3.00',
-      totalFinalNetAmount: '992.00',
-    };
-    await mount(<Harness />);
-    const text = host.textContent ?? '';
-    expect(text).toContain('¥1000.00');
-    expect(text).toContain('-¥5.00');
-    expect(text).toContain('-¥3.00');
-    expect(text).toContain('¥992.00');
-    expect(text).toContain('6222****8888');
-    expect(text).not.toContain('6222021001112228888');
-    expect(text).toContain('应代付：');
-    expect(text).toContain('实到净额：');
-
-    rows = [
-      {
-        ...rows[0],
-        id: 'mask',
-        orderNo: 'PO-MASK',
-        shouldAmount: '***',
-        platformFee: '***',
-        channelFee: '***',
-        finalNetAmount: '***',
-      },
-    ];
-    summary = {
-      totalCount: 1,
-      totalShouldAmount: '***',
-      totalPlatformFee: '***',
-      totalChannelFee: '***',
-      totalFinalNetAmount: '***',
-    };
-    await mount(<Harness companyId="company-b" />);
-    const masked = host.textContent ?? '';
-    expect(masked).toContain('PO-MASK');
-    expect(masked).toContain('¥***');
-    expect(masked).toContain('-¥***');
-    expect(masked).not.toContain('¥0.00');
-    expect(masked).not.toContain('¥992.00');
-    expect(masked).not.toContain('¥1000.00');
-  });
-
-  it('不在代付标签或没有档案时不请求；公司变化会重发列表和汇总', async () => {
-    await mount(<Harness active={false} />);
     expect(payoutPaths()).toEqual([]);
+
     await mount(<Harness profileReady={false} />);
     expect(payoutPaths()).toEqual([]);
+
     await mount(<Harness companyId="company-a" />);
     await mount(<Harness companyId="company-b" />);
     expect(payoutPaths()).toEqual([
       '/api/v1/finance/payouts?pageSize=100',
-      '/api/v1/finance/payouts/summary',
+      '/api/v1/finance/payouts/summary?successOnly=true',
       '/api/v1/finance/payouts?pageSize=100',
-      '/api/v1/finance/payouts/summary',
+      '/api/v1/finance/payouts/summary?successOnly=true',
     ]);
   });
 
-  it('导入、发起代付和导出沿用改前入口', async () => {
-    const openImport = vi.fn();
-    const openPayout = vi.fn();
-    await mount(<Harness onOpenImport={openImport} onOpenPayout={openPayout} />);
-    await clickText(host, '批量代付导入');
-    await clickText(host, '发起代付出款单');
-    expect(openImport).toHaveBeenCalledTimes(1);
-    expect(openPayout).toHaveBeenCalledTimes(1);
+  it('更多展开字段、卡类型/操作人/支付状态选项原文，并可按状态筛选', async () => {
+    rows = [successRow(), failedRow()];
+    summary = SUCCESS_SUMMARY;
+    await mount(<Harness />);
+    await clickText(host, '更多');
+    expect(host.textContent?.includes('房东姓名：')).toBe(true);
+    expect(host.textContent?.includes('银行卡号：')).toBe(true);
+    expect(host.textContent?.includes('卡类型：')).toBe(true);
+    expect(host.textContent?.includes('操作人：')).toBe(true);
+    expect(host.textContent?.includes('支付状态：')).toBe(true);
+    expect(host.textContent?.includes('批次号：')).toBe(true);
+    expect(host.textContent?.includes('操作日期：')).toBe(true);
+    expect(host.textContent?.includes('商户号：')).toBe(true);
+    expect(buttonByText(host, '收起')).toBeInstanceOf(HTMLButtonElement);
 
-    await clickText(document.body, '全部店面');
-    await clickText(document.body, '测试-勿用 门店A');
+    await openSelect('卡类型筛选');
+    expect(optionLabels()).toEqual(['请选择', '对私', '对公']);
+    await clickOption('请选择');
+
+    await openSelect('操作人筛选');
+    expect(optionLabels()).toEqual(['请选择', '测试-勿用 操作员甲']);
+    await clickOption('请选择');
+
+    await openSelect('支付状态筛选');
+    expect(optionLabels()).toEqual(['请选择', '未下单', '已下单,未确认', '待通知', '成功', '失败']);
+    await clickOption('成功');
+
+    expect(rowByText(host, '测试-勿用 张三')).toBeInstanceOf(HTMLTableRowElement);
+    expect(Array.from(host.querySelectorAll('tbody tr')).some((row) => row.textContent?.includes('测试-勿用 李四'))).toBe(false);
+    expect(host.textContent?.includes('当前显示 1 到 1 条数据，共 1 条数据')).toBe(true);
+  });
+
+  it('成功/失败行操作精确，实付=应付+服务费，底栏只展示成功汇总', async () => {
+    rows = [successRow(), failedRow()];
+    summary = SUCCESS_SUMMARY;
+    await mount(<Harness />);
+
+    const successCells = cellTexts(rowByText(host, '测试-勿用 张三'));
+    expect(successCells[0]).toBe('测试-勿用 门店A');
+    expect(successCells[1]).toBe('测试-勿用 小区A 1-101');
+    expect(successCells[2]).toBe('测试-勿用 张三');
+    expect(successCells[3]).toBe('6222****0001');
+    expect(successCells[5]).toBe('1000.00元');
+    expect(successCells[6]).toBe('--');
+    expect(successCells[7]).toBe('1000.00元');
+    expect(successCells[8]).toBe('5.00元');
+    expect(successCells[9]).toBe('1005.00元');
+    expect(Number(successCells[9].replace('元', ''))).toBe(
+      Number(successCells[7].replace('元', '')) + Number(successCells[8].replace('元', '')),
+    );
+    expect(successCells[13]).toBe('2026-11-27 08:10');
+    expect(successCells[14]).toBe('2026-11-28 09:15');
+    expect(successCells[15]).toBe('成功');
+
+    expect(Array.from(rowByText(host, '测试-勿用 张三').querySelectorAll('button')).map((el) => el.textContent?.trim())).toEqual([
+      '查看',
+      '刷新',
+      '下载确认单',
+      '查看银行回单',
+    ]);
+    expect(Array.from(rowByText(host, '测试-勿用 李四').querySelectorAll('button')).map((el) => el.textContent?.trim())).toEqual([
+      '查看',
+      '刷新',
+    ]);
+
+    expect(host.querySelector('[data-probe="payout-summary"]')?.textContent?.trim()).toBe(
+      '总笔数：1笔 | 总账单：1000.00元 | 总应付：1000.00元(扣服务费0.00元) | 总实付：1005.00元(含服务费5.00元) 【注：此处只统计成功的订单】',
+    );
+    expect(host.textContent?.includes('总笔数：2笔')).toBe(false);
+    expect(host.textContent?.includes('当前显示 1 到 2 条数据，共 2 条数据')).toBe(true);
+
+    await clickText(rowByText(host, '测试-勿用 张三'), '查看');
+    const dialog = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    const dialogText = dialog.textContent ?? '';
+    for (const field of ['订单详情', '订单号：', 'PO-SUCCESS', '实付金额：', '1005.00元', '支付成功', '订单信息', '物业地址', '测试-勿用 小区A 1-101', '转款姓名', '银行卡号', '6222****0001', '卡类型', '实付金额', '应付1000.00元，服务费5.00元', '支付时间', '操作人', '验证手机号', '流水号', 'FLOW-0001', '代付说明']) {
+      expect(dialogText.includes(field)).toBe(true);
+    }
+    await clickText(dialog, '关闭');
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+
+    await clickText(rowByText(host, '测试-勿用 张三'), '刷新');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('PO-SUCCESS 刷新结果待采集，未调用银行或渠道');
+  });
+
+  it('文件批量代付：17 列、筛选、五个按钮、空底栏和导入只提示不落库', async () => {
+    await mount(<Harness />);
+    await clickText(host, '文件批量代付');
+
+    expect(host.textContent?.includes('店面：')).toBe(false);
+    for (const label of ['物业地址：', '转款姓名：', '银行名称：', '银行卡号：', '搜索', '更多']) {
+      expect(host.textContent?.includes(label)).toBe(true);
+    }
+    expect(Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim())).toEqual([
+      '物业地址',
+      '收款人户名',
+      '银行卡号',
+      '银行名称',
+      '代付金额',
+      '收款方承担服务费',
+      '应付金额',
+      '服务费',
+      '实付金额',
+      '支付时间',
+      '卡类型',
+      '操作人',
+      '批次号',
+      '商户号',
+      '操作日期',
+      '支付状态',
+      '操作',
+    ]);
+    expect(Array.from(host.querySelectorAll('thead th')).filter((th) => th.textContent?.trim() === '操作日期')).toHaveLength(1);
+    expect(buttonsByText(host, '批量代付导入')).toHaveLength(1);
+    expect(buttonsByText(host, '导出报表')).toHaveLength(1);
+    expect(buttonsByText(host, '导入记录')).toHaveLength(1);
+    expect(buttonsByText(host, '批量下载(保存为1份)')).toHaveLength(1);
+    expect(buttonsByText(host, '批量下载(自定义勾选)')).toHaveLength(1);
+    expect(host.textContent?.includes('暂无文件批量代付数据')).toBe(true);
+    expect(host.querySelector('[data-probe="payout-summary"]')?.textContent?.trim()).toBe(
+      '总笔数：笔 | 总账单：元 | 总应付：元(扣服务费元) | 总实付：元(含服务费元) 【注：此处只统计成功的订单】',
+    );
+    expect(host.textContent?.includes('当前显示 0 到 0 条数据，共 0 条数据')).toBe(true);
+
+    await clickText(host, '更多');
+    for (const label of ['卡类型：', '操作人：', '支付状态：', '批次号：', '操作日期：', '商户号：']) {
+      expect(host.textContent?.includes(label)).toBe(true);
+    }
+    expect(host.textContent?.includes('房东姓名：')).toBe(false);
+    expect(host.textContent?.includes('店面：')).toBe(false);
+
+    await clickText(host, '批量代付导入');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe(
+      '文件批量代付导入待采集，本系统暂未接入上传与落库',
+    );
+    expect(apiRequest.mock.calls.some((call) => String(call[0]).includes('/payouts/import'))).toBe(false);
+    expect(host.querySelector('input[type="file"]')).toBeNull();
+
+    await clickText(host, '导入记录');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('文件批量代付导入记录待采集');
+
+    await clickText(host, '导出报表');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('文件批量代付导出待采集，未生成下载文件');
+    expect(apiDownloadFile).not.toHaveBeenCalled();
+
+    await clickText(host, '批量下载(保存为1份)');
+    expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('批量下载(保存为1份)待采集，未生成下载文件');
+  });
+
+  it('筛选在本地、店面走服务端、重置清空筛选并保留当前子 tab', async () => {
+    rows = [successRow(), failedRow()];
+    summary = SUCCESS_SUMMARY;
+    await mount(<Harness />);
+    expect(rowByText(host, '测试-勿用 张三')).toBeInstanceOf(HTMLTableRowElement);
+    expect(rowByText(host, '测试-勿用 李四')).toBeInstanceOf(HTMLTableRowElement);
+
+    const transfer = host.querySelector('input[placeholder="转款姓名"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(transfer, '张三');
+    });
+    expect(rowByText(host, '测试-勿用 张三')).toBeInstanceOf(HTMLTableRowElement);
+    expect(Array.from(host.querySelectorAll('tbody tr')).some((row) => row.textContent?.includes('测试-勿用 李四'))).toBe(false);
+    await act(async () => {
+      setInputValue(transfer, '');
+    });
+
+    await openSelect('代付店面筛选');
+    await clickOption('测试-勿用 门店A');
+    await settle();
+    expect(payoutPaths().includes('/api/v1/finance/payouts?pageSize=100&storeId=store-a')).toBe(true);
+    expect(payoutPaths().includes('/api/v1/finance/payouts/summary?successOnly=true&storeId=store-a')).toBe(true);
+
+    await clickText(host, '文件批量代付');
+    expect(buttonByText(host, '文件批量代付').className.includes('font-semibold')).toBe(true);
+    expect((host.querySelector('input[placeholder="转款姓名"]') as HTMLInputElement).value).toBe('');
+    await clickText(host, '重置');
+    expect((host.querySelector('input[placeholder="转款姓名"]') as HTMLInputElement).value).toBe('');
+    expect(buttonByText(host, '文件批量代付').className.includes('font-semibold')).toBe(true);
+
+    await clickText(host, '账单批量代付');
+    expect(buttonByText(host, '账单批量代付').className.includes('font-semibold')).toBe(true);
+    expect(document.querySelector('button[aria-label="代付店面筛选"]')?.textContent?.trim()).toBe('全部');
+    expect((host.querySelector('input[placeholder="转款姓名"]') as HTMLInputElement).value).toBe('');
+    expect(Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim())).toHaveLength(17);
+  });
+
+  it('导出报表沿用真实导出入口，失败时提示导出失败', async () => {
+    await mount(<Harness />);
+    await openSelect('代付店面筛选');
+    await clickOption('测试-勿用 门店A');
     const spy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2026-11-28T00:00:00.000Z');
     await clickText(host, '导出报表');
     await settle();

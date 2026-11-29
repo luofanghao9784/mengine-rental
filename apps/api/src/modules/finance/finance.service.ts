@@ -1982,6 +1982,14 @@ export class FinanceService {
           include: {
             store: { select: { storeName: true } },
             wallet: { select: { walletName: true, sonMerchantNo: true, motherMerchantNo: true } },
+            financeFlow: {
+              select: {
+                serialNumber: true,
+                payeeServiceFee: true,
+                cashier: { select: { displayName: true } },
+                allocations: { select: { bill: { select: { propertyAddressSnapshot: true } } } },
+              },
+            },
           },
           orderBy: { createdAt: 'desc' },
           skip: (page - 1) * pageSize,
@@ -1990,26 +1998,42 @@ export class FinanceService {
         tx.entrustPayoutOrder.count({ where }),
       ]);
       return {
-        items: items.map((p) => ({
-          id: p.id,
-          orderNo: p.orderNo,
-          batchNo: p.batchNo,
-          financeFlowId: p.financeFlowId,
-          storeName: p.store?.storeName ?? null,
-          publicTag: p.publicTag,
-          merchantNo: p.wallet?.sonMerchantNo || p.wallet?.motherMerchantNo || p.wallet?.walletName || null,
-          shouldAmount: toMoneyStr(p.shouldAmount),
-          platformFee: toMoneyStr(p.platformFee),
-          channelFee: toMoneyStr(p.channelFee),
-          finalNetAmount: toMoneyStr(p.finalNetAmount),
-          payeeName: p.payeeName,
-          bankAccountMasked: p.bankAccountMasked,
-          bankName: p.bankName,
-          orderStatus: p.orderStatus,
-          channelRetMsg: p.channelRetMsg,
-          actualPaidAt: p.actualPaidAt ? p.actualPaidAt.toISOString().slice(0, 16).replace('T', ' ') : null,
-          createdAt: p.createdAt.toISOString().slice(0, 16).replace('T', ' '),
-        })),
+        items: items.map((p) => {
+          const payeeServiceFee = toMoneyStr(p.financeFlow.payeeServiceFee);
+          const payableAmount = toMoneyStr(p.finalNetAmount);
+          const serviceFee = addMoney(p.platformFee, p.channelFee);
+          const actualAmount = addMoney(payableAmount, serviceFee);
+          return {
+            id: p.id,
+            orderNo: p.orderNo,
+            batchNo: p.batchNo,
+            financeFlowId: p.financeFlowId,
+            storeName: p.store?.storeName ?? null,
+            publicTag: p.publicTag,
+            merchantNo: p.wallet?.sonMerchantNo || p.wallet?.motherMerchantNo || p.wallet?.walletName || null,
+            shouldAmount: toMoneyStr(p.shouldAmount),
+            platformFee: toMoneyStr(p.platformFee),
+            channelFee: toMoneyStr(p.channelFee),
+            finalNetAmount: toMoneyStr(p.finalNetAmount),
+            payeeName: p.payeeName,
+            bankAccountMasked: p.bankAccountMasked,
+            bankName: p.bankName,
+            orderStatus: p.orderStatus,
+            channelRetMsg: p.channelRetMsg,
+            actualPaidAt: p.actualPaidAt ? p.actualPaidAt.toISOString().slice(0, 16).replace('T', ' ') : null,
+            createdAt: p.createdAt.toISOString().slice(0, 16).replace('T', ' '),
+            propertyAddress:
+              p.financeFlow.allocations.find((allocation) => allocation.bill.propertyAddressSnapshot)?.bill
+                .propertyAddressSnapshot ?? null,
+            operatorName: p.financeFlow.cashier?.displayName ?? null,
+            flowSerialNumber: p.financeFlow.serialNumber,
+            payeeServiceFee,
+            billAmount: addMoney(payableAmount, payeeServiceFee),
+            payableAmount,
+            serviceFee,
+            actualAmount,
+          };
+        }),
         total,
       };
     });
@@ -2137,21 +2161,46 @@ export class FinanceService {
     });
   }
 
-  async getPayoutSummary(tenant: TenantContext, storeId?: string) {
+  async getPayoutSummary(tenant: TenantContext, storeId?: string, successOnly = false) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const orders = await tx.entrustPayoutOrder.findMany({
-        where: { AND: [workStoreWhere(tenant, storeId), buildEntrustPayoutScopeWhere(tenant)] },
-        select: { shouldAmount: true, platformFee: true, channelFee: true, finalNetAmount: true },
+        where: {
+          AND: [
+            workStoreWhere(tenant, storeId),
+            buildEntrustPayoutScopeWhere(tenant),
+            ...(successOnly ? [{ orderStatus: 'SUCCESS' as const }] : []),
+          ],
+        },
+        select: {
+          shouldAmount: true,
+          platformFee: true,
+          channelFee: true,
+          finalNetAmount: true,
+          financeFlow: { select: { payeeServiceFee: true } },
+        },
       });
       let s = '0.00';
       let p = '0.00';
       let c = '0.00';
       let n = '0.00';
+      let bill = '0.00';
+      let payable = '0.00';
+      let payeeFee = '0.00';
+      let serviceFee = '0.00';
+      let actual = '0.00';
       for (const o of orders) {
+        const rowPayeeFee = toMoneyStr(o.financeFlow.payeeServiceFee);
+        const rowPayable = toMoneyStr(o.finalNetAmount);
+        const rowServiceFee = addMoney(o.platformFee, o.channelFee);
         s = addMoney(s, o.shouldAmount);
         p = addMoney(p, o.platformFee);
         c = addMoney(c, o.channelFee);
         n = addMoney(n, o.finalNetAmount);
+        payeeFee = addMoney(payeeFee, rowPayeeFee);
+        payable = addMoney(payable, rowPayable);
+        serviceFee = addMoney(serviceFee, rowServiceFee);
+        actual = addMoney(actual, addMoney(rowPayable, rowServiceFee));
+        bill = addMoney(bill, addMoney(rowPayable, rowPayeeFee));
       }
       return {
         totalCount: orders.length,
@@ -2159,6 +2208,11 @@ export class FinanceService {
         totalPlatformFee: p,
         totalChannelFee: c,
         totalFinalNetAmount: n,
+        totalBillAmount: bill,
+        totalPayableAmount: payable,
+        totalPayeeServiceFee: payeeFee,
+        totalServiceFee: serviceFee,
+        totalActualAmount: actual,
       };
     });
   }
