@@ -316,7 +316,8 @@ export function ReserveHousingTab({
   });
 
   // 筛选与分页都已在服务端完成（含权限范围），前端不再对前 100 条二次过滤。
-  const filteredHousings = housingPage?.items ?? [];
+  // 放进 useMemo 保持引用稳定：housingPage.items 未变时下游 useMemo 不重算。
+  const filteredHousings = useMemo(() => housingPage?.items ?? [], [housingPage?.items]);
   const totalHousings = housingPage?.total ?? 0;
   const pagedHousings = filteredHousings;
 

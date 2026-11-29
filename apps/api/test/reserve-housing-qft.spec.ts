@@ -189,6 +189,17 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     return login(spec.account, DEMO_IDS.companyAlpha);
   }
 
+  /** 列表响应里本用例只用到的字段；托管金额按权限可能被遮蔽成 ***，故均为字符串。 */
+  interface ReserveHousingListRow {
+    id: string;
+    trusteeshipInfo: {
+      deposit: string;
+      renovationCost: string;
+      estimatedProfit: string;
+      evaluationPrice: string;
+    };
+  }
+
   async function createReserveHousing(
     token: string,
     overrides: Record<string, unknown> = {},
@@ -1228,7 +1239,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     ] as const) {
       const list = await req('GET', '/api/v1/crm/reserve-housings?pageSize=100', { token });
       expect(list.status).toBe(200);
-      const row = (list.json.data as Array<Record<string, any>>).find((r) => r.id === created.id)!;
+      const row = (list.json.data as ReserveHousingListRow[]).find((r) => r.id === created.id)!;
       expect(row.trusteeshipInfo.deposit, `${label} 列表押金必须遮蔽`).toBe('***');
       // 只保护押金：装修改造、评估价等仍按原口径返回，不在本次扩大权限范围。
       expect(row.trusteeshipInfo.renovationCost).toBe('10000.00');
@@ -1247,7 +1258,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     ] as const) {
       const list = await req('GET', '/api/v1/crm/reserve-housings?pageSize=100', { token });
       expect(list.status).toBe(200);
-      const row = (list.json.data as Array<Record<string, any>>).find((r) => r.id === created.id)!;
+      const row = (list.json.data as ReserveHousingListRow[]).find((r) => r.id === created.id)!;
       expect(row.trusteeshipInfo.deposit, `${label} 列表应看到押金真值`).toBe('1800.00');
       const detail = await req('GET', `/api/v1/crm/reserve-housings/${created.id}`, { token });
       expect(detail.json.data.trusteeshipInfo.deposit, `${label} 详情应看到押金真值`).toBe('1800.00');
@@ -1541,9 +1552,13 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       defval: '',
     });
     const addresses = rows.slice(1).map((r) => String(r[2] ?? ''));
-    expect(addresses).toContain(`测试-勿用 小区Z6 导出筛选 ${tag}`);
-    expect(addresses).not.toContain(`测试-勿用 小区Z6 导出排除 ${tag}`);
-    const exported = rows.slice(1).find((r) => r[2] === `测试-勿用 小区Z6 导出筛选 ${tag}`)!;
+    const createdAddress = String(created.body.propertyAddress ?? '');
+    const excludedAddress = String(excluded.body.propertyAddress ?? '');
+    expect(createdAddress).not.toBe('');
+    expect(excludedAddress).not.toBe('');
+    expect(addresses).toContain(createdAddress);
+    expect(addresses).not.toContain(excludedAddress);
+    const exported = rows.slice(1).find((r) => r[2] === createdAddress)!;
     expect(exported[16]).toBe('未租');
     expect(exported[16]).not.toBe('PENDING');
   });
