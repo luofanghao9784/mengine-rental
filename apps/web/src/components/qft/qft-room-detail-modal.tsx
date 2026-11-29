@@ -1,12 +1,15 @@
 'use client';
 
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { useAuth } from '@/components/auth-provider';
 import { IotRoomMeterLink } from '@/components/iot/iot-room-meter-link';
 import { QftDetailModal } from '@/components/qft-detail-modal';
+import { QftAddDepositDialog } from './qft-add-deposit-dialog';
+import { QftAddFollowUpDialog } from './qft-add-follow-up-dialog';
+import { QftAddMemoDialog } from './qft-add-memo-dialog';
 import { apiRequest } from '@/lib/api';
 import { CONTRACT_MEDIUM_LABELS, COUNTERPARTY_NATURE_LABELS } from '@/components/property/property-labels';
 import { BILL_STATUS_BADGES, CONTRACT_STATUS_BADGES, ROOM_FOLLOW_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
@@ -152,11 +155,10 @@ interface QftRoomDetailModalProps {
 
 export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: QftRoomDetailModalProps) {
   const queryClient = useQueryClient();
-  const { hasPermission } = useAuth();
+  const { hasPermission, profile } = useAuth();
   const canEditTenantIntent = hasPermission(AUTH_CODES.LEASE_ROOM_STATE_CHANGE);
   const [activeTab, setActiveTab] = useState<QftRoomDetailTabKey>(initialTab);
-  const [followDraft, setFollowDraft] = useState({ followType: 'GENERAL', content: '' });
-  const [memoDraft, setMemoDraft] = useState({ title: '', content: '' });
+  const [formDialog, setFormDialog] = useState<'follow_up' | 'memo' | 'deposit' | null>(null);
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['qft-room-detail-modal', roomId],
@@ -175,38 +177,6 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
     previewMediaRefreshRef.current.add(previewKey);
     void refresh();
   }, [data?.rightRail.media.photos, roomId, refresh]);
-
-  const createFollow = useMutation({
-    mutationFn: async () => {
-      await apiRequest(`/api/v1/rooms/${roomId}/follow-ups`, {
-        method: 'POST',
-        body: { followType: followDraft.followType, content: followDraft.content.trim() },
-      });
-    },
-    onSuccess: async () => {
-      setFollowDraft((s) => ({ ...s, content: '' }));
-      await refresh();
-    },
-  });
-
-  const createMemo = useMutation({
-    mutationFn: async () => {
-      const remindAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-      await apiRequest(`/api/v1/rooms/${roomId}/memos`, {
-        method: 'POST',
-        body: {
-          title: memoDraft.title.trim(),
-          content: memoDraft.content.trim() || null,
-          remindAt,
-          priority: 'NORMAL',
-        },
-      });
-    },
-    onSuccess: async () => {
-      setMemoDraft({ title: '', content: '' });
-      await refresh();
-    },
-  });
 
   const row1 = useMemo(
     () =>
@@ -451,42 +421,17 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
 
       {data && activeTab === 'follow_ups' && (
         <div className="space-y-3">
-          <form
-            className="flex flex-wrap items-end gap-2 rounded-[12px] border border-[#e5ebf3] bg-[#fafbfd] p-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!followDraft.content.trim()) return;
-              void createFollow.mutate();
-            }}
-          >
-            <label className="text-[12px]">
-              <span className="mb-1 block text-[#647189]">跟进事项</span>
-              <select
-                className="rounded-lg border border-[#dce4ec] px-2 py-1.5"
-                value={followDraft.followType}
-                onChange={(e) => setFollowDraft((s) => ({ ...s, followType: e.target.value }))}
-              >
-                {Object.entries(ROOM_FOLLOW_TYPE_LABELS).map(([code, label]) => (
-                  <option key={code} value={code}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="min-w-[220px] flex-1 text-[12px]">
-              <span className="mb-1 block text-[#647189]">备注内容</span>
-              <input
-                className="w-full rounded-lg border border-[#dce4ec] px-2 py-1.5"
-                value={followDraft.content}
-                onChange={(e) => setFollowDraft((s) => ({ ...s, content: e.target.value }))}
-                placeholder="示例：已电话沟通续约意向"
-              />
-            </label>
-            <button type="submit" className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]" disabled={createFollow.isPending}>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[14px] font-semibold text-[#191b2e]">跟进记录</h3>
+            <button
+              type="button"
+              onClick={() => setFormDialog('follow_up')}
+              className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]"
+            >
               <Plus className="h-3.5 w-3.5" />
               添加跟进
             </button>
-          </form>
+          </div>
           <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
             <table className="mw-qft-table min-w-[900px]">
               <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
@@ -529,7 +474,17 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
 
       {data && activeTab === 'deposits' && (
         <div className="space-y-3">
-          <h3 className="text-[14px] font-semibold text-[#191b2e]">定金记录 ({(data.depositBills ?? []).length})</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[14px] font-semibold text-[#191b2e]">定金记录 ({(data.depositBills ?? []).length})</h3>
+            <button
+              type="button"
+              onClick={() => setFormDialog('deposit')}
+              className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              添加定金
+            </button>
+          </div>
           <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
             <table className="mw-qft-table min-w-[880px]">
               <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
@@ -642,37 +597,17 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
 
       {data && activeTab === 'memos' && (
         <div className="space-y-3">
-          <form
-            className="flex flex-wrap items-end gap-2 rounded-[12px] border border-[#e5ebf3] bg-[#fafbfd] p-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!memoDraft.title.trim()) return;
-              void createMemo.mutate();
-            }}
-          >
-            <label className="min-w-[140px] text-[12px]">
-              <span className="mb-1 block text-[#647189]">备忘对象</span>
-              <input
-                className="w-full rounded-lg border border-[#dce4ec] px-2 py-1.5"
-                value={memoDraft.title}
-                onChange={(e) => setMemoDraft((s) => ({ ...s, title: e.target.value }))}
-                placeholder="示例租客张三"
-              />
-            </label>
-            <label className="min-w-[220px] flex-1 text-[12px]">
-              <span className="mb-1 block text-[#647189]">备忘内容</span>
-              <input
-                className="w-full rounded-lg border border-[#dce4ec] px-2 py-1.5"
-                value={memoDraft.content}
-                onChange={(e) => setMemoDraft((s) => ({ ...s, content: e.target.value }))}
-                placeholder="示例：下周催缴第二期房租"
-              />
-            </label>
-            <button type="submit" className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]" disabled={createMemo.isPending}>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[14px] font-semibold text-[#191b2e]">备忘提醒</h3>
+            <button
+              type="button"
+              onClick={() => setFormDialog('memo')}
+              className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]"
+            >
               <Plus className="h-3.5 w-3.5" />
               添加备忘
             </button>
-          </form>
+          </div>
           <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
             <table className="mw-qft-table">
               <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
@@ -719,6 +654,37 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
 
       {data && !QFT_ROOM_DETAIL_IMPLEMENTED.includes(activeTab) && (
         <PlaceholderPane tabLabel={activeTabLabel} />
+      )}
+
+      {data && formDialog === 'follow_up' && (
+        <QftAddFollowUpDialog
+          open
+          roomId={roomId}
+          roomLabel={data.modalTitle}
+          followerName={profile?.displayName || '—'}
+          onClose={() => setFormDialog(null)}
+          onSuccess={() => void refresh()}
+        />
+      )}
+      {data && formDialog === 'memo' && (
+        <QftAddMemoDialog
+          open
+          roomId={roomId}
+          roomLabel={data.modalTitle}
+          registrarName={profile?.displayName || '—'}
+          onClose={() => setFormDialog(null)}
+          onSuccess={() => void refresh()}
+        />
+      )}
+      {data && formDialog === 'deposit' && (
+        <QftAddDepositDialog
+          open
+          roomId={roomId}
+          roomLabel={data.modalTitle}
+          propertyAddress={data.roomInfo.basic.propertyAddress}
+          onClose={() => setFormDialog(null)}
+          onSuccess={() => void refresh()}
+        />
       )}
     </QftDetailModal>
   );

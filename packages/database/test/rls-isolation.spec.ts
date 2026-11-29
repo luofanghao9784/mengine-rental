@@ -33,6 +33,7 @@ describe('PostgreSQL 16+ FORCE ROW LEVEL SECURITY Isolation Proof (mengine_app N
     const mediaAssets = await runtimePrisma.roomMediaAsset.findMany();
     const followUps = await runtimePrisma.roomFollowUpRecord.findMany();
     const memos = await runtimePrisma.roomMemoReminder.findMany();
+    const depositRecords = await runtimePrisma.roomDepositRecord.findMany();
     const depts = await runtimePrisma.orgDepartment.findMany();
     const adminApps = await runtimePrisma.adminApprovalApplication.findMany();
     const jobDuties = await runtimePrisma.hrJobDuty.findMany();
@@ -71,6 +72,7 @@ describe('PostgreSQL 16+ FORCE ROW LEVEL SECURITY Isolation Proof (mengine_app N
     expect(mediaAssets).toEqual([]);
     expect(followUps).toEqual([]);
     expect(memos).toEqual([]);
+    expect(depositRecords).toEqual([]);
     expect(depts).toEqual([]);
     expect(adminApps).toEqual([]);
     expect(jobDuties).toEqual([]);

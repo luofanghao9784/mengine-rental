@@ -1196,6 +1196,87 @@ export class FinanceService {
     });
   }
 
+  async markBillReceivedWithoutFlow(tenant: TenantContext, billId: string, tradeAmount: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const bill = await tx.financeBill.findFirst({
+        where: { AND: [buildFinanceBillScopeWhere(tenant), { id: billId }] },
+        include: { items: { orderBy: { id: 'asc' } } },
+      });
+      if (!bill) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
+      }
+      if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          `Cannot settle bill in status ${bill.billStatus}`,
+        );
+      }
+      const payAmt = toDecimal(tradeAmount);
+      const currentDebt = toDecimal(bill.debtAmount);
+      if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          `tradeAmount (${payAmt.toFixed(2)}) must be > 0 and <= debtAmount (${currentDebt.toFixed(2)})`,
+        );
+      }
+
+      let remaining = payAmt;
+      for (const item of bill.items) {
+        if (remaining.lte(0)) break;
+        const itemAmount = toDecimal(item.amount)
+          .minus(item.couponMoney)
+          .minus(item.earnestMoney)
+          .minus(item.discountMoney)
+          .minus(item.rentFreeMoney);
+        const itemDebt = itemAmount.minus(item.realAmount);
+        if (itemDebt.lte(0)) continue;
+        const alloc = remaining.gt(itemDebt) ? itemDebt : remaining;
+        await tx.financeBillItem.update({
+          where: { id: item.id },
+          data: { realAmount: toMoneyStr(toDecimal(item.realAmount).plus(alloc)) },
+        });
+        remaining = remaining.minus(alloc);
+      }
+
+      const nextReal = toDecimal(bill.realAmount).plus(payAmt);
+      const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
+      const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
+      await tx.financeBill.update({
+        where: { id: bill.id },
+        data: {
+          realAmount: toMoneyStr(nextReal),
+          debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+          billStatus: nextStatus,
+          version: { increment: 1 },
+        },
+      });
+
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'FinanceBill',
+        entityId: bill.id,
+        actionCode: 'BILL_RECEIVED_WITHOUT_FLOW',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        deltaAmount: toMoneyStr(payAmt),
+        afterState: { nextStatus, debtAmount: toMoneyStr(nextDebt) },
+      });
+      await appendOutboxEvent(tx, tenant.companyId, 'FinanceBill', bill.id, 'bill.received_without_flow', {
+        tradeAmount: toMoneyStr(payAmt),
+        nextStatus,
+      });
+
+      return {
+        billId: bill.id,
+        realAmount: toMoneyStr(nextReal),
+        debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+        billStatus: nextStatus,
+      };
+    });
+  }
+
   async batchSettleBills(
     tenant: TenantContext,
     idempotencyKeyHeader: string | undefined,

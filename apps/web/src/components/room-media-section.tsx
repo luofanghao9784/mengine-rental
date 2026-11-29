@@ -26,7 +26,7 @@ export interface RoomMediaItem {
   id: string;
   roomId: string;
   housingId: string;
-  mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC';
+  mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT';
   spaceTag: string;
   fileToken: string;
   fileName: string;

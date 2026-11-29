@@ -55,6 +55,7 @@ import {
   stripUntrustedRegistrationBodyFlags,
 } from './property-registration.service';
 import { RoomMediaService } from './room-media.service';
+import { FinanceService } from '../finance/finance.service';
 import {
   collectionStatusLabel,
   formatBillValidityPeriod,
@@ -140,6 +141,14 @@ export interface RoomListFilters {
  * 与列表展示口径对齐，不新增枚举。
  */
 const ROOM_VERIFY_STATUS_FILTER_VALUES = new Set(['UNVERIFIED', 'VERIFYING', 'VERIFIED', 'FAILED']);
+
+function maskIdNumberText(value: string): string {
+  const compact = value.trim();
+  if (compact.length <= 4) return '****';
+  const head = compact.slice(0, Math.min(6, compact.length - 4));
+  const tail = compact.slice(-4);
+  return `${head}${'*'.repeat(Math.max(4, compact.length - head.length - 4))}${tail}`;
+}
 
 /** 旧备案状态码折算成核验状态枚举（仅用于筛选口径，不写回数据库）。 */
 function normalizeFilingStatusCodeForFilter(code: string | null | undefined): string {
@@ -233,6 +242,7 @@ export class PropertyService {
   constructor(
     private readonly prisma: TenantPrismaService,
     private readonly roomMediaService: RoomMediaService,
+    private readonly financeService: FinanceService,
   ) {
     this.staffHelper = new PropertyStaffService(this.prisma);
     this.regHelper = new PropertyRegistrationService(this.prisma);
@@ -2670,6 +2680,337 @@ export class PropertyService {
     });
   }
 
+  async createRoomDepositRecord(
+    tenant: TenantContext,
+    roomId: string,
+    input: {
+      depositAmount: string;
+      depositAt: string;
+      validUntil: string;
+      paymentMode: 'ONLINE' | 'OFFLINE';
+      customerName: string;
+      idType: string;
+      idNumber: string;
+      contractStart: string;
+      customerPhone: string;
+      leaseTermCode: 'ONE_YEAR' | 'HALF_YEAR' | 'THREE_MONTHS' | 'ONE_MONTH';
+      agreedRent: string;
+      paymentMethodCode: 'quarterly' | 'monthly' | 'semiannual' | 'annual';
+      agreedDeposit: string;
+      salesmanMemberId: string;
+      giftDays: number;
+      helperMemberId?: string | null;
+      contractEnd: string;
+      remark?: string | null;
+    },
+  ) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await assertMembersInCompany(tx, tenant.companyId, [input.salesmanMemberId, input.helperMemberId ?? null]);
+
+      const room = await tx.room.findFirst({
+        where: { id: roomId, deletedAt: null },
+        include: { housing: { include: { community: true } } },
+      });
+      if (!room) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
+      }
+      await this.assertRoomWriteInScope(tx, tenant, room.id);
+
+      const subj =
+        (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'earnest' } })) ??
+        (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
+      if (!subj) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '定金费用科目未配置，无法保存定金账单',
+        );
+      }
+
+      const addressSnapshot = `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
+      const billCode = `ZD-DJ-${Date.now().toString().slice(-7)}-${randomUUID().slice(0, 3).toUpperCase()}`;
+      const depositAt = new Date(input.depositAt);
+      const bill = await tx.financeBill.create({
+        data: {
+          companyId: tenant.companyId,
+          billCode,
+          storeId: room.storeId,
+          housingId: room.housingId,
+          roomId: room.id,
+          sourceType: 'DEPOSIT_EARNEST',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: input.customerName.trim(),
+          propertyAddressSnapshot: addressSnapshot,
+          houseCodeSnapshot: room.houseCode,
+          billTerm: `定金 ${input.leaseTermCode}`,
+          billPeriodStart: new Date(`${input.contractStart}T00:00:00Z`),
+          billPeriodEnd: new Date(`${input.contractEnd}T00:00:00Z`),
+          tradeDate: depositAt,
+          receivableAmount: input.depositAmount,
+          realAmount: '0.00',
+          debtAmount: input.depositAmount,
+          billStatus: 'PENDING',
+          salesmanMemberId: input.salesmanMemberId,
+          helperMemberId: input.helperMemberId ?? null,
+        },
+      });
+
+      await tx.financeBillItem.create({
+        data: {
+          companyId: tenant.companyId,
+          billId: bill.id,
+          billItemCode: `ZDMX-DJ-${randomUUID().slice(0, 6).toUpperCase()}`,
+          feeSubjectId: subj.id,
+          level1Code: subj.groupCode,
+          level2Code: subj.subjectCode,
+          tradeDirection: 'RECEIVABLE',
+          itemTradeDate: depositAt,
+          periodStart: new Date(`${input.contractStart}T00:00:00Z`),
+          periodEnd: new Date(`${input.contractEnd}T00:00:00Z`),
+          amount: input.depositAmount,
+          costBearingParty: 'TENANT',
+          remark: `定金有效期至 ${input.validUntil}；收款模式 ${input.paymentMode === 'ONLINE' ? '线上收款' : '线下收款'}`,
+        },
+      });
+
+      const record = await tx.roomDepositRecord.create({
+        data: {
+          companyId: tenant.companyId,
+          roomId: room.id,
+          billId: bill.id,
+          depositAmount: input.depositAmount,
+          depositAt,
+          validUntil: new Date(`${input.validUntil}T00:00:00Z`),
+          paymentMode: input.paymentMode,
+          customerName: input.customerName.trim(),
+          idType: input.idType.trim(),
+          idNumberEncrypted: encryptPii(input.idNumber.trim()) ?? null,
+          idNumberHash: hmacBlindIndex(input.idNumber.trim()),
+          idNumberMasked: maskIdNumberText(input.idNumber),
+          customerPhoneHash: hmacBlindIndex(input.customerPhone.trim()),
+          customerPhoneMasked: maskPhone(input.customerPhone.trim()),
+          contractStart: new Date(`${input.contractStart}T00:00:00Z`),
+          contractEnd: new Date(`${input.contractEnd}T00:00:00Z`),
+          leaseTermCode: input.leaseTermCode,
+          agreedRent: input.agreedRent,
+          paymentMethodCode: input.paymentMethodCode,
+          agreedDeposit: input.agreedDeposit,
+          giftDays: input.giftDays,
+          salesmanMemberId: input.salesmanMemberId,
+          helperMemberId: input.helperMemberId ?? null,
+          remark: input.remark?.trim() || null,
+          createdByMemberId: tenant.memberId,
+        },
+      });
+
+      if (room.leaseState === 'VACANT' && !room.isFrozen) {
+        await tx.room.update({
+          where: { id: room.id },
+          data: { leaseState: 'RESERVED', version: { increment: 1 } },
+        });
+      }
+
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'RoomDepositRecord',
+        entityId: record.id,
+        actionCode: 'ROOM_DEPOSIT_RECORDED',
+        actorMemberId: tenant.memberId,
+        deltaAmount: input.depositAmount,
+        afterState: { billId: bill.id, paymentMode: input.paymentMode },
+      });
+      await appendOutboxEvent(tx, tenant.companyId, 'RoomDepositRecord', record.id, 'room.deposit_recorded', {
+        billId: bill.id,
+        billCode,
+        depositAmount: input.depositAmount,
+        paymentMode: input.paymentMode,
+        onlinePaymentIntegrated: false,
+      });
+
+      return {
+        id: record.id,
+        billId: bill.id,
+        billCode,
+        depositAmount: input.depositAmount,
+        depositAt: depositAt.toISOString(),
+        validUntil: input.validUntil,
+        paymentMode: input.paymentMode,
+        onlinePaymentIntegrated: false,
+      };
+    });
+  }
+
+  async createRoomQuickAccounting(
+    tenant: TenantContext,
+    roomId: string,
+    input: {
+      businessType: 'WHOLE' | 'JOINT' | 'CENTRALIZED' | 'OTHER';
+      counterpartyType: 'TENANT' | 'LANDLORD' | 'STAFF' | 'STORE' | 'OTHER';
+      propertyAddress?: string;
+      counterpartyName: string;
+      storeId: string;
+      phone?: string;
+      billPeriod?: string;
+      settled: boolean;
+      tradeDate: string;
+      entryDate?: string;
+      paymentMethodCode?: string;
+      imageUrls?: string[];
+      remark?: string | null;
+      rows: Array<{
+        direction: 'RECEIVABLE' | 'PAYABLE';
+        feeSubjectId: string;
+        reason?: string;
+        receivableAmount: string;
+        realAmount: string;
+      }>;
+      generateFlow: boolean;
+    },
+  ) {
+    const room = await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const found = await tx.room.findFirst({
+        where: { id: roomId, deletedAt: null },
+        select: {
+          id: true,
+          housingId: true,
+          storeId: true,
+          houseCode: true,
+          roomNumber: true,
+          housing: { select: { doorNumber: true, community: { select: { communityName: true } } } },
+        },
+      });
+      if (!found) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
+      }
+      await this.assertRoomWriteInScope(tx, tenant, found.id);
+      return found;
+    });
+
+    if (input.settled && input.generateFlow && !input.paymentMethodCode) {
+      throw new DomainHttpException(
+        HttpStatus.BAD_REQUEST,
+        ERROR_CODES.VALIDATION_ERROR,
+        '保存（生成流水）必须选择交易方式',
+      );
+    }
+
+    const address =
+      input.propertyAddress?.trim() ||
+      `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
+    const directions = (['RECEIVABLE', 'PAYABLE'] as const).filter((direction) =>
+      input.rows.some((row) => row.direction === direction),
+    );
+
+    let totalReceivable = toDecimal(0);
+    let totalReal = toDecimal(0);
+    const billIds: string[] = [];
+    const billCodes: string[] = [];
+    const flowIds: string[] = [];
+
+    for (const direction of directions) {
+      const rows = input.rows.filter((row) => row.direction === direction);
+      let groupReceivable = toDecimal(0);
+      let groupReal = toDecimal(0);
+      for (const row of rows) {
+        const receivable = toDecimal(row.receivableAmount);
+        const real = toDecimal(row.realAmount);
+        if (receivable.lte(0)) {
+          throw new DomainHttpException(
+            HttpStatus.BAD_REQUEST,
+            ERROR_CODES.VALIDATION_ERROR,
+            '明细应收付金额必须大于 0',
+          );
+        }
+        if (real.isNegative() || real.gt(receivable)) {
+          throw new DomainHttpException(
+            HttpStatus.BAD_REQUEST,
+            ERROR_CODES.VALIDATION_ERROR,
+            '明细实收付金额不能为负且不能大于应收付金额',
+          );
+        }
+        groupReceivable = groupReceivable.plus(receivable);
+        groupReal = groupReal.plus(real);
+      }
+      totalReceivable = totalReceivable.plus(groupReceivable);
+      const settledReal = input.settled ? groupReal : toDecimal(0);
+      totalReal = totalReal.plus(settledReal);
+
+      const bill = await this.financeService.createBill(tenant, {
+        storeId: input.storeId || room.storeId,
+        housingId: room.housingId,
+        roomId: room.id,
+        tradeDirection: direction,
+        sourceType: 'MANUAL_ENTRY',
+        counterpartyType: input.counterpartyType,
+        counterpartyName: input.counterpartyName.trim(),
+        propertyAddressSnapshot: address,
+        billPeriodStart: null,
+        billPeriodEnd: null,
+        billTerm: input.billPeriod?.slice(0, 32) || input.remark?.slice(0, 32) || null,
+        tradeDate: input.tradeDate,
+        items: rows.map((row) => ({
+          feeSubjectId: row.feeSubjectId,
+          itemTradeDate: input.tradeDate,
+          amount: row.receivableAmount,
+          couponMoney: '0.00',
+          earnestMoney: '0.00',
+          discountMoney: '0.00',
+          rentFreeMoney: '0.00',
+          lateMoney: '0.00',
+          costBearingParty: 'TENANT',
+          remark: row.reason?.slice(0, 255) || input.remark?.slice(0, 255) || undefined,
+        })),
+      });
+
+      billIds.push(bill.id);
+      billCodes.push(bill.billCode);
+
+      const settleAmount = settledReal.gt(toDecimal(bill.debtAmount))
+        ? toDecimal(bill.debtAmount)
+        : settledReal;
+      if (settleAmount.gt(0)) {
+        if (input.generateFlow) {
+          const flow = await this.financeService.settleBill(
+            tenant,
+            bill.id,
+            `quick-accounting-${bill.id}-${randomUUID()}`,
+            {
+              paymentMethodCode: input.paymentMethodCode || 'cash',
+              tradeAmount: toMoneyStr(settleAmount),
+              transactionAt: new Date(`${input.entryDate || input.tradeDate}T00:00:00.000Z`).toISOString(),
+              evidencePictureUrls: input.imageUrls ?? [],
+              version: bill.version,
+            },
+          );
+          flowIds.push(flow.id);
+        } else {
+          await this.financeService.markBillReceivedWithoutFlow(tenant, bill.id, toMoneyStr(settleAmount));
+        }
+      }
+    }
+
+    const remaining = input.settled ? totalReceivable.minus(totalReal) : totalReceivable;
+    await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await appendOutboxEvent(tx, tenant.companyId, 'Room', room.id, 'room.quick_accounting_created', {
+        billIds,
+        flowIds,
+        totalReceivable: toMoneyStr(totalReceivable),
+        totalReal: toMoneyStr(totalReal),
+      });
+    });
+
+    return {
+      billIds,
+      billCodes,
+      flowIds,
+      totalReceivable: toMoneyStr(totalReceivable),
+      totalReal: toMoneyStr(totalReal),
+      remaining: toMoneyStr(remaining.isNegative() ? 0 : remaining),
+      generatedFlow: input.settled && input.generateFlow && flowIds.length > 0,
+    };
+  }
+
   async refundDeposit(
     tenant: TenantContext,
     roomId: string,
@@ -4316,6 +4657,8 @@ export class PropertyService {
           id: f.id,
           followType: f.followType,
           content: f.content,
+          audioUrl: f.audioUrl,
+          imageUrls: Array.isArray(f.imageUrls) ? f.imageUrls : [],
           authorName: f.authorName,
           createdAt: f.createdAt.toISOString(),
         })),
@@ -4452,7 +4795,7 @@ export class PropertyService {
   async createRoomFollowUp(
     tenant: TenantContext,
     roomId: string,
-    input: { followType: string; content: string },
+    input: { followType: string; content: string; audioUrl?: string | null; imageUrls?: string[] },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const room = await tx.room.findFirst({ where: { id: roomId, deletedAt: null }, select: { id: true } });
@@ -4466,6 +4809,8 @@ export class PropertyService {
           roomId,
           followType: input.followType,
           content: input.content.trim(),
+          audioUrl: input.audioUrl?.trim() || null,
+          imageUrls: input.imageUrls && input.imageUrls.length > 0 ? input.imageUrls : undefined,
           authorMemberId: tenant.memberId,
           authorName: tenant.displayName,
         },
@@ -4474,6 +4819,8 @@ export class PropertyService {
         id: created.id,
         followType: created.followType,
         content: created.content,
+        audioUrl: created.audioUrl,
+        imageUrls: Array.isArray(created.imageUrls) ? created.imageUrls : [],
         authorName: created.authorName,
         createdAt: created.createdAt.toISOString(),
       };
@@ -5734,12 +6081,12 @@ export class PropertyService {
       id: f.id,
       followedAt: f.createdAt,
       followerName: f.authorName,
-      followTarget: '租客',
+      followTarget: '房间',
       followMatter: f.followType,
       remark: f.content,
       followResult: '—',
-      audio: '—',
-      image: '—',
+      audio: f.audioUrl ? '已上传' : '—',
+      image: Array.isArray(f.imageUrls) && f.imageUrls.length > 0 ? `已上传 ${f.imageUrls.length} 张` : '—',
     }));
 
     const memos = profile.memos.map((m) => ({

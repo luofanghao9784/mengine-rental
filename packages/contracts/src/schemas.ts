@@ -1142,7 +1142,7 @@ export const BatchRoomPricingRequestSchema = z.object({
 });
 
 // Room 360 Detail Archive: Media Assets (Photo/Video/Doc), Follow-ups & Memo Reminders
-export const RoomMediaCategorySchema = z.enum(['PHOTO', 'VIDEO', 'DOC']);
+export const RoomMediaCategorySchema = z.enum(['PHOTO', 'VIDEO', 'DOC', 'ATTACHMENT']);
 
 export const UploadRoomMediaRequestSchema = z.object({
   mediaCategory: RoomMediaCategorySchema,
@@ -1162,24 +1162,102 @@ export const ReorderRoomMediaRequestSchema = z.object({
   orderedIds: z.array(uuidSchema).min(1).max(60),
 });
 
+export const CreateRoomQrUploadTokenRequestSchema = z
+  .object({
+    mediaCategory: RoomMediaCategorySchema.default('PHOTO'),
+    spaceTag: z.string().min(1).max(32).default('卧室'),
+  })
+  .default({ mediaCategory: 'PHOTO', spaceTag: '卧室' });
+
 export const CreateRoomFollowUpRequestSchema = z.object({
-  followType: z.enum(['GENERAL', 'PRICE_ADJUST', 'VIEWING', 'MAINTENANCE', 'TENANT_COMM']).default('GENERAL'),
-  content: z.string().min(2).max(2000),
+  followType: z.enum([
+    'LANDLORD_RENEW',
+    'TENANT_RENEW',
+    'LANDLORD_CHECKOUT',
+    'TENANT_CHECKOUT',
+    'REPAIR_NEGOTIATION',
+    'BUTLER_PATROL',
+    'GENERAL',
+    'PRICE_ADJUST',
+    'VIEWING',
+    'MAINTENANCE',
+    'TENANT_COMM',
+  ]).default('GENERAL'),
+  content: z.string().max(400).default(''),
+  audioUrl: z.string().max(512).nullable().optional(),
+  imageUrls: z.array(z.string().max(512)).max(30).optional(),
 });
 
 export const CreateRoomMemoRequestSchema = z.object({
   title: z.string().min(1).max(160),
-  content: z.string().max(2000).nullable().optional(),
+  content: z.string().max(400).nullable().optional(),
   remindAt: z.string().datetime(),
   priority: z.enum(['LOW', 'NORMAL', 'HIGH']).default('NORMAL'),
 });
 
 export const UpdateRoomMemoRequestSchema = z.object({
   title: z.string().min(1).max(160).optional(),
-  content: z.string().max(2000).nullable().optional(),
+  content: z.string().max(400).nullable().optional(),
   remindAt: z.string().datetime().optional(),
   priority: z.enum(['LOW', 'NORMAL', 'HIGH']).optional(),
   isCompleted: z.boolean().optional(),
+});
+
+const depositIdTypeSchema = z.string().min(1).max(32);
+const depositLeaseTermSchema = z.enum(['ONE_YEAR', 'HALF_YEAR', 'THREE_MONTHS', 'ONE_MONTH']);
+const depositPaymentMethodSchema = z.enum(['quarterly', 'monthly', 'semiannual', 'annual']);
+
+/** 房间侧「添加定金」表单。金额会落一张 DEPOSIT_EARNEST 应收账单。 */
+export const CreateRoomDepositRecordRequestSchema = z
+  .object({
+    depositAmount: decimalMoneySchema,
+    depositAt: z.string().datetime(),
+    validUntil: dateStringSchema,
+    paymentMode: z.enum(['ONLINE', 'OFFLINE']).default('OFFLINE'),
+    customerName: z.string().min(1).max(80),
+    idType: depositIdTypeSchema,
+    idNumber: z.string().min(1).max(64),
+    contractStart: dateStringSchema,
+    customerPhone: z.string().min(6).max(32),
+    leaseTermCode: depositLeaseTermSchema,
+    agreedRent: decimalMoneySchema,
+    paymentMethodCode: depositPaymentMethodSchema,
+    agreedDeposit: decimalMoneySchema,
+    salesmanMemberId: uuidSchema,
+    giftDays: z.number().int().min(0).max(3650).default(0),
+    helperMemberId: uuidSchema.nullable().optional(),
+    contractEnd: dateStringSchema,
+    remark: z.string().max(4000).nullable().optional(),
+  })
+  .refine((value) => value.contractEnd >= value.contractStart, {
+    message: '合同结束不能早于合同起算',
+    path: ['contractEnd'],
+  });
+
+export const RoomQuickAccountingRowSchema = z.object({
+  direction: z.enum(['RECEIVABLE', 'PAYABLE']),
+  feeSubjectId: uuidSchema,
+  reason: z.string().max(120).optional(),
+  receivableAmount: decimalMoneySchema,
+  realAmount: decimalMoneySchema.default('0.00'),
+});
+
+export const CreateRoomQuickAccountingRequestSchema = z.object({
+  businessType: z.enum(['WHOLE', 'JOINT', 'CENTRALIZED', 'OTHER']),
+  counterpartyType: z.enum(['TENANT', 'LANDLORD', 'STAFF', 'STORE', 'OTHER']),
+  propertyAddress: z.string().max(255).optional(),
+  counterpartyName: z.string().min(1).max(120),
+  storeId: uuidSchema,
+  phone: z.string().max(32).optional(),
+  billPeriod: z.string().max(32).optional(),
+  settled: z.boolean(),
+  tradeDate: dateStringSchema,
+  entryDate: dateStringSchema.optional(),
+  paymentMethodCode: z.string().min(1).max(64).optional(),
+  imageUrls: z.array(z.string().max(512)).max(30).optional(),
+  remark: z.string().max(5000).nullable().optional(),
+  rows: z.array(RoomQuickAccountingRowSchema).min(1).max(50),
+  generateFlow: z.boolean().default(false),
 });
 
 // ============================================================================
