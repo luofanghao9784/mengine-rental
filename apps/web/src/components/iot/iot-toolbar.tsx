@@ -37,9 +37,34 @@ export interface IotToolItem {
   placeholder?: string;
   value?: string;
   pressed?: boolean;
+  disabled?: boolean;
+  title?: string;
   unconnected?: '未接入' | '未接入真实设备';
   onChange?: (value: string) => void;
   onClick?: () => void;
+}
+
+export function IotSearchBox({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div data-qft-search="综合查询" className="relative flex items-center gap-1.5">
+      <span className="shrink-0 text-[12px] text-[#526077]">综合查询</span>
+      <input
+        aria-label="综合查询"
+        value={value}
+        placeholder={placeholder}
+        onChange={(event) => onChange(event.target.value)}
+        className="mw-input w-64"
+      />
+    </div>
+  );
 }
 
 export function IotToolbar({ tools, marker = 'data-qft-tool' }: { tools: IotToolItem[]; marker?: 'data-qft-tool' | 'data-qft-bottom' }) {
@@ -68,8 +93,12 @@ export function IotToolbar({ tools, marker = 'data-qft-tool' }: { tools: IotTool
             type="button"
             {...markerProps}
             aria-pressed={tool.pressed}
+            disabled={tool.disabled}
+            title={tool.title}
             onClick={tool.onClick}
-            className={tool.pressed ? 'mw-btn border border-[#f3c9cb] bg-[#fff1f0] text-[#a43e42]' : 'mw-btn mw-btn-outline'}
+            className={`${tool.pressed ? 'mw-btn border border-[#f3c9cb] bg-[#fff1f0] text-[#a43e42]' : 'mw-btn mw-btn-outline'} ${
+              tool.disabled ? 'cursor-not-allowed opacity-50' : ''
+            }`}
           >
             {tool.label}
             {tool.unconnected ? <span className="ml-1 text-[11px] text-[#a43e42]">{tool.unconnected}</span> : null}

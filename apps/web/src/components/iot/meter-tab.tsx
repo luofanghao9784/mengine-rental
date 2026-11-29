@@ -4,8 +4,9 @@ import React, { useState } from 'react';
 import { useWorkStores } from '@/lib/work-stores';
 import { IotDetailDialog, IotUnbindDialog } from './iot-device-details';
 import { DeviceStatusPills } from './device-status-pills';
+import { IotDeviceAuthDialog, IotHardwareConfigDialog } from './iot-hardware-dialogs';
 import { IotUtilityRules } from './iot-utility-rules';
-import { IotToolbar, type IotToolItem } from './iot-toolbar';
+import { IotSearchBox, IotToolbar, type IotToolItem } from './iot-toolbar';
 import {
   BUSINESS_OPTIONS,
   IotBindDialog,
@@ -17,13 +18,10 @@ import {
   TextFilter,
   brandOptions,
   businessTypeLabel,
-  downloadIotCsv,
-  fetchIotExport,
   lowSurplusHint,
   onlineLabel,
   payModelLabel,
   rateText,
-  iotExportNotice,
   useIotBrands,
   useIotPagination,
   useIotPermissions,
@@ -46,6 +44,7 @@ const COPY: Record<MeterKind, {
   unpaid: string;
   surplus: string;
   setting: string;
+  batchLabel: string;
   checkbox: boolean;
   bottom: boolean;
 }> = {
@@ -57,10 +56,11 @@ const COPY: Record<MeterKind, {
     relayColumn: '通电状态',
     relayFilter: '通电状态',
     serial: '电表编号',
-    price: '单价（元/度）',
-    unpaid: '待结算电量（度）',
-    surplus: '剩余电量（度）',
+    price: '单价(元/度)',
+    unpaid: '待结算电量(度)',
+    surplus: '剩余电量(度)',
     setting: '电表设置',
+    batchLabel: '电表批量设置',
     checkbox: true,
     bottom: true,
   },
@@ -72,12 +72,13 @@ const COPY: Record<MeterKind, {
     relayColumn: '通水状态',
     relayFilter: '通水状态',
     serial: '水表编号',
-    price: '单价（元/吨）',
-    unpaid: '待结算水量（吨）',
-    surplus: '剩余水量（吨）',
+    price: '单价(元/吨)',
+    unpaid: '待结算水量(吨)',
+    surplus: '剩余水量(吨)',
     setting: '',
-    checkbox: false,
-    bottom: false,
+    batchLabel: '水表批量设置',
+    checkbox: true,
+    bottom: true,
   },
   HOT_WATER_METER: {
     bind: '绑定热水表',
@@ -87,12 +88,13 @@ const COPY: Record<MeterKind, {
     relayColumn: '通水状态',
     relayFilter: '通水状态',
     serial: '水表编号',
-    price: '单价（元/吨）',
-    unpaid: '待结算水量（吨）',
-    surplus: '剩余水量（吨）',
+    price: '单价(元/吨)',
+    unpaid: '待结算水量(吨)',
+    surplus: '剩余水量(吨)',
     setting: '',
-    checkbox: false,
-    bottom: false,
+    batchLabel: '水表批量设置',
+    checkbox: true,
+    bottom: true,
   },
 };
 
@@ -103,7 +105,6 @@ interface MeterFilters {
   propertyKeyword: string;
   brandNo: string;
   butlerKeyword: string;
-  relayState: string;
 }
 
 const EMPTY_FILTERS: MeterFilters = {
@@ -113,7 +114,6 @@ const EMPTY_FILTERS: MeterFilters = {
   propertyKeyword: '',
   brandNo: '',
   butlerKeyword: '',
-  relayState: '',
 };
 
 export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomId?: string; onClearRoom?: () => void }) {
@@ -125,9 +125,12 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
   const pagination = useIotPagination();
   const { setPage } = pagination;
   const [filters, setFilters] = useState<MeterFilters>(EMPTY_FILTERS);
-  const [pill, setPill] = useState('');
+  const [pill, setPill] = useState('all');
+  const [keyword, setKeyword] = useState('');
   const [notice, setNotice] = useState('');
   const [bindOpen, setBindOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
   const [detail, setDetail] = useState<{ row: IotDeviceRow; tab?: 'recharge' | 'records' } | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [unbindTarget, setUnbindTarget] = useState<IotDeviceRow | null>(null);
@@ -150,6 +153,7 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
   ];
 
   const params = {
+    keyword: keyword || undefined,
     onlineState: filters.onlineState || undefined,
     storeId: filters.storeId || undefined,
     businessType: filters.businessType || undefined,
@@ -157,7 +161,7 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
     roomId: canSeeHousing ? roomId : undefined,
     brandNo: filters.brandNo || undefined,
     butlerKeyword: filters.butlerKeyword || undefined,
-    relayState: pill === 'on' ? '1' : pill === 'off' ? '0' : filters.relayState || undefined,
+    relayState: pill === 'on' ? '1' : pill === 'off' ? '0' : undefined,
     lowSurplus: pill === 'low' ? 'true' : undefined,
   };
   const query = useIotUnified(kind, {
@@ -174,42 +178,42 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
   function patch(partial: Partial<MeterFilters>) {
     setPage(1);
     setFilters((prev) => ({ ...prev, ...partial }));
-    setPill('');
+  }
+
+  function resetAll() {
+    setPage(1);
+    setFilters(EMPTY_FILTERS);
+    setKeyword('');
+    setPill('all');
+    setSelectedIds([]);
+    setNotice('');
+  }
+
+  function batchNotice() {
+    setNotice(selectedIds.length === 0 ? '至少选择一条数据！' : '弹窗内容待采集');
   }
 
   const tools: IotToolItem[] = [
-    { label: copy.bind, onClick: () => setBindOpen(true) },
-    { label: '导出', onClick: () => { void exportMeter().catch((error: Error) => setNotice(error.message)); } },
+    { label: '默认视图', onClick: resetAll },
+    { label: '批量绑定', onClick: batchNotice },
+    { label: '设备异常', disabled: true, title: '弹窗内容待采集' },
+    { label: '设备授权', onClick: () => setAuthOpen(true) },
+    { label: '硬件配置', onClick: () => setConfigOpen(true) },
   ];
-
-  async function exportMeter() {
-    const payload = await fetchIotExport(kind, params);
-    setNotice(iotExportNotice(payload));
-    await downloadIotCsv(
-      `智能硬件-${copy.bind}.csv`,
-      columns.filter((column) => column.key !== 'actions').map((column) => column.label),
-      payload.items.map((row) => [
-        relayLabel(row.relayState, copy.relayOn, copy.relayOff),
-        onlineLabel(row.onlineState),
-        row.storeName ?? '',
-        row.roomLabel,
-        businessTypeLabel(row.businessType),
-        row.brandName,
-        row.deviceSerialNo,
-        payModelLabel(row.payModel),
-        rateText(row.unitPrice),
-        rateText(row.unpaidQuantity),
-        rateText(row.surplusQuantity),
-        row.butlerName ?? '',
-      ]),
-    );
-  }
 
   return (
     <section aria-label={kind === 'ELECTRICITY_METER' ? '电表' : kind === 'COLD_WATER_METER' ? '冷水表' : '热水表'}>
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3">
         <IotToolbar tools={tools} />
-        {canManage && <button type="button" className="mw-btn mw-btn-outline" onClick={() => setRulesOpen(true)}>水电规则</button>}
+        <div className="flex flex-wrap items-center gap-2">
+          <IotSearchBox
+            value={keyword}
+            placeholder="搜索电表编号/物业地址/门牌号"
+            onChange={(value) => { setPage(1); setKeyword(value); }}
+          />
+          {canManage && <button type="button" className="mw-btn mw-btn-outline" onClick={() => setRulesOpen(true)}>水电规则</button>}
+          <button type="button" className="mw-btn mw-btn-primary" onClick={() => setBindOpen(true)}>{copy.bind}</button>
+        </div>
       </div>
       {roomId && canSeeHousing && (
         <div className="flex items-center gap-2 px-4 pt-2 text-[13px]">
@@ -231,9 +235,12 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
         <TextFilter label="管家" value={filters.butlerKeyword} placeholder="管家姓名" onChange={(value) => patch({ butlerKeyword: value })} />
         <SelectFilter
           label={copy.relayFilter}
-          value={filters.relayState}
+          value={pill === 'on' ? '1' : pill === 'off' ? '0' : ''}
           options={[{ value: '', label: '全部' }, { value: '1', label: copy.relayOn }, { value: '0', label: copy.relayOff }]}
-          onChange={(value) => patch({ relayState: value })}
+          onChange={(value) => {
+            setPage(1);
+            setPill(value === '1' ? 'on' : value === '0' ? 'off' : 'all');
+          }}
         />
         <SelectFilter
           label="单表配置"
@@ -245,8 +252,9 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
       </div>
       <DeviceStatusPills
         active={pill}
-        onChange={(key) => { setPage(1); setPill((prev) => (prev === key ? '' : key)); }}
+        onChange={(key) => { setPage(1); setPill((prev) => (prev === key ? 'all' : key)); }}
         pills={[
+          { key: 'all', label: '全部', count: summary?.total ?? 0 },
           { key: 'on', label: copy.relayOn, count: summary?.onTotal ?? 0 },
           { key: 'off', label: copy.relayOff, count: summary?.offTotal ?? 0 },
           { key: 'low', label: copy.low, count: summary?.lowSurplusTotal ?? 0, title: lowSurplusHint() },
@@ -270,17 +278,19 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
       />
       <IotPagination pagination={pagination} summary={summary} total={query.data?.pagination?.total ?? 0} />
       {copy.bottom ? (
-        <div className="flex flex-wrap gap-2 border-t border-[#e6eaf2] px-4 py-3">
+        <div className="mw-saas-sheet-filters flex flex-wrap items-center gap-3">
           <IotToolbar
             marker="data-qft-bottom"
             tools={[
-              { label: '电表批量设置', unconnected: '未接入真实设备', onClick: () => setNotice('未接入真实设备') },
-              { label: '关闭勾选的房间配置', unconnected: '未接入真实设备', onClick: () => setNotice('未接入真实设备') },
+              { label: copy.batchLabel, onClick: batchNotice },
+              { label: `关闭勾选的房间配置（${selectedIds.length}）`, unconnected: '未接入真实设备', onClick: () => setNotice('未接入真实设备') },
               { label: '关闭全部房间配置', unconnected: '未接入真实设备', onClick: () => setNotice('未接入真实设备') },
             ]}
           />
         </div>
       ) : null}
+      {authOpen && <IotDeviceAuthDialog onClose={() => setAuthOpen(false)} />}
+      {configOpen && <IotHardwareConfigDialog onClose={() => setConfigOpen(false)} />}
       {detail && <IotDetailDialog row={detail.row} initialTab={detail.tab} onClose={() => setDetail(null)} />}
       {rulesOpen && <IotUtilityRules onClose={() => setRulesOpen(false)} />}
       {unbindTarget && (
@@ -289,6 +299,7 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
           onClose={() => setUnbindTarget(null)}
           onUnbound={() => {
             setUnbindTarget(null);
+            setSelectedIds((prev) => prev.filter((id) => id !== unbindTarget.id));
             setPage(1);
             setNotice(`已解绑设备 ${unbindTarget.deviceSerialNo}`);
           }}
