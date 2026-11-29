@@ -384,22 +384,22 @@ describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', (
 
       const ownerInputSel = await browser.evaluate(() => {
         const dlg = document.querySelector('dialog[open]');
-        const label = Array.from(dlg?.querySelectorAll('label') ?? []).find((l) =>
-          (l.textContent ?? '').includes('产权人姓名'),
+        const label = Array.from(dlg?.querySelectorAll('label') ?? []).find(
+          (l) => (l.textContent ?? '').trim() === '产权人',
         );
         const input = label?.parentElement?.querySelector('input') as HTMLInputElement | null;
-        if (!input) throw new Error('产权人姓名输入框未找到');
+        if (!input) throw new Error('产权人输入框未找到');
         input.setAttribute('data-e2e-owner-name', '1');
         return 'dialog[open] input[data-e2e-owner-name]';
       });
       await browser.fill(ownerInputSel, 'E2E产权测试');
       const certNoSel = await browser.evaluate(() => {
         const dlg = document.querySelector('dialog[open]');
-        const label = Array.from(dlg?.querySelectorAll('label') ?? []).find((l) =>
-          (l.textContent ?? '').includes('产权证编号'),
+        const label = Array.from(dlg?.querySelectorAll('label') ?? []).find(
+          (l) => (l.textContent ?? '').trim() === '权属证明编号',
         );
         const input = label?.parentElement?.querySelector('input') as HTMLInputElement | null;
-        if (!input) throw new Error('产权证编号输入框未找到');
+        if (!input) throw new Error('权属证明编号输入框未找到');
         input.setAttribute('data-e2e-cert-no', '1');
         return 'dialog[open] input[data-e2e-cert-no]';
       });
