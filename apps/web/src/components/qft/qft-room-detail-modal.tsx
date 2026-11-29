@@ -2,10 +2,8 @@
 
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { useAuth } from '@/components/auth-provider';
-import { IotRoomMeterLink } from '@/components/iot/iot-room-meter-link';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftAddDepositDialog } from './qft-add-deposit-dialog';
 import { QftAddFollowUpDialog } from './qft-add-follow-up-dialog';
@@ -15,9 +13,23 @@ import {
   QftFinanceFlowsPanel,
   QftOtherPlansPanel,
 } from './qft-room-detail-finance';
+import {
+  QftAuditLogsPanel,
+  QftCleaningsPanel,
+  QftCouponsPanel,
+  QftMetersPanel,
+  QftRepairsPanel,
+  QftViewingsPanel,
+} from './qft-room-detail-records';
+import {
+  QftContractsPanel,
+  QftDepositsPanel,
+  QftFollowUpsPanel,
+  QftMemosPanel,
+} from './qft-room-detail-earlier-records';
 import { apiRequest } from '@/lib/api';
-import { CONTRACT_MEDIUM_LABELS, COUNTERPARTY_NATURE_LABELS } from '@/components/property/property-labels';
-import { BILL_STATUS_BADGES, CONTRACT_STATUS_BADGES, ROOM_FOLLOW_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
+import { COUNTERPARTY_NATURE_LABELS } from '@/components/property/property-labels';
+import { ROOM_LEASE_BADGES } from '@/lib/labels';
 import { QFT_TENANT_INTENT_OPTIONS, resolveQftTenantIntent } from './qft-room-detail-intent';
 import {
   QFT_ROOM_DETAIL_IMPLEMENTED,
@@ -26,13 +38,6 @@ import {
   type QftRoomDetailTabKey,
 } from './qft-room-detail-tabs';
 import type { QftRoomDetailModalData } from './qft-room-detail-types';
-
-function formatDateTime(iso: string) {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
 
 function InfoGrid({ pairs }: { pairs: Array<{ label: string; value: string }> }) {
   return (
@@ -226,6 +231,12 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
   const otherPlanCount = data?.tabCounts?.other_plans ?? 0;
   const financeFlowCount = data?.tabCounts?.finance_flows ?? 0;
   const arrearsCount = data?.tabCounts?.arrears ?? 0;
+  const repairCount = data?.tabCounts?.repairs ?? 0;
+  const cleaningCount = data?.tabCounts?.cleanings ?? 0;
+  const couponCount = data?.tabCounts?.coupons ?? 0;
+  const auditLogCount = data?.tabCounts?.audit_logs ?? 0;
+  const viewingCount = data?.tabCounts?.viewings ?? 0;
+  const meterCount = data?.tabCounts?.meters ?? 0;
 
   return (
     <QftDetailModal
@@ -436,237 +447,38 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
       )}
 
       {data && activeTab === 'follow_ups' && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[14px] font-semibold text-[#191b2e]">跟进记录</h3>
-            <button
-              type="button"
-              onClick={() => setFormDialog('follow_up')}
-              className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              添加跟进
-            </button>
-          </div>
-          <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
-            <table className="mw-qft-table min-w-[900px]">
-              <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
-                <tr>
-                  {['跟进时间', '跟进人', '跟进对象', '跟进事项', '备注内容', '跟进结果', '录音', '图片'].map((h) => (
-                    <th key={h} className="px-3 py-2.5 text-left text-[12px] font-medium">
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#edf1f7]">
-                {data.followUps.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="px-3 py-10 text-center text-[12.5px] text-[#8b8fa3]">
-                      暂无跟进记录
-                    </td>
-                  </tr>
-                ) : (
-                  data.followUps.map((row) => (
-                    <tr key={row.id} className="text-[12px] hover:bg-[#fafcff]">
-                      <td className="whitespace-nowrap px-3 py-2.5 font-mono">{formatDateTime(row.followedAt)}</td>
-                      <td className="px-3 py-2.5">{row.followerName}</td>
-                      <td className="px-3 py-2.5">{row.followTarget}</td>
-                      <td className="px-3 py-2.5">
-                        {ROOM_FOLLOW_TYPE_LABELS[row.followMatter] || row.followMatter}
-                      </td>
-                      <td className="max-w-[200px] px-3 py-2.5">{row.remark}</td>
-                      <td className="px-3 py-2.5">{row.followResult}</td>
-                      <td className="px-3 py-2.5">{row.audio}</td>
-                      <td className="px-3 py-2.5">{row.image}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <QftFollowUpsPanel rows={data.followUps} onAdd={() => setFormDialog('follow_up')} />
       )}
 
       {data && activeTab === 'deposits' && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[14px] font-semibold text-[#191b2e]">定金记录 ({(data.depositBills ?? []).length})</h3>
-            <button
-              type="button"
-              onClick={() => setFormDialog('deposit')}
-              className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              添加定金
-            </button>
-          </div>
-          <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
-            <table className="mw-qft-table min-w-[880px]">
-              <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
-                <tr>
-                  {['账单编号', '费用摘要', '对象', '账单日', '金额(元)', '已付(元)', '待结清', '状态'].map((h) => (
-                    <th key={h} className="px-3 py-2.5 text-left text-[12px] font-medium">
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#edf1f7]">
-                {(data.depositBills ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="px-3 py-10 text-center text-[12.5px] text-[#8b8fa3]">
-                      该房间暂无定金收付记录
-                    </td>
-                  </tr>
-                ) : (
-                  (data.depositBills ?? []).map((b) => {
-                    const st = BILL_STATUS_BADGES[b.billStatus];
-                    const isRefund = b.tradeDirection === 'PAYABLE';
-                    return (
-                      <tr key={b.id} className="text-[12px] hover:bg-[#fafcff]">
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono">{b.billCode}</td>
-                        <td className="px-3 py-2.5">{b.itemSummary || (isRefund ? '退定金' : '定金')}</td>
-                        <td className="px-3 py-2.5">{b.counterpartyName}</td>
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono">{b.tradeDate}</td>
-                        <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                          <span className="mr-1 text-[10px] text-[#8b8fa3]">{isRefund ? '应退' : '应收'}</span>¥{b.receivableAmount}
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[#216c54]">
-                          <span className="mr-1 text-[10px] text-[#8b8fa3]">{isRefund ? '实退' : '实收'}</span>¥{b.realAmount}
-                        </td>
-                        <td className="px-3 py-2.5 text-right font-mono tabular-nums">
-                          {b.debtAmount === '***' ? '¥***' : `¥${b.debtAmount}`}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <span className={st?.className || ''}>{st?.label || b.billStatus}</span>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <QftDepositsPanel rows={data.depositBills ?? []} onAdd={() => setFormDialog('deposit')} />
       )}
 
-      {data && activeTab === 'contracts' && (
-        <div className="space-y-3">
-          <h3 className="text-[14px] font-semibold text-[#191b2e]">电子合同档案 ({(data.contracts ?? []).length})</h3>
-          <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
-            <table className="mw-qft-table min-w-[920px]">
-              <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
-                <tr>
-                  {['合同编号', '合同类型', '签约对象', '租期', '月租/押金', '状态'].map((h) => (
-                    <th key={h} className="px-3 py-2.5 text-left text-[12px] font-medium">
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#edf1f7]">
-                {(data.contracts ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-3 py-10 text-center text-[12.5px] text-[#8b8fa3]">
-                      该房间暂无电子合同记录
-                    </td>
-                  </tr>
-                ) : (
-                  (data.contracts ?? []).map((c) => {
-                    const st = CONTRACT_STATUS_BADGES[c.contractStatus];
-                    return (
-                      <tr key={c.id} className="text-[12px] hover:bg-[#fafcff]">
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono font-medium">{c.contractNo}</td>
-                        <td className="px-3 py-2.5">
-                          {CONTRACT_MEDIUM_LABELS[c.contractType as keyof typeof CONTRACT_MEDIUM_LABELS]
-                            || c.contractType
-                            || c.contractNature}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <span className="font-medium">{c.counterpartyName}</span>
-                          {c.counterpartyPhoneMasked ? (
-                            <span className="ml-1 text-[11px] text-[#8b8fa3]">{c.counterpartyPhoneMasked}</span>
-                          ) : null}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 font-mono">
-                          {c.contractStart} ~ {c.contractEnd}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">
-                          <div>{c.rentPrice !== '***' ? `¥${c.rentPrice}/月` : '无权查看'}</div>
-                          <div className="text-[11px] text-[#8b8fa3]">
-                            {c.depositMoney !== '***' ? `押 ¥${c.depositMoney}` : '押金脱敏'}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <span className={st?.className || ''}>{st?.label || c.contractStatus}</span>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+      {data && activeTab === 'contracts' && <QftContractsPanel rows={data.contracts ?? []} />}
 
       {data && activeTab === 'memos' && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[14px] font-semibold text-[#191b2e]">备忘提醒</h3>
-            <button
-              type="button"
-              onClick={() => setFormDialog('memo')}
-              className="mw-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-[12px]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              添加备忘
-            </button>
-          </div>
-          <div className="overflow-x-auto rounded-[14px] border border-[#e5ebf3] bg-white">
-            <table className="mw-qft-table">
-              <thead className="border-b border-[#edf1f7] bg-[#f7f9fc] text-[#526077]">
-                <tr>
-                  {['登记时间', '备忘对象', '备忘内容', '登记人', '状态'].map((h) => (
-                    <th key={h} className="px-3 py-2.5 text-left text-[12px] font-medium">
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#edf1f7]">
-                {data.memos.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-3 py-10 text-center text-[12.5px] text-[#8b8fa3]">
-                      暂无备忘提醒
-                    </td>
-                  </tr>
-                ) : (
-                  data.memos.map((m) => (
-                    <tr key={m.id} className="text-[12px] hover:bg-[#fafcff]">
-                      <td className="whitespace-nowrap px-3 py-2.5 font-mono">{formatDateTime(m.registeredAt)}</td>
-                      <td className="px-3 py-2.5">{m.memoTarget}</td>
-                      <td className="px-3 py-2.5">{m.memoContent}</td>
-                      <td className="px-3 py-2.5">{m.registrarName}</td>
-                      <td className="px-3 py-2.5">{m.status}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <QftMemosPanel rows={data.memos} onAdd={() => setFormDialog('memo')} />
       )}
 
       {data && activeTab === 'meters' && (
-        <section className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-[14px] font-semibold text-[#191b2e]">
-            水电抄表与充值流水 ({data.tabCounts?.meters ?? 0})
-          </h3>
-          <IotRoomMeterLink roomId={roomId} devices={data.rightRail.smartDevices} />
-        </section>
+        <QftMetersPanel
+          total={meterCount}
+          roomId={roomId}
+          devices={data.rightRail.smartDevices ?? []}
+        />
       )}
+
+      {data && activeTab === 'repairs' && <QftRepairsPanel total={repairCount} />}
+
+      {data && activeTab === 'cleanings' && <QftCleaningsPanel total={cleaningCount} />}
+
+      {data && activeTab === 'coupons' && (
+        <QftCouponsPanel hasTenant={hasTenant} total={couponCount} />
+      )}
+
+      {data && activeTab === 'audit_logs' && <QftAuditLogsPanel total={auditLogCount} />}
+
+      {data && activeTab === 'viewings' && <QftViewingsPanel total={viewingCount} />}
 
       {data && activeTab === 'other_plans' && (
         <QftOtherPlansPanel hasTenant={hasTenant} total={otherPlanCount} />

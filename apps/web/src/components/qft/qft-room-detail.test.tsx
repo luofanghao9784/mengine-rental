@@ -245,14 +245,17 @@ describe('全房通房间详情弹窗', () => {
     expect(html).not.toMatch(/应付[\s\S]*500\.00[\s\S]*实收[\s\S]*500\.00/);
   });
 
-  it('定金记录页签展示账单编号与金额', () => {
+  it('定金记录页签按 batch-B 展示交定时间、客户姓名与定金金额', () => {
     const html = renderToStaticMarkup(
       <QftRoomDetailModal roomId="00000000-0000-4000-8000-000000000001" initialTab="deposits" onClose={vi.fn()} />,
     );
     expect(html).toContain('定金记录');
-    expect(html).toContain('DEP-001');
+    expect(html).toContain('交定时间');
+    expect(html).toContain('客户姓名');
+    expect(html).toContain('意向客王某');
     expect(html).toContain('¥1000.00');
     expect(html).toContain('添加定金');
+    expect(html).not.toContain('账单编号');
   });
 
   it('跟进记录与备忘提醒页签提供与房间菜单相同的添加入口', () => {
@@ -266,12 +269,18 @@ describe('全房通房间详情弹窗', () => {
     expect(memoHtml).toContain('添加备忘');
   });
 
-  it('电子合同页签展示合同编号与租期', () => {
+  it('电子合同页签按 batch-B 展示列头、说明与创建交割单入口', () => {
     const html = renderToStaticMarkup(
       <QftRoomDetailModal roomId="00000000-0000-4000-8000-000000000001" initialTab="contracts" onClose={vi.fn()} />,
     );
     expect(html).toContain('电子合同档案');
-    expect(html).toContain('TN-2026-001');
-    expect(html).toContain('2026-01-01');
+    expect(html).toContain('合同种类');
+    expect(html).toContain('发送状态');
+    expect(html).toContain('张三');
+    expect(html).toContain('电子合同');
+    expect(html).toContain('创建交割单');
+    expect(html).toContain(
+      '功能说明： 本界面只显示当前租客的第一次签约的电子合同、续租电子合同以及电子交割单。前租客的电子合同需要在“退/换房记录”中查看。',
+    );
   });
 });
