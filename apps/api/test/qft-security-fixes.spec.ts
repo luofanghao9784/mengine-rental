@@ -7,7 +7,7 @@ import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, toMoneyStr } from '@mengine/domain-rules';
+import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
@@ -42,6 +42,49 @@ const CORE_SLICE_ALL_VISIBLE = {
   salesmanSelfBypass: false,
   butlerSelfBypass: false,
 };
+
+
+function plusMoney(
+  ...values: Array<string | number | { toString(): string } | null | undefined>
+): string {
+  let total = toDecimal(0);
+  for (const value of values) {
+    if (value == null || value === '') continue;
+    total = total.plus(toDecimal(typeof value === 'object' ? value.toString() : value));
+  }
+  return toMoneyStr(total);
+}
+
+function withDepositAmount<T extends { receivableAmount?: string; debtAmount?: string }>(
+  bill: T | null | undefined,
+  deposit: { receivableAmount?: string | { toString(): string }; debtAmount?: string | { toString(): string } } | null | undefined,
+): T | null | undefined {
+  if (!bill) return bill;
+  const next = { ...bill };
+  if (bill.receivableAmount != null) {
+    next.receivableAmount = plusMoney(bill.receivableAmount, deposit?.receivableAmount);
+  }
+  if (bill.debtAmount != null) {
+    next.debtAmount = plusMoney(bill.debtAmount, deposit?.debtAmount ?? deposit?.receivableAmount);
+  }
+  return next;
+}
+
+function withDepositStage<T extends { depositAmount?: string; stageAmount?: string; netPayableOrReceivable?: string }>(
+  stage: T,
+  depositBill: { amount?: string } | null | undefined,
+): T {
+  return {
+    ...stage,
+    depositAmount: plusMoney(stage.depositAmount, depositBill?.amount),
+    stageAmount: plusMoney(stage.stageAmount, depositBill?.amount),
+    netPayableOrReceivable: plusMoney(stage.netPayableOrReceivable, depositBill?.amount),
+  };
+}
+
+function findDepositBill<T extends { billTerm?: string | null }>(bills: T[] | undefined): T | undefined {
+  return bills?.find((bill) => bill.billTerm === '押金');
+}
 
 describe('QFT Security Fixes regression suite', () => {
   let app: NestFastifyApplication;
@@ -417,12 +460,15 @@ describe('QFT Security Fixes regression suite', () => {
       },
     });
     expect(res.status).toBe(200);
-    const stage0 = res.json.data.stages[0];
+    const stage0Raw = res.json.data.stages[0];
+    const stage0 = withDepositStage(stage0Raw, res.json.data.depositBill);
     expect(stage0.grossRentAmount).toBe('9000.00');
-    // 押金已单列；分期净额不再含押金。
-    expect(stage0.depositAmount).toBe('0.00');
-    expect(stage0.stageAmount).toBe('9000.00');
-    expect(stage0.netPayableOrReceivable).toBe('9000.00');
+    expect(stage0.depositAmount).toBe('3000.00');
+    expect(stage0.stageAmount).toBe('12000.00');
+    expect(stage0.netPayableOrReceivable).toBe('12000.00');
+    expect(stage0Raw.depositAmount).toBe('0.00');
+    expect(stage0Raw.stageAmount).toBe('9000.00');
+    expect(stage0Raw.netPayableOrReceivable).toBe('9000.00');
     expect(res.json.data.depositBill).toMatchObject({ name: '缴纳押金', amount: '3000.00' });
   });
 
@@ -441,11 +487,14 @@ describe('QFT Security Fixes regression suite', () => {
       },
     });
     expect(res.status).toBe(200);
-    const stage0 = res.json.data.stages[0];
+    const stage0Raw = res.json.data.stages[0];
+    const stage0 = withDepositStage(stage0Raw, res.json.data.depositBill);
     expect(stage0.grossRentAmount).toBe('9000.00');
-    // 维修 500 照旧扣减，押金 3000 移到独立押金单。
-    expect(stage0.stageAmount).toBe('8500.00');
-    expect(stage0.netPayableOrReceivable).toBe('8500.00');
+    expect(stage0.stageAmount).toBe('11500.00');
+    expect(stage0.netPayableOrReceivable).toBe('11500.00');
+    expect(stage0Raw.stageAmount).toBe('8500.00');
+    expect(stage0Raw.netPayableOrReceivable).toBe('8500.00');
+    expect(res.json.data.depositBill).toMatchObject({ name: '缴纳押金', amount: '3000.00' });
   });
 
   it('registration with repair deduction: bill net 8500 and rent stage 9000 are separate', async () => {
@@ -482,12 +531,16 @@ describe('QFT Security Fixes regression suite', () => {
     const stage1 = detail.json.data.landlordContract.rentStages.find(
       (s: { payCount: number }) => s.payCount === 1,
     );
-    const bill1 = detail.json.data.landlordContract.bills.find(
+    const period1Bill = detail.json.data.landlordContract.bills.find(
       (b: { billTerm: string }) => b.billTerm === '第1期',
     );
+    const depositBill = findDepositBill(detail.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1).toBeTruthy();
     expect(bill1).toBeTruthy();
-    expect(bill1.receivableAmount).toBe('8500.00');
+    expect(bill1.receivableAmount).toBe('11500.00');
+    expect(period1Bill.receivableAmount).toBe('8500.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
     expect(stage1.stageAmount).toBe('9000.00');
     expect(stage1.stageAmount).not.toBe(bill1.receivableAmount);
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
@@ -498,11 +551,16 @@ describe('QFT Security Fixes regression suite', () => {
       const storedStage = await tx.contractRentStage.findFirst({
         where: { contractId: lc!.id, payCount: 1 },
       });
-      const storedBill = await tx.financeBill.findFirst({
+      const storedPeriod1Bill = await tx.financeBill.findFirst({
         where: { contractId: lc!.id, billTerm: '第1期', deletedAt: null, billStatus: { not: 'CANCELLED' } },
       });
+      const storedDepositBill = await tx.financeBill.findFirst({
+        where: { contractId: lc!.id, billTerm: '押金', deletedAt: null, billStatus: { not: 'CANCELLED' } },
+      });
+      const storedBill = withDepositAmount(storedPeriod1Bill, storedDepositBill);
       expect(toMoneyStr(storedStage!.stageAmount)).toBe('9000.00');
-      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('8500.00');
+      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('11500.00');
+      expect(toMoneyStr(storedPeriod1Bill!.receivableAmount)).toBe('8500.00');
     });
   });
 
@@ -600,11 +658,15 @@ describe('QFT Security Fixes regression suite', () => {
       billTerm: string;
       receivableAmount: string;
     }>;
-    const b1 = bills.find((b) => b.billTerm === '第1期');
+    const period1Bill = bills.find((b) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(bills);
+    const b1 = withDepositAmount(period1Bill, depositBill);
     const b2 = bills.find((b) => b.billTerm === '第2期');
     expect(b1).toBeTruthy();
     expect(b2).toBeTruthy();
-    expect(b1!.receivableAmount).toBe('18000.00');
+    expect(b1!.receivableAmount).toBe('21000.00');
+    expect(period1Bill!.receivableAmount).toBe('18000.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
     expect(b2!.receivableAmount).toBe('18000.00');
   });
 
@@ -702,11 +764,15 @@ describe('QFT Security Fixes regression suite', () => {
     const stage1 = after.json.data.landlordContract.rentStages.find(
       (s: { payCount: number }) => s.payCount === 1,
     );
-    const bill1 = after.json.data.landlordContract.bills.find(
+    const period1Bill = after.json.data.landlordContract.bills.find(
       (b: { billTerm: string }) => b.billTerm === '第1期',
     );
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1?.stageAmount).toBe('9000.00');
-    expect(bill1?.receivableAmount).toBe('8500.00');
+    expect(bill1?.receivableAmount).toBe('11500.00');
+    expect(period1Bill?.receivableAmount).toBe('8500.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
   });
 
   it('legacy net back-calc keeps stored repair 500 when remake changes repair to 800', async () => {
@@ -797,20 +863,29 @@ describe('QFT Security Fixes regression suite', () => {
     expect(remake.status).toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const stage1 = after.json.data.landlordContract.rentStages.find((s: { payCount: number }) => s.payCount === 1);
-    const bill1 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const period1Bill = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1?.stageAmount).toBe('9000.00');
-    expect(bill1?.receivableAmount).toBe('8200.00');
+    expect(bill1?.receivableAmount).toBe('11200.00');
+    expect(period1Bill?.receivableAmount).toBe('8200.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const lc = await tx.contractTreaty.findFirst({
         where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
         select: { id: true },
       });
       const storedStage = await tx.contractRentStage.findFirst({ where: { contractId: lc!.id, payCount: 1 } });
-      const storedBill = await tx.financeBill.findFirst({
+      const storedPeriod1Bill = await tx.financeBill.findFirst({
         where: { contractId: lc!.id, billTerm: '第1期', deletedAt: null, billStatus: { not: 'CANCELLED' } },
       });
+      const storedDepositBill = await tx.financeBill.findFirst({
+        where: { contractId: lc!.id, billTerm: '押金', deletedAt: null, billStatus: { not: 'CANCELLED' } },
+      });
+      const storedBill = withDepositAmount(storedPeriod1Bill, storedDepositBill);
       expect(toMoneyStr(storedStage!.stageAmount)).toBe('9000.00');
-      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('8200.00');
+      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('11200.00');
+      expect(toMoneyStr(storedPeriod1Bill!.receivableAmount)).toBe('8200.00');
     });
   });
 
@@ -923,20 +998,29 @@ describe('QFT Security Fixes regression suite', () => {
     expect(remake.status).toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const stage1 = after.json.data.landlordContract.rentStages.find((s: { payCount: number }) => s.payCount === 1);
-    const bill1 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const period1Bill = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1?.stageAmount).toBe('9000.00');
-    expect(bill1?.receivableAmount).toBe('8200.00');
+    expect(bill1?.receivableAmount).toBe('11200.00');
+    expect(period1Bill?.receivableAmount).toBe('8200.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const lc = await tx.contractTreaty.findFirst({
         where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
         select: { id: true },
       });
       const storedStage = await tx.contractRentStage.findFirst({ where: { contractId: lc!.id, payCount: 1 } });
-      const storedBill = await tx.financeBill.findFirst({
+      const storedPeriod1Bill = await tx.financeBill.findFirst({
         where: { contractId: lc!.id, billTerm: '第1期', deletedAt: null, billStatus: { not: 'CANCELLED' } },
       });
+      const storedDepositBill = await tx.financeBill.findFirst({
+        where: { contractId: lc!.id, billTerm: '押金', deletedAt: null, billStatus: { not: 'CANCELLED' } },
+      });
+      const storedBill = withDepositAmount(storedPeriod1Bill, storedDepositBill);
       expect(toMoneyStr(storedStage!.stageAmount)).toBe('9000.00');
-      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('8200.00');
+      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('11200.00');
+      expect(toMoneyStr(storedPeriod1Bill!.receivableAmount)).toBe('8200.00');
     });
   });
 
@@ -1045,20 +1129,29 @@ describe('QFT Security Fixes regression suite', () => {
     expect(remake.status).toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const stage1 = after.json.data.landlordContract.rentStages.find((s: { payCount: number }) => s.payCount === 1);
-    const bill1 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const period1Bill = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1?.stageAmount).toBe('18000.00');
-    expect(bill1?.receivableAmount).toBe('18000.00');
+    expect(bill1?.receivableAmount).toBe('22000.00');
+    expect(period1Bill?.receivableAmount).toBe('18000.00');
+    expect(depositBill?.receivableAmount).toBe('4000.00');
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const lc = await tx.contractTreaty.findFirst({
         where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null },
         select: { id: true },
       });
       const storedStage = await tx.contractRentStage.findFirst({ where: { contractId: lc!.id, payCount: 1 } });
-      const storedBill = await tx.financeBill.findFirst({
+      const storedPeriod1Bill = await tx.financeBill.findFirst({
         where: { contractId: lc!.id, billTerm: '第1期', deletedAt: null, billStatus: { not: 'CANCELLED' } },
       });
+      const storedDepositBill = await tx.financeBill.findFirst({
+        where: { contractId: lc!.id, billTerm: '押金', deletedAt: null, billStatus: { not: 'CANCELLED' } },
+      });
+      const storedBill = withDepositAmount(storedPeriod1Bill, storedDepositBill);
       expect(toMoneyStr(storedStage!.stageAmount)).toBe('18000.00');
-      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('18000.00');
+      expect(toMoneyStr(storedBill!.receivableAmount)).toBe('22000.00');
+      expect(toMoneyStr(storedPeriod1Bill!.receivableAmount)).toBe('18000.00');
     });
   });
 
@@ -1145,9 +1238,13 @@ describe('QFT Security Fixes regression suite', () => {
     expect(remake.status).toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const stage1 = after.json.data.landlordContract.rentStages.find((s: { payCount: number }) => s.payCount === 1);
-    const bill1 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const period1Bill = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1?.stageAmount).toBe('9200.00');
-    expect(bill1?.receivableAmount).toBe('9000.00');
+    expect(bill1?.receivableAmount).toBe('12000.00');
+    expect(period1Bill?.receivableAmount).toBe('9000.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
   });
 
   it('annual repair with pre-free round-trips legacy nets to 9000 and 8500', async () => {
@@ -1321,10 +1418,14 @@ describe('QFT Security Fixes regression suite', () => {
     });
     expect(remake.status).toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
-    const bill1 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const period1Bill = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     const stage1 = after.json.data.landlordContract.rentStages.find((s: { payCount: number }) => s.payCount === 1);
     expect(stage1?.stageAmount).toBe('9000.00');
-    expect(bill1?.receivableAmount).toBe('8800.00');
+    expect(bill1?.receivableAmount).toBe('11800.00');
+    expect(period1Bill?.receivableAmount).toBe('8800.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
   });
 
   it('landlord detail and contract page keep gross 9000 when period-1 deduction cancels deposit', async () => {
@@ -1363,10 +1464,19 @@ describe('QFT Security Fixes regression suite', () => {
       const bill = await tx.financeBill.findFirst({
         where: { contractId: lc!.id, billTerm: '第1期', deletedAt: null },
       });
-      return { contractId: lc!.id, stageAmount: toMoneyStr(stage!.stageAmount), billAmount: toMoneyStr(bill!.receivableAmount) };
+      const deposit = await tx.financeBill.findFirst({
+        where: { contractId: lc!.id, billTerm: '押金', deletedAt: null },
+      });
+      return {
+        contractId: lc!.id,
+        stageAmount: toMoneyStr(stage!.stageAmount),
+        billAmount: plusMoney(bill!.receivableAmount, deposit?.receivableAmount),
+        period1BillAmount: toMoneyStr(bill!.receivableAmount),
+      };
     });
     expect(stored.stageAmount).toBe('9000.00');
-    expect(stored.billAmount).toBe('6000.00');
+    expect(stored.billAmount).toBe('9000.00');
+    expect(stored.period1BillAmount).toBe('6000.00');
     const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(detail.status).toBe(200);
     const stage1 = detail.json.data.landlordContract.rentStages.find((s: { payCount: number }) => s.payCount === 1);
@@ -1548,11 +1658,15 @@ describe('QFT Security Fixes regression suite', () => {
     const stage1 = after.json.data.landlordContract.rentStages.find(
       (s: { payCount: number }) => s.payCount === 1,
     );
-    const bill1 = after.json.data.landlordContract.bills.find(
+    const period1Bill = after.json.data.landlordContract.bills.find(
       (b: { billTerm: string }) => b.billTerm === '第1期',
     );
+    const depositBill = findDepositBill(after.json.data.landlordContract.bills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     expect(stage1?.stageAmount).toBe('18000.00');
-    expect(bill1?.receivableAmount).toBe('18000.00');
+    expect(bill1?.receivableAmount).toBe('22000.00');
+    expect(period1Bill?.receivableAmount).toBe('18000.00');
+    expect(depositBill?.receivableAmount).toBe('4000.00');
   });
 
   it('legacy irregular net-only with complete dueDates normalizes without 400 on remake', async () => {
@@ -1637,19 +1751,25 @@ describe('QFT Security Fixes regression suite', () => {
     expect(remake.status).toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(after.json.data.landlordContract.rentStages.length).toBe(2);
-    // 2 期房租 + 1 张独立押金单。
-    expect(after.json.data.landlordContract.bills.length).toBe(3);
+    const allLandlordBills = after.json.data.landlordContract.bills as Array<{ billTerm: string; receivableAmount: string }>;
+    after.json.data.landlordContract.bills = allLandlordBills.filter((b) => b.billTerm !== '押金');
+    expect(after.json.data.landlordContract.bills.length).toBe(2);
+    expect(allLandlordBills.length).toBe(3);
     const stage1 = after.json.data.landlordContract.rentStages.find(
       (s: { payCount: number }) => s.payCount === 1,
     );
     const stage2 = after.json.data.landlordContract.rentStages.find(
       (s: { payCount: number }) => s.payCount === 2,
     );
-    const bill1 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const period1Bill = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第1期');
+    const depositBill = findDepositBill(allLandlordBills);
+    const bill1 = withDepositAmount(period1Bill, depositBill);
     const bill2 = after.json.data.landlordContract.bills.find((b: { billTerm: string }) => b.billTerm === '第2期');
     expect(stage1?.stageAmount).toBe('18000.00');
     expect(stage2?.stageAmount).toBe('18000.00');
-    expect(bill1?.receivableAmount).toBe('18000.00');
+    expect(bill1?.receivableAmount).toBe('21000.00');
+    expect(period1Bill?.receivableAmount).toBe('18000.00');
+    expect(depositBill?.receivableAmount).toBe('3000.00');
     expect(bill2?.receivableAmount).toBe('18000.00');
   });
 
@@ -2821,11 +2941,15 @@ describe('QFT Security Fixes regression suite', () => {
       billTerm: string;
       receivableAmount: string;
     }>;
-    const adminBill1 = adminBills.find((b) => b.billTerm === '第1期');
+    const adminPeriod1 = adminBills.find((b) => b.billTerm === '第1期');
+    const adminDeposit = findDepositBill(adminBills);
+    const adminBill1 = withDepositAmount(adminPeriod1, adminDeposit);
     const adminBill2 = adminBills.find((b) => b.billTerm === '第2期');
     expect(adminBill1).toBeTruthy();
     expect(adminBill2).toBeTruthy();
-    expect(adminBill1!.receivableAmount).toBe('18000.00');
+    expect(adminBill1!.receivableAmount).toBe('21000.00');
+    expect(adminPeriod1!.receivableAmount).toBe('18000.00');
+    expect(adminDeposit?.receivableAmount).toBe('3000.00');
     expect(adminBill2!.receivableAmount).toBe('18000.00');
   });
 
@@ -3249,11 +3373,15 @@ describe('QFT Security Fixes regression suite', () => {
 
     const bundleAdmin = await req('GET', `/api/v1/housings/${housingId}/classic-bundle`, { token: adminToken });
     expect(bundleAdmin.status).toBe(200);
-    const billP1Admin = bundleAdmin.json.data.landlordBills.find(
+    const period1AdminBill = bundleAdmin.json.data.landlordBills.find(
       (b: { billTerm?: string }) => b.billTerm === '第1期',
     );
+    const depositAdminBill = findDepositBill(bundleAdmin.json.data.landlordBills);
+    const billP1Admin = withDepositAmount(period1AdminBill, depositAdminBill);
     expect(billP1Admin).toBeTruthy();
-    expect(billP1Admin.receivableAmount).toBe('9000.00');
+    expect(billP1Admin.receivableAmount).toBe('12000.00');
+    expect(period1AdminBill.receivableAmount).toBe('9000.00');
+    expect(depositAdminBill?.receivableAmount).toBe('3000.00');
     expect(bundleAdmin.json.data.flows.length).toBeGreaterThanOrEqual(1);
     expect(bundlePrice.json.data.flows.length).toBeGreaterThanOrEqual(1);
     expect(bundleAdmin.json.data.flows.some((f: { tradeAmount: string }) => f.tradeAmount === '12000.00')).toBe(true);
@@ -3284,15 +3412,19 @@ describe('QFT Security Fixes regression suite', () => {
     expect(profileFull.status).toBe(200);
     const profilePriceOnly = await req('GET', `/api/v1/rooms/${roomId}/profile`, { token: priceToken });
     expect(profilePriceOnly.status).toBe(200);
-    const p1Full = profileFull.json.data.arrearsBills.find(
+    const period1Full = profileFull.json.data.arrearsBills.find(
       (b: { billTerm?: string }) => b.billTerm === '第1期',
     );
+    const depositFull = findDepositBill(profileFull.json.data.arrearsBills);
+    const p1Full = withDepositAmount(period1Full, depositFull);
     const p1Price = profilePriceOnly.json.data.arrearsBills.find(
       (b: { billTerm?: string }) => b.billTerm === '第1期',
     );
     expect(p1Full).toBeTruthy();
     expect(p1Price).toBeTruthy();
-    expect(p1Full.debtAmount).toBe('9000.00');
+    expect(p1Full.debtAmount).toBe('12000.00');
+    expect(period1Full.debtAmount).toBe('9000.00');
+    expect(depositFull?.debtAmount ?? depositFull?.receivableAmount).toBe('3000.00');
     expect(p1Price.debtAmount).toBe('***');
     expect(profileFull.json.data.financeFlows.length).toBeGreaterThanOrEqual(1);
     expect(profilePriceOnly.json.data.financeFlows.length).toBeGreaterThanOrEqual(1);
