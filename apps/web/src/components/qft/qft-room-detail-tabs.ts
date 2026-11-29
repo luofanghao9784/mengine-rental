@@ -33,8 +33,6 @@ export const QFT_ROOM_DETAIL_ROW1: Array<{ key: QftRoomDetailTabKey; label: stri
   { key: 'sublease', label: '转租记录' },
   { key: 'renewal', label: '续约记录' },
   { key: 'follow_ups', label: '跟进记录' },
-  { key: 'item_changes', label: '物品增减' },
-  { key: 'decoration_record', label: '装修记录' },
   { key: 'deposits', label: '定金记录' },
   { key: 'memos', label: '备忘提醒' },
 ];
