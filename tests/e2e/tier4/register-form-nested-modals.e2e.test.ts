@@ -248,27 +248,56 @@ async function openRegisterTenant(browser: CdpBrowser): Promise<void> {
   await browser.waitForSelector(ACTIVE_FORM_DIALOG, 15000);
 }
 
-async function assertNestedDialogClosed(browser: CdpBrowser, nestedTitle: string): Promise<void> {
+async function nestedDialogState(
+  browser: CdpBrowser,
+  nestedTitle: string,
+  titleOnly = false,
+): Promise<{ hasNestedTitle: boolean; mainOpen: boolean }> {
+  return browser.evaluate(
+    ({ title, onlyTitleElements }) => {
+      const dlg = document.querySelector('dialog[open]');
+      if (!onlyTitleElements) {
+        return { hasNestedTitle: (document.body?.innerText ?? '').includes(title), mainOpen: Boolean(dlg) };
+      }
+      const headings = dlg?.querySelectorAll(
+        '[role="dialog"] h1, [role="dialog"] h2, [role="dialog"] h3, [role="dialog"] h4, [role="dialog"] h5, [role="dialog"] h6',
+      );
+      return {
+        hasNestedTitle: Array.from(headings ?? []).some((el) => (el.textContent ?? '').trim() === title),
+        mainOpen: Boolean(dlg),
+      };
+    },
+    { title: nestedTitle, onlyTitleElements: titleOnly },
+  );
+}
+
+async function waitForNestedDialogTitle(browser: CdpBrowser, nestedTitle: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((await nestedDialogState(browser, nestedTitle, true)).hasNestedTitle) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for nested dialog title: "${nestedTitle}"`);
+}
+
+async function assertNestedDialogClosed(
+  browser: CdpBrowser,
+  nestedTitle: string,
+  options: { titleOnly?: boolean } = {},
+): Promise<void> {
+  const titleOnly = options.titleOnly === true;
   const openDeadline = Date.now() + 5000;
   while (Date.now() < openDeadline) {
-    const hasTitle = await browser.evaluate((title) => (document.body?.innerText ?? '').includes(title), nestedTitle);
-    if (hasTitle) break;
+    if ((await nestedDialogState(browser, nestedTitle, titleOnly)).hasNestedTitle) break;
     await new Promise((r) => setTimeout(r, 120));
   }
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
-    const open = await browser.evaluate((title) => {
-      const text = document.body?.innerText ?? '';
-      const mainOpen = Boolean(document.querySelector('dialog[open]'));
-      return { hasNestedTitle: text.includes(title), mainOpen };
-    }, nestedTitle);
-    if (!open.hasNestedTitle && open.mainOpen) return;
+    const state = await nestedDialogState(browser, nestedTitle, titleOnly);
+    if (!state.hasNestedTitle && state.mainOpen) return;
     await new Promise((r) => setTimeout(r, 120));
   }
-  const finalState = await browser.evaluate((title) => ({
-    hasNestedTitle: (document.body?.innerText ?? '').includes(title),
-    mainOpen: Boolean(document.querySelector('dialog[open]')),
-  }), nestedTitle);
+  const finalState = await nestedDialogState(browser, nestedTitle, titleOnly);
   expect(finalState.hasNestedTitle, `子弹窗「${nestedTitle}」应已关闭`).toBe(false);
   expect(finalState.mainOpen, '主登记 dialog 应保持打开').toBe(true);
 }
@@ -351,7 +380,7 @@ describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', (
       });
 
       await clickDialogButtonByText(browser, '产权信息');
-      await browser.waitForText('产权人及权证', 8000);
+      await waitForNestedDialogTitle(browser, '产权信息', 8000);
 
       const ownerInputSel = await browser.evaluate(() => {
         const dlg = document.querySelector('dialog[open]');
@@ -377,7 +406,7 @@ describe('Tier 4: 登记大表单二级弹窗可点通（CDP 真实点击）', (
       const certNo = `E2E-CERT-${Date.now()}`;
       await browser.fill(certNoSel, certNo);
       await clickDialogButtonByText(browser, '确认暂存');
-      await assertNestedDialogClosed(browser, '产权人及权证');
+      await assertNestedDialogClosed(browser, '产权信息', { titleOnly: true });
       await browser.waitForText('已录产权信息 (点击编辑)', 8000);
 
       await closeTopRegisterDialog(browser);
