@@ -48,7 +48,7 @@ const MEMBERS = [{ id: '11111111-0004-4000-8000-000000000001', displayName: '测
 
 const TAB_MEMBERS = [{ id: '11111111-0004-4000-8000-000000000001', displayName: '测试-勿用 张三' }];
 
-function renderTab() {
+function renderTab(rankings?: React.ComponentProps<typeof ReserveHousingTab>['rankings']) {
   return renderToStaticMarkup(
     <ReserveHousingTab
       tabButtons={<span>储备房源 / 储备客源 页签</span>}
@@ -63,7 +63,7 @@ function renderTab() {
       profileCompanyId="11111111-1111-4111-8111-111111111111"
       profileDisplayName="测试-勿用 张三"
       profileMemberId={TAB_MEMBERS[0].id}
-      rankings={undefined}
+      rankings={rankings}
     />,
   );
 }
@@ -226,9 +226,18 @@ describe('录入房源弹窗：必填星号与字段', () => {
   });
 
   it('委托类型只做独家 / 非独家，其余委托字段标待采集', () => {
-    const html = renderForm();
-    expect(html.includes('独家')).toBe(true);
-    expect(html.includes('非独家')).toBe(true);
+    const html = renderForm({ entrustType: 'EXCLUSIVE' });
+    // 锁定具体单选节点，不能被「非独家」里的「独家」子串带过。
+    const exclusiveBlock = html.slice(
+      html.indexOf('aria-label="委托类型 独家"'),
+      html.indexOf('aria-label="委托类型 非独家"'),
+    );
+    expect(exclusiveBlock.includes('checked=""')).toBe(true);
+    const nonExclusiveBlock = html.slice(
+      html.indexOf('aria-label="委托类型 非独家"'),
+      html.indexOf('data-testid="entrust-pending"'),
+    );
+    expect(nonExclusiveBlock.includes('checked=""')).toBe(false);
     expect(html.includes('其余委托信息待采集')).toBe(true);
   });
 
@@ -257,6 +266,26 @@ describe('录入房源弹窗：必填星号与字段', () => {
     const html = renderForm();
     expect(html.includes('保存并下一步')).toBe(true);
     expect(html.includes('保存后清空表单，继续录入下一套')).toBe(true);
+  });
+
+  it('保存并下一步与保存并结束都是 submit，共用同一套原生必填校验', () => {
+    const html = renderForm();
+    const buttonMarkup = (text: string) => {
+      const end = html.indexOf(text);
+      const start = html.lastIndexOf('<button', end);
+      return html.slice(start, html.indexOf('</button>', end) + '</button>'.length);
+    };
+    expect(buttonMarkup('保存并下一步').includes('type="submit"')).toBe(true);
+    expect(buttonMarkup('保存并结束').includes('type="submit"')).toBe(true);
+    // 不能退化成普通按钮直接 submitForm，绕过浏览器必填校验。
+    expect(/<button[^>]*type="button"[^>]*>[^<]*保存并下一步/.test(html)).toBe(false);
+  });
+
+  it('编辑时有权改价的人清空报价，不被 required 拦住（与主动清空口径一致）', () => {
+    const html = renderForm({ expectedPrice: '' }, { mode: 'edit' });
+    const priceBlock = html.slice(html.indexOf('aria-label="业主报价"') - 80, html.indexOf('aria-label="业主报价"') + 160);
+    expect(priceBlock.includes('required=""')).toBe(false);
+    expect(priceBlock.includes('disabled=""')).toBe(false);
   });
 
   it('编辑且报价遮蔽时，业主报价禁用、非必填并显示占位提示（B1）', () => {
@@ -305,6 +334,7 @@ describe('录入房源请求体：新列与空值', () => {
       storeId: STORES[0].id,
       businessType: 'WHOLE',
       plateType: 'PRIVATE',
+      salesmanMemberId: MEMBERS[0].id,
       propertyAddress: '测试-勿用 小区A 1栋101',
       ownerSurname: '测试-勿用 张三',
       sourceChannelCode: '58同城',
@@ -345,6 +375,82 @@ describe('录入房源请求体：新列与空值', () => {
     expect(Object.keys(body)).toEqual(
       expect.not.arrayContaining(['ownerPhone']),
     );
+  });
+
+  it('编辑只改备注时不整包回写 detailInfo / trusteeshipInfo，旧 ventilation 等存量键交给服务端保留', () => {
+    const detailOriginal = {
+      ...EMPTY_DETAIL_INFO,
+      layoutComment: '方正',
+      lighting: '通透',
+      noise: '安静',
+      communityFacilities: '好',
+      busStation: '步行5分钟内',
+      subwayStation: '步行10分钟内',
+    };
+    const trustOriginal = {
+      ...EMPTY_TRUSTEESHIP_INFO,
+      renovationCost: '10000',
+      estimatedProfit: '30000',
+      deposit: '1800.00',
+    };
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区C',
+      remark: '测试-勿用 只改备注',
+      detailInfo: { ...detailOriginal },
+      trusteeshipInfo: { ...trustOriginal },
+      detailInfoOriginal: detailOriginal,
+      trusteeshipInfoOriginal: trustOriginal,
+    };
+    const body = buildReserveHousingFormBody({ form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' });
+    expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['detailInfo']));
+    expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['trusteeshipInfo']));
+    expect(body.remark).toBe('测试-勿用 只改备注');
+  });
+
+  it('编辑只改一个详细字段时只提交该键，清空写成 null，其它存量键交给服务端合并', () => {
+    const detailOriginal = {
+      ...EMPTY_DETAIL_INFO,
+      layoutComment: '方正',
+      lighting: '通透',
+      noise: '安静',
+    };
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区D',
+      detailInfo: { ...detailOriginal, lighting: '偏暗', noise: '' },
+      detailInfoOriginal: detailOriginal,
+    };
+    const body = buildReserveHousingFormBody({ form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' });
+    expect(body.detailInfo).toEqual({ lighting: '偏暗', noise: null });
+  });
+
+  it('托管押金被遮蔽时只改其他托管字段，请求体不带 deposit，保留原押金', () => {
+    const trustOriginal = {
+      ...EMPTY_TRUSTEESHIP_INFO,
+      renovationCost: '10000',
+      // 无权限时回显为空，提交时也不能把空串写回。
+      deposit: '',
+    };
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区E',
+      trusteeshipInfo: { ...trustOriginal, renovationCost: '12000' },
+      trusteeshipInfoOriginal: trustOriginal,
+    };
+    const body = buildReserveHousingFormBody({ form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' });
+    expect(body.trusteeshipInfo).toEqual({ renovationCost: '12000' });
+    expect((body.trusteeshipInfo as Record<string, unknown>).deposit).toBeUndefined();
+  });
+
+  it('旧行编辑保留多值 suitableTypes（整租 + 普租），新建单选另测', () => {
+    const form: ReserveHousingFormState = {
+      ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),
+      propertyAddress: '测试-勿用 小区F',
+      suitableTypes: ['WHOLE', 'GENERAL'],
+    };
+    const body = buildReserveHousingFormBody({ form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' });
+    expect(body.suitableTypes).toEqual(['WHOLE', 'GENERAL']);
   });
 });
 
@@ -567,6 +673,50 @@ describe('储备房源页结构：两个页签、五个工具、右侧四面板'
   it('空态渲染「暂无数据」原文', () => {
     const html = renderTab();
     expect(html.includes(RESERVE_HOUSING_EMPTY_TEXT)).toBe(true);
+  });
+
+  it('右栏本月录入排名按 reserveHousingThisMonthCount 排序取前五，不截综合分总榜', () => {
+    const member = (memberId: string, displayName: string, month: number, total: number, score: number) => ({
+      memberId,
+      displayName,
+      storeName: '测试-勿用 门店A',
+      reserveHousingCount: total,
+      reserveHousingThisMonthCount: month,
+      convertedHousingCount: 0,
+      reserveCustomerCount: 0,
+      signedCustomerCount: 0,
+      formalHousingCount: 0,
+      leasedRoomCount: 0,
+      score,
+    });
+    const rankings = {
+      summary: {
+        totalReserveHousings: 0,
+        totalReserveCustomers: 0,
+        privateCustomers: 0,
+        publicCustomers: 0,
+        signedCustomers: 0,
+      },
+      reserveHousingMonthly: [],
+      reserveHousingForCurrentMember: { memberId: 'm0', thisMonthCount: 0, totalCount: 0 },
+      rankings: [
+        member('m1', '测试-勿用 月度一', 1, 1, 10),
+        member('m2', '测试-勿用 月度九', 9, 9, 1),
+        member('m3', '测试-勿用 零本月高综合分', 0, 99, 999),
+        member('m4', '测试-勿用 月度五', 5, 5, 5),
+        member('m5', '测试-勿用 月度三', 3, 3, 3),
+        member('m6', '测试-勿用 月度七', 7, 7, 7),
+        member('m7', '测试-勿用 月度二', 2, 2, 2),
+      ],
+    };
+    const html = renderTab(rankings);
+    expect(html.indexOf('测试-勿用 月度九')).toBeLessThan(html.indexOf('测试-勿用 月度七'));
+    expect(html.indexOf('测试-勿用 月度七')).toBeLessThan(html.indexOf('测试-勿用 月度五'));
+    expect(html.indexOf('测试-勿用 月度五')).toBeLessThan(html.indexOf('测试-勿用 月度三'));
+    expect(html.indexOf('测试-勿用 月度三')).toBeLessThan(html.indexOf('测试-勿用 月度二'));
+    // 综合分总榜第一但本月 0 套的人不能挤进「本月前五」。
+    expect(html.includes('测试-勿用 零本月高综合分')).toBe(false);
+    expect(html.includes('测试-勿用 月度一')).toBe(false);
   });
 });
 

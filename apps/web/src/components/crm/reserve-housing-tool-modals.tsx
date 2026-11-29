@@ -140,6 +140,7 @@ export interface ReserveHousingOperationLogRowLike {
 export function ReserveHousingOperationLogModal({
   open,
   logs,
+  total,
   stores,
   propertyOptions,
   onSearch,
@@ -147,6 +148,7 @@ export function ReserveHousingOperationLogModal({
 }: {
   open: boolean;
   logs: ReserveHousingOperationLogRowLike[];
+  total?: number;
   stores: Array<{ id: string; storeName: string }>;
   propertyOptions: string[];
   onSearch: (filters: {
@@ -314,7 +316,10 @@ export function ReserveHousingOperationLogModal({
           </table>
         </div>
 
-        <div className="flex justify-end border-t border-[#edf1f7] pt-3">
+        <div className="flex items-center justify-between border-t border-[#edf1f7] pt-3">
+          <span className="text-[11px] text-[#8b8fa3]" data-testid="operation-log-page-summary">
+            第 1 页/共 {total ?? rows.length} 条
+          </span>
           <button type="button" onClick={onClose} className="mw-btn-secondary px-4 py-2 text-[12px]">
             关闭
           </button>

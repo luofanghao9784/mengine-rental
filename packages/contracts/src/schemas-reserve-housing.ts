@@ -73,6 +73,10 @@ export const RESERVE_HOUSING_DETAIL_INFO_KEYS = [
   'subwayStation',
 ] as const;
 
+/**
+ * 详细信息对象不再 `.strict()`：旧客户端可能还带 `ventilation` / `squareness`
+ * 等历史键，直接拒绝会打断老数据编辑。服务端会把这些未展示的存量键原样合并回去。
+ */
 const detailInfoSchema = z
   .object({
     layoutComment: z.string().max(255).nullable().optional(),
@@ -82,7 +86,7 @@ const detailInfoSchema = z
     busStation: z.string().max(255).nullable().optional(),
     subwayStation: z.string().max(255).nullable().optional(),
   })
-  .strict()
+  .passthrough()
   .nullable()
   .optional();
 
@@ -156,6 +160,8 @@ export const CreateReserveHousingRequestSchema = z.object({
   sourceChannelCode: z.string().max(64).nullable().optional(),
   renovationState: z.string().max(64).nullable().optional(),
   expectedPrice: decimalMoneySchema.nullable().optional(),
+  /** 业务员：不传时沿用当前登录人；传了必须落库，不能忽略。 */
+  salesmanMemberId: uuidSchema.nullable().optional(),
   ...reserveHousingQftFieldsShape,
 });
 
@@ -170,7 +176,16 @@ export const UpdateReserveHousingRequestSchema = z.object({
   plateType: z.enum(['PRIVATE', 'PUBLIC']).optional(),
   followUpNow: z.boolean().optional(),
   followUpNote: z.string().max(1000).optional(),
+  salesmanMemberId: uuidSchema.nullable().optional(),
   ...reserveHousingQftFieldsShape,
+});
+
+/**
+ * 储备房源偏好设置只写「拿房审核」这一个键。服务端按键合并，绝不能拿整包
+ * CRM_PROTECT / reserve_protect_policy 覆盖另一位管理员刚改的规则。
+ */
+export const UpdateReserveHousingAuditRuleSchema = z.object({
+  reserveHousingRequireAudit: z.boolean(),
 });
 
 export type CreateReserveHousingRequest = z.infer<typeof CreateReserveHousingRequestSchema>;

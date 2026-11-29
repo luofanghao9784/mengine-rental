@@ -8,6 +8,7 @@ import {
   CreateReserveHousingRequestSchema,
   ERROR_CODES,
   UpdateReserveCustomerRequestSchema,
+  UpdateReserveHousingAuditRuleSchema,
   UpdateReserveHousingRequestSchema,
   UpsertCrmProtectRuleSchema,
   uuidSchema,
@@ -34,6 +35,35 @@ interface ReserveCustomerQuery {
   demandTypeCode?: string;
 }
 
+interface ReserveHousingQuery {
+  plateType?: string;
+  auditStatus?: string;
+  businessType?: string;
+  doorNumber?: string;
+  onlyMine?: string;
+  renovationState?: string;
+  sourceChannelCode?: string;
+  ownerPhone?: string;
+  areaName?: string;
+  propertyAddress?: string;
+  salesmanMemberId?: string;
+  layout?: string;
+  createdFrom?: string;
+  createdTo?: string;
+  priceMin?: string;
+  priceMax?: string;
+  housingStatus?: string;
+}
+
+interface ReserveHousingOperationLogQuery {
+  storeId?: string;
+  propertyAddress?: string;
+  doorNumber?: string;
+  operatedFrom?: string;
+  operatedTo?: string;
+  action?: string;
+}
+
 function requireScalarQueryString(field: string, value: unknown): string | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (Array.isArray(value)) {
@@ -49,6 +79,43 @@ function requireScalarQueryString(field: string, value: unknown): string | undef
   return value;
 }
 
+function parseReserveHousingFilters(query: ReserveHousingQuery, groupId?: string, storeId?: string, memberId?: string) {
+  const q = (value: unknown) => requireScalarQueryString('筛选条件', value)?.trim() || undefined;
+  return {
+    plateType: q(query.plateType),
+    auditStatus: q(query.auditStatus),
+    businessType: q(query.businessType),
+    storeId,
+    groupId,
+    doorNumber: q(query.doorNumber),
+    onlyMine: requireScalarQueryString('onlyMine', query.onlyMine) === 'true',
+    onlyMineMemberId: memberId,
+    renovationState: q(query.renovationState),
+    sourceChannelCode: q(query.sourceChannelCode),
+    ownerPhone: q(query.ownerPhone),
+    areaName: q(query.areaName),
+    propertyAddress: q(query.propertyAddress),
+    salesmanMemberId: q(query.salesmanMemberId),
+    layout: q(query.layout),
+    createdFrom: q(query.createdFrom),
+    createdTo: q(query.createdTo),
+    priceMin: q(query.priceMin),
+    priceMax: q(query.priceMax),
+    housingStatus: q(query.housingStatus),
+  };
+}
+
+function parseReserveHousingOperationLogFilters(query: ReserveHousingOperationLogQuery, storeId?: string) {
+  const q = (value: unknown) => requireScalarQueryString('筛选条件', value)?.trim() || undefined;
+  return {
+    storeId,
+    propertyAddress: q(query.propertyAddress),
+    doorNumber: q(query.doorNumber),
+    operatedFrom: q(query.operatedFrom),
+    operatedTo: q(query.operatedTo),
+    action: q(query.action),
+  };
+}
 function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: string, storeId?: string) {
   const demandKind = requireScalarQueryString('demandKind', query.demandKind)?.trim().toUpperCase();
   if (demandKind && demandKind !== 'RENT' && demandKind !== 'BUY') {
@@ -83,12 +150,8 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   async listReserveHousings(
     @CurrentTenant() tenant: TenantContext,
-    @Query('plateType') plateType?: string,
-    @Query('auditStatus') auditStatus?: string,
-    @Query('businessType') businessType?: string,
+    @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
-    @Query('doorNumber') doorNumber?: string,
-    @Query('onlyMine') onlyMine?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
@@ -97,7 +160,7 @@ export class CrmController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.crmService.listReserveHousings(
       tenant,
-      { plateType, auditStatus, businessType, storeId, groupId, doorNumber, onlyMine: onlyMine === 'true' },
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId),
       page,
       pageSize,
     );
@@ -110,24 +173,22 @@ export class CrmController {
   async exportReserveHousings(
     @CurrentTenant() tenant: TenantContext,
     @Res() reply: FastifyReply,
-    @Query('plateType') plateType?: string,
-    @Query('auditStatus') auditStatus?: string,
-    @Query('businessType') businessType?: string,
+    @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
-    @Query('doorNumber') doorNumber?: string,
-    @Query('onlyMine') onlyMine?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
   ) {
-    const buffer = await this.crmService.exportReserveHousingsXlsx(tenant, {
-      plateType,
-      auditStatus,
-      businessType,
-      storeId,
-      groupId,
-      doorNumber,
-      onlyMine: onlyMine === 'true',
-    });
+    const buffer = await this.crmService.exportReserveHousingsXlsx(
+      tenant,
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId),
+    );
     sendExcelReply(reply, `储备房源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
+  }
+
+  /** 业务员下拉：只要求房源查看权限，不依赖需组织管理权限的员工接口。 */
+  @Get('reserve-housings/salesmen')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  listReserveHousingSalesmen(@CurrentTenant() tenant: TenantContext) {
+    return this.crmService.listReserveHousingSalesmen(tenant);
   }
 
   /** 操作日志：只读本模块实体的审计流水。 */
@@ -135,12 +196,19 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   async listReserveHousingOperationLogs(
     @CurrentTenant() tenant: TenantContext,
+    @Query() query: ReserveHousingOperationLogQuery,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
     const page = Math.max(1, Number(pageStr || 1));
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
-    const { items, total } = await this.crmService.listReserveHousingOperationLogs(tenant, page, pageSize);
+    const { items, total } = await this.crmService.listReserveHousingOperationLogs(
+      tenant,
+      parseReserveHousingOperationLogFilters(query, storeId),
+      page,
+      pageSize,
+    );
     return paginated(items, page, pageSize, total);
   }
 
@@ -270,6 +338,17 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   getProtectRules(@CurrentTenant() tenant: TenantContext) {
     return this.crmService.getProtectRuleConfig(tenant.companyId);
+  }
+
+  /** 只更新拿房审核开关：服务端 jsonb_set 按键合并，不整包覆盖其他保护规则。 */
+  @Put('protect-rules/reserve-housing-audit')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  updateReserveHousingAuditRule(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(UpdateReserveHousingAuditRuleSchema))
+    body: ReturnType<typeof UpdateReserveHousingAuditRuleSchema.parse>,
+  ) {
+    return this.crmService.updateReserveHousingAuditRule(tenant, body);
   }
 
   @Put('protect-rules')

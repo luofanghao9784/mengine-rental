@@ -71,6 +71,12 @@ export interface ReserveHousingFormState {
   detailInfo: ReserveHousingDetailInfoValues;
   trusteeshipInfo: ReserveHousingTrusteeshipInfoValues;
   remark: string;
+  /**
+   * 编辑回显时保存的原始值。存在时请求体只带真正改过的键，
+   * 未改的 detailInfo / trusteeshipInfo 不整包提交，避免覆盖别人刚改的数据。
+   */
+  detailInfoOriginal?: ReserveHousingDetailInfoValues;
+  trusteeshipInfoOriginal?: ReserveHousingTrusteeshipInfoValues;
 }
 
 export const EMPTY_DETAIL_INFO: ReserveHousingDetailInfoValues = {
@@ -180,6 +186,19 @@ export function buildReserveHousingFormBody(
     Object.entries(form.trusteeshipInfo).filter(([, value]) => value.trim() !== ''),
   );
 
+  const detailInfoValue =
+    mode === 'edit' && form.detailInfoOriginal
+      ? diffInfoValues(form.detailInfo, form.detailInfoOriginal)
+      : Object.keys(trimmedDetail).length > 0
+        ? trimmedDetail
+        : null;
+  const trusteeshipInfoValue =
+    mode === 'edit' && form.trusteeshipInfoOriginal
+      ? diffInfoValues(form.trusteeshipInfo, form.trusteeshipInfoOriginal)
+      : Object.keys(trimmedTrusteeship).length > 0
+        ? trimmedTrusteeship
+        : null;
+
   const qftFields: Record<string, unknown> = {
     doorNumber: form.doorNumber.trim() || null,
     layoutRooms: form.layoutRooms === '' ? null : Number(form.layoutRooms),
@@ -196,16 +215,19 @@ export function buildReserveHousingFormBody(
     entrustType: form.entrustType || null,
     keyNote: form.keyNote.trim() || null,
     ownerSalutation: form.ownerSalutation.trim() || null,
-    detailInfo: Object.keys(trimmedDetail).length > 0 ? trimmedDetail : null,
-    trusteeshipInfo: Object.keys(trimmedTrusteeship).length > 0 ? trimmedTrusteeship : null,
     remark: form.remark.trim() || null,
   };
+  // 编辑模式只有改过键时才带对象；整条路径都不整包回写未改的存量键。
+  if (detailInfoValue !== undefined) qftFields.detailInfo = detailInfoValue;
+  if (trusteeshipInfoValue !== undefined) qftFields.trusteeshipInfo = trusteeshipInfoValue;
 
   const skipPrice = mode === 'edit' && options.expectedPriceUnchanged === true;
 
   const shared: Record<string, unknown> = {
     businessType,
     plateType,
+    // 业务员不再固定写当前登录人：表单选了谁就落库给谁，空值由服务端沿用当前登录人。
+    salesmanMemberId: form.salesmanMemberId || null,
     propertyAddress: form.propertyAddress.trim(),
     ownerSurname: form.ownerSurname.trim() || null,
     sourceChannelCode: form.sourceChannelCode || null,
@@ -225,6 +247,24 @@ export function buildReserveHousingFormBody(
     ...(form.storeId ? { storeId: form.storeId } : {}),
     ownerPhone: form.ownerPhone.trim() || null,
   };
+}
+
+/**
+ * 编辑回显后的差异体：只返回改过的键；清空写成 null，由服务端按键合并。
+ * 没有任何改动时返回 undefined，调用方据此完全省略该对象字段。
+ */
+function diffInfoValues<T extends { [K in keyof T]: string }>(
+  current: T,
+  original: T,
+): Partial<Record<keyof T, string | null>> | undefined {
+  const changed: Partial<Record<keyof T, string | null>> = {};
+  for (const key of Object.keys(current) as Array<keyof T>) {
+    const next = current[key].trim();
+    const prev = (original[key] ?? '').trim();
+    if (next === prev) continue;
+    changed[key] = next === '' ? null : next;
+  }
+  return Object.keys(changed).length > 0 ? changed : undefined;
 }
 
 export interface ReserveHousingFormModalProps {
@@ -249,6 +289,8 @@ export interface ReserveHousingFormModalProps {
   onClose: () => void;
   /** 编辑模式下报价被遮蔽：禁用输入、不参与必填校验，提交不带 expectedPrice（B1）。 */
   expectedPriceHidden?: boolean;
+  /** 编辑模式下托管押金被遮蔽：禁用输入，提交时保持原值。 */
+  trusteeshipDepositHidden?: boolean;
 }
 
 const FIELD_CLASS =
@@ -335,11 +377,23 @@ export function ReserveHousingFormModal({
   onSubmitAndNext,
   onClose,
   expectedPriceHidden = false,
+  trusteeshipDepositHidden = false,
 }: ReserveHousingFormModalProps) {
+  const submitIntentRef = React.useRef<'finish' | 'next'>('finish');
   if (!open) return null;
 
   const priceFieldLocked = mode === 'edit' && expectedPriceHidden;
+  const depositFieldLocked = mode === 'edit' && trusteeshipDepositHidden;
   const phoneRequired = mode === 'create';
+  // 编辑时有权改价的人可以主动清空报价，因此报价只在新建时受 HTML required 约束。
+  const priceRequired = mode === 'create';
+
+  const handleFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    // 「保存并下一步」与「保存并结束」都走原生表单提交，共用同一套必填校验。
+    if (submitIntentRef.current === 'next') onSubmitAndNext();
+    else onSubmit(e);
+  };
 
   const patch = (partial: Partial<ReserveHousingFormState>) => onFormChange({ ...form, ...partial });
   const patchDetail = (key: keyof ReserveHousingDetailInfoValues, value: string) =>
@@ -356,7 +410,7 @@ export function ReserveHousingFormModal({
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#191b2e]/35 p-4">
       <form
-        onSubmit={onSubmit}
+        onSubmit={handleFormSubmit}
         aria-label={mode === 'create' ? '录入房源' : '编辑储备房源'}
         className="my-6 w-full max-w-4xl space-y-3 rounded-[16px] bg-white p-5 text-[12.5px] shadow-2xl"
       >
@@ -571,10 +625,10 @@ export function ReserveHousingFormModal({
               onChange={(value) => patch({ renovationState: value })}
             />
             <label>
-              <FieldLabel required={!priceFieldLocked}>业主报价（元/月）</FieldLabel>
+              <FieldLabel required={priceRequired && !priceFieldLocked}>业主报价（元/月）</FieldLabel>
               <input
                 aria-label="业主报价"
-                required={!priceFieldLocked}
+                required={priceRequired && !priceFieldLocked}
                 disabled={priceFieldLocked}
                 readOnly={priceFieldLocked}
                 inputMode="decimal"
@@ -807,9 +861,12 @@ export function ReserveHousingFormModal({
               <input
                 aria-label="押金"
                 inputMode="decimal"
+                disabled={depositFieldLocked}
+                readOnly={depositFieldLocked}
+                placeholder={depositFieldLocked ? '无权查看，保持原押金' : undefined}
                 value={form.trusteeshipInfo.deposit}
                 onChange={(e) => patchTrusteeship('deposit', e.target.value)}
-                className={`${FIELD_CLASS} font-mono`}
+                className={`${FIELD_CLASS} font-mono${depositFieldLocked ? ' cursor-not-allowed bg-[#f3f6fa] text-[#8b8fa3]' : ''}`}
               />
             </label>
             <label className="col-span-2">
@@ -845,14 +902,23 @@ export function ReserveHousingFormModal({
           </button>
           {mode === 'create' && (
             <button
-              type="button"
-              onClick={onSubmitAndNext}
+              type="submit"
+              onClick={() => {
+                submitIntentRef.current = 'next';
+              }}
               className="mw-btn-secondary px-3.5 py-2 text-[12px]"
             >
               保存并下一步
             </button>
           )}
-          <button type="submit" disabled={saving} className="mw-btn-primary px-4 py-2 text-[12px]">
+          <button
+            type="submit"
+            onClick={() => {
+              submitIntentRef.current = 'finish';
+            }}
+            disabled={saving}
+            className="mw-btn-primary px-4 py-2 text-[12px]"
+          >
             {saving ? '保存中...' : mode === 'create' ? '保存并结束' : '保存修改'}
           </button>
         </div>

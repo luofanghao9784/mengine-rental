@@ -1853,7 +1853,11 @@ export const UpsertCrmProtectRuleSchema = z.object({
   privateProtectDays: z.number().int().min(1).max(365).default(15),
   autoReleasePublicDays: z.number().int().min(1).max(365).default(30),
   maxPrivateCustomersPerStaff: z.number().int().min(1).max(1000).default(50),
-  reserveHousingRequireAudit: z.boolean().default(true),
+  /**
+   * 拿房审核开关可省略：服务端按键合并保留原值。这样「客源入口」保存其它四项时
+   * 不会把另一位管理员刚改的拿房审核整包回滚。
+   */
+  reserveHousingRequireAudit: z.boolean().optional(),
   preventDuplicatePhone: z.boolean().default(true),
 });
 

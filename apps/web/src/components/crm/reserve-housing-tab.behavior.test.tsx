@@ -47,7 +47,7 @@ vi.mock('@tanstack/react-query', () => ({
   useQuery: (opts: { queryKey?: unknown[]; enabled?: boolean; queryFn?: () => Promise<unknown> }) => {
     const key = opts.queryKey?.[0];
     if (key === 'reserve-housings') {
-      return { data: [MASKED_ROW, APPROVED_ROW] };
+      return { data: { items: [MASKED_ROW, APPROVED_ROW], total: 2 } };
     }
     if (key === 'crm-store-groups') {
       return { data: [] };
@@ -329,5 +329,112 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(2);
 
     expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('列表自定义保存后检查实际列头：勾选盘源出现，取消装修情况消失', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    const headerLabels = () =>
+      Array.from(container!.querySelectorAll('table')[0]!.querySelectorAll('thead th')).map((th) =>
+        th.textContent?.trim(),
+      );
+    expect(headerLabels()).toContain('装修情况');
+    expect(headerLabels()).not.toContain('盘源');
+
+    await act(async () => {
+      buttonByText(container!, '列表自定义').click();
+    });
+    await settle(2);
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="列表自定义"]') as HTMLElement;
+    const plate = dialog.querySelector('input[aria-label="列表自定义 盘源"]') as HTMLInputElement;
+    const renovation = dialog.querySelector('input[aria-label="列表自定义 装修情况"]') as HTMLInputElement;
+    await act(async () => {
+      plate.click();
+      renovation.click();
+    });
+    await settle(1);
+    await act(async () => {
+      buttonByText(dialog, '保存').click();
+    });
+    await settle(2);
+
+    expect(headerLabels()).toContain('盘源');
+    expect(headerLabels()).not.toContain('装修情况');
+    expect(container!.textContent).toContain('列表自定义已保存，仅对当前用户生效');
+  });
+
+  it('操作日志搜索把日期条件带进请求，不再忽略弹窗参数', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '操作日志').click();
+    });
+    await settle(2);
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="操作日志"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+
+    const from = dialog.querySelector('input[aria-label="操作时间起"]') as HTMLInputElement;
+    const to = dialog.querySelector('input[aria-label="操作时间止"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(from, '2026-11-01');
+      from.dispatchEvent(new Event('input', { bubbles: true }));
+      from.dispatchEvent(new Event('change', { bubbles: true }));
+      setter?.call(to, '2026-11-30');
+      to.dispatchEvent(new Event('input', { bubbles: true }));
+      to.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle(1);
+
+    await act(async () => {
+      buttonByText(dialog, '搜索').click();
+    });
+    await settle(4);
+
+    const logCalls = apiRequest.mock.calls.filter(
+      ([url]) => typeof url === 'string' && url.includes('/reserve-housings/operation-logs'),
+    );
+    expect(logCalls.length).toBeGreaterThan(1);
+    const lastUrl = logCalls[logCalls.length - 1]![0] as string;
+    expect(lastUrl).toContain('operatedFrom=2026-11-01');
+    expect(lastUrl).toContain('operatedTo=2026-11-30');
+  });
+
+  it('操作日志搜索未返回就关闭，过期成功回调不会重新打开弹窗', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    let resolveLogs: ((value: unknown) => void) | undefined;
+    apiRequest.mockImplementation(async (url: string) => {
+      if (typeof url === 'string' && url.includes('/reserve-housings/operation-logs')) {
+        return new Promise((resolve) => {
+          resolveLogs = resolve;
+        });
+      }
+      if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings?')) {
+        return { data: { items: [MASKED_ROW, APPROVED_ROW], total: 2 } };
+      }
+      return { data: [] };
+    });
+
+    await act(async () => {
+      buttonByText(container!, '操作日志').click();
+    });
+    await settle(2);
+    expect(document.body.querySelector('[role="dialog"][aria-label="操作日志"]')).toBeTruthy();
+
+    await act(async () => {
+      (document.body.querySelector('button[aria-label="关闭操作日志"]') as HTMLButtonElement).click();
+    });
+    await settle(2);
+    expect(document.body.querySelector('[role="dialog"][aria-label="操作日志"]')).toBeNull();
+
+    await act(async () => {
+      resolveLogs?.({ data: [{ id: 'late', actionCode: 'CRM_RESERVE_HOUSING_X', entityType: 'ReserveHousing', entityId: HOUSING_ID, operatorName: '迟到', operatedAt: '2026-11-30T00:00:00.000Z', summary: null }] });
+    });
+    await settle(4);
+    expect(document.body.querySelector('[role="dialog"][aria-label="操作日志"]')).toBeNull();
   });
 });

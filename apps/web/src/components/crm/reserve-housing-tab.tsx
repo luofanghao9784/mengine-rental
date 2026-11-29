@@ -203,7 +203,6 @@ export function ReserveHousingTab({
   /** 「全部房源 | 我的房源」两个页签；我的房源 = 业务员或跟进人是当前用户。 */
   const [scopeTab, setScopeTab] = useState<'ALL' | 'MINE'>('ALL');
   const [filters, setFilters] = useState<ReserveHousingListFilters>(EMPTY_FILTERS);
-  const [keyword, setKeyword] = useState<string>('');
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
   const [expandedFiltersOpen, setExpandedFiltersOpen] = useState(false);
@@ -229,6 +228,8 @@ export function ReserveHousingTab({
   });
   /** 编辑回显时底价是脱敏占位，用户没改就不该把空值写回库（B1）。 */
   const [expectedPriceUnchanged, setExpectedPriceUnchanged] = useState(false);
+  /** 托管押金同理：无权限时不回填真值，也不在整包 trusteeshipInfo 里回写。 */
+  const [trusteeshipDepositHidden, setTrusteeshipDepositHidden] = useState(false);
 
   const [formOpen, setFormOpen] = useState(false);
   const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
@@ -243,6 +244,8 @@ export function ReserveHousingTab({
   const [deleting, setDeleting] = useState(false);
   const [operationLogsOpen, setOperationLogsOpen] = useState(false);
   const [operationLogs, setOperationLogs] = useState<ReserveHousingOperationLogRow[]>([]);
+  const [operationLogTotal, setOperationLogTotal] = useState(0);
+  const operationLogRequestRef = React.useRef(0);
 
   const [convertTarget, setConvertTarget] = useState<ReserveHousingRow | null>(null);
   const [convertForm, setConvertForm] = useState({
@@ -291,66 +294,43 @@ export function ReserveHousingTab({
     queryFn: async () => (await apiRequest<{ id: string; communityName: string }[]>('/api/v1/properties/communities')).data,
   });
 
-  const query = buildReserveHousingListQuery({ ...filters, onlyMine: scopeTab === 'MINE' });
+  const query = buildReserveHousingListQuery({
+    ...filters,
+    onlyMine: scopeTab === 'MINE',
+    page,
+    pageSize,
+  });
+  // 导出与列表共用同一套筛选条件，只是不带分页。
+  const exportQuery = buildReserveHousingListQuery({ ...filters, onlyMine: scopeTab === 'MINE' });
 
-  const { data: housings } = useQuery({
+  const { data: housingPage } = useQuery({
     queryKey: ['reserve-housings', profileCompanyId, query],
     enabled: Boolean(profileCompanyId),
-    queryFn: async () => (await apiRequest<ReserveHousingRow[]>(`/api/v1/crm/reserve-housings?${query}`)).data,
+    queryFn: async () => {
+      const res = await apiRequest<ReserveHousingRow[]>(`/api/v1/crm/reserve-housings?${query}`);
+      return {
+        items: res.data ?? [],
+        total: res.meta?.pagination?.total ?? res.data?.length ?? 0,
+      };
+    },
   });
 
-  const filteredHousings = useMemo(() => {
-    const list = housings || [];
-    const q = keyword.trim().toLowerCase();
-    return list.filter((rh) => {
-      if (q) {
-        const hit = [
-          rh.propertyAddress,
-          rh.ownerSurname,
-          rh.ownerPhoneMasked,
-          rh.storeName,
-          rh.renovationState,
-          rh.doorNumber,
-          rh.areaName,
-          rh.businessAreaName,
-          rh.keyNote,
-        ]
-          .filter(Boolean)
-          .some((v) => String(v).toLowerCase().includes(q));
-        if (!hit) return false;
-      }
-      if (filters.renovationState && rh.renovationState !== filters.renovationState) return false;
-      if (filters.sourceChannelCode && rh.sourceChannelCode !== filters.sourceChannelCode) return false;
-      if (filters.ownerPhone) {
-        const wanted = filters.ownerPhone.replace(/\s+/g, '');
-        if (!String(rh.ownerPhoneMasked || '').replace(/\s+/g, '').includes(wanted)) return false;
-      }
-      if (filters.areaName && rh.areaName !== filters.areaName) return false;
-      if (
-        filters.propertyAddress &&
-        !String(rh.propertyAddress || '').toLowerCase().includes(filters.propertyAddress.toLowerCase())
-      ) {
-        return false;
-      }
-      if (filters.salesmanMemberId && rh.salesmanMemberId !== filters.salesmanMemberId) return false;
-      if (filters.layout && formatReserveHousingLayout(rh) !== filters.layout) return false;
-      if (filters.housingStatus && rh.housingStatus !== filters.housingStatus) return false;
-      if (filters.createdFrom && (!rh.createdAt || rh.createdAt.slice(0, 10) < filters.createdFrom)) return false;
-      if (filters.createdTo && (!rh.createdAt || rh.createdAt.slice(0, 10) > filters.createdTo)) return false;
-      if (filters.priceMin || filters.priceMax) {
-        const price = Number(rh.expectedPrice);
-        if (!Number.isFinite(price)) return false;
-        if (filters.priceMin && price < Number(filters.priceMin)) return false;
-        if (filters.priceMax && price > Number(filters.priceMax)) return false;
-      }
-      return true;
-    });
-  }, [housings, keyword, filters]);
+  // 筛选与分页都已在服务端完成（含权限范围），前端不再对前 100 条二次过滤。
+  const filteredHousings = housingPage?.items ?? [];
+  const totalHousings = housingPage?.total ?? 0;
+  const pagedHousings = filteredHousings;
 
-  const pagedHousings = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredHousings.slice(start, start + pageSize);
-  }, [filteredHousings, page, pageSize]);
+  /** 右栏「本月录入房源排名」按本月录入套数排序后再取前五，不能直接截综合分总榜。 */
+  const topMonthlyRankings = useMemo(() => {
+    return [...(rankings?.rankings ?? [])]
+      .sort(
+        (a, b) =>
+          b.reserveHousingThisMonthCount - a.reserveHousingThisMonthCount ||
+          b.reserveHousingCount - a.reserveHousingCount ||
+          b.score - a.score,
+      )
+      .slice(0, 5);
+  }, [rankings]);
 
   const recentFollowUps = useMemo(() => {
     const logs: Array<{ id: string; actorName: string; content: string; createdAt: string }> = [];
@@ -364,7 +344,6 @@ export function ReserveHousingTab({
 
   const resetFilters = () => {
     setFilters(EMPTY_FILTERS);
-    setKeyword('');
     setPage(1);
   };
 
@@ -373,6 +352,7 @@ export function ReserveHousingTab({
     setEditingId(null);
     setFormMode('create');
     setExpectedPriceUnchanged(false);
+    setTrusteeshipDepositHidden(false);
     setFormState(createEmptyReserveHousingForm(filters.storeId || stores?.[0]?.id || '', profileMemberId || ''));
     setFormBusinessType('JOINT');
     setFormPlateType('PRIVATE');
@@ -388,10 +368,33 @@ export function ReserveHousingTab({
     // 接口在底价不可见时返回占位符；此时表单显示空，保存时也不带该键，避免清掉真值。
     const priceHidden = row.expectedPrice === REDACTED_MONEY;
     setExpectedPriceUnchanged(priceHidden);
+    // 托管押金同样按字段权限遮蔽，回显占位时不写入表单，提交时保持服务端原值。
+    const depositHidden = row.trusteeshipInfo?.deposit === REDACTED_MONEY;
+    setTrusteeshipDepositHidden(depositHidden);
+    const detailInfo = {
+      // 旧的自拟「方正」并入户型评价；旧「通风」不在采集原文中，但作为未展示存量键由服务端保留。
+      layoutComment: row.detailInfo?.layoutComment ?? row.detailInfo?.squareness ?? '',
+      lighting: row.detailInfo?.lighting ?? '',
+      noise: row.detailInfo?.noise ?? '',
+      communityFacilities: row.detailInfo?.communityFacilities ?? '',
+      busStation: row.detailInfo?.busStation ?? '',
+      subwayStation: row.detailInfo?.subwayStation ?? '',
+    };
+    const trusteeshipInfo = {
+      renovationCost: row.trusteeshipInfo?.renovationCost ?? '',
+      furnitureCost: row.trusteeshipInfo?.furnitureCost ?? '',
+      marketSituation: row.trusteeshipInfo?.marketSituation ?? '',
+      tenantGroup: row.trusteeshipInfo?.tenantGroup ?? '',
+      estimatedProfit: row.trusteeshipInfo?.estimatedProfit ?? '',
+      trusteeshipYears: row.trusteeshipInfo?.trusteeshipYears ?? '',
+      totalRentFreeDays: row.trusteeshipInfo?.totalRentFreeDays ?? '',
+      deposit: depositHidden ? '' : row.trusteeshipInfo?.deposit ?? '',
+      evaluationPrice: row.trusteeshipInfo?.evaluationPrice ?? '',
+    };
     setFormState({
       storeId: row.storeId,
       // 旧数据本来没有来源 / 委托类型时保持空，不要顺手写上一个默认值。
-      sourceChannelCode: row.sourceChannelCode || '',
+      sourceChannelCode: row.sourceChannelCode ? formatReserveHousingSourceChannel(row.sourceChannelCode) ?? '' : '',
       ownerSurname: row.ownerSurname || '',
       ownerSalutation: row.ownerSalutation || '',
       propertyAddress: row.propertyAddress,
@@ -403,7 +406,8 @@ export function ReserveHousingTab({
       layoutBaths: row.layoutBaths != null ? String(row.layoutBaths) : '',
       layoutKitchens: row.layoutKitchens != null ? String(row.layoutKitchens) : '',
       doorNumber: row.doorNumber || '',
-      renovationState: row.renovationState || '',
+      // 旧「精装 / walk_in」折成 batch-E 展示原文，避免编辑下拉掉回「请选择」。
+      renovationState: formatReserveHousingRenovationState(row.renovationState) ?? '',
       expectedPrice: priceHidden ? '' : row.expectedPrice || '',
       salesmanMemberId: row.salesmanMemberId || profileMemberId || '',
       suitableTypes: (row.suitableTypes ?? []) as ReserveHousingFormState['suitableTypes'],
@@ -413,26 +417,10 @@ export function ReserveHousingTab({
       expectedPayment: row.expectedPayment || '',
       entrustType: row.entrustType || '',
       keyNote: row.keyNote || '',
-      detailInfo: {
-        // 旧的自拟「方正」并入户型评价；旧「通风」不在采集原文中，不再回填。
-        layoutComment: row.detailInfo?.layoutComment ?? row.detailInfo?.squareness ?? '',
-        lighting: row.detailInfo?.lighting ?? '',
-        noise: row.detailInfo?.noise ?? '',
-        communityFacilities: row.detailInfo?.communityFacilities ?? '',
-        busStation: row.detailInfo?.busStation ?? '',
-        subwayStation: row.detailInfo?.subwayStation ?? '',
-      },
-      trusteeshipInfo: {
-        renovationCost: row.trusteeshipInfo?.renovationCost ?? '',
-        furnitureCost: row.trusteeshipInfo?.furnitureCost ?? '',
-        marketSituation: row.trusteeshipInfo?.marketSituation ?? '',
-        tenantGroup: row.trusteeshipInfo?.tenantGroup ?? '',
-        estimatedProfit: row.trusteeshipInfo?.estimatedProfit ?? '',
-        trusteeshipYears: row.trusteeshipInfo?.trusteeshipYears ?? '',
-        totalRentFreeDays: row.trusteeshipInfo?.totalRentFreeDays ?? '',
-        deposit: row.trusteeshipInfo?.deposit ?? '',
-        evaluationPrice: row.trusteeshipInfo?.evaluationPrice ?? '',
-      },
+      detailInfo,
+      trusteeshipInfo,
+      detailInfoOriginal: { ...detailInfo },
+      trusteeshipInfoOriginal: { ...trusteeshipInfo },
       remark: row.remark || '',
     });
     setFormOpen(true);
@@ -558,22 +546,41 @@ export function ReserveHousingTab({
   const handleExport = async () => {
     setToolNotice(null);
     try {
-      await apiDownloadFile(`/api/v1/crm/reserve-housings/export?${query}`, '储备房源.xlsx');
+      await apiDownloadFile(`/api/v1/crm/reserve-housings/export?${exportQuery}`, '储备房源.xlsx');
       onNotice('已导出房源，金额与列表同口径遮蔽');
     } catch (err) {
       onError((err as Error).message);
     }
   };
 
-  const openOperationLogs = async () => {
+  const openOperationLogs = async (filters?: {
+    storeId?: string;
+    propertyAddress?: string;
+    doorNumber?: string;
+    operatedFrom?: string;
+    operatedTo?: string;
+    action?: string;
+  }) => {
+    // 先打开弹窗再请求：请求返回时不再 setOpen(true)，关闭后不会被过期回调重新打开。
+    setOperationLogsOpen(true);
     setModalError(null);
+    const requestId = operationLogRequestRef.current + 1;
+    operationLogRequestRef.current = requestId;
     try {
+      const params = new URLSearchParams({ pageSize: '50' });
+      for (const key of ['storeId', 'propertyAddress', 'doorNumber', 'operatedFrom', 'operatedTo', 'action'] as const) {
+        const value = filters?.[key];
+        if (value) params.set(key, value);
+      }
       const res = await apiRequest<ReserveHousingOperationLogRow[]>(
-        '/api/v1/crm/reserve-housings/operation-logs?pageSize=50',
+        `/api/v1/crm/reserve-housings/operation-logs?${params.toString()}`,
       );
-      setOperationLogs(res.data);
-      setOperationLogsOpen(true);
+      // 过期请求不得覆盖新条件的结果。
+      if (operationLogRequestRef.current !== requestId) return;
+      setOperationLogs(res.data ?? []);
+      setOperationLogTotal(res.meta?.pagination?.total ?? res.data?.length ?? 0);
     } catch (err) {
+      if (operationLogRequestRef.current !== requestId) return;
       onError((err as Error).message);
     }
   };
@@ -1146,7 +1153,7 @@ export function ReserveHousingTab({
                 className="w-full"
               >
                 <option value="">全部</option>
-                {Array.from(new Set((housings || []).map((r) => r.areaName).filter((v): v is string => Boolean(v)))).map(
+                {Array.from(new Set((filteredHousings || []).map((r) => r.areaName).filter((v): v is string => Boolean(v)))).map(
                   (label) => (
                     <option key={label} value={label}>
                       {label}
@@ -1331,7 +1338,7 @@ export function ReserveHousingTab({
           <QftPagination
             page={page}
             pageSize={pageSize}
-            total={filteredHousings.length}
+            total={totalHousings}
             onPageChange={setPage}
             onPageSizeChange={(n) => {
               setPageSize(n);
@@ -1340,7 +1347,7 @@ export function ReserveHousingTab({
             leftSummary={
               <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#526077] tabular-nums">
                 <span>
-                  共 <strong className="text-[#191b2e]">{filteredHousings.length}</strong> 套储备房
+                  共 <strong className="text-[#191b2e]">{totalHousings}</strong> 套储备房
                 </span>
                 <span>私盘 {filteredHousings.filter((r) => r.plateType === 'PRIVATE').length}</span>
                 <span>公盘 {filteredHousings.filter((r) => r.plateType === 'PUBLIC').length}</span>
@@ -1408,7 +1415,7 @@ export function ReserveHousingTab({
                   </tr>
                 </thead>
                 <tbody>
-                  {(rankings?.rankings ?? []).slice(0, 5).map((r) => (
+                  {(topMonthlyRankings).map((r) => (
                     <tr key={r.memberId}>
                       <td className="max-w-[140px] truncate py-0.5 text-[#4f5368]">{r.displayName}</td>
                       <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingThisMonthCount}</td>
@@ -1546,6 +1553,7 @@ export function ReserveHousingTab({
         onSubmitAndNext={() => void submitForm('next')}
         onClose={() => setFormOpen(false)}
         expectedPriceHidden={formMode === 'edit' && expectedPriceUnchanged}
+        trusteeshipDepositHidden={formMode === 'edit' && trusteeshipDepositHidden}
       />
 
       {followTarget && (
@@ -1650,9 +1658,10 @@ export function ReserveHousingTab({
       <ReserveHousingOperationLogModal
         open={operationLogsOpen}
         logs={operationLogs}
+        total={operationLogTotal}
         stores={stores || []}
         propertyOptions={(communities || []).map((c) => c.communityName)}
-        onSearch={() => void openOperationLogs()}
+        onSearch={(filters) => void openOperationLogs(filters)}
         onClose={() => setOperationLogsOpen(false)}
       />
 

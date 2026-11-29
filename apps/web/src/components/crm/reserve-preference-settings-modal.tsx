@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { apiRequest } from '@/lib/api';
 import {
@@ -47,9 +47,14 @@ export function ReserveHousingPreferenceModal({
   const [attachmentRequired, setAttachmentRequired] = useState<'' | 'REQUIRED' | 'OPTIONAL'>('');
   const [saving, setSaving] = useState(false);
   const [auditLinkNotice, setAuditLinkNotice] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const sessionRef = useRef(0);
 
   useEffect(() => {
-    if (!open) return;
+    const becameOpen = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!becameOpen) return;
+    sessionRef.current += 1;
     setActiveSection('audit');
     setAuditEnabled(Boolean(protectRules?.reserveHousingRequireAudit));
     setPrivateProtectEnabled(false);
@@ -57,6 +62,7 @@ export function ReserveHousingPreferenceModal({
     setShareHideBuildingUnit(false);
     setAttachmentRequired('');
     setAuditLinkNotice(null);
+    // 正在编辑时规则刷新不得悄悄重置开关：只在弹窗从关到开时初始化。
   }, [open, protectRules]);
 
   if (!open) return null;
@@ -66,22 +72,23 @@ export function ReserveHousingPreferenceModal({
       onError('拿房审核开关保存失败：偏好规则尚未加载');
       return;
     }
+    const session = sessionRef.current;
     setSaving(true);
     onError('');
     try {
-      await apiRequest('/api/v1/crm/protect-rules', {
+      await apiRequest('/api/v1/crm/protect-rules/reserve-housing-audit', {
         method: 'PUT',
-        body: {
-          ...protectRules,
-          reserveHousingRequireAudit: auditEnabled,
-        },
+        // 只提交这一个键，服务端按键合并，绝不整包覆盖其他保护规则。
+        body: { reserveHousingRequireAudit: auditEnabled },
       });
+      // 提交期间关闭再打开时，第一次请求成功不得关掉第二次草稿。
+      if (sessionRef.current !== session) return;
       onSaved('已保存偏好设置（拿房审核开关已写入，其余开关暂未接入）');
       onClose();
     } catch (err) {
-      onError((err as Error).message);
+      if (sessionRef.current === session) onError((err as Error).message);
     } finally {
-      setSaving(false);
+      if (sessionRef.current === session) setSaving(false);
     }
   };
 
@@ -249,7 +256,7 @@ export function ReserveHousingPreferenceModal({
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || !protectRules}
             onClick={() => void handleSave()}
             className="mw-btn-primary px-5 py-2 text-[12px] font-medium disabled:opacity-50"
           >

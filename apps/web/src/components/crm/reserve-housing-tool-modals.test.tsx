@@ -66,6 +66,8 @@ describe('操作日志弹窗：已采筛选、列头与空态', () => {
     expect(html.includes('操作功能：')).toBe(true);
     expect(html.includes('操作时间：')).toBe(true);
     expect(html.includes('暂无数据')).toBe(true);
+    // 空态分页与原文一致：第 1 页 / 共 0 条。
+    expect(html.includes('第 1 页/共 0 条')).toBe(true);
     expect(html.includes('>搜索</button>')).toBe(true);
     expect(html.includes('>关闭</button>')).toBe(true);
   });

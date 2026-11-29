@@ -174,10 +174,116 @@ describe('储备房源偏好设置：四块原文与分享隐私联动', () => {
 
     expect(apiRequest).toHaveBeenCalledTimes(1);
     const [url, opts] = apiRequest.mock.calls[0]!;
-    expect(url).toBe('/api/v1/crm/protect-rules');
+    expect(url).toBe('/api/v1/crm/protect-rules/reserve-housing-audit');
     expect(opts?.method).toBe('PUT');
-    expect(opts?.body).toMatchObject({ ...PROTECT_RULES, reserveHousingRequireAudit: true });
+    // 只提交审核键；绝不把读取时的整包规则原样回写。
+    expect(opts?.body).toEqual({ reserveHousingRequireAudit: true });
     expect(onSaved).toHaveBeenCalledWith(expect.stringContaining('其余开关暂未接入'));
     expect(container!.textContent).toContain('保存只更新拿房审核开关');
+  });
+
+  it('规则刷新不重置正在编辑的拿房审核开关', async () => {
+    const audit = container!.querySelector('input[aria-label="开启拿房审核"]') as HTMLInputElement;
+    await act(async () => {
+      audit.click();
+    });
+    await settle(1);
+    expect(audit.checked).toBe(true);
+
+    // 模拟 react-query 背景刷新返回仍是旧值（false），不能把用户刚打开的开关关掉。
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open
+          protectRules={{ ...PROTECT_RULES, reserveHousingRequireAudit: false }}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(1);
+    const afterRefresh = container!.querySelector('input[aria-label="开启拿房审核"]') as HTMLInputElement;
+    expect(afterRefresh.checked).toBe(true);
+  });
+
+  it('提交中关闭再打开，第一次请求成功不得关掉第二次草稿', async () => {
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    apiRequest.mockReset();
+    apiRequest.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
+
+    const audit = container!.querySelector('input[aria-label="开启拿房审核"]') as HTMLInputElement;
+    await act(async () => {
+      audit.click();
+    });
+    await settle(1);
+    await act(async () => {
+      buttonByText(container!, '保存').click();
+    });
+    await settle(1);
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+
+    // 关闭后立刻再打开：新一次草稿默认回到关闭状态。
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open={false}
+          protectRules={PROTECT_RULES}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(1);
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open
+          protectRules={PROTECT_RULES}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(1);
+    const reopened = container!.querySelector('input[aria-label="开启拿房审核"]') as HTMLInputElement;
+    expect(reopened.checked).toBe(false);
+
+    // 第一次请求现在才成功：不能把第二次打开的弹窗关掉。
+    await act(async () => {
+      resolveFirst?.({ data: { reserveHousingRequireAudit: true } });
+    });
+    await settle(4);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(container!.textContent).toContain('拿房审核设置');
+  });
+
+  it('规则未加载时保存按钮禁用且不发起请求', async () => {
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open
+          protectRules={undefined}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(1);
+    const save = buttonByText(container!, '保存');
+    expect(save.disabled).toBe(true);
+    await act(async () => {
+      save.click();
+    });
+    await settle(1);
+    expect(apiRequest).not.toHaveBeenCalled();
   });
 });

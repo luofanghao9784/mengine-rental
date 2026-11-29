@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, Trophy, Users, X } from 'lucide-react';
@@ -89,8 +89,11 @@ function CrmContent() {
     queryKey: ['crm-members', profile?.companyId],
     enabled: Boolean(profile),
     queryFn: async () =>
-      (await apiRequest<Array<{ id: string; displayName: string; positionName?: string }>>('/api/v1/org/members?pageSize=100'))
-        .data,
+      (
+        await apiRequest<Array<{ id: string; displayName: string; storeName?: string }>>(
+          '/api/v1/crm/reserve-housings/salesmen',
+        )
+      ).data,
   });
 
   const memberMap = useMemo(() => {
@@ -99,23 +102,47 @@ function CrmContent() {
     return m;
   }, [members]);
 
+  const protectFormInitializedRef = useRef(false);
   useEffect(() => {
-    if (protectRuleData) setCustomerProtectForm({ ...protectRuleData });
-  }, [protectRuleData]);
+    if (!protectModalOpen) {
+      protectFormInitializedRef.current = false;
+      return;
+    }
+    // 只在本次打开后第一次拿到规则时回填；后台刷新不得重置正在编辑的草稿。
+    if (!protectRuleData || protectFormInitializedRef.current) return;
+    setCustomerProtectForm({ ...protectRuleData });
+    protectFormInitializedRef.current = true;
+  }, [protectModalOpen, protectRuleData]);
 
   const handleSaveCustomerProtectRules = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    if (!protectRuleData) {
+      // 规则没加载时表单还是默认值，禁止整包保存覆盖别人刚改的规则。
+      setErrorMsg('企业保护规则尚未加载，暂不能保存');
+      return;
+    }
     try {
+      const auditChanged =
+        customerProtectForm.reserveHousingRequireAudit !== protectRuleData.reserveHousingRequireAudit;
+      const { reserveHousingRequireAudit, ...customerRules } = customerProtectForm;
       await apiRequest('/api/v1/crm/protect-rules', {
         method: 'PUT',
+        // 只提交私客 / 私盘四项；拿房审核省略后由服务端按键合并保留原值。
         body: {
-          ...customerProtectForm,
+          ...customerRules,
           privateProtectDays: Number(customerProtectForm.privateProtectDays),
           autoReleasePublicDays: Number(customerProtectForm.autoReleasePublicDays),
           maxPrivateCustomersPerStaff: Number(customerProtectForm.maxPrivateCustomersPerStaff),
         },
       });
+      if (auditChanged) {
+        // 用户明确改了拿房审核才单独原子写这一个键，避免整包回写。
+        await apiRequest('/api/v1/crm/protect-rules/reserve-housing-audit', {
+          method: 'PUT',
+          body: { reserveHousingRequireAudit },
+        });
+      }
       await queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
       setProtectModalOpen(false);
       setStatusNotice('已保存企业私客/私盘自动掉公保护规则');
@@ -317,7 +344,11 @@ function CrmContent() {
                   <button type="button" onClick={() => setProtectModalOpen(false)} className="mw-btn-secondary px-3.5 py-2">
                     取消
                   </button>
-                  <button type="submit" className="mw-btn-primary px-4 py-2 font-medium">
+                  <button
+                    type="submit"
+                    disabled={!protectRuleData}
+                    className="mw-btn-primary px-4 py-2 font-medium disabled:opacity-50"
+                  >
                     保存规则
                   </button>
                 </div>

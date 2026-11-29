@@ -76,6 +76,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       storeId: STORE_ID,
       businessType: 'JOINT',
       plateType: 'PRIVATE',
+      salesmanMemberId: MEMBER_ID,
       propertyAddress: '测试-勿用 小区A 1栋101',
       ownerSurname: '测试-勿用 张三',
       sourceChannelCode: null,
@@ -139,6 +140,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     expect(Object.keys(body)).toEqual([
       'businessType',
       'plateType',
+      'salesmanMemberId',
       'propertyAddress',
       'ownerSurname',
       'sourceChannelCode',
@@ -159,9 +161,9 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       'entrustType',
       'keyNote',
       'ownerSalutation',
+      'remark',
       'detailInfo',
       'trusteeshipInfo',
-      'remark',
     ]);
   });
 
@@ -272,7 +274,10 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
 
   it('page.tsx 不再内联储备房源的表格与录入弹窗', () => {
     expect(pageSource.includes('录入收房储备线索')).toBe(false);
-    expect(pageSource.includes('/api/v1/crm/reserve-housings')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings?')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings/export')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings/salesmen')).toBe(true);
+    expect(pageSource.includes('/api/v1/org/members')).toBe(false);
     expect(pageSource.includes('RESERVE_HOUSING_COLUMN_LABELS')).toBe(false);
   });
 
@@ -283,5 +288,18 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
     expect(pageSource.includes("from '@/components/crm/reserve-housing-tab'")).toBe(true);
     expect(pageSource.includes("from '@/components/crm/reserve-customer-tab'")).toBe(true);
     expect(pageSource.includes('录入求租')).toBe(false);
+  });
+
+  it('page.tsx 客源保护规则保存不整包回写拿房审核，规则未加载时禁止保存', () => {
+    const start = pageSource.indexOf('const handleSaveCustomerProtectRules');
+    const end = pageSource.indexOf('const refreshCrm');
+    const saveBlock = pageSource.slice(start, end);
+    expect(saveBlock.includes('if (!protectRuleData)')).toBe(true);
+    expect(saveBlock.includes('reserveHousingRequireAudit, ...customerRules')).toBe(true);
+    expect(saveBlock.includes('/api/v1/crm/protect-rules/reserve-housing-audit')).toBe(true);
+    // 不能把整包 customerProtectForm（含拿房审核）直接 PUT 回去。
+    expect(saveBlock.includes('...customerProtectForm')).toBe(false);
+    expect(saveBlock.includes('disabled={!protectRuleData}')).toBe(false);
+    expect(pageSource.includes('disabled={!protectRuleData}')).toBe(true);
   });
 });
