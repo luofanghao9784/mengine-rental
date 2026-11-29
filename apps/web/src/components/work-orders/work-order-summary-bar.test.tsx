@@ -86,6 +86,8 @@ describe('工单底栏', () => {
     expect((button as HTMLButtonElement).disabled).toBe(true);
     expect(host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('0.00元');
     expect(host.querySelector('[data-testid="work-order-parts-total"]')).toBeNull();
-    expect(host.textContent).not.toContain('配件花费');
+    const bar = host.querySelector('[data-testid="work-order-summary-bar"]');
+    expect(bar?.textContent?.trim()).toBe('确认删除收租客费：0.00元');
+    expect(bar?.querySelector(':scope > span')?.textContent?.trim()).toBe('收租客费：0.00元');
   });
 });

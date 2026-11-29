@@ -53,6 +53,17 @@ function renderTab(overrides: Partial<WorkOrderTabProps> = {}) {
   return { host, root };
 }
 
+function normalizedText(element: Element | null | undefined) {
+  return (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function rowCellText(host: HTMLElement, header: string, rowIndex = 0) {
+  const headers = [...host.querySelectorAll('thead th')].map((cell) => normalizedText(cell));
+  const columnIndex = headers.indexOf(header);
+  const row = host.querySelectorAll('tbody tr')[rowIndex];
+  return normalizedText(row?.querySelectorAll('td')[columnIndex]);
+}
+
 describe('保洁 tab', () => {
   let root: Root | null = null;
 
@@ -100,8 +111,13 @@ describe('保洁 tab', () => {
       .map((cell) => cell.textContent?.trim() ?? '')
       .filter((text) => text.length > 0);
     expect(headers).toEqual([...CLEANING_COLUMN_HEADERS]);
-    expect(view.host.querySelector('[aria-label="保洁类型"]')).toBeTruthy();
-    expect(view.host.textContent).not.toContain('新建保洁');
+    const typeTrigger = view.host.querySelector<HTMLButtonElement>('button[aria-label="保洁类型"]');
+    expect(typeTrigger?.getAttribute('aria-label')).toBe('保洁类型');
+    expect(normalizedText(typeTrigger)).toBe('请选择');
+    const toolbarButtons = [
+      ...view.host.querySelectorAll('.mw-saas-sheet-toolbar button:not([role="combobox"])'),
+    ].map((button) => normalizedText(button));
+    expect(toolbarButtons).toEqual(['默认视图', '设置', '搜索', '更多筛选', '重置']);
   });
 
   it('保洁类型下拉原文为全部、空房保洁、定时保洁、收费保洁', () => {
@@ -122,12 +138,13 @@ describe('保洁 tab', () => {
   it('空态写暂无数据，底栏有确认删除和收租客费 0.00元，不含配件花费', () => {
     const view = renderTab();
     root = view.root;
-    expect(view.host.textContent).toContain('暂无数据');
+    expect(normalizedText(view.host.querySelector('tbody td'))).toBe('暂无数据');
     expect(view.host.querySelector('[data-testid="cleaning-confirm-delete"]')?.textContent).toBe('确认删除');
     expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('0.00元');
     expect(view.host.querySelector('[data-testid="work-order-parts-total"]')).toBeNull();
-    expect(view.host.textContent).not.toContain('微信报修');
-    expect(view.host.textContent).not.toContain('员工报修');
+    const summaryBar = view.host.querySelector('[data-testid="work-order-summary-bar"]');
+    expect(normalizedText(summaryBar)).toBe('确认删除收租客费：0.00元');
+    expect(normalizedText(summaryBar?.querySelector(':scope > span'))).toBe('收租客费：0.00元');
   });
 
   it('有数据时更多菜单与维修相同，客户电话列展示掩码', () => {
@@ -158,12 +175,12 @@ describe('保洁 tab', () => {
       more?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     const menu = document.querySelector('[role="menu"][aria-label="其他操作"]');
-    expect(menu?.className).toContain('fixed');
+    expect(menu?.className).toBe('mw-popover fixed z-50 w-32 p-1.5 text-[12px]');
     expect(view.host.contains(menu)).toBe(false);
     const items = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) => item.textContent?.trim());
     expect(items).toEqual(['修改', '删除', '批量删除']);
-    expect(view.host.textContent).toContain('138****0000');
-    expect(view.host.textContent).toContain('2室1厅');
+    expect(rowCellText(view.host, '客户电话')).toBe('138****0000');
+    expect(rowCellText(view.host, '户型')).toBe('2室1厅');
     expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('***元');
   });
 });

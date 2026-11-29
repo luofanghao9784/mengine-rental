@@ -221,7 +221,7 @@ describe('房间详情 · 维修记录', () => {
     act(() => button?.click());
     const dialog = container.querySelector('[data-testid="vacant-repair-dialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('空置维修');
+    expect(dialog?.querySelector('h3')?.textContent?.trim()).toBe('空置维修');
     const close = [...(dialog?.querySelectorAll('button') ?? [])].find((item) => item.textContent?.trim() === '关闭');
     act(() => close?.click());
     expect(container.querySelector('[data-testid="vacant-repair-dialog"]')).toBeNull();
@@ -279,7 +279,7 @@ describe('房间详情 · 保洁记录', () => {
     act(() => button?.click());
     const dialog = container.querySelector('[data-testid="cleaning-register-dialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('登记保洁');
+    expect(dialog?.querySelector('h3')?.textContent?.trim()).toBe('登记保洁');
     const close = [...(dialog?.querySelectorAll('button') ?? [])].find((item) => item.textContent?.trim() === '关闭');
     act(() => close?.click());
     expect(container.querySelector('[data-testid="cleaning-register-dialog"]')).toBeNull();
@@ -351,7 +351,7 @@ describe('房间详情 · 代金券', () => {
     renderModal('coupons');
     expect(columnLabels('coupons')).toEqual([...QFT_COUPON_COLUMNS]);
     expect(container.querySelector('[data-qft-empty="no-tenant"]')).toBeNull();
-    expect(container.textContent).not.toContain(QFT_COUPON_NO_TENANT_TEXT);
+    expect(emptyText('no-tenant')).toBeUndefined();
     expect(pendingText()).toBe('已采集到 1 条计数，明细字段待采集');
   });
 });
@@ -368,7 +368,9 @@ describe('房间详情 · 修改记录', () => {
       '操作设备',
     ]);
     expect(columnLabels('audit_logs')).toEqual([...QFT_AUDIT_LOG_COLUMNS]);
-    expect(container.textContent).not.toContain('查看了房间详情');
+    expect(container.querySelector('[data-qft-records-table="audit_logs"] tbody td')?.textContent?.trim()).toBe(
+      '暂无数据',
+    );
   });
 
   it('已采筛选为操作类型下拉与时间段至，搜索重置按钮待采集', () => {
@@ -496,8 +498,11 @@ describe('房间详情 · 水电记录', () => {
     state.meters = 4;
     renderModal('meters');
     expect(pendingText()).toBe('已采集到 4 条计数，明细字段待采集');
-    expect(container.textContent).toContain('总预存：0.00元');
-    expect(container.textContent).toContain('余额：0元');
+    const footerItems = Array.from(container.querySelectorAll('[data-qft-meter-footer-item]')).map((el) =>
+      (el.textContent ?? '').trim(),
+    );
+    expect(footerItems).toEqual(['总预存：0.00元', '总支出：0.00元', '余额：0元']);
+    expect(footerItems.join('|')).toBe('总预存：0.00元|总支出：0.00元|余额：0元');
   });
 });
 
@@ -522,6 +527,8 @@ describe('房间详情 · 记录类 tab 已实现清单', () => {
   ])('$tab 渲染已采列表而不是占位正文', ({ tab, table }) => {
     renderModal(tab);
     expect(container.querySelector(`[data-qft-records-table="${table}"]`)).not.toBeNull();
-    expect(container.textContent).not.toContain('该页签字段与列表尚未完成采集对齐');
+    expect(
+      container.querySelector(`[data-qft-records-table="${table}"] tbody td`)?.textContent?.trim(),
+    ).toBe('暂无数据');
   });
 });

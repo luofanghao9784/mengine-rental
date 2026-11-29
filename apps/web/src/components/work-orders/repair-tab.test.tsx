@@ -28,6 +28,24 @@ function render(node: ReactElement) {
   return { host, root };
 }
 
+function normalizedText(element: Element | null | undefined) {
+  return (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function rowCellText(host: HTMLElement, header: string, rowIndex = 0) {
+  const headers = [...host.querySelectorAll('thead th')].map((cell) => normalizedText(cell));
+  const columnIndex = headers.indexOf(header);
+  const row = host.querySelectorAll('tbody tr')[rowIndex];
+  return normalizedText(row?.querySelectorAll('td')[columnIndex]);
+}
+
+function summarySegments(host: HTMLElement) {
+  const bar = host.querySelector('[data-testid="work-order-summary-bar"]');
+  return [...(bar?.children ?? [])]
+    .filter((child) => child.tagName === 'SPAN' && normalizedText(child) !== '|')
+    .map((child) => normalizedText(child));
+}
+
 const noop = () => undefined;
 
 function props(overrides: Partial<WorkOrderTabProps> = {}): WorkOrderTabProps {
@@ -75,9 +93,10 @@ describe('维修 tab', () => {
     const view = render(createElement(WorkOrderViewTabs, { active: 'REPAIR', onChange: noop }));
     root = view.root;
     expect(WORK_ORDER_PAGE_TABS.map((tab) => tab.label)).toEqual(['维修', '保洁']);
-    expect(view.host.textContent).toContain('维修');
-    expect(view.host.textContent).toContain('保洁');
-    expect(view.host.textContent).not.toContain('班次');
+    const tabs = [...view.host.querySelectorAll('[role="tab"]')];
+    expect(tabs.map((tab) => normalizedText(tab))).toEqual(['维修', '保洁']);
+    expect(tabs).toHaveLength(2);
+    expect(tabs.map((tab) => tab.getAttribute('aria-selected'))).toEqual(['true', 'false']);
   });
 
   it('维修列头顺序与 batch-E 9.4 原文一致，空态为暂无数据', () => {
@@ -117,32 +136,45 @@ describe('维修 tab', () => {
       .map((cell) => cell.textContent?.trim() ?? '')
       .filter((text) => text.length > 0);
     expect(headers).toEqual([...REPAIR_COLUMN_HEADERS]);
-    expect(view.host.textContent).toContain('暂无数据');
-    expect(view.host.textContent).toContain('第');
-    expect(view.host.textContent).toContain('页/共');
-    expect(view.host.textContent).toContain('0');
-    expect(view.host.textContent).toContain('条');
+    expect(normalizedText(view.host.querySelector('tbody td'))).toBe('暂无数据');
+    expect(view.host.querySelectorAll('tbody tr')).toHaveLength(1);
+    const pageText = [...view.host.querySelectorAll('span')]
+      .map((span) => normalizedText(span))
+      .find((text) => text.includes('页/共'));
+    expect(pageText).toBe('第 1 页/共 0 条');
+    expect(view.host.querySelector('button[aria-label="首页"]')?.hasAttribute('disabled')).toBe(true);
+    expect(view.host.querySelector('button[aria-label="末页"]')?.hasAttribute('disabled')).toBe(true);
   });
 
   it('工具栏按原文有默认视图、设置、统计月份、店面、维修类型、门牌号、搜索、更多筛选、重置', () => {
     const view = render(createElement(RepairTab, props()));
     root = view.root;
-    expect(view.host.querySelector('[aria-label="统计月份"]')).toBeTruthy();
-    expect(view.host.querySelector('[aria-label="店面"]')).toBeTruthy();
-    expect(view.host.querySelector('[aria-label="维修类型"]')).toBeTruthy();
-    expect(view.host.querySelector('[aria-label="门牌号"]')).toBeTruthy();
+    const statMonth = view.host.querySelector<HTMLInputElement>('input[aria-label="统计月份"]');
+    expect(statMonth?.type).toBe('month');
+    const storeTrigger = view.host.querySelector<HTMLButtonElement>('button[aria-label="店面"]');
+    expect(storeTrigger?.getAttribute('aria-label')).toBe('店面');
+    const repairTypeTrigger = view.host.querySelector<HTMLButtonElement>('button[aria-label="维修类型"]');
+    expect(repairTypeTrigger?.getAttribute('aria-label')).toBe('维修类型');
+    const doorNumber = view.host.querySelector<HTMLInputElement>('input[aria-label="门牌号"]');
+    expect(doorNumber?.type).toBe('text');
     for (const label of ['默认视图', '设置', '搜索', '更多筛选', '重置']) {
       expect(
         [...view.host.querySelectorAll('button')].some((item) => item.textContent?.trim() === label),
       ).toBe(true);
     }
     // 本页未采到列设置、导出、新建维修/新建保洁入口；工具栏不发明这些按钮。
-    expect(view.host.textContent).not.toContain('列设置');
-    expect(view.host.textContent).not.toContain('导出');
-    expect(view.host.textContent).not.toContain('新建维修');
-    expect(view.host.textContent).not.toContain('新建保洁');
+    const toolbarButtons = [
+      ...view.host.querySelectorAll('.mw-saas-sheet-toolbar button:not([role="combobox"])'),
+    ].map((button) => normalizedText(button));
+    expect(toolbarButtons).toEqual(['默认视图', '设置', '搜索', '更多筛选', '重置']);
+    expect(toolbarButtons).toHaveLength(5);
+    expect(toolbarButtons.join('|')).toBe('默认视图|设置|搜索|更多筛选|重置');
+    const toolbarComboboxes = [...view.host.querySelectorAll('.mw-saas-sheet-toolbar [role="combobox"]')].map((el) =>
+      el.getAttribute('aria-label'),
+    );
+    expect(toolbarComboboxes).toEqual(['店面', '维修类型']);
+    expect(normalizedText(repairTypeTrigger)).toBe('请选择');
     expect(view.host.querySelector('[aria-label="综合查询"]')).toBeNull();
-    expect(view.host.textContent).not.toContain('类型待采集');
   });
 
   it('维修类型下拉原文为全部、租客报修、空置维修、公区维修、在线报修', () => {
@@ -197,12 +229,19 @@ describe('维修 tab', () => {
     root = view.root;
     expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('31.00元');
     expect(view.host.querySelector('[data-testid="work-order-parts-total"]')?.textContent).toBe('0.00元');
-    const barText = (view.host.querySelector('[data-testid="work-order-summary-bar"]')?.textContent ?? '').replace(/\s+/g, ' ');
-    expect(barText).toContain('微信报修：4条');
-    expect(barText).toContain('员工报修：27条');
-    expect(barText).toContain('收租客费：31.00元');
-    expect(barText).toContain('配件花费：0.00元');
-    expect(barText).not.toContain('2.00元');
+    const barSegments = summarySegments(view.host);
+    expect(barSegments).toEqual([
+      '微信报修：4条',
+      '员工报修：27条',
+      '收租客费：31.00元',
+      '配件花费：0.00元',
+    ]);
+    expect(barSegments.join(' | ')).toBe(
+      '微信报修：4条 | 员工报修：27条 | 收租客费：31.00元 | 配件花费：0.00元',
+    );
+    expect(barSegments).toHaveLength(4);
+    expect(view.host.querySelector('[data-testid="work-order-summary-bar"]')?.children).toHaveLength(7);
+    expect(barSegments[3]).toBe('配件花费：0.00元');
   });
 
   it('无金额权限时收租客费和配件花费显示星号，不当成零', () => {
@@ -231,7 +270,9 @@ describe('维修 tab', () => {
     root = view.root;
     expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('***元');
     expect(view.host.querySelector('[data-testid="work-order-parts-total"]')?.textContent).toBe('***元');
-    expect(view.host.textContent).toContain('***元');
+    expect(summarySegments(view.host).join(' | ')).toBe(
+      '微信报修：0条 | 员工报修：1条 | 收租客费：***元 | 配件花费：***元',
+    );
     expect(view.host.textContent?.includes('0.00元')).toBe(false);
   });
 
@@ -271,8 +312,10 @@ describe('维修 tab', () => {
     );
     expect(view.host.querySelector('dialog')).toBeNull();
     // 筛选里没有进展下拉，也不把已采例句当成下拉选项。
-    const labels = [...view.host.querySelectorAll('[role="combobox"]')].map((el) => el.getAttribute('aria-label'));
-    expect(labels).not.toContain('进展');
+    const labels = [...view.host.querySelectorAll('.mw-saas-sheet-toolbar [role="combobox"]')].map((el) =>
+      el.getAttribute('aria-label'),
+    );
+    expect(labels).toEqual(['店面', '维修类型']);
     const optionTexts = [...view.host.querySelectorAll('[role="option"]')].map((option) => option.textContent ?? '');
     for (const example of WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT) {
       expect(optionTexts.some((text) => text.includes(example))).toBe(false);
@@ -306,15 +349,18 @@ describe('维修 tab', () => {
       ),
     );
     root = view.root;
-    expect(view.host.textContent).toContain('查看');
-    expect(view.host.textContent).not.toContain('回访归档');
+    const rowActions = [...view.host.querySelectorAll('tbody tr td:last-child button')].map((button) =>
+      normalizedText(button),
+    );
+    expect(rowActions).toEqual(['查看', '更多']);
+    expect(rowActions).toHaveLength(2);
     const more = view.host.querySelector('button[aria-label="GD-WX-1 更多"]');
-    expect(more).toBeTruthy();
+    expect(normalizedText(more)).toBe('更多');
     act(() => {
       more?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     const menu = document.querySelector('[role="menu"][aria-label="其他操作"]');
-    expect(menu?.className).toContain('fixed');
+    expect(menu?.className).toBe('mw-popover fixed z-50 w-32 p-1.5 text-[12px]');
     expect(view.host.contains(menu)).toBe(false);
     const items = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) => item.textContent?.trim());
     expect(items).toEqual(['修改', '删除', '批量删除']);
@@ -322,11 +368,11 @@ describe('维修 tab', () => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     expect(document.querySelector('[role="menu"][aria-label="其他操作"]')).toBeNull();
-    expect(view.host.textContent).toContain('未领取');
-    expect(view.host.textContent).toContain('待派单');
-    expect(view.host.textContent).toContain('未交差');
-    expect(view.host.textContent).toContain('未回访');
-    expect(view.host.textContent).toContain('待接入');
+    expect(rowCellText(view.host, '任务领取')).toBe('未领取');
+    expect(rowCellText(view.host, '进展')).toBe('待派单');
+    expect(rowCellText(view.host, '是否交差')).toBe('未交差');
+    expect(rowCellText(view.host, '回访结果')).toBe('未回访');
+    expect(rowCellText(view.host, '报修物品')).toBe('待接入');
   });
 
   it('期望时间单元格拼接接口返回的时间段，不自行推算', () => {
@@ -354,7 +400,7 @@ describe('维修 tab', () => {
       ),
     );
     root = view.root;
-    expect(view.host.textContent).toContain('2026-12-01 00:00 上午都可以');
+    expect(rowCellText(view.host, '期望时间')).toBe('2026-12-01 00:00 上午都可以');
   });
 
   it('无工单权限时页面提示无工单权限', () => {
