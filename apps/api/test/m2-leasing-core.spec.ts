@@ -3277,7 +3277,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     createdHousingIds.push(hId);
     createdRoomIds.push(rId);
 
-    // Item 11: preview-bills with giveDays=5 -> netRentAmount < 3000 & dueDate = 2026-11-21
+    // Item 11: preview-bills with giveDays=5 -> D01 赠送天数不改金额，首期仍为 3000
     const tPrev = await req('POST', '/api/v1/contracts/preview-bills', {
       token: adminToken,
       body: {
@@ -3298,7 +3298,8 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     expect(tPrev.status).toBe(200);
     // 全房通口径：第 1 期应收日 = 账期起日，不再提前。
     expect(tPrev.json.data.stages[0].dueDate).toBe('2026-12-01');
-    expect(Number(tPrev.json.data.stages[0].netRentAmount)).toBeLessThan(3000);
+    // D01：登记租客全房通预览里赠送天数不按天扣减房租。
+    expect(Number(tPrev.json.data.stages[0].netRentAmount)).toBe(3000);
 
     // Item 10: RENTAL_DEFAULT age limit (18..65)
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {

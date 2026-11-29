@@ -509,9 +509,10 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     expect(preview.billsToGenerateCount).toBe(6);
     expect(Number(preview.depositAmount)).toBe(3000);
     expect(Array.isArray(preview.stages) && preview.stages.length).toBe(6);
-    // 4.2a：第 1 期 ADVANCE 应收日 = 合同起日；提前付租从第 2 期开始。赠送天数仍只作用于第 1 期房租（是否改预览属 6.5）。
+    // 4.2a：第 1 期 ADVANCE 应收日 = 合同起日；提前付租从第 2 期开始。
+    // D01（6.5）：赠送天数不改账期与金额，首期净额仍为 3000。
     expect(preview.stages[0].dueDate).toBe('2026-12-01');
-    expect(Number(preview.stages[0].netRentAmount)).toBeLessThan(3000);
+    expect(Number(preview.stages[0].netRentAmount)).toBe(3000);
     expect(preview.depositBill).toEqual({
       name: '缴纳押金',
       startDate: '2026-12-01',

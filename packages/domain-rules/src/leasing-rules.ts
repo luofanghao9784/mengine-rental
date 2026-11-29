@@ -1810,9 +1810,10 @@ export function computeStageDueDateQft(
  * 全房通租客应收账单预览。
  * 与旧 previewTenantReceivableBills 的差异：
  * 1. 合同押金单列一张「缴纳押金」账单，账期 = 合同起止，应收日 = 合同起日；押金为 0 不生成（租客侧 0 押金为推断，待核）；
- * 2. 第 1 期应收日 = 账期起日，第 2 期起才提前；
+ * 2. 第 1 期应收日 = 账期起日，第 2 期起才提前（缺省提前 15 天）；
  * 3. 月末起租按链式切分账期，但期数与计费金额仍按原起租日锚定；
- * 4. 定金、代金券、赠送天数仍只作用于第 1 期房租；其他押金（otherDeposits）暂保持并入第 1 期（放置规则待采集）。
+ * 4. 定金、代金券只作用于第 1 期房租；赠送天数（giveDays）不改变账期、应收日与金额，
+ *    仍保存在合同上，仅不再按天折算扣减房租（规格 3.5 样例 A，D01）；其他押金（otherDeposits）暂保持并入第 1 期（放置规则待采集）。
  */
 export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): TenantBillPreviewQftResult {
   const startParsed = parseIsoDateStrict(input.leaseStarttime);
@@ -1857,7 +1858,7 @@ export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): 
   });
 
   const beforePostpone = input.beforePostpone ?? 'ADVANCE';
-  const advanceDay = input.advanceDay ?? 5;
+  const advanceDay = input.advanceDay ?? 15;
   const depositDecimal = toDecimal(input.depositMoney);
   const otherDepositSum = (input.otherDeposits ?? [])
     .filter((r) => r.costMethod !== 0)
@@ -1977,34 +1978,20 @@ export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): 
     input.leaseEndtime,
   );
 
-  let remainingGiveDays = Math.max(0, Math.floor(input.giveDays ?? 0));
-
   let totalRent = new Decimal(0);
   let totalOtherDeposits = new Decimal(0);
   let totalOtherFees = new Decimal(0);
   let appliedEarnest = new Decimal(0);
   let appliedCoupon = new Decimal(0);
-  let totalGiveDaysDeduction = new Decimal(0);
   let totalStageNet = new Decimal(0);
 
   periods.forEach((period, idx) => {
     const isFirst = idx === 0;
     const { yearIndex, grossRent: gross } = periodRents[idx];
 
-    let freeDays = 0;
-    if (remainingGiveDays > 0) {
-      freeDays = Math.min(remainingGiveDays, period.days);
-      remainingGiveDays -= freeDays;
-    }
-
-    const giveDed =
-      freeDays > 0
-        ? gross.mul(freeDays).div(Math.max(1, period.days)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-        : new Decimal(0);
-
-    const rentAfterGive = Decimal.max(0, gross.minus(giveDed));
-    const earnest = isFirst ? Decimal.min(rentAfterGive, maxEarnest) : new Decimal(0);
-    const rentAfterEarnest = rentAfterGive.minus(earnest);
+    // 赠送天数不再按天折算扣减房租（D01）：账期、应收日与金额均不受 giveDays 影响。
+    const earnest = isFirst ? Decimal.min(gross, maxEarnest) : new Decimal(0);
+    const rentAfterEarnest = gross.minus(earnest);
     const coupon = isFirst ? Decimal.min(rentAfterEarnest, maxCoupon) : new Decimal(0);
 
     const oDep = isFirst ? otherDepositSum : new Decimal(0);
@@ -2018,7 +2005,6 @@ export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): 
     totalOtherFees = totalOtherFees.plus(oFee);
     appliedEarnest = appliedEarnest.plus(earnest);
     appliedCoupon = appliedCoupon.plus(coupon);
-    totalGiveDaysDeduction = totalGiveDaysDeduction.plus(giveDed);
     totalStageNet = totalStageNet.plus(net);
 
     stages.push({
@@ -2028,8 +2014,8 @@ export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): 
       endDate: period.endDate,
       dueDate: computeStageDueDateQft(idx + 1, period.startDate, beforePostpone, advanceDay, input.fixedDay),
       grossRent: toMoneyStr(gross),
-      freeRentDays: freeDays,
-      freeRentDeduction: toMoneyStr(giveDed),
+      freeRentDays: 0,
+      freeRentDeduction: '0.00',
       repairDeduction: '0.00',
       depositAmount: toMoneyStr(oDep),
       otherFeeAdd: toMoneyStr(oFee),
@@ -2049,7 +2035,7 @@ export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): 
     totalOtherFees: toMoneyStr(totalOtherFees),
     appliedEarnestDeduction: toMoneyStr(appliedEarnest),
     appliedCouponAmount: toMoneyStr(appliedCoupon),
-    totalGiveDaysDeduction: toMoneyStr(totalGiveDaysDeduction),
+    totalGiveDaysDeduction: '0.00',
     totalReceivable: toMoneyStr(totalStageNet.plus(depositDecimal)),
   };
 }

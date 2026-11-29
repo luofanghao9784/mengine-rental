@@ -13,12 +13,12 @@ import {
   Sparkles,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import {
   BANK_LIST_OPTIONS,
   calculateEndDateByTerm,
-  CERT_TYPE_LABELS,
   COST_METHOD_OPTIONS,
   deriveTermFromDates,
   ESCALATION_TYPE_LABELS,
@@ -245,6 +245,49 @@ function isValidCalendarDate(iso: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
+/**
+ * 登记租客证件类型选项：顺序与用词按规格 3.5 原文（「居住」不是「居留」）。
+ * value 必须与 `IdentityTypeCodeSchema` 的枚举成员逐项一致，租客本人与同住人共用。
+ */
+const TENANT_CERT_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'ID_CARD', label: '身份证' },
+  { value: 'HK_MACAU_PASS', label: '港澳通行证' },
+  { value: 'TAIWAN_PASS', label: '台胞证' },
+  { value: 'PASSPORT', label: '护照' },
+  { value: 'SOCIAL_SECURITY', label: '社会保障卡' },
+  { value: 'HOUSEHOLD_REG', label: '户口簿' },
+  { value: 'TEMP_ID_CARD', label: '临时居民身份证' },
+  { value: 'FOREIGN_PERM_RES', label: '外国人永久居住证' },
+  { value: 'BUSINESS_LICENSE', label: '营业执照' },
+];
+
+/** 租客付费信息设置（勾选显示）选项，顺序按规格 3.5 原文。 */
+const TENANT_OTHER_FEE_OPTIONS = ['物管费', '服务费', '预存费', '中介费', '宽带费'] as const;
+
+/** 租客其他信息设置（勾选显示）选项，顺序按规格 3.5 原文。 */
+const TENANT_OTHER_INFO_OPTIONS = [
+  '总水表底数',
+  '总电表底数',
+  '总气表底数',
+  '总热水表底数',
+  '分水表底数',
+  '分电表底数',
+  '入住人数',
+  '性别',
+  '年龄',
+  '租客邮箱',
+  '职业',
+  'QQ/微信',
+  '公司地址',
+  '租客学历',
+  '户籍地',
+  '所在单位',
+  '联系地址',
+  '紧急联系人',
+  '紧急联系电话',
+  '首期支付金额',
+] as const;
+
 export function RegisterTenantModal({
   open,
   mode,
@@ -325,7 +368,7 @@ export function RegisterTenantModal({
     Array<{ payCount: number; startDate: string; endDate: string; dueDate: string; stageAmount: string }>
   >([]);
   const [beforePostpone, setBeforePostpone] = useState<'ADVANCE' | 'POSTPONE' | 'FIXED'>('ADVANCE');
-  const [advanceDay, setAdvanceDay] = useState(5);
+  const [advanceDay, setAdvanceDay] = useState(15);
   const [fixedDay, setFixedDay] = useState(1);
   const [giveDays, setGiveDays] = useState(0);
 
@@ -344,6 +387,10 @@ export function RegisterTenantModal({
     Array<{ costName: string; costMethod: number; costMoney: string; remark: string }>
   >([]);
   const [otherInfo, setOtherInfo] = useState<Array<{ dicName: string; infoValue: string }>>([]);
+  const [otherFeeChooserOpen, setOtherFeeChooserOpen] = useState(false);
+  const [otherInfoChooserOpen, setOtherInfoChooserOpen] = useState(false);
+  const [otherFeeDraft, setOtherFeeDraft] = useState<string[]>([]);
+  const [otherInfoDraft, setOtherInfoDraft] = useState<string[]>([]);
   const [tenantNote, setTenantNote] = useState('');
   const [internalRemark, setInternalRemark] = useState('');
   const [couponAmount, setCouponAmount] = useState('0.00');
@@ -438,8 +485,6 @@ export function RegisterTenantModal({
 
   const channelOptions = useMemo(() => extractDictOptions(dictTree, 'source_of_channel'), [dictTree]);
   const otherDepositDict = useMemo(() => extractDictOptions(dictTree, 'tenants_other_deposit'), [dictTree]);
-  const otherCostDict = useMemo(() => extractDictOptions(dictTree, 'tenants_other_cost'), [dictTree]);
-  const otherInfoDict = useMemo(() => extractDictOptions(dictTree, 'tenants_other_info'), [dictTree]);
 
   // Reset form on open
   useEffect(() => {
@@ -483,10 +528,17 @@ export function RegisterTenantModal({
       setUseCustomIrregularPay(false);
       setIrregularPayList([]);
       setGiveDays(0);
+      setBeforePostpone('ADVANCE');
+      setAdvanceDay(15);
+      setFixedDay(1);
       setAddType(0);
       setOtherDeposits([]);
       setOtherFees([]);
       setOtherInfo([]);
+      setOtherFeeDraft([]);
+      setOtherInfoDraft([]);
+      setOtherFeeChooserOpen(false);
+      setOtherInfoChooserOpen(false);
       setTenantNote('');
       setInternalRemark('');
       setCouponAmount('0.00');
@@ -593,7 +645,7 @@ export function RegisterTenantModal({
     setDepositMoney(initDeposit);
     setGiveDays(typeof contractDetail.giveDays === 'number' ? contractDetail.giveDays : 0);
     setBeforePostpone(contractDetail.advanceType || 'ADVANCE');
-    setAdvanceDay(contractDetail.advanceDays ?? 5);
+    setAdvanceDay(contractDetail.advanceDays ?? 15);
     if (contractDetail.fixedDay) setFixedDay(contractDetail.fixedDay);
     setCohabitants(
       (contractDetail.cohabitants || []).map((c, idx) => ({
@@ -619,6 +671,7 @@ export function RegisterTenantModal({
           }))
       : [];
     setOtherInfo(initOtherInfo);
+    setOtherInfoDraft(initOtherInfo.map((item) => item.dicName).filter((name) => name.trim().length > 0));
     setCohabitantsDirty(false);
     setUseTypeDirty(false);
     setOtherInfoDirty(false);
@@ -906,9 +959,20 @@ export function RegisterTenantModal({
         return '企业租客必须填写营业执照号';
       }
     } else if (!isNameRestricted && !name.trim()) {
-      return '请填写租客姓名';
+      return '还未填入姓名';
     }
-    if (mode === 'create' && !phone.trim()) return '请填写租客手机号';
+    if (mode === 'create' && !phone.trim()) return '请输入正确的手机号!';
+    if (mode === 'create' && tenantNature === 'PERSONAL' && !isIdCardRestricted) {
+      const trimmedId = idCard.trim();
+      if (!trimmedId) {
+        if (identityType === 'ID_CARD') return '身份证号为18位数字';
+      } else if (
+        identityType === 'ID_CARD' &&
+        (!/^\d{17}[\dX]$/i.test(trimmedId) || !parseChineseIdCard(trimmedId).valid)
+      ) {
+        return '请输入正确的18位身份证号';
+      }
+    }
     if (!isStartDateRestricted && !leaseStarttime) return '请填写起租日期';
     if (!isEndDateRestricted && !leaseEndtime) return '请填写到期日期';
     if (!isStartDateRestricted && !isEndDateRestricted && leaseEndtime < leaseStarttime) {
@@ -1427,7 +1491,7 @@ export function RegisterTenantModal({
     }
   };
 
-  const handleFinalSubmit = async () => {
+  const handleFinalSubmit = async (options?: { print?: boolean }) => {
     const err = validateBeforeSubmit();
     if (err) {
       setErrorMsg(err);
@@ -1476,6 +1540,7 @@ export function RegisterTenantModal({
             ? '已完善租客合同资料'
             : '已修改租客合同条款',
       );
+      if (options?.print && typeof window !== 'undefined') window.print();
       onClose();
     } catch (e) {
       setErrorMsg((e as Error).message || '提交租客签约失败');
@@ -1491,22 +1556,158 @@ export function RegisterTenantModal({
         ? '修改租客信息'
         : '登记租客信息录入';
 
+  const applyOtherFeeSelection = () => {
+    const options = TENANT_OTHER_FEE_OPTIONS as readonly string[];
+    setOtherFees((prev) => {
+      const extras = prev.filter((row) => !options.includes(row.costName));
+      const existing = new Map(prev.map((row) => [row.costName, row]));
+      const selected = otherFeeDraft.map(
+        (name) => existing.get(name) ?? { costName: name, costMethod: 3, costMoney: '0.00', remark: '' },
+      );
+      return [...extras, ...selected];
+    });
+    setOtherFeeChooserOpen(false);
+  };
+
+  const applyOtherInfoSelection = () => {
+    const options = TENANT_OTHER_INFO_OPTIONS as readonly string[];
+    setOtherInfo((prev) => {
+      const extras = prev.filter((row) => !options.includes(row.dicName));
+      const existing = new Map(prev.map((row) => [row.dicName, row]));
+      const selected = otherInfoDraft.map(
+        (name) => existing.get(name) ?? { dicName: name, infoValue: '' },
+      );
+      return [...extras, ...selected];
+    });
+    setOtherInfoDirty(true);
+    setOtherInfoChooserOpen(false);
+  };
+
+  const toggleDraft = (list: string[], name: string): string[] =>
+    list.includes(name) ? list.filter((item) => item !== name) : [...list, name];
+
+  const billPreviewOverlay =
+    billPreviewOpen && billPreview ? (
+      <div
+        className="absolute inset-0 z-40 flex items-start justify-center overflow-y-auto bg-[#191b2e]/45 p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="生成账单"
+      >
+        <div className="w-full max-w-6xl space-y-3 rounded-[18px] bg-white p-5 shadow-2xl">
+          <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2.5">
+            <h3 className="text-[16px] font-semibold text-[#191b2e]">生成账单</h3>
+            <button
+              type="button"
+              aria-label="关闭生成账单"
+              onClick={() => setBillPreviewOpen(false)}
+              className="rounded p-1 text-[#647189] hover:bg-[#f2f5fb]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[#bfe5d2] bg-[#edf8f2] p-4">
+            <div className="mt-1 flex flex-wrap gap-4 font-mono text-[12px] text-[#191b2e] tabular-nums">
+              <span>租金总额：¥{billPreview.totalRentAmount}</span>
+              <span>押金：¥{billPreview.depositAmount}</span>
+              <span>定金抵扣：¥{billPreview.earnestDeduction}</span>
+              <span>优惠券：¥{billPreview.couponDeduction}</span>
+              <span className="font-bold text-[#245ce5]">应收合计：¥{billPreview.totalAmount}</span>
+            </div>
+          </div>
+          <div className="overflow-x-auto rounded-[12px] border border-[#e2e8f0] bg-white">
+            <table className="mw-qft-table">
+              <thead>
+                <tr>
+                  <th>期次</th>
+                  <th>账期起止</th>
+                  <th>应收日期</th>
+                  <th className="text-right">租金</th>
+                  <th className="text-right">押金/杂费</th>
+                  <th className="text-right">抵扣</th>
+                  <th className="text-right">本期应收</th>
+                </tr>
+              </thead>
+              <tbody>
+                {billPreview.depositBill ? (
+                  <tr className="bg-[#fffdf5]">
+                    <td className="font-semibold">{billPreview.depositBill.name}</td>
+                    <td className="font-mono text-[#526077]">
+                      {billPreview.depositBill.startDate} ~ {billPreview.depositBill.endDate}
+                    </td>
+                    <td className="font-mono text-[#526077]">{billPreview.depositBill.dueDate}</td>
+                    <td className="text-right font-mono tabular-nums">—</td>
+                    <td className="text-right font-mono tabular-nums">
+                      {billPreview.depositBill.amount.includes('*')
+                        ? billPreview.depositBill.amount
+                        : `¥${billPreview.depositBill.amount}`}
+                    </td>
+                    <td className="text-right font-mono text-[#216c54] tabular-nums">—</td>
+                    <td className="text-right font-mono font-semibold text-[#191b2e] tabular-nums">
+                      {billPreview.depositBill.amount.includes('*')
+                        ? billPreview.depositBill.amount
+                        : `¥${billPreview.depositBill.amount}`}
+                    </td>
+                  </tr>
+                ) : null}
+                {billPreview.stages.map((s) => (
+                  <tr key={s.payCount}>
+                    <td className="font-semibold">第 {s.payCount} 期</td>
+                    <td className="font-mono text-[#526077]">
+                      {s.startDate} ~ {s.endDate}
+                    </td>
+                    <td className="font-mono text-[#526077]">{s.dueDate}</td>
+                    <td className="text-right font-mono tabular-nums">¥{s.grossRentAmount}</td>
+                    <td className="text-right font-mono tabular-nums">
+                      ¥{(Number(s.depositAmount) + Number(s.otherFeesAmount || 0)).toFixed(2)}
+                    </td>
+                    <td className="text-right font-mono text-[#216c54] tabular-nums">
+                      -¥{(Number(s.earnestDeducted) + Number(s.couponDeducted)).toFixed(2)}
+                    </td>
+                    <td className="text-right font-mono font-semibold text-[#191b2e] tabular-nums">
+                      ¥{s.stageTotalAmount}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[#edf1f7] pt-3">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => setBillPreviewOpen(false)}
+              className="mw-btn-secondary px-4 py-1.5 text-[12.5px]"
+            >
+              返回修改
+            </button>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void handleFinalSubmit({ print: true })}
+              className="mw-btn-secondary px-4 py-1.5 text-[12.5px]"
+            >
+              保存并打印合同
+            </button>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void handleFinalSubmit()}
+              className="mw-btn-primary px-4 py-1.5 text-[12.5px] font-medium"
+            >
+              保存租客
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
   const renderTenantFooter = (requestClose: () => void) => (
     <div className="flex w-full flex-wrap items-center justify-end gap-2">
       <button type="button" disabled={loading} onClick={requestClose} className="mw-btn-secondary px-4 py-1.5 text-[12.5px]">
         取消
       </button>
-      {billPreviewOpen ? (
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => void handleFinalSubmit()}
-          className="mw-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-[12.5px] font-medium"
-        >
-          <CheckCircle2 className="h-3.5 w-3.5" />
-          {loading ? '提交签约中...' : isEditOrPerfect ? '确认保存修改' : '确认签约并生成账单'}
-        </button>
-      ) : isEditOrPerfect &&
+      {isEditOrPerfect &&
         (isPriceRestricted ||
           isDepositRestricted ||
           isStartDateRestricted ||
@@ -1551,11 +1752,13 @@ export function RegisterTenantModal({
         busy={loading}
         closeConfirmTitle="租客信息还未保存，请确认是否关闭？"
         closeConfirmMessage="关闭后，本次填写的租客登记信息将丢失。"
-        closeConfirmDiscardLabel="确认关闭"
+        closeConfirmContinueLabel="取消"
+        closeConfirmDiscardLabel="确认"
         onClose={onClose}
         actions={renderTenantFooter}
         overlays={
-          cohabitantModalOpen ? (
+          <>
+            {cohabitantModalOpen ? (
             <div
               className="absolute inset-0 z-40 flex items-center justify-center bg-[#191b2e]/45 p-4"
               onClick={() => setCohabitantModalOpen(false)}
@@ -1663,9 +1866,9 @@ export function RegisterTenantModal({
                               }}
                               className="w-full"
                             >
-                              {Object.entries(CERT_TYPE_LABELS).map(([k, v]) => (
-                                <option key={k} value={k}>
-                                  {v}
+                              {TENANT_CERT_TYPE_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                  {option.label}
                                 </option>
                               ))}
                             </MwSelect>
@@ -1768,7 +1971,94 @@ export function RegisterTenantModal({
                 </div>
               </div>
             </div>
-          ) : null
+            ) : null}
+            {billPreviewOverlay}
+            {otherFeeChooserOpen ? (
+              <div
+                className="absolute inset-0 z-50 flex items-center justify-center bg-[#191b2e]/45 p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-label="租客付费信息设置（勾选显示）"
+              >
+                <div className="w-full max-w-md space-y-3 rounded-[18px] bg-white p-5 shadow-2xl">
+                  <h3 className="border-b border-[#edf1f7] pb-2.5 text-[15px] font-semibold text-[#191b2e]">
+                    租客付费信息设置（勾选显示）
+                  </h3>
+                  <div className="space-y-1.5 text-[12.5px] text-[#191b2e]">
+                    {TENANT_OTHER_FEE_OPTIONS.map((name) => (
+                      <label key={name} className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={otherFeeDraft.includes(name)}
+                          onChange={() => setOtherFeeDraft((p) => toggleDraft(p, name))}
+                        />
+                        {name}
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-[11.5px] text-[#647189]">项目不够可跳转字典添加或修改</p>
+                  <div className="flex justify-end gap-2 border-t border-[#edf1f7] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setOtherFeeChooserOpen(false)}
+                      className="mw-btn-secondary px-3 py-1.5 text-[12px]"
+                    >
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      onClick={applyOtherFeeSelection}
+                      className="mw-btn-primary px-3 py-1.5 text-[12px]"
+                    >
+                      确认
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            {otherInfoChooserOpen ? (
+              <div
+                className="absolute inset-0 z-50 flex items-center justify-center bg-[#191b2e]/45 p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-label="租客其他信息设置（勾选显示）"
+              >
+                <div className="flex max-h-[80vh] w-full max-w-lg flex-col space-y-3 rounded-[18px] bg-white p-5 shadow-2xl">
+                  <h3 className="border-b border-[#edf1f7] pb-2.5 text-[15px] font-semibold text-[#191b2e]">
+                    租客其他信息设置（勾选显示）
+                  </h3>
+                  <div className="space-y-1.5 overflow-y-auto text-[12.5px] text-[#191b2e]">
+                    {TENANT_OTHER_INFO_OPTIONS.map((name) => (
+                      <label key={name} className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={otherInfoDraft.includes(name)}
+                          onChange={() => setOtherInfoDraft((p) => toggleDraft(p, name))}
+                        />
+                        {name}
+                      </label>
+                    ))}
+                  </div>
+                  <div className="flex justify-end gap-2 border-t border-[#edf1f7] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setOtherInfoChooserOpen(false)}
+                      className="mw-btn-secondary px-3 py-1.5 text-[12px]"
+                    >
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      onClick={applyOtherInfoSelection}
+                      className="mw-btn-primary px-3 py-1.5 text-[12px]"
+                    >
+                      确认
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </>
         }
       >
         <div className="space-y-4 text-[12.5px]" onInputCapture={() => formUnsaved.markUnsaved()}>
@@ -1869,89 +2159,7 @@ export function RegisterTenantModal({
             </section>
           )}
 
-          {billPreviewOpen && billPreview ? (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between rounded-[12px] border border-[#bfe5d2] bg-[#edf8f2] p-4">
-                <div>
-                  <div className="text-[14px] font-semibold text-[#216c54]">
-                    核对租客应收账单明细（共 {billPreview.totalStages} 期）
-                  </div>
-                  <div className="mt-1 flex flex-wrap gap-4 font-mono text-[12px] text-[#191b2e] tabular-nums">
-                    <span>租金总额：¥{billPreview.totalRentAmount}</span>
-                    <span>押金：¥{billPreview.depositAmount}</span>
-                    <span>定金抵扣：¥{billPreview.earnestDeduction}</span>
-                    <span>优惠券：¥{billPreview.couponDeduction}</span>
-                    <span className="font-bold text-[#245ce5]">应收合计：¥{billPreview.totalAmount}</span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setBillPreviewOpen(false)}
-                  className="mw-btn-secondary px-3 py-1.5 text-[12px]"
-                >
-                  返回修改条款
-                </button>
-              </div>
-              <div className="overflow-x-auto rounded-[12px] border border-[#e2e8f0] bg-white">
-                <table className="mw-qft-table">
-                  <thead>
-                    <tr>
-                      <th>期次</th>
-                      <th>账期起止</th>
-                      <th>应收日期</th>
-                      <th className="text-right">租金</th>
-                      <th className="text-right">押金/杂费</th>
-                      <th className="text-right">抵扣</th>
-                      <th className="text-right">本期应收</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {billPreview.depositBill ? (
-                      <tr className="bg-[#fffdf5]">
-                        <td className="font-semibold">{billPreview.depositBill.name}</td>
-                        <td className="font-mono text-[#526077]">
-                          {billPreview.depositBill.startDate} ~ {billPreview.depositBill.endDate}
-                        </td>
-                        <td className="font-mono text-[#526077]">{billPreview.depositBill.dueDate}</td>
-                        <td className="text-right font-mono tabular-nums">—</td>
-                        <td className="text-right font-mono tabular-nums">
-                          {billPreview.depositBill.amount.includes('*')
-                            ? billPreview.depositBill.amount
-                            : `¥${billPreview.depositBill.amount}`}
-                        </td>
-                        <td className="text-right font-mono text-[#216c54] tabular-nums">—</td>
-                        <td className="text-right font-mono font-semibold text-[#191b2e] tabular-nums">
-                          {billPreview.depositBill.amount.includes('*')
-                            ? billPreview.depositBill.amount
-                            : `¥${billPreview.depositBill.amount}`}
-                        </td>
-                      </tr>
-                    ) : null}
-                    {billPreview.stages.map((s) => (
-                      <tr key={s.payCount}>
-                        <td className="font-semibold">第 {s.payCount} 期</td>
-                        <td className="font-mono text-[#526077]">
-                          {s.startDate} ~ {s.endDate}
-                        </td>
-                        <td className="font-mono text-[#526077]">{s.dueDate}</td>
-                        <td className="text-right font-mono tabular-nums">¥{s.grossRentAmount}</td>
-                        <td className="text-right font-mono tabular-nums">
-                          ¥{(Number(s.depositAmount) + Number(s.otherFeesAmount || 0)).toFixed(2)}
-                        </td>
-                        <td className="text-right font-mono text-[#216c54] tabular-nums">
-                          -¥{(Number(s.earnestDeducted) + Number(s.couponDeducted)).toFixed(2)}
-                        </td>
-                        <td className="text-right font-mono font-semibold text-[#191b2e] tabular-nums">
-                          ¥{s.stageTotalAmount}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ) : (
-            <>
+          <>
               {/* Section 1: 租客主体与合同形式 */}
               <section className="space-y-3.5 rounded-[14px] border border-[#dce4ec] bg-white p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#edf1f7] pb-2">
@@ -2067,9 +2275,9 @@ export function RegisterTenantModal({
                         onChange={(e) => setIdentityType(e.target.value)}
                         className="w-full"
                       >
-                        {Object.entries(CERT_TYPE_LABELS).map(([k, v]) => (
-                          <option key={k} value={k}>
-                            {v}
+                        {TENANT_CERT_TYPE_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
                           </option>
                         ))}
                       </MwSelect>
@@ -2770,37 +2978,22 @@ export function RegisterTenantModal({
                   </div>
 
                   <div className="rounded-[10px] border border-[#e2e8f0] bg-[#fafbfd] p-2.5">
-                    <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[#191b2e]">
-                      <span>租客其他付费 ({otherFees.length})</span>
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-medium text-[#191b2e]">
+                      <span>租客其他付费信息</span>
                       <button
                         type="button"
-                        onClick={() =>
-                          setOtherFees((p) => [
-                            ...p,
-                            {
-                              costName: otherCostDict[0]?.itemLabel || '物业管理费',
-                              costMethod: 3,
-                              costMoney: '100.00',
-                              remark: '',
-                            },
-                          ])
-                        }
+                        onClick={() => {
+                          setOtherFeeDraft(otherFees.map((f) => f.costName));
+                          setOtherFeeChooserOpen(true);
+                        }}
                         className="text-[#245ce5] hover:underline"
                       >
-                        + 添加其他付费
+                        添加租客其他付费项目
                       </button>
                     </div>
                     {otherFees.map((f, idx) => (
-                      <div key={idx} className="mb-1.5 flex items-center gap-1.5">
-                        <input
-                          value={f.costName}
-                          onChange={(e) => {
-                            const next = [...otherFees];
-                            next[idx] = { ...f, costName: e.target.value };
-                            setOtherFees(next);
-                          }}
-                          className="h-[28px] w-24 rounded border border-[#dce4ec] bg-white px-2 text-[11.5px]"
-                        />
+                      <div key={`${f.costName}-${idx}`} className="mb-1.5 flex items-center gap-1.5">
+                        <span className="w-24 shrink-0 text-[11.5px] text-[#191b2e]">{f.costName}</span>
                         <MwSelect
                           size="xs"
                           value={String(f.costMethod)}
@@ -2840,35 +3033,22 @@ export function RegisterTenantModal({
 
                 {/* 其他信息动态行 */}
                 <div className="rounded-[10px] border border-[#e2e8f0] bg-[#fafbfd] p-2.5">
-                  <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[#191b2e]">
-                    <span>租客其他信息 ({otherInfo.length})</span>
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-medium text-[#191b2e]">
+                    <span>租客其他信息</span>
                     <button
                       type="button"
                       onClick={() => {
-                        setOtherInfoDirty(true);
-                        setOtherInfo((p) => [
-                          ...p,
-                          { dicName: otherInfoDict[0]?.itemLabel || '工作单位', infoValue: '' },
-                        ]);
+                        setOtherInfoDraft(otherInfo.map((o) => o.dicName));
+                        setOtherInfoChooserOpen(true);
                       }}
                       className="text-[#245ce5] hover:underline"
                     >
-                      + 添加字段
+                      添加租客其他信息项目
                     </button>
                   </div>
                   {otherInfo.map((o, idx) => (
-                    <div key={idx} className="mb-1.5 flex items-center gap-2">
-                      <input
-                        placeholder="信息名称"
-                        value={o.dicName}
-                        onChange={(e) => {
-                          setOtherInfoDirty(true);
-                          const next = [...otherInfo];
-                          next[idx] = { ...o, dicName: e.target.value };
-                          setOtherInfo(next);
-                        }}
-                        className="h-[28px] w-40 rounded border border-[#dce4ec] bg-white px-2 text-[11.5px]"
-                      />
+                    <div key={`${o.dicName}-${idx}`} className="mb-1.5 flex items-center gap-2">
+                      <span className="w-40 shrink-0 text-[11.5px] text-[#191b2e]">{o.dicName}</span>
                       <input
                         placeholder="填写内容"
                         value={o.infoValue}
@@ -2896,9 +3076,11 @@ export function RegisterTenantModal({
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-[11.5px] text-[#526077]">租客合同备注</label>
+                    <label className="mb-1 block text-[11.5px] text-[#526077]">备注信息</label>
                     <textarea
                       rows={2}
+                      maxLength={500}
+                      placeholder="限制500字以内"
                       value={tenantNote}
                       onChange={(e) => setTenantNote(e.target.value)}
                       className="w-full rounded-[6px] border border-[#dce4ec] p-2 text-[12px]"
@@ -2915,8 +3097,7 @@ export function RegisterTenantModal({
                   </div>
                 </div>
               </section>
-            </>
-          )}
+          </>
           <p className="text-[11.5px] text-[#647189]">
             {isPerfect ? '完善模式：已锁定的原核心合同字段不可修改，可补齐空白资料' : '提交前将进行核验门禁、年龄与周期合法性校验'}
           </p>

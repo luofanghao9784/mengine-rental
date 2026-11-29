@@ -2,6 +2,7 @@ import { HttpStatus } from '@nestjs/common';
 import {
   AUTH_CODES,
   ERROR_CODES,
+  IdentityTypeCodeSchema,
   normalizeCoreField3BizMatrix,
   type CoreField3BizMatrix,
 } from '@mengine/contracts';
@@ -373,6 +374,22 @@ function assertIrregularPayListWhenRequired(paymentMethod: number, list: unknown
   );
 }
 
+/**
+ * 登记租客路径的证件类型必须落在 IdentityTypeCodeSchema 枚举内。
+ * 与房东登记共用同一份枚举，但不改写房东登记入口。
+ */
+function assertTenantIdentityTypeCode(value: unknown, fieldLabel: string): string {
+  const parsed = IdentityTypeCodeSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      `${fieldLabel}无效：须为 IdentityTypeCodeSchema 允许的证件类型`,
+    );
+  }
+  return parsed.data;
+}
+
 export function normalizeTenantCreateInput(raw: Record<string, unknown>): NormalizedTenantInput {
   const isQftPayload =
     raw.leaseStarttime !== undefined ||
@@ -494,14 +511,19 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
   assertIrregularPayListWhenRequired(paymentMethodNum, irregularTerms);
 
   const cohabitants = Array.isArray(raw.cohabitants)
-    ? (raw.cohabitants as Array<Record<string, unknown>>).map((c) => ({
-        name: String(c.name ?? ''),
-        phone: typeof c.phone === 'string' ? c.phone : undefined,
-        idType: typeof c.idType === 'string' ? c.idType : undefined,
-        idNumber: typeof c.idNumber === 'string' ? c.idNumber : undefined,
-        checkTime: typeof c.checkTime === 'string' ? c.checkTime : undefined,
-        moveTime: typeof c.moveTime === 'string' ? c.moveTime : undefined,
-      }))
+    ? (raw.cohabitants as Array<Record<string, unknown>>).map((c) => {
+        const rawIdType = typeof c.idType === 'string' ? c.idType.trim() : '';
+        return {
+          name: String(c.name ?? ''),
+          phone: typeof c.phone === 'string' ? c.phone : undefined,
+          idType: rawIdType
+            ? assertTenantIdentityTypeCode(rawIdType, `同住人「${String(c.name ?? '')}」证件类型`)
+            : undefined,
+          idNumber: typeof c.idNumber === 'string' ? c.idNumber : undefined,
+          checkTime: typeof c.checkTime === 'string' ? c.checkTime : undefined,
+          moveTime: typeof c.moveTime === 'string' ? c.moveTime : undefined,
+        };
+      })
     : [];
 
   const explicitLimitYear = Number(raw.limitYear ?? 0);
@@ -513,6 +535,12 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
   const derivedTerm = hasExplicitLimit
     ? { limitYear: explicitLimitYear, limitMonth: explicitLimitMonth, limitDay: explicitLimitDay }
     : deriveLeaseTermFromDates(contractStart, contractEnd);
+
+  const rawIdentityType = raw.counterpartyIdType ?? raw.identityType;
+  const counterpartyIdType = assertTenantIdentityTypeCode(
+    typeof rawIdentityType === 'string' ? rawIdentityType.trim() || 'ID_CARD' : (rawIdentityType ?? 'ID_CARD'),
+    '租客证件类型',
+  );
 
   return {
     isQftPayload,
@@ -540,7 +568,7 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
     counterpartyName,
     counterpartyPhone,
     otherPhone: typeof raw.otherPhone === 'string' ? raw.otherPhone.trim() || null : null,
-    counterpartyIdType: String(raw.counterpartyIdType ?? raw.identityType ?? 'ID_CARD'),
+    counterpartyIdType,
     counterpartyIdNumber:
       typeof (raw.counterpartyIdNumber ?? raw.idCard) === 'string'
         ? String(raw.counterpartyIdNumber ?? raw.idCard).trim() || null
@@ -579,7 +607,7 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
     paymentMethodCode,
     paymentMethodNum,
     beforePostpone,
-    advanceDay: Number(raw.advanceDay ?? 5),
+    advanceDay: Number(raw.advanceDay ?? 15),
     fixedDay: raw.fixedDay !== undefined && raw.fixedDay !== null ? Number(raw.fixedDay) : null,
     freeRentDays: Number(raw.freeRentDays ?? raw.giveDays ?? 0),
     annualEscalationPct: Number(raw.annualEscalationPct ?? 0),
@@ -1020,7 +1048,7 @@ export function previewQftTenantSchedule(
           : raw.beforePostpone === 'FIXED'
             ? 'FIXED'
             : 'ADVANCE',
-      advanceDay: Number(raw.advanceDay ?? 5),
+      advanceDay: Number(raw.advanceDay ?? 15),
       fixedDay: raw.fixedDay !== undefined && raw.fixedDay !== null ? Number(raw.fixedDay) : null,
       giveDays: Number(raw.giveDays ?? raw.freeRentDays ?? 0),
       addType: (Number(raw.addType ?? 0) as 0 | 1 | 2 | 3) || 0,
