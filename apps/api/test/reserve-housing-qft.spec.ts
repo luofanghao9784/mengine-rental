@@ -366,16 +366,28 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expectedPayment: '月付',
       entrustType: 'EXCLUSIVE',
       keyNote: '测试-勿用 钥匙在门店',
+      ownerSalutation: '先生【年轻男性】',
       detailInfo: {
         layoutComment: '方正',
-        squareness: '方正',
         lighting: '通透',
-        ventilation: '良好',
         noise: '安静',
-        communityFacilities: '测试-勿用 小区配套',
-        busStation: '示例公交站',
-        subwayStation: '示例地铁站',
+        communityFacilities: '好',
+        busStation: '步行5分钟内',
+        subwayStation: '步行10分钟内',
       },
+      trusteeshipInfo: {
+        renovationCost: '10000.00',
+        furnitureCost: '5000.00',
+        marketSituation: '商业核心',
+        tenantGroup: '上班族',
+        estimatedProfit: '30000.00',
+        trusteeshipYears: '3',
+        totalRentFreeDays: '15',
+        deposit: '1800.00',
+        evaluationPrice: '1500',
+      },
+      remark: '测试-勿用 备注',
+      housingStatus: '未租',
     });
 
     const list = await req('GET', `/api/v1/crm/reserve-housings?pageSize=100`, { token: adminToken });
@@ -399,16 +411,28 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(row!.expectedPayment).toBe('月付');
     expect(row!.entrustType).toBe('EXCLUSIVE');
     expect(row!.keyNote).toBe('测试-勿用 钥匙在门店');
+    expect(row!.ownerSalutation).toBe('先生【年轻男性】');
     expect(row!.detailInfo).toEqual({
       layoutComment: '方正',
-      squareness: '方正',
       lighting: '通透',
-      ventilation: '良好',
       noise: '安静',
-      communityFacilities: '测试-勿用 小区配套',
-      busStation: '示例公交站',
-      subwayStation: '示例地铁站',
+      communityFacilities: '好',
+      busStation: '步行5分钟内',
+      subwayStation: '步行10分钟内',
     });
+    expect(row!.trusteeshipInfo).toEqual({
+      renovationCost: '10000.00',
+      furnitureCost: '5000.00',
+      marketSituation: '商业核心',
+      tenantGroup: '上班族',
+      estimatedProfit: '30000.00',
+      trusteeshipYears: '3',
+      totalRentFreeDays: '15',
+      deposit: '1800.00',
+      evaluationPrice: '1500',
+    });
+    expect(row!.remark).toBe('测试-勿用 备注');
+    expect(row!.housingStatus).toBe('未租');
     expect(row!.creatorMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
   });
 
@@ -768,6 +792,10 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(raw.entrustType).toBeNull();
     expect(raw.keyNote).toBeNull();
     expect(raw.detailInfo).toBeNull();
+    expect(raw.ownerSalutation).toBeNull();
+    expect(raw.trusteeshipInfo).toBeNull();
+    expect(raw.remark).toBeNull();
+    expect(raw.housingStatus).toBeNull();
 
     const list = await req('GET', '/api/v1/crm/reserve-housings?pageSize=100', { token: adminToken });
     const row = (list.json.data as Array<Record<string, unknown>>).find((r) => r.id === created.id)!;
@@ -787,7 +815,9 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       layoutRooms: 2,
       keyNote: '测试-勿用 钥匙保留',
       suitableTypes: ['JOINT'],
-      detailInfo: { squareness: '方正' },
+      detailInfo: { layoutComment: '方正' },
+      trusteeshipInfo: { renovationCost: '10000' },
+      remark: '测试-勿用 保留备注',
     });
     const patch = await req('PATCH', `/api/v1/crm/reserve-housings/${filled.id}`, {
       token: adminToken,
@@ -802,7 +832,9 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(kept.layoutRooms).toBe(2);
     expect(kept.keyNote).toBe('测试-勿用 钥匙保留');
     expect(kept.suitableTypes).toEqual(['JOINT']);
-    expect(kept.detailInfo).toEqual({ squareness: '方正' });
+    expect(kept.detailInfo).toEqual({ layoutComment: '方正' });
+    expect(kept.trusteeshipInfo).toEqual({ renovationCost: '10000' });
+    expect(kept.remark).toBe('测试-勿用 保留备注');
     expect(kept.expectedPrice?.toString()).toBe('1800');
     expect(kept.ownerPhoneMasked).toBe('138****0000');
   });

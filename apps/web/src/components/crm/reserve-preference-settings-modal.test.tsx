@@ -1,0 +1,183 @@
+// @vitest-environment jsdom
+
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  RESERVE_HOUSING_AUDIT_EXPLAIN,
+  RESERVE_HOUSING_PREFERENCE_SECTIONS,
+  RESERVE_HOUSING_PRIVATE_PROTECT_EXPLAIN,
+  RESERVE_HOUSING_SHARE_PRIVACY_EXPLAIN,
+  RESERVE_HOUSING_SHARE_PRIVACY_TITLE,
+} from './reserve-housing-columns';
+import { ReserveHousingPreferenceModal } from './reserve-preference-settings-modal';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const apiRequest = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/api', () => ({ apiRequest }));
+
+const PROTECT_RULES = {
+  privateProtectDays: 15,
+  autoReleasePublicDays: 30,
+  maxPrivateCustomersPerStaff: 50,
+  reserveHousingRequireAudit: false,
+  preventDuplicatePhone: true,
+};
+
+function buttonByText(scope: ParentNode, text: string): HTMLButtonElement {
+  const found = Array.from(scope.querySelectorAll('button')).find((el) => el.textContent?.trim() === text);
+  if (!found) throw new Error(`找不到按钮：${text}`);
+  return found as HTMLButtonElement;
+}
+
+async function settle(times = 4) {
+  for (let i = 0; i < times; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+describe('储备房源偏好设置：四块原文与分享隐私联动', () => {
+  let root: Root | null = null;
+  let container: HTMLDivElement | null = null;
+  const onClose = vi.fn();
+  const onSaved = vi.fn();
+  const onError = vi.fn();
+
+  beforeEach(() => {
+    apiRequest.mockReset();
+    apiRequest.mockResolvedValue({ data: PROTECT_RULES });
+    onClose.mockReset();
+    onSaved.mockReset();
+    onError.mockReset();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open
+          protectRules={PROTECT_RULES}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+  });
+
+  afterEach(() => {
+    act(() => root?.unmount());
+    container?.remove();
+    root = null;
+    container = null;
+  });
+
+  it('左侧四块与底部关闭 / 保存按原文', () => {
+    expect(RESERVE_HOUSING_PREFERENCE_SECTIONS.map((s) => s.label)).toEqual([
+      '审核设置',
+      '私盘保护',
+      '分享隐私',
+      '其他设置',
+    ]);
+    for (const section of RESERVE_HOUSING_PREFERENCE_SECTIONS) {
+      expect(container!.textContent).toContain(section.label);
+    }
+    expect(buttonByText(container!, '关闭').textContent).toBe('关闭');
+    expect(buttonByText(container!, '保存').textContent).toBe('保存');
+  });
+
+  it('审核设置：开关、审批人链接与功能说明原文，审批人表单标待采集', async () => {
+    expect(container!.textContent).toContain('拿房审核设置');
+    expect(container!.textContent).toContain('开启拿房审核');
+    expect(container!.textContent).toContain(RESERVE_HOUSING_AUDIT_EXPLAIN);
+    await act(async () => {
+      buttonByText(container!, '【点此设置审批人】').click();
+    });
+    await settle(1);
+    expect(container!.querySelector('[data-testid="audit-link-pending"]')?.textContent).toContain('待采集');
+  });
+
+  it('私盘保护：开关与功能说明原文', async () => {
+    await act(async () => {
+      buttonByText(container!, '私盘保护').click();
+    });
+    await settle(1);
+    expect(container!.textContent).toContain('私盘保护设置');
+    expect(container!.textContent).toContain('开启私盘保护');
+    expect(container!.textContent).toContain(RESERVE_HOUSING_PRIVATE_PROTECT_EXPLAIN);
+  });
+
+  it('分享隐私：标题原文，取消座栋/单元时门牌号跟随取消', async () => {
+    await act(async () => {
+      buttonByText(container!, '分享隐私').click();
+    });
+    await settle(1);
+    expect(container!.textContent).toContain(RESERVE_HOUSING_SHARE_PRIVACY_TITLE);
+    expect(container!.textContent).toContain(RESERVE_HOUSING_SHARE_PRIVACY_EXPLAIN);
+
+    const door = container!.querySelector('input[aria-label="分享房源隐藏门牌号"]') as HTMLInputElement;
+    const building = container!.querySelector('input[aria-label="分享房源隐藏座栋/单元"]') as HTMLInputElement;
+    expect(door.checked).toBe(false);
+    expect(building.checked).toBe(false);
+
+    await act(async () => {
+      building.click();
+    });
+    await settle(1);
+    expect(building.checked).toBe(true);
+    expect(door.checked).toBe(false);
+
+    await act(async () => {
+      door.click();
+    });
+    await settle(1);
+    expect(door.checked).toBe(true);
+
+    // 取消「座栋/单元」时，勾选中的「门牌号」必须跟随取消。
+    await act(async () => {
+      building.click();
+    });
+    await settle(1);
+    expect(building.checked).toBe(false);
+    expect(door.checked).toBe(false);
+  });
+
+  it('其他设置：添加跟进的附件图片 必填 / 非必填', async () => {
+    await act(async () => {
+      buttonByText(container!, '其他设置').click();
+    });
+    await settle(1);
+    expect(container!.textContent).toContain('添加跟进的附件图片');
+    const required = container!.querySelector('input[aria-label="添加跟进的附件图片 必填"]') as HTMLInputElement;
+    const optional = container!.querySelector('input[aria-label="添加跟进的附件图片 非必填"]') as HTMLInputElement;
+    await act(async () => {
+      required.click();
+    });
+    await settle(1);
+    expect(required.checked).toBe(true);
+    expect(optional.checked).toBe(false);
+  });
+
+  it('保存只写入已有拿房审核开关，净开关显式标注未接入', async () => {
+    const audit = container!.querySelector('input[aria-label="开启拿房审核"]') as HTMLInputElement;
+    await act(async () => {
+      audit.click();
+    });
+    await settle(1);
+    await act(async () => {
+      buttonByText(container!, '保存').click();
+    });
+    await settle(4);
+
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    const [url, opts] = apiRequest.mock.calls[0]!;
+    expect(url).toBe('/api/v1/crm/protect-rules');
+    expect(opts?.method).toBe('PUT');
+    expect(opts?.body).toMatchObject({ ...PROTECT_RULES, reserveHousingRequireAudit: true });
+    expect(onSaved).toHaveBeenCalledWith(expect.stringContaining('其余开关暂未接入'));
+    expect(container!.textContent).toContain('保存只更新拿房审核开关');
+  });
+});

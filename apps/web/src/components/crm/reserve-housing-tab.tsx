@@ -33,22 +33,25 @@ import { useWorkStores } from '@/lib/work-stores';
 import {
   AUDIT_GATE_LABELS,
   BUSINESS_TYPE_LABELS,
-  CRM_SOURCE_CHANNEL_LABELS,
   RESERVE_PLATE_BADGES,
 } from '@/lib/labels';
 import type { FollowUpLogEntry, ReserveHousingRow } from './crm-types';
 import {
   RESERVE_HOUSING_CHART_FORM_PENDING,
-  RESERVE_HOUSING_COLUMN_LABELS,
+  RESERVE_HOUSING_COLUMNS,
   RESERVE_HOUSING_EMPTY_TEXT,
   RESERVE_HOUSING_KEY_MEANING_PENDING,
-  RESERVE_HOUSING_LIST_CUSTOMIZE_PENDING,
-  RESERVE_HOUSING_MORE_FILTERS_PENDING,
-  RESERVE_HOUSING_PRICE_COLUMN_LABEL_PENDING,
-  RESERVE_HOUSING_STATUS_OPTIONS_PENDING,
-  RESERVE_HOUSING_USER_GUIDE_PENDING,
+  RESERVE_HOUSING_LIST_CUSTOMIZE_COLUMNS,
+  RESERVE_HOUSING_LIST_CUSTOMIZE_DEFAULT_KEYS,
+  RESERVE_HOUSING_PANEL_TITLES,
+  RESERVE_HOUSING_RENOVATION_OPTIONS,
+  RESERVE_HOUSING_SOURCE_OPTIONS,
+  RESERVE_HOUSING_STATUS_FILTER_OPTIONS,
   formatReserveHousingLayout,
+  formatReserveHousingRenovationState,
+  formatReserveHousingSourceChannel,
   formatReserveHousingSuitableTypes,
+  type ReserveHousingListCustomizeKey,
 } from './reserve-housing-columns';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
@@ -57,6 +60,11 @@ import {
   createEmptyReserveHousingForm,
   type ReserveHousingFormState,
 } from './reserve-housing-form-modal';
+import {
+  ReserveHousingListCustomizeModal,
+  ReserveHousingOperationLogModal,
+  ReserveHousingUserGuideModal,
+} from './reserve-housing-tool-modals';
 import {
   buildBatchSalesmanBody,
   buildReserveHousingConvertBody,
@@ -123,6 +131,18 @@ export interface ReserveHousingListFilters {
   auditStatus: string;
   groupId: string;
   doorNumber: string;
+  renovationState: string;
+  sourceChannelCode: string;
+  ownerPhone: string;
+  areaName: string;
+  propertyAddress: string;
+  salesmanMemberId: string;
+  layout: string;
+  createdFrom: string;
+  createdTo: string;
+  priceMin: string;
+  priceMax: string;
+  housingStatus: string;
   onlyMine: boolean;
 }
 
@@ -133,8 +153,35 @@ const EMPTY_FILTERS: ReserveHousingListFilters = {
   auditStatus: '',
   groupId: '',
   doorNumber: '',
+  renovationState: '',
+  sourceChannelCode: '',
+  ownerPhone: '',
+  areaName: '',
+  propertyAddress: '',
+  salesmanMemberId: '',
+  layout: '',
+  createdFrom: '',
+  createdTo: '',
+  priceMin: '',
+  priceMax: '',
+  housingStatus: '',
   onlyMine: false,
 };
+
+/** 全房通更多筛选里的户型下拉：1室0厅…5室2厅。 */
+const RESERVE_HOUSING_LAYOUT_FILTER_OPTIONS = [
+  '1室0厅',
+  '1室1厅',
+  '2室0厅',
+  '2室1厅',
+  '2室2厅',
+  '3室1厅',
+  '3室2厅',
+  '4室1厅',
+  '4室2厅',
+  '5室1厅',
+  '5室2厅',
+] as const;
 
 export function ReserveHousingTab({
   tabButtons,
@@ -161,6 +208,11 @@ export function ReserveHousingTab({
   const [pageSize, setPageSize] = useState<number>(20);
   const [expandedFiltersOpen, setExpandedFiltersOpen] = useState(false);
   const [toolNotice, setToolNotice] = useState<string | null>(null);
+  const [listCustomizeOpen, setListCustomizeOpen] = useState(false);
+  const [userGuideOpen, setUserGuideOpen] = useState(false);
+  const [visibleCustomizeKeys, setVisibleCustomizeKeys] =
+    useState<ReserveHousingListCustomizeKey[]>([...RESERVE_HOUSING_LIST_CUSTOMIZE_DEFAULT_KEYS]);
+  const [rankingCollapsed, setRankingCollapsed] = useState(false);
 
   const [openRowMenu, setOpenRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -235,7 +287,7 @@ export function ReserveHousingTab({
 
   const { data: communities } = useQuery({
     queryKey: ['crm-communities', profileCompanyId],
-    enabled: Boolean(profileCompanyId && convertTarget),
+    enabled: Boolean(profileCompanyId),
     queryFn: async () => (await apiRequest<{ id: string; communityName: string }[]>('/api/v1/properties/communities')).data,
   });
 
@@ -250,23 +302,50 @@ export function ReserveHousingTab({
   const filteredHousings = useMemo(() => {
     const list = housings || [];
     const q = keyword.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((rh) =>
-      [
-        rh.propertyAddress,
-        rh.ownerSurname,
-        rh.ownerPhoneMasked,
-        rh.storeName,
-        rh.renovationState,
-        rh.doorNumber,
-        rh.areaName,
-        rh.businessAreaName,
-        rh.keyNote,
-      ]
-        .filter(Boolean)
-        .some((v) => String(v).toLowerCase().includes(q)),
-    );
-  }, [housings, keyword]);
+    return list.filter((rh) => {
+      if (q) {
+        const hit = [
+          rh.propertyAddress,
+          rh.ownerSurname,
+          rh.ownerPhoneMasked,
+          rh.storeName,
+          rh.renovationState,
+          rh.doorNumber,
+          rh.areaName,
+          rh.businessAreaName,
+          rh.keyNote,
+        ]
+          .filter(Boolean)
+          .some((v) => String(v).toLowerCase().includes(q));
+        if (!hit) return false;
+      }
+      if (filters.renovationState && rh.renovationState !== filters.renovationState) return false;
+      if (filters.sourceChannelCode && rh.sourceChannelCode !== filters.sourceChannelCode) return false;
+      if (filters.ownerPhone) {
+        const wanted = filters.ownerPhone.replace(/\s+/g, '');
+        if (!String(rh.ownerPhoneMasked || '').replace(/\s+/g, '').includes(wanted)) return false;
+      }
+      if (filters.areaName && rh.areaName !== filters.areaName) return false;
+      if (
+        filters.propertyAddress &&
+        !String(rh.propertyAddress || '').toLowerCase().includes(filters.propertyAddress.toLowerCase())
+      ) {
+        return false;
+      }
+      if (filters.salesmanMemberId && rh.salesmanMemberId !== filters.salesmanMemberId) return false;
+      if (filters.layout && formatReserveHousingLayout(rh) !== filters.layout) return false;
+      if (filters.housingStatus && rh.housingStatus !== filters.housingStatus) return false;
+      if (filters.createdFrom && (!rh.createdAt || rh.createdAt.slice(0, 10) < filters.createdFrom)) return false;
+      if (filters.createdTo && (!rh.createdAt || rh.createdAt.slice(0, 10) > filters.createdTo)) return false;
+      if (filters.priceMin || filters.priceMax) {
+        const price = Number(rh.expectedPrice);
+        if (!Number.isFinite(price)) return false;
+        if (filters.priceMin && price < Number(filters.priceMin)) return false;
+        if (filters.priceMax && price > Number(filters.priceMax)) return false;
+      }
+      return true;
+    });
+  }, [housings, keyword, filters]);
 
   const pagedHousings = useMemo(() => {
     const start = (page - 1) * pageSize;
@@ -314,6 +393,7 @@ export function ReserveHousingTab({
       // 旧数据本来没有来源 / 委托类型时保持空，不要顺手写上一个默认值。
       sourceChannelCode: row.sourceChannelCode || '',
       ownerSurname: row.ownerSurname || '',
+      ownerSalutation: row.ownerSalutation || '',
       propertyAddress: row.propertyAddress,
       buildingNo: row.buildingNo || '',
       floorNo: row.floorNo || '',
@@ -334,15 +414,26 @@ export function ReserveHousingTab({
       entrustType: row.entrustType || '',
       keyNote: row.keyNote || '',
       detailInfo: {
-        layoutComment: row.detailInfo?.layoutComment ?? '',
-        squareness: row.detailInfo?.squareness ?? '',
+        // 旧的自拟「方正」并入户型评价；旧「通风」不在采集原文中，不再回填。
+        layoutComment: row.detailInfo?.layoutComment ?? row.detailInfo?.squareness ?? '',
         lighting: row.detailInfo?.lighting ?? '',
-        ventilation: row.detailInfo?.ventilation ?? '',
         noise: row.detailInfo?.noise ?? '',
         communityFacilities: row.detailInfo?.communityFacilities ?? '',
         busStation: row.detailInfo?.busStation ?? '',
         subwayStation: row.detailInfo?.subwayStation ?? '',
       },
+      trusteeshipInfo: {
+        renovationCost: row.trusteeshipInfo?.renovationCost ?? '',
+        furnitureCost: row.trusteeshipInfo?.furnitureCost ?? '',
+        marketSituation: row.trusteeshipInfo?.marketSituation ?? '',
+        tenantGroup: row.trusteeshipInfo?.tenantGroup ?? '',
+        estimatedProfit: row.trusteeshipInfo?.estimatedProfit ?? '',
+        trusteeshipYears: row.trusteeshipInfo?.trusteeshipYears ?? '',
+        totalRentFreeDays: row.trusteeshipInfo?.totalRentFreeDays ?? '',
+        deposit: row.trusteeshipInfo?.deposit ?? '',
+        evaluationPrice: row.trusteeshipInfo?.evaluationPrice ?? '',
+      },
+      remark: row.remark || '',
     });
     setFormOpen(true);
   };
@@ -575,6 +666,209 @@ export function ReserveHousingTab({
   /** 转房弹窗里是否处在「底价被遮蔽」状态：此时房东底价不可填，留空由服务端沿用真值。 */
   const convertPriceHidden = convertTarget?.expectedPrice === REDACTED_MONEY;
 
+  const visibleHousingColumns = useMemo(() => {
+    const customizable = new Set<string>(RESERVE_HOUSING_LIST_CUSTOMIZE_COLUMNS.map((c) => c.key));
+    const columns = RESERVE_HOUSING_COLUMNS.filter((column) => {
+      if (column.key === 'actions' || column.key === 'blank') return true;
+      if (customizable.has(column.key)) {
+        return visibleCustomizeKeys.includes(column.key as ReserveHousingListCustomizeKey);
+      }
+      return true;
+    });
+    if (!visibleCustomizeKeys.includes('plateType')) return columns;
+    const statusIndex = columns.findIndex((column) => column.key === 'auditStatus');
+    const plateColumn = { key: 'plateType', label: '盘源' };
+    if (statusIndex < 0) return [...columns, plateColumn];
+    return [...columns.slice(0, statusIndex), plateColumn, ...columns.slice(statusIndex)];
+  }, [visibleCustomizeKeys]);
+
+  const renderHousingCell = (key: string, rh: ReserveHousingRow): React.ReactNode => {
+    const plate = RESERVE_PLATE_BADGES[rh.plateType] || RESERVE_PLATE_BADGES.PRIVATE;
+    switch (key) {
+      case 'storeName':
+        return <td className="font-medium text-[#191b2e]">{rh.storeName}</td>;
+      case 'areaName':
+        return <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.areaName || '—'}</td>;
+      case 'propertyAddress':
+        return (
+          <td className="max-w-[220px] truncate px-3 py-2 font-medium text-[#191b2e]" title={rh.propertyAddress}>
+            {rh.propertyAddress}
+          </td>
+        );
+      case 'businessAreaName':
+        return <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.businessAreaName || '—'}</td>;
+      case 'doorNumber':
+        return <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.doorNumber || '—'}</td>;
+      case 'layout':
+        return <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{formatReserveHousingLayout(rh) || '—'}</td>;
+      case 'buildingArea':
+        return <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{rh.buildingArea || '—'}</td>;
+      case 'renovationState':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+            {formatReserveHousingRenovationState(rh.renovationState) || '—'}
+          </td>
+        );
+      case 'ownerSurname':
+        return <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.ownerSurname || '—'}</td>;
+      case 'expectedPrice':
+        return (
+          <td
+            className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums"
+            aria-label={`业主报价（元） ${rh.expectedPrice ?? '—'}`}
+          >
+            {rh.expectedPrice ? `¥${rh.expectedPrice}` : '—'}
+          </td>
+        );
+      case 'sourceChannelCode':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+            {formatReserveHousingSourceChannel(rh.sourceChannelCode) || '—'}
+          </td>
+        );
+      case 'salesmanMemberId':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">
+            {rh.salesmanMemberId ? memberMap.get(rh.salesmanMemberId) || '已指派' : '未分配'}
+          </td>
+        );
+      case 'createdAt':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189]">
+            {rh.createdAt ? rh.createdAt.slice(0, 10) : '—'}
+          </td>
+        );
+      case 'creatorMemberId':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+            {rh.creatorMemberId ? memberMap.get(rh.creatorMemberId) || '—' : '—'}
+          </td>
+        );
+      case 'keyNote':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]" title={RESERVE_HOUSING_KEY_MEANING_PENDING}>
+            {rh.keyNote || '—'}
+          </td>
+        );
+      case 'followerMemberId':
+        return (
+          <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
+            {rh.followerMemberId ? memberMap.get(rh.followerMemberId) || '已指派' : '—'}
+          </td>
+        );
+      case 'auditStatus':
+        return (
+          <td className="whitespace-nowrap px-3 py-2">
+            <span className="inline-flex items-center gap-1">
+              {rh.housingStatus && (
+                <span className="rounded-full border border-[#dce4ec] bg-[#f8fbff] px-2 py-0.5 text-[11px] text-[#526077]">
+                  {rh.housingStatus}
+                </span>
+              )}
+              <span className="rounded-full border border-[#dce4ec] bg-[#f8fbff] px-2 py-0.5 text-[11px] text-[#526077]">
+                {AUDIT_GATE_LABELS[rh.auditStatus] || rh.auditStatus}
+              </span>
+              <span className={plate.className}>{plate.label}</span>
+            </span>
+          </td>
+        );
+      case 'plateType':
+        return (
+          <td className="whitespace-nowrap px-3 py-2">
+            <span className={plate.className}>{plate.label}</span>
+          </td>
+        );
+      case 'blank':
+        return <td className="px-3 py-2" aria-label="空列头" />;
+      case 'actions':
+        return (
+          <td className="mw-qft-sticky-right">
+            <div className="inline-flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailTab('info');
+                  setInlineFollowText('');
+                  setDetailHousing(rh);
+                }}
+                className="mw-qft-btn-view"
+              >
+                查看
+              </button>
+              {rh.auditStatus === 'PENDING' && (
+                <button
+                  type="button"
+                  onClick={() => void handleSubmitApproval(rh)}
+                  className="mw-qft-btn-view inline-flex items-center gap-1"
+                >
+                  <Send className="h-3 w-3" />
+                  审批
+                </button>
+              )}
+              {rh.auditStatus === 'APPROVED' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalError(null);
+                    // 底价被遮蔽时不要预填任何金额：房东底价留空由服务端回退到真值，
+                    // 挂牌月租留空交必填校验，避免把 5000 / 4000 写成正式房源的价格。
+                    const priceKnown = rh.expectedPrice != null && rh.expectedPrice !== REDACTED_MONEY;
+                    setConvertForm({
+                      communityId: '',
+                      doorNumber: rh.doorNumber || '',
+                      roomNumber: rh.businessType === 'JOINT' ? 'A卧' : '整套',
+                      pricingAmount: priceKnown ? (rh.expectedPrice as string) : '',
+                      ownerFloorPrice: priceKnown ? (rh.expectedPrice as string) : '',
+                    });
+                    setConvertTarget(rh);
+                  }}
+                  className="mw-qft-btn-view inline-flex items-center gap-1"
+                >
+                  <CheckCircle2 className="h-3 w-3" />
+                  转正式
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setModalError(null);
+                  setFollowNote('');
+                  setFollowTarget(rh);
+                }}
+                className="mw-qft-btn-view inline-flex items-center gap-1"
+              >
+                <MessageSquarePlus className="h-3 w-3" />
+                跟进
+                {(rh.followUpLogs?.length ?? 0) > 0 && (
+                  <span className="rounded-full bg-[#e4eeff] px-1 text-[10px] font-semibold text-[#185bb1]">
+                    {rh.followUpLogs?.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setOpenRowMenu({
+                    id: rh.id,
+                    x: Math.min(rect.right - 148, window.innerWidth - 160),
+                    y: Math.min(rect.bottom + 6, window.innerHeight - 200),
+                  });
+                }}
+                className="mw-qft-btn-more"
+              >
+                更多
+                <ChevronDown className="h-3 w-3" />
+              </button>
+            </div>
+          </td>
+        );
+      default:
+        return <td className="px-3 py-2 text-[#4f5368]">—</td>;
+    }
+  };
+
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-white px-4">
@@ -615,12 +909,11 @@ export function ReserveHousingTab({
           </button>
           <button
             type="button"
-            onClick={() => setToolNotice(RESERVE_HOUSING_LIST_CUSTOMIZE_PENDING)}
+            onClick={() => setListCustomizeOpen(true)}
             className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
           >
             <SlidersHorizontal className="h-3.5 w-3.5 text-[#245ce5]" />
             列表自定义
-            <span className="rounded bg-[#eef4ff] px-1 text-[10px] text-[#185bb1]">待采集</span>
           </button>
           <button
             type="button"
@@ -632,12 +925,11 @@ export function ReserveHousingTab({
           </button>
           <button
             type="button"
-            onClick={() => setToolNotice(RESERVE_HOUSING_USER_GUIDE_PENDING)}
+            onClick={() => setUserGuideOpen(true)}
             className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
           >
             <HelpCircle className="h-3.5 w-3.5 text-[#245ce5]" />
             使用说明
-            <span className="rounded bg-[#eef4ff] px-1 text-[10px] text-[#185bb1]">待采集</span>
           </button>
           <button
             type="button"
@@ -730,17 +1022,17 @@ export function ReserveHousingTab({
             <MwSelect
               aria-label="储备房源状态"
               size="xs"
-              value={filters.auditStatus}
+              value={filters.housingStatus}
               onChange={(e) => {
-                setFilters({ ...filters, auditStatus: e.target.value });
+                setFilters({ ...filters, housingStatus: e.target.value });
                 setPage(1);
               }}
               className="min-w-[100px]"
             >
               <option value="">全部</option>
-              {RESERVE_HOUSING_STATUS_OPTIONS_PENDING.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
+              {RESERVE_HOUSING_STATUS_FILTER_OPTIONS.map((label) => (
+                <option key={label} value={label}>
+                  {label}
                 </option>
               ))}
             </MwSelect>
@@ -749,6 +1041,7 @@ export function ReserveHousingTab({
             <span className="text-[#647189]">门牌号：</span>
             <input
               aria-label="储备房源门牌号"
+              placeholder="请输入"
               value={filters.doorNumber}
               onChange={(e) => {
                 setFilters({ ...filters, doorNumber: e.target.value });
@@ -757,37 +1050,14 @@ export function ReserveHousingTab({
               className="h-[28px] w-28 rounded-[6px] border border-[#dce4ec] bg-white px-2 text-[12px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none"
             />
           </div>
-          <div className="flex items-center gap-1">
-            <span className="text-[#647189]">盘源：</span>
-            <MwSelect
-              aria-label="盘源筛选"
-              size="xs"
-              value={filters.plateType}
-              onChange={(e) => {
-                setFilters({ ...filters, plateType: e.target.value });
-                setPage(1);
-              }}
-              className="min-w-[96px]"
-            >
-              <option value="">全部</option>
-              <option value="PRIVATE">私盘</option>
-              <option value="PUBLIC">公盘</option>
-            </MwSelect>
-          </div>
-          <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
-            <input
-              type="text"
-              aria-label="搜索储备房源"
-              value={keyword}
-              onChange={(e) => {
-                setKeyword(e.target.value);
-                setPage(1);
-              }}
-              placeholder="搜物业地址 / 业主姓氏 / 联系电话"
-              className="h-[28px] w-52 rounded-[6px] border border-[#dce4ec] bg-white pl-8 pr-2.5 text-[12px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none"
-            />
-          </div>
+          <button
+            type="button"
+            onClick={() => setPage(1)}
+            className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
+          >
+            <Search className="h-3 w-3" />
+            搜索
+          </button>
           <button
             type="button"
             onClick={resetFilters}
@@ -803,12 +1073,191 @@ export function ReserveHousingTab({
             className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
           >
             <ListChecks className="h-3 w-3" />
-            展开
+            {expandedFiltersOpen ? '收起' : '展开'}
           </button>
         </div>
         {expandedFiltersOpen && (
-          <div className="rounded-[8px] border border-dashed border-[#dce4ec] bg-white px-3 py-2 text-[11.5px] text-[#8b8fa3]">
-            {RESERVE_HOUSING_MORE_FILTERS_PENDING}
+          <div className="grid grid-cols-2 gap-2 rounded-[8px] border border-dashed border-[#dce4ec] bg-white px-3 py-2 md:grid-cols-4">
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">装修情况：</span>
+              <MwSelect
+                aria-label="更多筛选装修情况"
+                size="xs"
+                value={filters.renovationState}
+                onChange={(e) => setFilters({ ...filters, renovationState: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                {RESERVE_HOUSING_RENOVATION_OPTIONS.map((label) => (
+                  <option key={label} value={label}>
+                    {label}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">来源渠道：</span>
+              <MwSelect
+                aria-label="更多筛选来源渠道"
+                size="xs"
+                value={filters.sourceChannelCode}
+                onChange={(e) => setFilters({ ...filters, sourceChannelCode: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                {RESERVE_HOUSING_SOURCE_OPTIONS.map((label) => (
+                  <option key={label} value={label}>
+                    {label}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">盘源：</span>
+              <MwSelect
+                aria-label="盘源筛选"
+                size="xs"
+                value={filters.plateType}
+                onChange={(e) => setFilters({ ...filters, plateType: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                <option value="PRIVATE">私盘</option>
+                <option value="PUBLIC">公盘</option>
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">联系电话：</span>
+              <input
+                aria-label="更多筛选联系电话"
+                value={filters.ownerPhone}
+                onChange={(e) => setFilters({ ...filters, ownerPhone: e.target.value })}
+                placeholder="请输入"
+                className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+              />
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">区域：</span>
+              <MwSelect
+                aria-label="更多筛选区域"
+                size="xs"
+                value={filters.areaName}
+                onChange={(e) => setFilters({ ...filters, areaName: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                {Array.from(new Set((housings || []).map((r) => r.areaName).filter((v): v is string => Boolean(v)))).map(
+                  (label) => (
+                    <option key={label} value={label}>
+                      {label}
+                    </option>
+                  ),
+                )}
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">物业地址：</span>
+              <MwSelect
+                aria-label="更多筛选物业地址"
+                size="xs"
+                value={filters.propertyAddress}
+                onChange={(e) => setFilters({ ...filters, propertyAddress: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                {(communities || []).map((c) => (
+                  <option key={c.id} value={c.communityName}>
+                    {c.communityName}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">业务员：</span>
+              <MwSelect
+                aria-label="更多筛选业务员"
+                size="xs"
+                value={filters.salesmanMemberId}
+                onChange={(e) => setFilters({ ...filters, salesmanMemberId: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.displayName}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">户型：</span>
+              <MwSelect
+                aria-label="更多筛选户型"
+                size="xs"
+                value={filters.layout}
+                onChange={(e) => setFilters({ ...filters, layout: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                {RESERVE_HOUSING_LAYOUT_FILTER_OPTIONS.map((label) => (
+                  <option key={label} value={label}>
+                    {label}
+                  </option>
+                ))}
+              </MwSelect>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">录入时间：</span>
+              <input
+                type="date"
+                aria-label="更多筛选录入时间起"
+                value={filters.createdFrom}
+                onChange={(e) => setFilters({ ...filters, createdFrom: e.target.value })}
+                className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+              />
+              <span>至</span>
+              <input
+                type="date"
+                aria-label="更多筛选录入时间止"
+                value={filters.createdTo}
+                onChange={(e) => setFilters({ ...filters, createdTo: e.target.value })}
+                className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+              />
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">报价区间：</span>
+              <input
+                aria-label="更多筛选报价下限"
+                inputMode="decimal"
+                value={filters.priceMin}
+                onChange={(e) => setFilters({ ...filters, priceMin: e.target.value })}
+                className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono text-[12px]"
+              />
+              <span>至</span>
+              <input
+                aria-label="更多筛选报价上限"
+                inputMode="decimal"
+                value={filters.priceMax}
+                onChange={(e) => setFilters({ ...filters, priceMax: e.target.value })}
+                className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono text-[12px]"
+              />
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="whitespace-nowrap text-[#647189]">审批状态：</span>
+              <MwSelect
+                aria-label="更多筛选审批状态"
+                size="xs"
+                value={filters.auditStatus}
+                onChange={(e) => setFilters({ ...filters, auditStatus: e.target.value })}
+                className="w-full"
+              >
+                <option value="">全部</option>
+                <option value="PENDING">待审</option>
+                <option value="APPROVED">通过</option>
+                <option value="REJECTED">驳回</option>
+                <option value="NOT_REQUIRED">免审</option>
+              </MwSelect>
+            </label>
           </div>
         )}
         {toolNotice && (
@@ -837,9 +1286,9 @@ export function ReserveHousingTab({
                       onChange={(e) => setSelectedIds(e.target.checked ? pagedHousings.map((rh) => rh.id) : [])}
                     />
                   </th>
-                  {RESERVE_HOUSING_COLUMN_LABELS.map((label) => (
-                    <th key={label} className={label === '其他操作' ? 'mw-qft-sticky-right' : undefined}>
-                      {label}
+                  {visibleHousingColumns.map((column) => (
+                    <th key={column.key} className={column.key === 'actions' ? 'mw-qft-sticky-right' : undefined}>
+                      {column.label}
                     </th>
                   ))}
                 </tr>
@@ -848,161 +1297,32 @@ export function ReserveHousingTab({
                 {pagedHousings.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={RESERVE_HOUSING_COLUMN_LABELS.length + 1}
+                      colSpan={visibleHousingColumns.length + 1}
                       className="px-4 py-12 text-center text-[12.5px] text-[#8b8fa3]"
                     >
                       {RESERVE_HOUSING_EMPTY_TEXT}
                     </td>
                   </tr>
                 ) : (
-                  pagedHousings.map((rh) => {
-                    const plate = RESERVE_PLATE_BADGES[rh.plateType] || RESERVE_PLATE_BADGES.PRIVATE;
-                    const layout = formatReserveHousingLayout(rh);
-                    return (
-                      <tr key={rh.id}>
-                        <td className="px-3">
-                          <input
-                            type="checkbox"
-                            aria-label={`选择储备房源 ${rh.propertyAddress}`}
-                            checked={selectedIds.includes(rh.id)}
-                            onChange={(e) =>
-                              setSelectedIds(
-                                e.target.checked ? [...selectedIds, rh.id] : selectedIds.filter((id) => id !== rh.id),
-                              )
-                            }
-                          />
-                        </td>
-                        <td className="font-medium text-[#191b2e]">{rh.storeName}</td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.areaName || '—'}</td>
-                        <td className="max-w-[220px] truncate px-3 py-2 font-medium text-[#191b2e]" title={rh.propertyAddress}>
-                          {rh.propertyAddress}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.businessAreaName || '—'}</td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.doorNumber || '—'}</td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{layout || '—'}</td>
-                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">{rh.buildingArea || '—'}</td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.renovationState || '—'}</td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{rh.ownerSurname || '—'}</td>
-                        <td
-                          className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums"
-                          aria-label={`${RESERVE_HOUSING_PRICE_COLUMN_LABEL_PENDING} ${rh.expectedPrice ?? '—'}`}
-                        >
-                          {rh.expectedPrice ? `¥${rh.expectedPrice}` : '—'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                          {rh.sourceChannelCode
-                            ? CRM_SOURCE_CHANNEL_LABELS[rh.sourceChannelCode] || rh.sourceChannelCode
-                            : '—'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 font-medium text-[#185bb1]">
-                          {rh.salesmanMemberId ? memberMap.get(rh.salesmanMemberId) || '已指派' : '未分配'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189]">
-                          {rh.createdAt ? rh.createdAt.slice(0, 10) : '—'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                          {rh.creatorMemberId ? memberMap.get(rh.creatorMemberId) || '—' : '—'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]" title={RESERVE_HOUSING_KEY_MEANING_PENDING}>
-                          {rh.keyNote || '—'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2 text-[#4f5368]">
-                          {rh.followerMemberId ? memberMap.get(rh.followerMemberId) || '已指派' : '—'}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2">
-                          <span className="inline-flex items-center gap-1">
-                            <span className="rounded-full border border-[#dce4ec] bg-[#f8fbff] px-2 py-0.5 text-[11px] text-[#526077]">
-                              {AUDIT_GATE_LABELS[rh.auditStatus] || rh.auditStatus}
-                            </span>
-                            <span className={plate.className}>{plate.label}</span>
-                          </span>
-                        </td>
-                        <td className="mw-qft-sticky-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setDetailTab('info');
-                                setInlineFollowText('');
-                                setDetailHousing(rh);
-                              }}
-                              className="mw-qft-btn-view"
-                            >
-                              查看
-                            </button>
-                            {rh.auditStatus === 'PENDING' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleSubmitApproval(rh)}
-                                className="mw-qft-btn-view inline-flex items-center gap-1"
-                              >
-                                <Send className="h-3 w-3" />
-                                审批
-                              </button>
-                            )}
-                            {rh.auditStatus === 'APPROVED' && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setModalError(null);
-                                  // 底价被遮蔽时不要预填任何金额：房东底价留空由服务端回退到真值，
-                                  // 挂牌月租留空交必填校验，避免把 5000 / 4000 写成正式房源的价格。
-                                  const priceKnown =
-                                    rh.expectedPrice != null &&
-                                    rh.expectedPrice !== REDACTED_MONEY;
-                                  setConvertForm({
-                                    communityId: '',
-                                    doorNumber: rh.doorNumber || '',
-                                    roomNumber: rh.businessType === 'JOINT' ? 'A卧' : '整套',
-                                    pricingAmount: priceKnown ? (rh.expectedPrice as string) : '',
-                                    ownerFloorPrice: priceKnown ? (rh.expectedPrice as string) : '',
-                                  });
-                                  setConvertTarget(rh);
-                                }}
-                                className="mw-qft-btn-view inline-flex items-center gap-1"
-                              >
-                                <CheckCircle2 className="h-3 w-3" />
-                                转正式
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setModalError(null);
-                                setFollowNote('');
-                                setFollowTarget(rh);
-                              }}
-                              className="mw-qft-btn-view inline-flex items-center gap-1"
-                            >
-                              <MessageSquarePlus className="h-3 w-3" />
-                              跟进
-                              {(rh.followUpLogs?.length ?? 0) > 0 && (
-                                <span className="rounded-full bg-[#e4eeff] px-1 text-[10px] font-semibold text-[#185bb1]">
-                                  {rh.followUpLogs?.length}
-                                </span>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                setOpenRowMenu({
-                                  id: rh.id,
-                                  x: Math.min(rect.right - 148, window.innerWidth - 160),
-                                  y: Math.min(rect.bottom + 6, window.innerHeight - 200),
-                                });
-                              }}
-                              className="mw-qft-btn-more"
-                            >
-                              更多
-                              <ChevronDown className="h-3 w-3" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
+                  pagedHousings.map((rh) => (
+                    <tr key={rh.id}>
+                      <td className="px-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`选择储备房源 ${rh.propertyAddress}`}
+                          checked={selectedIds.includes(rh.id)}
+                          onChange={(e) =>
+                            setSelectedIds(
+                              e.target.checked ? [...selectedIds, rh.id] : selectedIds.filter((id) => id !== rh.id),
+                            )
+                          }
+                        />
+                      </td>
+                      {visibleHousingColumns.map((column) => (
+                        <React.Fragment key={column.key}>{renderHousingCell(column.key, rh)}</React.Fragment>
+                      ))}
+                    </tr>
+                  ))
                 )}
               </tbody>
             </table>
@@ -1040,7 +1360,7 @@ export function ReserveHousingTab({
           className="w-full shrink-0 space-y-2 border-t border-[#e5eaf2] px-4 py-3 text-[12px] lg:w-[300px] lg:border-l lg:border-t-0"
         >
           <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
-            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">房源增量分析（全部房源）</h4>
+            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">{RESERVE_HOUSING_PANEL_TITLES.increment}</h4>
             <p className="mt-0.5 text-[10.5px] text-[#8b8fa3]">{RESERVE_HOUSING_CHART_FORM_PENDING}</p>
             <table className="mt-1.5 w-full text-[11.5px] tabular-nums">
               <tbody>
@@ -1055,7 +1375,7 @@ export function ReserveHousingTab({
           </section>
 
           <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
-            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">当前员工录入分析</h4>
+            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">{RESERVE_HOUSING_PANEL_TITLES.currentMember}</h4>
             <div className="mt-1 flex justify-between text-[11.5px] text-[#647189]">
               <span>本月录入</span>
               <span className="font-mono text-[#191b2e]">{rankings?.reserveHousingForCurrentMember.thisMonthCount ?? 0}</span>
@@ -1067,29 +1387,59 @@ export function ReserveHousingTab({
           </section>
 
           <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
-            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">本月录入房源排名分析</h4>
-            <table className="mt-1.5 w-full text-[11.5px] tabular-nums">
-              <thead>
-                <tr className="text-[10.5px] text-[#8b8fa3]">
-                  <th className="text-left font-normal">员工</th>
-                  <th className="text-right font-normal">本月</th>
-                  <th className="text-right font-normal">在池</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(rankings?.rankings ?? []).slice(0, 5).map((r) => (
-                  <tr key={r.memberId}>
-                    <td className="max-w-[140px] truncate py-0.5 text-[#4f5368]">{r.displayName}</td>
-                    <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingThisMonthCount}</td>
-                    <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingCount}</td>
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-[12.5px] font-semibold text-[#191b2e]">{RESERVE_HOUSING_PANEL_TITLES.monthlyRanking}</h4>
+              <button
+                type="button"
+                aria-expanded={!rankingCollapsed}
+                onClick={() => setRankingCollapsed((v) => !v)}
+                className="text-[11px] text-[#185bb1]"
+              >
+                {rankingCollapsed ? '展开' : '折叠'}
+              </button>
+            </div>
+            {!rankingCollapsed && (
+              <table className="mt-1.5 w-full text-[11.5px] tabular-nums">
+                <thead>
+                  <tr className="text-[10.5px] text-[#8b8fa3]">
+                    <th className="text-left font-normal">员工</th>
+                    <th className="text-right font-normal">本月</th>
+                    <th className="text-right font-normal">在池</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {(rankings?.rankings ?? []).slice(0, 5).map((r) => (
+                    <tr key={r.memberId}>
+                      <td className="max-w-[140px] truncate py-0.5 text-[#4f5368]">{r.displayName}</td>
+                      <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingThisMonthCount}</td>
+                      <td className="py-0.5 text-right font-mono text-[#191b2e]">{r.reserveHousingCount}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </section>
 
           <section className="rounded-[10px] border border-[#e5eaf2] bg-white p-3">
-            <h4 className="text-[12.5px] font-semibold text-[#191b2e]">跟进信息</h4>
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-[12.5px] font-semibold text-[#191b2e]">{RESERVE_HOUSING_PANEL_TITLES.followUps}</h4>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setToolNotice('跟进添加表单待采集，未发起写请求')}
+                  className="text-[11px] text-[#185bb1]"
+                >
+                  添加
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setToolNotice('跟进信息更多内容待采集')}
+                  className="text-[11px] text-[#185bb1]"
+                >
+                  更多&gt;&gt;
+                </button>
+              </div>
+            </div>
             {recentFollowUps.length === 0 ? (
               <p className="mt-1 text-[11.5px] text-[#8b8fa3]">暂无跟进记录</p>
             ) : (
@@ -1162,6 +1512,19 @@ export function ReserveHousingTab({
         </div>
       )}
 
+      <ReserveHousingListCustomizeModal
+        open={listCustomizeOpen}
+        selectedKeys={visibleCustomizeKeys}
+        onClose={() => setListCustomizeOpen(false)}
+        onSave={(next) => {
+          setVisibleCustomizeKeys(next);
+          setListCustomizeOpen(false);
+          setToolNotice('列表自定义已保存，仅对当前用户生效');
+        }}
+      />
+
+      <ReserveHousingUserGuideModal open={userGuideOpen} onClose={() => setUserGuideOpen(false)} />
+
       <ReserveHousingFormModal
         open={formOpen}
         mode={formMode}
@@ -1173,6 +1536,7 @@ export function ReserveHousingTab({
         onPlateTypeChange={setFormPlateType}
         stores={stores || []}
         members={members}
+        propertyOptions={(communities || []).map((c) => c.communityName)}
         saving={saving}
         error={modalError}
         onSubmit={(e) => {
@@ -1283,49 +1647,14 @@ export function ReserveHousingTab({
         </div>
       )}
 
-      {operationLogsOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <div className="w-full max-w-2xl space-y-3 rounded-[16px] bg-white p-5 text-[12px] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2">
-              <h3 className="text-[15px] font-semibold text-[#191b2e]">操作日志</h3>
-              <button
-                type="button"
-                aria-label="关闭操作日志"
-                onClick={() => setOperationLogsOpen(false)}
-                className="rounded p-1 text-[#8b8fa3]"
-              >
-                ×
-              </button>
-            </div>
-            {operationLogs.length === 0 ? (
-              <p className="py-6 text-center text-[12px] text-[#8b8fa3]">暂无操作日志</p>
-            ) : (
-              <table className="w-full text-[11.5px]">
-                <thead>
-                  <tr className="text-[#8b8fa3]">
-                    <th className="text-left font-normal">时间</th>
-                    <th className="text-left font-normal">操作人</th>
-                    <th className="text-left font-normal">动作</th>
-                    <th className="text-left font-normal">摘要</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {operationLogs.map((log) => (
-                    <tr key={log.id}>
-                      <td className="py-1 font-mono text-[#647189]">{log.operatedAt.slice(0, 16).replace('T', ' ')}</td>
-                      <td className="py-1 text-[#191b2e]">{log.operatorName}</td>
-                      <td className="py-1 text-[#4f5368]">{log.actionCode}</td>
-                      <td className="max-w-[240px] truncate py-1 text-[#4f5368]" title={log.summary ?? ''}>
-                        {log.summary || '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </div>
-      )}
+      <ReserveHousingOperationLogModal
+        open={operationLogsOpen}
+        logs={operationLogs}
+        stores={stores || []}
+        propertyOptions={(communities || []).map((c) => c.communityName)}
+        onSearch={() => void openOperationLogs()}
+        onClose={() => setOperationLogsOpen(false)}
+      />
 
       {batchSalesmanOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
@@ -1518,8 +1847,8 @@ export function ReserveHousingTab({
               <span className="text-[#647189]">来源渠道：</span>
               <span className="text-[#191b2e]">
                 {detailHousing.sourceChannelCode
-                  ? CRM_SOURCE_CHANNEL_LABELS[detailHousing.sourceChannelCode] || detailHousing.sourceChannelCode
-                  : '—'}
+                  ? formatReserveHousingSourceChannel(detailHousing.sourceChannelCode)
+                    : '—'}
               </span>
             </div>
             <div>

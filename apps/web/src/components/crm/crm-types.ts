@@ -33,7 +33,11 @@ export interface ReserveHousingRow {
   expectedPayment?: string | null;
   entrustType?: string | null;
   keyNote?: string | null;
+  ownerSalutation?: string | null;
   detailInfo?: Record<string, string | null> | null;
+  trusteeshipInfo?: Record<string, string | null> | null;
+  remark?: string | null;
+  housingStatus?: string | null;
   ownerSurname: string | null;
   ownerPhoneMasked: string | null;
   sourceChannelCode: string | null;

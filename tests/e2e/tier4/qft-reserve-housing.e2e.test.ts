@@ -142,27 +142,28 @@ describe('QFT 储备房源对齐全房通', () => {
           const headers = await browser.evaluate(() =>
             Array.from(document.querySelectorAll('.mw-qft-table thead th')).map((th) => th.textContent?.trim() ?? ''),
           );
-          expect(headers).toEqual(
-            expect.arrayContaining([
-              '店面',
-              '区域',
-              '物业地址',
-              '商圈',
-              '门牌号',
-              '户型',
-              '建筑面积',
-              '装饰情况',
-              '业主姓氏',
-              '业主底价',
-              '来源渠道',
-              '业务员',
-              '录入日期',
-              '录入人员',
-              '跟进人',
-              '房源状态',
-              '其他操作',
-            ]),
-          );
+          // 第一列是表头全选框，其后按 batch-E 9.1 原文顺序锁定。
+          expect(headers.slice(1)).toEqual([
+            '店面',
+            '区域',
+            '物业地址',
+            '商圈',
+            '门牌号',
+            '户型',
+            '建筑面积',
+            '装修情况',
+            '业主姓氏',
+            '业主报价（元）',
+            '来源渠道',
+            '业务员',
+            '录入日期',
+            '录入人员',
+            '钥匙',
+            '跟进人',
+            '房源状态',
+            '',
+            '其他操作',
+          ]);
         } finally {
           await browser.close();
         }

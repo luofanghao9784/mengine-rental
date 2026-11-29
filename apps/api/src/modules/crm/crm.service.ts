@@ -85,9 +85,9 @@ export const RESERVE_HOUSING_EXPORT_HEADERS = [
   '门牌号',
   '户型',
   '建筑面积',
-  '装饰情况',
+  '装修情况',
   '业主姓氏',
-  '业主底价',
+  '业主报价（元）',
   '来源渠道',
   '业务员',
   '录入日期',
@@ -332,7 +332,11 @@ export class CrmService {
       expectedPayment: r.expectedPayment ?? null,
       entrustType: r.entrustType ?? null,
       keyNote: r.keyNote ?? null,
+      ownerSalutation: r.ownerSalutation ?? null,
       detailInfo: r.detailInfo && typeof r.detailInfo === 'object' ? r.detailInfo : null,
+      trusteeshipInfo: r.trusteeshipInfo && typeof r.trusteeshipInfo === 'object' ? r.trusteeshipInfo : null,
+      remark: r.remark ?? null,
+      housingStatus: r.housingStatus ?? null,
       ownerSurname: r.ownerSurname,
       // 只出掩码，响应里永远不出现 ownerPhoneEncrypted。
       ownerPhoneMasked: r.ownerPhoneMasked,
@@ -369,9 +373,16 @@ export class CrmService {
     if (input.expectedPayment !== undefined) data.expectedPayment = input.expectedPayment;
     if (input.entrustType !== undefined) data.entrustType = input.entrustType;
     if (input.keyNote !== undefined) data.keyNote = input.keyNote;
+    if (input.ownerSalutation !== undefined) data.ownerSalutation = input.ownerSalutation;
     if (input.detailInfo !== undefined) {
       data.detailInfo = input.detailInfo === null ? Prisma.DbNull : (input.detailInfo as Prisma.InputJsonValue);
     }
+    if (input.trusteeshipInfo !== undefined) {
+      data.trusteeshipInfo =
+        input.trusteeshipInfo === null ? Prisma.DbNull : (input.trusteeshipInfo as Prisma.InputJsonValue);
+    }
+    if (input.remark !== undefined) data.remark = input.remark;
+    if (input.housingStatus !== undefined) data.housingStatus = input.housingStatus;
     return data;
   }
 

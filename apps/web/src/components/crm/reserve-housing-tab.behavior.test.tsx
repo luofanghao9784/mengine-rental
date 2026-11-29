@@ -182,10 +182,10 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
 
     const form = document.body.querySelector('form[aria-label="编辑储备房源"]') as HTMLFormElement | null;
     expect(form).toBeTruthy();
-    const priceInput = form!.querySelector('input[aria-label="业主底价"]') as HTMLInputElement;
+    const priceInput = form!.querySelector('input[aria-label="业主报价"]') as HTMLInputElement;
     expect(priceInput.disabled).toBe(true);
     expect(priceInput.required).toBe(false);
-    expect(priceInput.placeholder).toBe('无权查看，保持原底价');
+    expect(priceInput.placeholder).toBe('无权查看，保持原报价');
     expect(form!.checkValidity()).toBe(true);
 
     await act(async () => {
@@ -287,5 +287,47 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(convertCall).toBeTruthy();
     const body = convertCall?.[1]?.body as Record<string, unknown>;
     expect(body.ownerFloorPrice).toBeNull();
+  });
+
+  it('待采集入口只提示待采集，不发起写请求', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '添加').click();
+    });
+    await settle(2);
+    expect(container!.textContent).toContain('跟进添加表单待采集，未发起写请求');
+
+    await act(async () => {
+      buttonByText(container!, '更多>>').click();
+    });
+    await settle(2);
+    expect(container!.textContent).toContain('跟进信息更多内容待采集');
+
+    await act(async () => {
+      buttonByText(container!, '列表自定义').click();
+    });
+    await settle(2);
+    const customizeDialog = document.body.querySelector('[role="dialog"][aria-label="列表自定义"]');
+    expect(customizeDialog?.getAttribute('aria-label')).toBe('列表自定义');
+    await act(async () => {
+      buttonByText(customizeDialog!, '保存').click();
+    });
+    await settle(2);
+    expect(container!.textContent).toContain('列表自定义已保存，仅对当前用户生效');
+
+    await act(async () => {
+      buttonByText(container!, '录入房源').click();
+    });
+    await settle(2);
+    const addProperty = buttonByText(document.body, '添加物业');
+    expect(addProperty.disabled).toBe(true);
+    await act(async () => {
+      addProperty.click();
+    });
+    await settle(2);
+
+    expect(apiRequest).not.toHaveBeenCalled();
   });
 });
