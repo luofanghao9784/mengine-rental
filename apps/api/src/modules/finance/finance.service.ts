@@ -345,12 +345,11 @@ export class FinanceService {
     const incomeCoupon = pick(isRecv, couponOf);
     const incomeEarnest = pick(isRecv, earnestOf);
     const incomeFee = pick(isRecv, (b) => toMoneyStr(b.serviceFeeAmount ?? 0));
-    const companyOwed = '0.00';
     const expenseReal = pick(isPay, (b) => toMoneyStr(b.realAmount));
     const expensePayable = pick(isPay, (b) => toMoneyStr(b.receivableAmount));
     const expenseFee = pick(isPay, (b) => toMoneyStr(b.serviceFeeAmount ?? 0));
-    const thirdPartyOwed = '0.00';
     const redacted = [incomeReceivable, incomeCoupon, incomeEarnest, incomeFee].includes(REDACTED_MONEY);
+    const companyOwed = redacted ? REDACTED_MONEY : '0.00';
     const summaryReceived = redacted
       ? REDACTED_MONEY
       : toMoneyStr(
@@ -361,6 +360,7 @@ export class FinanceService {
             .plus(toDecimal(companyOwed)),
         );
     const expenseRedacted = [expensePayable, expenseFee].includes(REDACTED_MONEY);
+    const thirdPartyOwed = expenseRedacted ? REDACTED_MONEY : '0.00';
     const summaryPaid = expenseRedacted
       ? REDACTED_MONEY
       : toMoneyStr(toDecimal(expensePayable).plus(toDecimal(expenseFee)).plus(toDecimal(thirdPartyOwed)));
