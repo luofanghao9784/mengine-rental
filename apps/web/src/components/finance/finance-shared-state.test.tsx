@@ -179,6 +179,16 @@ function textIncludes(scope: ParentNode, fragment: string): boolean {
   return (scope.textContent ?? '').includes(fragment);
 }
 
+function summaryRowTexts(scope: ParentNode): string[] {
+  return Array.from(scope.querySelectorAll('div'))
+    .map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim())
+    .filter(
+      (text) =>
+        (text.startsWith('收入汇总：') && !text.includes('支出汇总')) ||
+        (text.startsWith('支出汇总：') && !text.includes('收入汇总')),
+    );
+}
+
 async function settle() {
   for (let i = 0; i < 8; i += 1) {
     await act(async () => {
@@ -597,7 +607,7 @@ describe('财务页拆标签后的共享状态', () => {
         .filter((label) => ['全部展开', '关账', '导入备注', '导出汇总', '导出明细'].includes(label));
 
     await mount();
-    expect(toolbarLabels()).not.toContain('关账');
+    expect(toolbarLabels().includes('关账')).toBe(false);
 
     await goto('unposted');
     expect(toolbarLabels()).toEqual(['全部展开', '导入备注', '导出汇总', '导出明细']);
@@ -606,10 +616,10 @@ describe('财务页拆标签后的共享状态', () => {
     expect(toolbarLabels()).toEqual(['全部展开', '关账', '导入备注', '导出汇总', '导出明细']);
 
     await goto('reversals');
-    expect(toolbarLabels()).not.toContain('关账');
+    expect(toolbarLabels().includes('关账')).toBe(false);
 
     await goto('bills');
-    expect(toolbarLabels()).not.toContain('关账');
+    expect(toolbarLabels().includes('关账')).toBe(false);
   });
 
   it('流水翻页取服务端 total，展开汇总时请求 bills/balance-summary 并展示六项/四项原文', async () => {
@@ -735,7 +745,12 @@ describe('财务页拆标签后的共享状态', () => {
     await settle();
     await clickText(host, '展开收支余额统计');
     await settle();
-    expect(host.textContent).toContain('收入汇总：应收 ***｜代金券 ***｜定金抵扣 ***｜技术服务费结算 ***｜公司欠他人 ***｜汇总实收 ***');
+    expect(
+      textIncludes(
+        host,
+        '收入汇总：应收 ***｜代金券 ***｜定金抵扣 ***｜技术服务费结算 ***｜公司欠他人 ***｜汇总实收 ***',
+      ),
+    ).toBe(true);
     expect(host.textContent).not.toContain('NaN');
   });
 
@@ -756,7 +771,12 @@ describe('财务页拆标签后的共享状态', () => {
     expect(paths().filter((path) => path.startsWith('/api/v1/finance/bills/balance-summary'))).toEqual([
       `/api/v1/finance/bills/balance-summary?${filters}`,
     ]);
-    expect(host.textContent).toContain('应收 +350.00');
+    expect(
+      textIncludes(
+        host,
+        '收入汇总：应收 +350.00｜代金券 0.00｜定金抵扣 0.00｜技术服务费结算 0.00｜公司欠他人 0.00｜汇总实收 0.00',
+      ),
+    ).toBe(true);
   });
 
   it('未删除的作废账单显示已作废并禁用核销', async () => {
@@ -1146,7 +1166,7 @@ describe('财务页拆标签后的共享状态', () => {
     await settle();
     expect(textIncludes(host, '收支余额统计加载中…')).toBe(true);
     expect(host.textContent).not.toContain('NaN');
-    expect(host.textContent).not.toContain('收入汇总');
+    expect(summaryRowTexts(host)).toEqual([]);
   });
 
   it('流水汇总请求失败时显示破折号而不是本页求和', async () => {
@@ -1165,7 +1185,7 @@ describe('财务页拆标签后的共享状态', () => {
     await settle();
     expect(textIncludes(host, '收支余额统计加载失败：—')).toBe(true);
     expect(host.textContent).not.toContain('NaN');
-    expect(host.textContent).not.toContain('收入汇总');
+    expect(summaryRowTexts(host)).toEqual([]);
   });
 
   it('流水换筛选后新汇总未返回时不显示旧值或本页求和', async () => {
@@ -1206,8 +1226,13 @@ describe('财务页拆标签后的共享状态', () => {
     });
     await settle();
     expect(textIncludes(host, '收支余额统计加载中…')).toBe(true);
-    expect(host.textContent).not.toContain('+400.00');
-    expect(host.textContent).not.toContain('收入汇总');
+    expect(
+      textIncludes(
+        host,
+        '收入汇总：应收 +400.00｜代金券 0.00｜定金抵扣 0.00｜技术服务费结算 0.00｜公司欠他人 0.00｜汇总实收 400.00',
+      ),
+    ).toBe(false);
+    expect(summaryRowTexts(host)).toEqual([]);
   });
 
   it('单笔核销弹窗的收支方式含现金，选现金后请求体 paymentMethodCode 为 cash', async () => {
@@ -1553,7 +1578,9 @@ describe('财务页拆标签后的共享状态', () => {
     const closeButton = buttonByText(host, '关账');
     expect(closeButton.disabled).toBe(false);
     expect(closeButton.title).toBe('');
-    expect(closeButton.className).toContain('mw-btn-primary');
+    expect(closeButton.className).toBe(
+      'mw-btn-primary inline-flex h-[28px] items-center gap-1 px-2.5 text-[11.5px] font-medium',
+    );
     const flowsBefore = apiRequest.mock.calls.length;
     await act(async () => {
       closeButton.click();

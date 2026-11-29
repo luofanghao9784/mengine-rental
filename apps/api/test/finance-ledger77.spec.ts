@@ -62,11 +62,11 @@ describe('第 7 批 7.7：记账弹窗落账与信息技术服务费 3‰（D19 
       token: adminToken,
       body: { mode: 'COMPANY' },
     });
-    expect([200, 201]).toContain(setCtx.status);
+    expect(setCtx.status).toBe(200);
     const subjects = await req('GET', '/api/v1/finance/fee-subjects', { token: adminToken });
     expect(subjects.status).toBe(200);
     feeSubjectId = subjects.json.data[0]?.id as string;
-    expect(feeSubjectId).toBeTruthy();
+    expect(feeSubjectId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 
   afterAll(async () => {

@@ -56,6 +56,10 @@ function optionTexts(select: HTMLSelectElement): string[] {
   return Array.from(select.options).map((option) => (option.textContent ?? '').trim());
 }
 
+function textIncludes(scope: ParentNode, fragment: string): boolean {
+  return (scope.textContent ?? '').includes(fragment);
+}
+
 function Harness() {
   const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }));
   return (
@@ -114,7 +118,7 @@ describe('D22 财务页头「记账」弹窗', () => {
     await mount();
     const el = dialog();
     expect(el.querySelector('h2')?.textContent).toBe('记账');
-    expect(el.textContent).not.toContain('应收种类');
+    expect(textIncludes(el, '应收种类')).toBe(false);
     expect(buttonByText(el, '取消')).toBeInstanceOf(HTMLButtonElement);
     expect(buttonByText(el, '保存（不生成流水）')).toBeInstanceOf(HTMLButtonElement);
     expect(buttonByText(el, '保存（生成流水）')).toBeInstanceOf(HTMLButtonElement);
@@ -136,9 +140,9 @@ describe('D22 财务页头「记账」弹窗', () => {
       reals[0].dispatchEvent(new Event('input', { bubbles: true }));
     });
     await settle();
-    expect(el.textContent).toContain(
-      '线上收款按 3‰ 预扣「信息技术服务费（商户）」 ¥8.14，流水实收付金额 ¥2704.66',
-    );
+    expect(
+      textIncludes(el, '线上收款按 3‰ 预扣「信息技术服务费（商户）」 ¥8.14，流水实收付金额 ¥2704.66'),
+    ).toBe(true);
   });
 
   it('未收付模式只保留缩短字段：明细表去掉种类/原因与实收付金额，按钮只剩取消/保存', async () => {
@@ -155,13 +159,13 @@ describe('D22 财务页头「记账」弹窗', () => {
     await settle();
 
     expect(headers(el)).toEqual(['收支类型', '明细', '应收付金额', '操作']);
-    expect(el.textContent).not.toContain('种类/原因');
-    expect(el.textContent).not.toContain('实收付金额');
-    expect(el.textContent).not.toContain('入账日期');
-    expect(el.textContent).not.toContain('剩余待收付金额');
-    expect(el.textContent).not.toContain('交易方式');
-    expect(el.textContent).not.toContain('最多上传30张');
-    expect(el.textContent).toContain('备注');
+    expect(textIncludes(el, '种类/原因')).toBe(false);
+    expect(textIncludes(el, '实收付金额')).toBe(false);
+    expect(textIncludes(el, '入账日期')).toBe(false);
+    expect(textIncludes(el, '剩余待收付金额')).toBe(false);
+    expect(textIncludes(el, '交易方式')).toBe(false);
+    expect(textIncludes(el, '最多上传30张')).toBe(false);
+    expect(textIncludes(el, '备注')).toBe(true);
     expect(Array.from(el.querySelectorAll('footer button')).map((button) => button.textContent?.trim())).toEqual([
       '取消',
       '保存',
@@ -174,8 +178,8 @@ describe('D22 财务页头「记账」弹窗', () => {
     const input = el.querySelector('input[type="file"]');
     expect(input?.getAttribute('data-max-count')).toBe('30');
     expect(input?.getAttribute('data-max-bytes')).toBe(String(5 * 1024 * 1024));
-    expect(el.textContent).toContain('最多上传30张，支持png、jpg、GIF格式，每张不超过5M');
-    expect(el.textContent).not.toContain('最多上传5张');
+    expect(textIncludes(el, '最多上传30张，支持png、jpg、GIF格式，每张不超过5M')).toBe(true);
+    expect(textIncludes(el, '最多上传5张')).toBe(false);
   });
 
   it('种类/原因支模式按 5.1 订正：其他类支出无残留采购子项，分公司/股东/普租子项正确', async () => {
@@ -189,19 +193,19 @@ describe('D22 财务页头「记账」弹窗', () => {
     await settle();
     const reason = selectByLabel(el, '种类/原因');
     const labels = optionTexts(reason);
-    expect(labels).toContain('还款给分公司');
-    expect(labels).toContain('借款给分公司');
-    expect(labels).toContain('股东分红');
-    expect(labels).toContain('普租抵扣定金');
+    expect(labels.includes('还款给分公司')).toBe(true);
+    expect(labels.includes('借款给分公司')).toBe(true);
+    expect(labels.includes('股东分红')).toBe(true);
+    expect(labels.includes('普租抵扣定金')).toBe(true);
     const groups = Array.from(reason.querySelectorAll('optgroup'));
     const otherExpense = groups.find((group) => group.getAttribute('label') === '其他类支出');
-    expect(otherExpense).toBeDefined();
+    expect(otherExpense?.getAttribute('label')).toBe('其他类支出');
     expect(Array.from(otherExpense!.querySelectorAll('option'))).toEqual([]);
     for (const group of groups.filter((item) => item.getAttribute('label') !== '采购类支出')) {
       const groupLabels = Array.from(group.querySelectorAll('option')).map((option) => option.textContent?.trim());
-      expect(groupLabels).not.toContain('办公用品采购');
-      expect(groupLabels).not.toContain('维修用品采购');
-      expect(groupLabels).not.toContain('家具电器采购');
+      expect(groupLabels.includes('办公用品采购')).toBe(false);
+      expect(groupLabels.includes('维修用品采购')).toBe(false);
+      expect(groupLabels.includes('家具电器采购')).toBe(false);
     }
   });
 
@@ -236,16 +240,16 @@ describe('D22 财务页头「记账」弹窗', () => {
     await act(async () => {
       buttonByText(el, '租客').click();
     });
-    expect(el.textContent).toContain('缴费次数');
-    expect(el.textContent).not.toContain('账单周期');
-    expect(el.textContent).not.toContain('电话');
+    expect(textIncludes(el, '缴费次数')).toBe(true);
+    expect(textIncludes(el, '账单周期')).toBe(false);
+    expect(textIncludes(el, '电话')).toBe(false);
 
     await act(async () => {
       buttonByText(el, '员工').click();
     });
-    expect(el.textContent).toContain('账单周期');
-    expect(el.textContent).not.toContain('缴费次数');
-    expect(el.textContent).not.toContain('电话');
+    expect(textIncludes(el, '账单周期')).toBe(true);
+    expect(textIncludes(el, '缴费次数')).toBe(false);
+    expect(textIncludes(el, '电话')).toBe(false);
 
     await act(async () => {
       buttonByText(el, '店面').click();
@@ -253,13 +257,13 @@ describe('D22 财务页头「记账」弹窗', () => {
     const storeSelect = Array.from(el.querySelectorAll('select')).find((select) =>
       Array.from(select.options).some((option) => option.textContent?.trim() === '请选择'),
     );
-    expect(storeSelect).toBeDefined();
-    expect(el.textContent).not.toContain('电话');
+    expect(storeSelect instanceof HTMLSelectElement).toBe(true);
+    expect(textIncludes(el, '电话')).toBe(false);
 
     await act(async () => {
       buttonsByText(el, '其他')[1]!.click();
     });
-    expect(el.textContent).toContain('电话');
-    expect(el.textContent).toContain('账单周期');
+    expect(textIncludes(el, '电话')).toBe(true);
+    expect(textIncludes(el, '账单周期')).toBe(true);
   });
 });

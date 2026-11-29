@@ -419,7 +419,9 @@ describe('第 6 批 6.4：添加定金 / 快速记账 / 跟进 / 备忘（D11）
       },
     });
     expect(res.status, JSON.stringify(res.json)).toBe(400);
-    expect(String(res.json.error?.message ?? '')).toContain('Unknown feeSubjectId');
+    expect(res.json.error?.message).toBe(
+      'Unknown feeSubjectId 00000000-0000-4000-8000-000000000099',
+    );
 
     const bills = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.financeBill.findMany({ where: { roomId: room.roomId }, select: { id: true } }),
