@@ -193,9 +193,16 @@ describe('登记租客弹窗的缴费方式提交值', () => {
     await clickButton(container, '核对账单');
     const rows = container.querySelectorAll('tbody tr');
     expect(rows).toHaveLength(2);
-    // 预览第一行固定显示独立押金单。
-    expect(rows[0]?.textContent).toContain('缴纳押金');
-    expect(rows[0]?.textContent).toContain('3000.00');
+    const depositCells = Array.from(rows[0]?.querySelectorAll('td') ?? []).map((td) => td.textContent?.trim());
+    expect(depositCells).toEqual([
+      '缴纳押金',
+      '2026-12-01 ~ 2027-11-30',
+      '2026-12-01',
+      '—',
+      '¥3000.00',
+      '—',
+      '¥3000.00',
+    ]);
 
     await clickButton(container, '确认签约并生成账单');
 
@@ -230,8 +237,15 @@ describe('登记租客弹窗的缴费方式提交值', () => {
     await clickButton(container, '核对账单');
     const rows = container.querySelectorAll('tbody tr');
     expect(rows).toHaveLength(2);
-    expect(rows[0]?.textContent).toContain('缴纳押金');
-    expect(rows[0]?.textContent).toContain('***');
-    expect(rows[0]?.textContent).not.toContain('3000.00');
+    const depositCells = Array.from(rows[0]?.querySelectorAll('td') ?? []).map((td) => td.textContent?.trim());
+    expect(depositCells).toEqual([
+      '缴纳押金',
+      '2026-12-01 ~ 2027-11-30',
+      '2026-12-01',
+      '—',
+      '***',
+      '—',
+      '***',
+    ]);
   });
 });
