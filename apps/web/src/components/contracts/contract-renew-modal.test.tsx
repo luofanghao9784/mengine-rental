@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ContractRenewModal,
   nextRenewStartDate,
+  previousRenewContractEnd,
   shouldShowEarlyRenewConfirm,
 } from '@/components/contracts/contract-renew-modal';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
@@ -283,5 +284,102 @@ describe('租客续约弹窗 QFT', () => {
       preview.click();
     });
     expect(previewCalls).toBe(0);
+  });
+
+  it('i contractEnd 打码时用 renewalStartDate 前一天判断早续约，确认框文案与起始日一致，点继续后不再出现', async () => {
+    apiRequest.mockImplementation(async (path: string) => {
+      const url = String(path);
+      if (url.includes('renewal-hint')) {
+        return {
+          data: {
+            creditRatingLabel: '-',
+            creditReportConnected: false,
+            moveInDate: null,
+            renewalStartDate: '2027-06-01',
+            totalRentPayments: 0,
+            overdueCount: 0,
+            maxOverdueDays: 0,
+          },
+        };
+      }
+      if (url.includes('contract-templates')) return { data: [] };
+      return { data: {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ContractRenewModal
+            contract={{ ...BASE, contractStart: '***', contractEnd: '***' }}
+            onClose={() => undefined}
+            onCompleted={() => undefined}
+            todayIso="2026-11-29"
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(shouldShowEarlyRenewConfirm(previousRenewContractEnd('2027-06-01'), '2026-11-29')).toBe(true);
+    const confirmParagraph = Array.from(host.querySelectorAll('p')).find((p) =>
+      p.textContent?.includes('是否继续续约'),
+    );
+    expect(confirmParagraph).toBeDefined();
+    expect(confirmParagraph?.textContent).toContain('2027-06-01');
+    expect(inputByLabel(host, '合同时间 · 起始日').value).toBe('2027-06-01');
+
+    await act(async () => {
+      buttonByText(host, '继续').click();
+    });
+    await flush();
+
+    expect(
+      Array.from(host.querySelectorAll('p')).filter((p) => p.textContent?.includes('是否继续续约')),
+    ).toHaveLength(0);
+    expect(inputByLabel(host, '合同时间 · 起始日').value).toBe('2027-06-01');
+
+    await flush();
+    expect(
+      Array.from(host.querySelectorAll('p')).filter((p) => p.textContent?.includes('是否继续续约')),
+    ).toHaveLength(0);
+  });
+
+  it('j contractEnd 打码且 renewalStartDate 为 null 时早续约确认框不出现', async () => {
+    apiRequest.mockImplementation(async (path: string) => {
+      const url = String(path);
+      if (url.includes('renewal-hint')) {
+        return {
+          data: {
+            creditRatingLabel: '-',
+            creditReportConnected: false,
+            moveInDate: null,
+            renewalStartDate: null,
+            totalRentPayments: 0,
+            overdueCount: 0,
+            maxOverdueDays: 0,
+          },
+        };
+      }
+      if (url.includes('contract-templates')) return { data: [] };
+      return { data: {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ContractRenewModal
+            contract={{ ...BASE, contractStart: '***', contractEnd: '***' }}
+            onClose={() => undefined}
+            onCompleted={() => undefined}
+            todayIso="2026-11-29"
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(
+      Array.from(host.querySelectorAll('p')).filter((p) => p.textContent?.includes('是否继续续约')),
+    ).toHaveLength(0);
   });
 });
