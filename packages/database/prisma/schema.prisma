@@ -396,6 +396,7 @@ model Company {
   roomMediaAssets          RoomMediaAsset[]
   roomFollowUpRecords       RoomFollowUpRecord[]
   roomMemoReminders         RoomMemoReminder[]
+  roomDepositRecords        RoomDepositRecord[]
   systemAnnouncements       SystemAnnouncement[]
   adminApprovalApps         AdminApprovalApplication[]
   hrJobDuties               HrJobDuty[]
@@ -1167,6 +1168,7 @@ model Room {
   mediaAssets              RoomMediaAsset[]
   followUpRecords          RoomFollowUpRecord[]
   memoReminders            RoomMemoReminder[]
+  depositRecords           RoomDepositRecord[]
   satisfactionReviews      WechatSatisfactionReview[]
   butlerAssignmentRecords  ButlerAssignmentRecord[]
   decorateReports          DecorateReport[]
@@ -1704,6 +1706,7 @@ model FinanceBill {
   invoiceRecords  InvoiceRecord[]
   incomePlanPeriods IncomeExpenditurePlanPeriod[]
   collectionRecords FinanceCollectionRecord[]
+  depositRecord     RoomDepositRecord?
 
   @@unique([companyId, billCode])
   @@index([companyId, billStatus, tradeDirection, tradeDate])
@@ -2444,6 +2447,8 @@ model RoomFollowUpRecord {
   roomId         String   @map("room_id") @db.Uuid
   followType     String   @default("GENERAL") @map("follow_type") @db.VarChar(32)
   content        String   @db.Text
+  audioUrl       String?  @map("audio_url") @db.VarChar(512)
+  imageUrls      Json?    @map("image_urls")
   authorMemberId String?  @map("author_member_id") @db.Uuid
   authorName     String   @map("author_name") @db.VarChar(80)
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -2453,6 +2458,44 @@ model RoomFollowUpRecord {
 
   @@index([companyId, roomId, createdAt])
   @@map("room_follow_up_records")
+}
+
+/// 全房通「添加定金」表单的落库明细。金额同时落一张 DEPOSIT_EARNEST 应收账单。
+model RoomDepositRecord {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId          String    @map("company_id") @db.Uuid
+  roomId             String    @map("room_id") @db.Uuid
+  billId             String?   @unique @map("bill_id") @db.Uuid
+  depositAmount      Decimal   @map("deposit_amount") @db.Decimal(14, 2)
+  depositAt          DateTime  @map("deposit_at") @db.Timestamptz(6)
+  validUntil         DateTime  @map("valid_until") @db.Date
+  paymentMode        String    @default("OFFLINE") @map("payment_mode") @db.VarChar(16)
+  customerName       String    @map("customer_name") @db.VarChar(80)
+  idType             String    @map("id_type") @db.VarChar(32)
+  idNumberEncrypted  String?   @map("id_number_encrypted") @db.VarChar(512)
+  idNumberHash       String?   @map("id_number_hash") @db.Char(64)
+  idNumberMasked     String?   @map("id_number_masked") @db.VarChar(64)
+  customerPhoneHash  String?   @map("customer_phone_hash") @db.Char(64)
+  customerPhoneMasked String?  @map("customer_phone_masked") @db.VarChar(32)
+  contractStart      DateTime  @map("contract_start") @db.Date
+  contractEnd        DateTime  @map("contract_end") @db.Date
+  leaseTermCode      String    @map("lease_term_code") @db.VarChar(16)
+  agreedRent         Decimal   @map("agreed_rent") @db.Decimal(14, 2)
+  paymentMethodCode  String    @map("payment_method_code") @db.VarChar(16)
+  agreedDeposit      Decimal   @map("agreed_deposit") @db.Decimal(14, 2)
+  giftDays           Int       @default(0) @map("gift_days")
+  salesmanMemberId   String?   @map("salesman_member_id") @db.Uuid
+  helperMemberId     String?   @map("helper_member_id") @db.Uuid
+  remark             String?   @db.Text
+  createdByMemberId  String?   @map("created_by_member_id") @db.Uuid
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  room    Room        @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  bill    FinanceBill? @relation(fields: [billId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, roomId, createdAt])
+  @@map("room_deposit_records")
 }
 
 model RoomMemoReminder {

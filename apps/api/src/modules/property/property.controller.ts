@@ -23,8 +23,11 @@ import {
   BusinessTypeSchema,
   ConfigScopeTypeSchema,
   CreateCommunityRequestSchema,
+  CreateRoomDepositRecordRequestSchema,
   CreateRoomFollowUpRequestSchema,
   CreateRoomMemoRequestSchema,
+  CreateRoomQuickAccountingRequestSchema,
+  CreateRoomQrUploadTokenRequestSchema,
   GrantCouponRequestSchema,
   ImportRoomsExcelSchema,
   RefundDepositRequestSchema,
@@ -1005,8 +1008,23 @@ export class PropertyController {
   @Post('rooms/:roomId/media/qr-token')
   @HttpCode(HttpStatus.OK)
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_WRITE)
-  createRoomQrUploadToken(@CurrentTenant() tenant: TenantContext, @Param('roomId', ParseUUIDPipe) roomId: string) {
-    return this.roomMediaService.createQrUploadToken(tenant, roomId);
+  createRoomQrUploadToken(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('roomId', ParseUUIDPipe) roomId: string,
+    @Body(new ZodValidationPipe(CreateRoomQrUploadTokenRequestSchema))
+    body: ReturnType<typeof CreateRoomQrUploadTokenRequestSchema.parse>,
+  ) {
+    return this.roomMediaService.createQrUploadToken(tenant, roomId, body);
+  }
+
+  @Get('rooms/:roomId/attachments')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  listRoomAttachments(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('roomId', ParseUUIDPipe) roomId: string,
+    @Query('spaceTag') spaceTag?: string,
+  ) {
+    return this.roomMediaService.listRoomAttachments(tenant, roomId, spaceTag);
   }
 
   @Patch('rooms/:roomId/media/:mediaId')
@@ -1170,6 +1188,30 @@ export class PropertyController {
     body: ReturnType<typeof DualDepositRegisterSchema.parse>,
   ) {
     return this.propertyService.registerDeposit(tenant, roomId, body);
+  }
+
+  @Post('rooms/:roomId/deposit-records')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermission(AUTH_CODES.LEASE_ROOM_REGISTER_DEPOSIT)
+  createRoomDepositRecord(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('roomId', ParseUUIDPipe) roomId: string,
+    @Body(new ZodValidationPipe(CreateRoomDepositRecordRequestSchema))
+    body: ReturnType<typeof CreateRoomDepositRecordRequestSchema.parse>,
+  ) {
+    return this.propertyService.createRoomDepositRecord(tenant, roomId, body);
+  }
+
+  @Post('rooms/:roomId/quick-accounting')
+  @HttpCode(HttpStatus.CREATED)
+  @RequirePermission(AUTH_CODES.FINANCE_BILL_CREATE)
+  createRoomQuickAccounting(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('roomId', ParseUUIDPipe) roomId: string,
+    @Body(new ZodValidationPipe(CreateRoomQuickAccountingRequestSchema))
+    body: ReturnType<typeof CreateRoomQuickAccountingRequestSchema.parse>,
+  ) {
+    return this.propertyService.createRoomQuickAccounting(tenant, roomId, body);
   }
 
   @Post('rooms/:roomId/deposit')

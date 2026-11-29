@@ -34,12 +34,26 @@ const VIDEO_MIMES: Record<string, string> = {
   'video/webm': 'webm',
 };
 
+const ATTACHMENT_MIMES: Record<string, string> = {
+  ...PHOTO_MIMES,
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/webm': 'webm',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'application/pdf': 'pdf',
+};
+
 interface QrUploadJwtPayload {
   purpose: 'room_media_qr_upload';
   companyId: string;
   roomId: string;
   memberId: string;
   displayName: string;
+  mediaCategory?: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT';
+  spaceTag?: string;
 }
 
 interface MediaAccessJwtPayload {
@@ -197,15 +211,26 @@ export class RoomMediaService {
     };
   }
 
-  private decodeUploadPayload(rawBase64: string, mimeType: string, mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC') {
-    const ext = mediaCategory === 'VIDEO' ? VIDEO_MIMES[mimeType] : PHOTO_MIMES[mimeType];
+  private decodeUploadPayload(
+    rawBase64: string,
+    mimeType: string,
+    mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT',
+  ) {
+    const ext =
+      mediaCategory === 'VIDEO'
+        ? VIDEO_MIMES[mimeType]
+        : mediaCategory === 'ATTACHMENT'
+          ? ATTACHMENT_MIMES[mimeType]
+          : PHOTO_MIMES[mimeType];
     if (!ext) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
         ERROR_CODES.VALIDATION_ERROR,
         mediaCategory === 'VIDEO'
           ? '视频仅支持 MP4、MOV、WebM 格式'
-          : '图片仅支持 PNG、JPG、GIF、WEBP 格式',
+          : mediaCategory === 'ATTACHMENT'
+            ? '附件仅支持图片、音频与 PDF 格式'
+            : '图片仅支持 PNG、JPG、GIF、WEBP 格式',
       );
     }
     const cleaned = rawBase64.replace(/^data:[^;]+;base64,/, '').trim();
@@ -225,7 +250,7 @@ export class RoomMediaService {
     roomId: string,
     actor: { memberId?: string | null; displayName: string },
     input: {
-      mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC';
+      mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT';
       spaceTag: string;
       fileName: string;
       mimeType: string;
@@ -319,7 +344,7 @@ export class RoomMediaService {
     tenant: TenantContext,
     roomId: string,
     input: {
-      mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC';
+      mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT';
       spaceTag: string;
       fileName: string;
       mimeType: string;
@@ -372,7 +397,7 @@ export class RoomMediaService {
   async reorderRoomMedia(
     tenant: TenantContext,
     roomId: string,
-    input: { mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC'; orderedIds: string[] },
+    input: { mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT'; orderedIds: string[] },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       await assertRoomOperationalInScope(
@@ -449,7 +474,11 @@ export class RoomMediaService {
     });
   }
 
-  async createQrUploadToken(tenant: TenantContext, roomId: string) {
+  async createQrUploadToken(
+    tenant: TenantContext,
+    roomId: string,
+    opts?: { mediaCategory?: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT'; spaceTag?: string },
+  ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       await assertRoomOperationalInScope(
         tx as unknown as Prisma.TransactionClient,
@@ -464,20 +493,27 @@ export class RoomMediaService {
       if (!room) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房间不存在或无权操作');
       }
+      const mediaCategory = opts?.mediaCategory ?? 'PHOTO';
+      const spaceTag = opts?.spaceTag ?? '卧室';
       const payload: QrUploadJwtPayload = {
         purpose: 'room_media_qr_upload',
         companyId: tenant.companyId,
         roomId: room.id,
         memberId: tenant.memberId,
         displayName: tenant.displayName,
+        mediaCategory,
+        spaceTag,
       };
       const token = jwt.sign(payload, getJwtSecret(), { expiresIn: '30m' });
       const roomLabel = `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
+      const categoryQuery = mediaCategory === 'PHOTO' ? '' : `&category=${encodeURIComponent(mediaCategory)}`;
       return {
         token,
         expiresInMinutes: 30,
-        uploadPath: `/mobile-upload?token=${encodeURIComponent(token)}`,
+        uploadPath: `/mobile-upload?token=${encodeURIComponent(token)}${categoryQuery}`,
         roomLabel,
+        mediaCategory,
+        spaceTag,
       };
     });
   }
@@ -513,8 +549,9 @@ export class RoomMediaService {
       if (!room) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房源不存在');
       }
+      const category = payload.mediaCategory ?? 'PHOTO';
       const photos = await tx.roomMediaAsset.findMany({
-        where: { roomId: room.id, mediaCategory: 'PHOTO' },
+        where: { roomId: room.id, mediaCategory: category },
         orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
       });
       return {
@@ -522,7 +559,8 @@ export class RoomMediaService {
         roomLabel: `${room.housing.community.communityName} ${room.housing.doorNumber} · ${room.roomNumber}`,
         houseCode: room.houseCode,
         photoCount: photos.length,
-        maxPhotoCount: MAX_ROOM_PHOTOS,
+        maxPhotoCount: category === 'PHOTO' ? MAX_ROOM_PHOTOS : 30,
+        mediaCategory: category,
         items: photos.map((p) => this.formatMediaRow(p, { signAccess: true, memberId: payload.memberId })),
       };
     });
@@ -531,7 +569,7 @@ export class RoomMediaService {
   async uploadViaQrToken(
     token: string,
     input: {
-      mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC';
+      mediaCategory: 'PHOTO' | 'VIDEO' | 'DOC' | 'ATTACHMENT';
       spaceTag: string;
       fileName: string;
       mimeType: string;
@@ -543,8 +581,32 @@ export class RoomMediaService {
       payload.companyId,
       payload.roomId,
       { memberId: payload.memberId, displayName: `${payload.displayName}(扫码传图)` },
-      input,
+      {
+        ...input,
+        mediaCategory: payload.mediaCategory ?? input.mediaCategory,
+        spaceTag: payload.spaceTag ?? input.spaceTag,
+      },
     );
+  }
+
+  async listRoomAttachments(tenant: TenantContext, roomId: string, spaceTag?: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await assertRoomOperationalInScope(
+        tx as unknown as Prisma.TransactionClient,
+        tenant,
+        roomId,
+        '房间不存在或无权操作',
+      );
+      const rows = await tx.roomMediaAsset.findMany({
+        where: {
+          roomId,
+          mediaCategory: 'ATTACHMENT',
+          ...(spaceTag ? { spaceTag } : {}),
+        },
+        orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+      });
+      return rows.map((row) => this.formatMediaRow(row, { signAccess: true, memberId: tenant.memberId }));
+    });
   }
 
   private async loadMediaBytes(asset: {

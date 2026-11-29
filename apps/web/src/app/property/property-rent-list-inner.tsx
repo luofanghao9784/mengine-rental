@@ -48,6 +48,10 @@ import {
   QftStatusPill,
 } from '@/components/qft/qft-list-page';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
+import { QftAddDepositDialog } from '@/components/qft/qft-add-deposit-dialog';
+import { QftAddFollowUpDialog } from '@/components/qft/qft-add-follow-up-dialog';
+import { QftAddMemoDialog } from '@/components/qft/qft-add-memo-dialog';
+import { QftQuickAccountingDialog } from '@/components/qft/qft-quick-accounting-dialog';
 import { buildExtendFormFromContract, buildRenewFormFromContract } from '@/lib/room-contract-renew-form';
 import {
   mergeSavedColumnConfig,
@@ -573,6 +577,10 @@ export function PropertyContent() {
   const [transferStoreDefaultStoreId, setTransferStoreDefaultStoreId] = useState<string>('');
 
   const [billModalRoom, setBillModalRoom] = useState<RoomRow | null>(null);
+  const [quickAccountingRoom, setQuickAccountingRoom] = useState<RoomRow | null>(null);
+  const [addDepositRoom, setAddDepositRoom] = useState<RoomRow | null>(null);
+  const [addFollowRoom, setAddFollowRoom] = useState<RoomRow | null>(null);
+  const [addMemoRoom, setAddMemoRoom] = useState<RoomRow | null>(null);
   const [billForm, setBillForm] = useState({
     counterpartyName: '',
     amount: '',
@@ -587,15 +595,6 @@ export function PropertyContent() {
   const [checkoutBank, setCheckoutBank] = useState({ accountName: '', bankName: '中国工商银行', accountNo: '' });
 
   // Additional QFT Room Drawer Modals
-  const [depositModalRoom, setDepositModalRoom] = useState<RoomRow | null>(null);
-  const [depositForm, setDepositForm] = useState({
-    counterpartyName: prefillName || '',
-    counterpartyPhone: prefillPhone || '',
-    depositAmount: '',
-    expectedMoveInDate: new Date().toISOString().slice(0, 10),
-    remark: '',
-  });
-
   const [refundDepositRoom, setRefundDepositRoom] = useState<RoomRow | null>(null);
   const [refundDepositForm, setRefundDepositForm] = useState({
     refundAmount: '',
@@ -1175,6 +1174,13 @@ export function PropertyContent() {
     setPage(1);
   };
 
+  const handleRoomFormSuccess = (message: string) => {
+    setStatusNotice(message);
+    void queryClient.invalidateQueries({ queryKey: ['rooms'] });
+    void queryClient.invalidateQueries({ queryKey: ['rooms-stats'] });
+    void queryClient.invalidateQueries({ queryKey: ['room-stats'] });
+  };
+
   const handleQuickBill = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!billModalRoom) return;
@@ -1239,26 +1245,6 @@ export function PropertyContent() {
           ? '已提交退房审批单（房间已标注“待退房”），审批通过后将自动结清并释放房源'
           : '已完成退房结算、冻结旧门锁密码并释放房间为空置脏房',
       );
-      await refreshRooms();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
-  const handleRegisterDeposit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!depositModalRoom) return;
-    setModalError(null);
-    try {
-      await apiRequest(`/api/v1/rooms/${depositModalRoom.id}/register-deposit`, {
-        method: 'POST',
-        body: {
-          ...depositForm,
-          depositAmount: normalizeMoneyInput(depositForm.depositAmount),
-        },
-      });
-      setDepositModalRoom(null);
-      setStatusNotice('已完成定金登记与房间锁定，并同步推送财务应收定金单及定金登记审批');
       await refreshRooms();
     } catch (err) {
       setModalError((err as Error).message);
@@ -1699,12 +1685,7 @@ export function PropertyContent() {
         });
         break;
       case 'register_deposit':
-        setDepositForm({
-          ...depositForm,
-          depositAmount: depositForm.depositAmount || '1000.00',
-          expectedMoveInDate: new Date().toISOString().slice(0, 10),
-        });
-        setDepositModalRoom(targetRoom);
+        setAddDepositRoom(targetRoom);
         break;
       case 'refund_deposit': {
         const candidateAmt =
@@ -1799,12 +1780,7 @@ export function PropertyContent() {
         setWorkOrderModal({ room: targetRoom, kind: 'CLEANING' });
         break;
       case 'quick_bill':
-        setBillForm({
-          counterpartyName: targetRoom.activeTenantNameMasked || '',
-          amount: '',
-          remark: `${targetRoom.houseCode}-${targetRoom.roomNumber} 杂费记账`,
-        });
-        setBillModalRoom(targetRoom);
+        setQuickAccountingRoom(targetRoom);
         break;
       default:
         openRoomDetail(targetRoom, 'info');
@@ -3359,18 +3335,14 @@ export function PropertyContent() {
                                 type="button"
                                 title={
                                   isEarnestMasked
-                                    ? '已锁房定金（无权查看金额），点击查看定金记录'
+                                    ? '已锁房定金（无权查看金额），点击添加定金'
                                     : hasEarnest
-                                      ? `已锁房定金 ¥${r.earnestAmount}，点击查看定金记录`
-                                      : '点击登记定金'
+                                      ? `已锁房定金 ¥${r.earnestAmount}，点击添加定金`
+                                      : '点击添加定金'
                                 }
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (hasEarnest) {
-                                    openRoomDetail(r, 'deposits');
-                                  } else {
-                                    runRoomAction(r, 'register_deposit');
-                                  }
+                                  setAddDepositRoom(r);
                                 }}
                                 className="inline-flex items-center justify-center rounded p-1 hover:bg-[#fef7ec]"
                               >
@@ -3695,10 +3667,10 @@ export function PropertyContent() {
                       <button type="button" onClick={() => runRoomAction(mr, 'quick_bill')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
                         <span>快速做账</span>
                       </button>
-                      <button type="button" onClick={() => openRoomTab('follow_ups')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
+                      <button type="button" onClick={() => { setRoomActionMenu(null); setAddFollowRoom(mr); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
                         <span>添加跟进</span>
                       </button>
-                      <button type="button" onClick={() => openRoomTab('memos')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
+                      <button type="button" onClick={() => { setRoomActionMenu(null); setAddMemoRoom(mr); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
                         <span>添加备忘</span>
                       </button>
                       <button type="button" onClick={() => openRoomTab('info')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
@@ -3830,10 +3802,10 @@ export function PropertyContent() {
                     <button type="button" onClick={() => runRoomAction(mr, 'add_arrears')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]">
                       <span>添加欠费</span>
                     </button>
-                    <button type="button" onClick={() => openRoomTab('follow_ups')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
+                    <button type="button" onClick={() => { setRoomActionMenu(null); setAddFollowRoom(mr); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
                       <span>添加跟进</span>
                     </button>
-                    <button type="button" onClick={() => openRoomTab('memos')} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
+                    <button type="button" onClick={() => { setRoomActionMenu(null); setAddMemoRoom(mr); }} className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]">
                       <span>添加备忘</span>
                     </button>
                     {canAssignButlerForBiz(mr.businessType) && (
@@ -4512,12 +4484,60 @@ export function PropertyContent() {
           </div>
         )}
 
+        {/* 6.4 房间侧添加跟进 / 添加备忘 / 添加定金 / 快速记账 */}
+        {quickAccountingRoom && (
+          <QftQuickAccountingDialog
+            open
+            roomId={quickAccountingRoom.id}
+            houseCode={quickAccountingRoom.houseCode}
+            roomLabel={`${quickAccountingRoom.communityName || ''} ${quickAccountingRoom.doorNumber || ''} ${quickAccountingRoom.roomNumber}`.trim()}
+            propertyAddress={quickAccountingRoom.propertyAddress || quickAccountingRoom.communityName || ''}
+            defaultStoreId={quickAccountingRoom.storeId}
+            defaultBusinessType={quickAccountingRoom.businessType}
+            defaultCounterpartyName={quickAccountingRoom.activeTenantNameMasked}
+            defaultPhone={quickAccountingRoom.activeTenantPhoneMasked}
+            onClose={() => setQuickAccountingRoom(null)}
+            onSuccess={handleRoomFormSuccess}
+          />
+        )}
+        {addDepositRoom && (
+          <QftAddDepositDialog
+            open
+            roomId={addDepositRoom.id}
+            roomLabel={`${addDepositRoom.communityName || ''} ${addDepositRoom.doorNumber || ''} ${addDepositRoom.roomNumber}`.trim()}
+            propertyAddress={addDepositRoom.propertyAddress || addDepositRoom.communityName || ''}
+            defaultSalesmanMemberId={addDepositRoom.salesmanMemberId}
+            onClose={() => setAddDepositRoom(null)}
+            onSuccess={handleRoomFormSuccess}
+          />
+        )}
+        {addFollowRoom && (
+          <QftAddFollowUpDialog
+            open
+            roomId={addFollowRoom.id}
+            roomLabel={`${addFollowRoom.communityName || ''} ${addFollowRoom.doorNumber || ''} ${addFollowRoom.roomNumber}`.trim()}
+            followerName={profile?.displayName || '—'}
+            onClose={() => setAddFollowRoom(null)}
+            onSuccess={handleRoomFormSuccess}
+          />
+        )}
+        {addMemoRoom && (
+          <QftAddMemoDialog
+            open
+            roomId={addMemoRoom.id}
+            roomLabel={`${addMemoRoom.communityName || ''} ${addMemoRoom.doorNumber || ''} ${addMemoRoom.roomNumber}`.trim()}
+            registrarName={profile?.displayName || '—'}
+            onClose={() => setAddMemoRoom(null)}
+            onSuccess={handleRoomFormSuccess}
+          />
+        )}
+
         {/* Quick Bill Modal from Room */}
         {billModalRoom && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
             <form onSubmit={(e) => void handleQuickBill(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
-                快速做账 — {billModalRoom.houseCode} · {billModalRoom.roomNumber}
+                添加欠费 — {billModalRoom.houseCode} · {billModalRoom.roomNumber}
               </h3>
               {renderModalError()}
               <div>
@@ -4734,46 +4754,6 @@ export function PropertyContent() {
                 </>
               )}
             </div>
-          </div>
-        )}
-
-        {/* Register Deposit Lock Modal */}
-        {depositModalRoom && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleRegisterDeposit(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">
-                登记定金锁房 — {depositModalRoom.houseCode} · {depositModalRoom.roomNumber}
-              </h3>
-              {renderModalError()}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">交定人姓名</label>
-                  <input required placeholder="请输入交定人姓名" value={depositForm.counterpartyName} onChange={(e) => setDepositForm({ ...depositForm, counterpartyName: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">联系电话</label>
-                  <input required placeholder="请输入11位手机号" value={depositForm.counterpartyPhone} onChange={(e) => setDepositForm({ ...depositForm, counterpartyPhone: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">定金金额 (元)</label>
-                  <input required placeholder="例如 1000" value={depositForm.depositAmount} onChange={(e) => setDepositForm({ ...depositForm, depositAmount: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 font-mono text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">预计签约入住日</label>
-                  <input type="date" required value={depositForm.expectedMoveInDate} onChange={(e) => setDepositForm({ ...depositForm, expectedMoveInDate: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-              </div>
-              <div>
-                <label className="text-[12px] font-medium text-[#526077]">定金条款备注</label>
-                <input value={depositForm.remark} onChange={(e) => setDepositForm({ ...depositForm, remark: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setDepositModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">锁定房源并生成定金账单</button>
-              </div>
-            </form>
           </div>
         )}
 

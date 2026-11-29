@@ -351,6 +351,12 @@ export const ROOM_AUDIT_ACTION_LABELS: Record<string, string> = {
 };
 
 export const ROOM_FOLLOW_TYPE_LABELS: Record<string, string> = {
+  LANDLORD_RENEW: '房东续租',
+  TENANT_RENEW: '租客续租',
+  LANDLORD_CHECKOUT: '房东退房',
+  TENANT_CHECKOUT: '租客退房',
+  REPAIR_NEGOTIATION: '维修协商',
+  BUTLER_PATROL: '管家巡房',
   GENERAL: '日常跟进',
   TENANT_COMM: '租客沟通',
   VIEWING: '带看回访',

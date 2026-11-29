@@ -225,6 +225,18 @@ describe('全房通房间详情弹窗', () => {
     expect(html).toContain('定金记录');
     expect(html).toContain('DEP-001');
     expect(html).toContain('¥1000.00');
+    expect(html).toContain('添加定金');
+  });
+
+  it('跟进记录与备忘提醒页签提供与房间菜单相同的添加入口', () => {
+    const followHtml = renderToStaticMarkup(
+      <QftRoomDetailModal roomId="00000000-0000-4000-8000-000000000001" initialTab="follow_ups" onClose={vi.fn()} />,
+    );
+    expect(followHtml).toContain('添加跟进');
+    const memoHtml = renderToStaticMarkup(
+      <QftRoomDetailModal roomId="00000000-0000-4000-8000-000000000001" initialTab="memos" onClose={vi.fn()} />,
+    );
+    expect(memoHtml).toContain('添加备忘');
   });
 
   it('电子合同页签展示合同编号与租期', () => {
