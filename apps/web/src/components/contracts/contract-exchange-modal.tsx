@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { MwSelect } from '@/components/mw-select';
+import { PendingCollectionConfirmButton } from '@/components/property/pending-collection-confirm-button';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 
@@ -122,6 +123,7 @@ export function ContractExchangeModal({
   const [modalError, setModalError] = useState<string | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [legacyNotice, setLegacyNotice] = useState(false);
+  const [originalTermsBlocked, setOriginalTermsBlocked] = useState<string | null>(null);
   const wasOpen = useRef(false);
 
   const { data: fetchedVacantRooms } = useQuery({
@@ -140,6 +142,7 @@ export function ContractExchangeModal({
       setModalError(null);
       setHelpOpen(false);
       setLegacyNotice(false);
+      setOriginalTermsBlocked(null);
       setExchangeForm({
         ...initialExchangeForm(contract),
         targetRoomId: vacantRooms?.[0]?.id || '',
@@ -201,40 +204,6 @@ export function ContractExchangeModal({
         },
       });
       onCompleted(`合同 ${contract.contractNo} 已完成换房重签`);
-      onClose();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
-  const handleLegacyOriginalTerms = async () => {
-    if (!exchangeForm.targetRoomId) {
-      setModalError('请选择新房间');
-      return;
-    }
-    const rentRaw = editableMoney(contract.rentPrice);
-    const depositRaw = editableMoney(contract.depositMoney);
-    if (!rentRaw || !depositRaw) {
-      setModalError('金额不可见，请填写新租金和新押金');
-      return;
-    }
-    setModalError(null);
-    onBeforeSubmit?.();
-    try {
-      await apiRequest(`/api/v1/contracts/${contract.id}/exchange`, {
-        method: 'POST',
-        body: {
-          targetRoomId: exchangeForm.targetRoomId,
-          exchangeDate: exchangeForm.exchangeDate,
-          mode: 'ORIGINAL_TERMS',
-          newRentPrice: normalizeMoneyInput(rentRaw),
-          newDepositMoney: normalizeMoneyInput(depositRaw),
-          paymentMethodCode: 'monthly',
-          serviceFee: normalizeMoneyInput(exchangeForm.serviceFee || '0.00'),
-          version: contract.version,
-        },
-      });
-      onCompleted(`合同 ${contract.contractNo} 已按原条件完成换房并迁移门锁权限`);
       onClose();
     } catch (err) {
       setModalError((err as Error).message);
@@ -517,15 +486,20 @@ export function ContractExchangeModal({
               旧内部实现：原条件平移（未与全房通核对）
             </summary>
             <p className="mt-1 text-[11px] text-[#8b8fa3]">
-              全房通已将原条件换房拆为独立入口，其表单待采集；这里只保留旧版按原合同条件平移的现有实现，不作为全房通原条件换房表单。
+              全房通已将原条件换房拆为独立入口，其表单待采集；这里不再提交旧版按原合同条件平移的现有实现。
             </p>
-            <button
-              type="button"
-              onClick={() => void handleLegacyOriginalTerms()}
+            <PendingCollectionConfirmButton
+              flow="原条件换房"
+              onBlocked={setOriginalTermsBlocked}
               className="mt-2 rounded-[8px] border border-[#dce4ec] px-2.5 py-1.5 text-[12px] text-[#526077] hover:bg-[#f3f6fa]"
             >
-              原条件迁移房间并重设门锁
-            </button>
+              原条件迁移房间并重设门锁（待采集，暂不提交）
+            </PendingCollectionConfirmButton>
+            {originalTermsBlocked && (
+              <p data-testid="exchange-legacy-original-terms-blocked" className={PENDING_CLASS}>
+                {originalTermsBlocked}
+              </p>
+            )}
           </details>
         )}
 

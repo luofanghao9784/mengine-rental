@@ -48,6 +48,18 @@ import {
   type CentralizedRoomTypeDraft,
 } from '@/components/property/register-landlord-room-types';
 
+/**
+ * 产权人分组稳定标识。仅用于编辑合并，不含任何身份信息。
+ * 新行随机生成；读取旧数据时沿用接口回填的 rowKey。
+ */
+function createOwnershipRowKey(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return cryptoApi.randomUUID();
+  }
+  return `owner-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export interface RegisterLandlordModalProps {
   open: boolean;
   mode: 'create' | 'edit' | 'perfect';
@@ -384,6 +396,7 @@ export function RegisterLandlordModal({
     ownerIdCard: '',
     ownerPhone: '',
     additionalOwners: [] as Array<{
+      rowKey: string;
       ownerName: string;
       ownerPhone: string;
       ownerIdType: string;
@@ -924,6 +937,7 @@ export function RegisterLandlordModal({
         additionalOwners: extraOwners.map((row) => {
           const item = (row && typeof row === 'object' ? row : {}) as Record<string, unknown>;
           return {
+            rowKey: typeof item.rowKey === 'string' ? item.rowKey : '',
             ownerName: typeof item.ownerName === 'string' ? item.ownerName : '',
             ownerPhone: typeof item.ownerPhoneMasked === 'string' ? item.ownerPhoneMasked : '',
             ownerIdType: typeof item.ownerIdType === 'string' ? item.ownerIdType : '身份证',
@@ -1181,6 +1195,7 @@ export function RegisterLandlordModal({
     entrustDocUrls: splitOwnershipUrls(ownershipInfo.entrustDocUrlsText),
     additionalOwners: ownershipInfo.additionalOwners
       .map((row) => ({
+        rowKey: row.rowKey.trim() || undefined,
         ownerName: row.ownerName.trim() || null,
         ownerIdType: row.ownerIdType.trim() || null,
         ownerIdCard: sanitizeOwnershipText(row.ownerIdCard),
@@ -2268,7 +2283,7 @@ export function RegisterLandlordModal({
                             ...p,
                             additionalOwners: [
                               ...p.additionalOwners,
-                              { ownerName: '', ownerPhone: '', ownerIdType: '身份证', ownerIdCard: '' },
+                              { rowKey: createOwnershipRowKey(), ownerName: '', ownerPhone: '', ownerIdType: '身份证', ownerIdCard: '' },
                             ],
                           }));
                         }}
