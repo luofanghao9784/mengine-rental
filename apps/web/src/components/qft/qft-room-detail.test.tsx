@@ -161,7 +161,7 @@ vi.mock('@tanstack/react-query', () => ({
 }));
 
 describe('全房通房间详情弹窗', () => {
-  it('第一排 tab 精确为 13 个且不含「原退记录」，第二排 8 个顺序不变', () => {
+  it('第一排 tab 精确为 11 个且不含「物品增减」「装修记录」，第二排 8 个顺序不变', () => {
     expect(QFT_ROOM_DETAIL_ROW1.map((t) => t.label)).toEqual([
       '房间信息',
       '租客账单',
@@ -172,12 +172,12 @@ describe('全房通房间详情弹窗', () => {
       '转租记录',
       '续约记录',
       '跟进记录',
-      '物品增减',
-      '装修记录',
       '定金记录',
       '备忘提醒',
     ]);
     expect(QFT_ROOM_DETAIL_ROW1.map((t) => t.label)).not.toContain('原退记录');
+    expect(QFT_ROOM_DETAIL_ROW1.map((t) => t.label)).not.toContain('物品增减');
+    expect(QFT_ROOM_DETAIL_ROW1.map((t) => t.label)).not.toContain('装修记录');
     expect(QFT_ROOM_DETAIL_ROW2.map((t) => t.label)).toEqual([
       '维修记录',
       '保洁记录',
@@ -202,6 +202,33 @@ describe('全房通房间详情弹窗', () => {
     expect(html).toContain('备忘提醒');
     expect(html).toContain('示例小区A-1栋0101');
     expect(html).toContain('媒体 / 设备');
+    expect(html).not.toContain('物品增减');
+    expect(html).not.toContain('装修记录');
+  });
+
+  it('房间详情默认可见页签精确为 18 项业务 + 功能设置', () => {
+    const labels = [...QFT_ROOM_DETAIL_ROW1, ...QFT_ROOM_DETAIL_ROW2].map((t) => t.label);
+    expect(labels).toEqual([
+      '房间信息',
+      '租客账单',
+      '其他收支计划',
+      '财务记录',
+      '欠款记录',
+      '退/换房记录',
+      '转租记录',
+      '续约记录',
+      '跟进记录',
+      '定金记录',
+      '备忘提醒',
+      '维修记录',
+      '保洁记录',
+      '代金券',
+      '修改记录',
+      '电子合同',
+      '带看记录',
+      '水电记录',
+      '功能设置',
+    ]);
   });
 
   it('租客账单应付行展示应付/实退而非应收/实收', () => {
