@@ -361,10 +361,11 @@ describe('代付管理两个 tab', () => {
       '操作',
     ]);
     expect(Array.from(host.querySelectorAll('thead th')).filter((th) => th.textContent?.trim() === '操作日期')).toHaveLength(2);
-    // 6.1 原文不含 6.2 的「支付时间」「批次号」；「店面」必须保留。
+    // 6.1 原文不含 6.2 的「支付时间」「批次号」；「店面」必须保留，第 14/15 列仍是两个「操作日期」。
     const billHeaders = Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim());
-    expect(billHeaders).not.toContain('支付时间');
-    expect(billHeaders).not.toContain('批次号');
+    expect(billHeaders).toHaveLength(17);
+    expect(billHeaders[13]).toBe('操作日期');
+    expect(billHeaders[14]).toBe('操作日期');
     expect(billHeaders[0]).toBe('店面');
     expect(host.textContent?.includes('暂无匹配的代付流水记录')).toBe(true);
     expect(host.querySelector('[data-probe="payout-summary"]')?.textContent?.trim()).toBe(
@@ -458,7 +459,7 @@ describe('代付管理两个 tab', () => {
     expect(successCells[13]).toBe('2026-11-27 08:10');
     expect(successCells[14]).toBe('2026-11-28 09:15');
     expect(successCells[15]).toBe('成功');
-    expect(successCells[16]).toContain('查看');
+    expect(successCells[16]).toBe('查看|刷新|下载确认单|查看银行回单');
     expect(Number(successCells[9].replace('元', ''))).toBe(
       Number(successCells[7].replace('元', '')) + Number(successCells[8].replace('元', '')),
     );
