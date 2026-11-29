@@ -1265,6 +1265,110 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     }
   });
 
+  it('缺押金键的旧行：无权列表 / 详情也回显 ***，改其他托管键不往库里补押金', async () => {
+    const created = await createReserveHousing(r4SelfToken, {
+      propertyAddress: `测试-勿用 小区Z0 缺押金键 ${tag}`,
+      trusteeshipInfo: {
+        renovationCost: '10000.00',
+        estimatedProfit: '30000.00',
+      },
+    });
+
+    for (const [token, label] of [
+      [r4SelfToken, 'R4'],
+      [r5DepositCoreDeniedToken, 'R5'],
+      [r6NoAmountToken, 'R6'],
+    ] as const) {
+      const list = await req('GET', '/api/v1/crm/reserve-housings?pageSize=100', { token });
+      expect(list.status).toBe(200);
+      const row = (list.json.data as ReserveHousingListRow[]).find((r) => r.id === created.id)!;
+      expect(row.trusteeshipInfo.deposit, `${label} 缺键旧行列表也必须遮蔽`).toBe('***');
+      const detail = await req('GET', `/api/v1/crm/reserve-housings/${created.id}`, { token });
+      expect(detail.status).toBe(200);
+      expect(detail.json.data.trusteeshipInfo.deposit, `${label} 缺键旧行详情也必须遮蔽`).toBe('***');
+    }
+
+    const edit = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+      token: r4SelfToken,
+      body: { trusteeshipInfo: { renovationCost: '12000.00' } },
+    });
+    expect(edit.status).toBe(200);
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    // 库里仍是「缺键」形态，不能把展示占位 *** 当成真值写回。
+    expect(raw.trusteeshipInfo).toEqual({
+      renovationCost: '12000.00',
+      estimatedProfit: '30000.00',
+    });
+    expect(Object.prototype.hasOwnProperty.call(raw.trusteeshipInfo, 'deposit')).toBe(false);
+  });
+
+  it('并发改押金与其他托管键不会用过期快照回滚新押金', async () => {
+    const created = await createReserveHousing(r4SelfToken, {
+      propertyAddress: `测试-勿用 小区Z1 并发押金 ${tag}`,
+      trusteeshipInfo: {
+        renovationCost: '10000.00',
+        estimatedProfit: '30000.00',
+        deposit: '1800.00',
+      },
+    });
+
+    // R2（有押金权限）与 R4（无押金权限）同时提交不同键。
+    const [r2Edit, r4Edit] = await Promise.all([
+      req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token: r2FinanceToken,
+        body: { trusteeshipInfo: { deposit: '2100.00' } },
+      }),
+      req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token: r4SelfToken,
+        body: { trusteeshipInfo: { renovationCost: '12000.00' } },
+      }),
+    ]);
+    expect(r2Edit.status).toBe(200);
+    expect(r4Edit.status).toBe(200);
+
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    // 后写的 R4 不能把 R2 刚写入的新押金写回 1800，也不能清掉其他键。
+    expect(raw.trusteeshipInfo).toEqual({
+      renovationCost: '12000.00',
+      estimatedProfit: '30000.00',
+      deposit: '2100.00',
+    });
+  });
+
+  it('并发改不同 detailInfo 键时后写不会丢掉先写的另一个键', async () => {
+    const created = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区Z2 并发详情 ${tag}`,
+      detailInfo: { layoutComment: '方正', ventilation: '南北通透' },
+    });
+
+    const [lightingEdit, noiseEdit] = await Promise.all([
+      req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token: adminToken,
+        body: { detailInfo: { lighting: '通透' } },
+      }),
+      req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+        token: adminToken,
+        body: { detailInfo: { noise: '安静' } },
+      }),
+    ]);
+    expect(lightingEdit.status).toBe(200);
+    expect(noiseEdit.status).toBe(200);
+
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    expect(raw.detailInfo).toEqual({
+      layoutComment: '方正',
+      lighting: '通透',
+      noise: '安静',
+      ventilation: '南北通透',
+    });
+  });
+
   it('无权者编辑其他字段时保留原押金，直写 / 清空押金 403；有权者可改押金', async () => {
     const created = await createReserveHousing(r4SelfToken, {
       propertyAddress: `测试-勿用 小区Z1 押金写保护 ${tag}`,
@@ -1517,6 +1621,29 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(idsOf(byPrice.json)).not.toContain(otherRow.id);
   });
 
+  it('来源渠道筛选双向兼容：展示值「小程序」与旧码 miniapp / mini_program 都命中', async () => {
+    const miniappRow = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区Z5 miniapp ${tag}`,
+      sourceChannelCode: 'miniapp',
+    });
+    const miniProgramRow = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区Z5 mini_program ${tag}`,
+      sourceChannelCode: 'mini_program',
+    });
+    const list = async (value: string) =>
+      req('GET', `/api/v1/crm/reserve-housings?sourceChannelCode=${encodeURIComponent(value)}&pageSize=100`, {
+        token: adminToken,
+      });
+    const idsOf = (json: { data: Array<{ id: string }> }) => json.data.map((r) => r.id);
+
+    for (const value of ['小程序', 'miniapp', 'mini_program']) {
+      const res = await list(value);
+      expect(res.status).toBe(200);
+      expect(idsOf(res.json), `筛选值 ${value} 应命中 miniapp 行`).toContain(miniappRow.id);
+      expect(idsOf(res.json), `筛选值 ${value} 应命中 mini_program 行`).toContain(miniProgramRow.id);
+    }
+  });
+
   it('导出与列表共用筛选条件，房源状态列输出 housingStatus', async () => {
     const created = await createReserveHousing(adminToken, {
       propertyAddress: `测试-勿用 小区Z6 导出筛选 ${tag}`,
@@ -1627,6 +1754,86 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(JSON.stringify(r3Pudong.json)).not.toContain('CRM_RESERVE_HOUSING_TEST_SCOPE');
   });
 
+  it('批量改派日志按生产形态收口：entityId 是员工，房源在 afterState.ids', async () => {
+    const pudong = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z9 批量他店 ${tag}`,
+      doorNumber: `BP-${tag}`,
+    });
+    const xuhui = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 小区Z9 批量本店 ${tag}`,
+      doorNumber: `BX-${tag}`,
+    });
+
+    const target = roleMemberIds['R3店长'];
+    const transfer = async (ids: string[]) => {
+      const res = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: { targetType: 'RESERVE_HOUSING', ids, newSalesmanMemberId: target },
+      });
+      expect(res.status).toBe(200);
+      return res;
+    };
+
+    // 批次一：只有他店（浦东）房源，目标员工在徐汇。
+    await transfer([pudong.id]);
+    // 批次二：本店（徐汇）房源，本店店长按地址筛选时不能漏掉。
+    await transfer([xuhui.id]);
+
+    const readBatchLog = async (housingId: string) =>
+      prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.financialAuditLog.findFirstOrThrow({
+          where: {
+            entityType: 'ReserveHousing',
+            entityId: target,
+            actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN',
+            afterState: { path: ['ids'], array_contains: [housingId] },
+          },
+          orderBy: { createdAt: 'desc' },
+        }),
+      );
+    const pudongLog = await readBatchLog(pudong.id);
+    const xuhuiLog = await readBatchLog(xuhui.id);
+    // 生产形态：entityId 是目标员工，房源 ID 在 afterState.ids。
+    expect(pudongLog.entityId).toBe(target);
+    expect((pudongLog.afterState as { ids: string[] }).ids).toContain(pudong.id);
+
+    const logs = async (query: string) =>
+      req('GET', `/api/v1/crm/reserve-housings/operation-logs?${query}&pageSize=100`, {
+        token: r3StoreMgrToken,
+      });
+    const logIds = (json: { data: Array<{ id: string }> }) => json.data.map((r) => r.id);
+    const actionQuery = 'action=CRM_RESERVE_HOUSING_BATCH_SALESMAN';
+
+    // 目标员工在 R3 本店，但该批次只改了他店房源：单店用户不能因此看到。
+    const r3All = await logs(actionQuery);
+    expect(r3All.status).toBe(200);
+    expect(logIds(r3All.json)).not.toContain(pudongLog.id);
+    expect(logIds(r3All.json)).toContain(xuhuiLog.id);
+
+    const otherStoreByAddress = await logs(
+      `${actionQuery}&propertyAddress=${encodeURIComponent(`测试-勿用 小区Z9 批量他店 ${tag}`)}`,
+    );
+    expect(otherStoreByAddress.status).toBe(200);
+    expect(logIds(otherStoreByAddress.json)).not.toContain(pudongLog.id);
+
+    // 本店房源的批量改派：按店面 / 地址 / 门牌筛选都必须命中，而不是只认 entityId = 房源 ID。
+    const ownStoreByStore = await logs(`${actionQuery}&storeId=${DEMO_IDS.storeXuhui}`);
+    expect(ownStoreByStore.status).toBe(200);
+    expect(logIds(ownStoreByStore.json)).toContain(xuhuiLog.id);
+
+    const ownStoreByAddress = await logs(
+      `${actionQuery}&propertyAddress=${encodeURIComponent(`测试-勿用 小区Z9 批量本店 ${tag}`)}`,
+    );
+    expect(ownStoreByAddress.status).toBe(200);
+    expect(logIds(ownStoreByAddress.json)).toContain(xuhuiLog.id);
+
+    const ownStoreByDoor = await logs(`${actionQuery}&doorNumber=${encodeURIComponent(`BX-${tag}`)}`);
+    expect(ownStoreByDoor.status).toBe(200);
+    expect(logIds(ownStoreByDoor.json)).toContain(xuhuiLog.id);
+  });
+
   it('业务员请求体真正落库，且无 system:org:manage 也能拉到范围内人员', async () => {
     // R4 只有房源查看 / 写入权限，没有组织管理权限。
     const orgMembers = await req('GET', '/api/v1/org/members?pageSize=100', { token: r4SelfToken });
@@ -1686,6 +1893,35 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(after.salesmanMemberId).toBe(roleMemberIds['R2财务']);
   });
 
+  it('空业务员的旧行改备注后库里业务员仍为空，不补当前登录人', async () => {
+    const row = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          storeId: DEMO_IDS.storePudong,
+          businessType: 'WHOLE',
+          plateType: 'PRIVATE',
+          propertyAddress: `测试-勿用 小区Z10 空业务员 ${tag}`,
+          salesmanMemberId: null,
+          followerMemberId: null,
+          creatorMemberId: DEMO_IDS.memberAlphaAdmin,
+        },
+      }),
+    );
+    createdReserveHousingIds.push(row.id);
+
+    // 前端同形请求体：编辑空业务员的旧行只改备注，业务员键为 null（空值不提交改派）。
+    const edit = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: adminToken,
+      body: { remark: '测试-勿用 空业务员只改备注', salesmanMemberId: null },
+    });
+    expect(edit.status).toBe(200);
+    const after = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: row.id } }),
+    );
+    expect(after.salesmanMemberId).toBeNull();
+  });
+
   it('偏好设置只按键更新 reserveHousingRequireAudit，其他防撞单 / 保护天数键仍在', async () => {
     const original = await req('GET', '/api/v1/crm/protect-rules', { token: adminToken });
     expect(original.status).toBe(200);
@@ -1740,6 +1976,66 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       const afterDisable = await req('GET', '/api/v1/crm/protect-rules', { token: adminToken });
       // 不是 toMatchObject：其它四个键必须逐键仍是原值，不能被整包回写。
       expect(afterDisable.json.data).toEqual(expectedAfterCustomerEntry);
+    } finally {
+      const restore = await req('PUT', '/api/v1/crm/protect-rules', {
+        token: adminToken,
+        body: {
+          privateProtectDays: original.json.data.privateProtectDays,
+          autoReleasePublicDays: original.json.data.autoReleasePublicDays,
+          maxPrivateCustomersPerStaff: original.json.data.maxPrivateCustomersPerStaff,
+          reserveHousingRequireAudit: original.json.data.reserveHousingRequireAudit,
+          preventDuplicatePhone: original.json.data.preventDuplicatePhone,
+        },
+      });
+      expect(restore.status).toBe(200);
+    }
+  });
+
+  it('交错保存私客规则与拿房审核：数据库按键合并后两个键都在', async () => {
+    const original = await req('GET', '/api/v1/crm/protect-rules', { token: adminToken });
+    expect(original.status).toBe(200);
+
+    try {
+      const seed = await req('PUT', '/api/v1/crm/protect-rules', {
+        token: adminToken,
+        body: {
+          privateProtectDays: 26,
+          autoReleasePublicDays: 44,
+          maxPrivateCustomersPerStaff: 36,
+          reserveHousingRequireAudit: false,
+          preventDuplicatePhone: true,
+        },
+      });
+      expect(seed.status).toBe(200);
+
+      // 两位管理员几乎同时保存不同键：一个改私客保护天数，一个打开拿房审核。
+      const [customerRules, auditRule] = await Promise.all([
+        req('PUT', '/api/v1/crm/protect-rules', {
+          token: adminToken,
+          body: {
+            privateProtectDays: 41,
+            autoReleasePublicDays: 44,
+            maxPrivateCustomersPerStaff: 36,
+            preventDuplicatePhone: true,
+          },
+        }),
+        req('PUT', '/api/v1/crm/protect-rules/reserve-housing-audit', {
+          token: adminToken,
+          body: { reserveHousingRequireAudit: true },
+        }),
+      ]);
+      expect(customerRules.status).toBe(200);
+      expect(auditRule.status).toBe(200);
+
+      const after = await req('GET', '/api/v1/crm/protect-rules', { token: adminToken });
+      // 私客入口省略审核键，不得覆盖或默认成 true / false；两个键必须同时保留。
+      expect(after.json.data).toEqual({
+        privateProtectDays: 41,
+        autoReleasePublicDays: 44,
+        maxPrivateCustomersPerStaff: 36,
+        reserveHousingRequireAudit: true,
+        preventDuplicatePhone: true,
+      });
     } finally {
       const restore = await req('PUT', '/api/v1/crm/protect-rules', {
         token: adminToken,

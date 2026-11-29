@@ -29,7 +29,7 @@ import {
   formatReserveHousingLayout,
   formatReserveHousingSuitableTypes,
 } from './reserve-housing-columns';
-import { ReserveHousingTab } from './reserve-housing-tab';
+import { ReserveHousingTab, buildReserveHousingEditFormState } from './reserve-housing-tab';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
   EMPTY_DETAIL_INFO,
@@ -451,6 +451,66 @@ describe('录入房源请求体：新列与空值', () => {
     };
     const body = buildReserveHousingFormBody({ form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' });
     expect(body.suitableTypes).toEqual(['WHOLE', 'GENERAL']);
+  });
+
+  it('旧行业务员为空时编辑回显保持为空，请求体也不补当前登录人', () => {
+    const row: ReserveHousingRow = {
+      id: '11111111-2222-4222-8222-000000000001',
+      storeId: STORES[0].id,
+      storeName: STORES[0].storeName,
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      auditStatus: 'PENDING',
+      propertyAddress: '测试-勿用 小区F0 空业务员',
+      ownerSurname: '测试-勿用 李四',
+      ownerPhoneMasked: '138****0000',
+      sourceChannelCode: null,
+      renovationState: null,
+      expectedPrice: '1800.00',
+      salesmanMemberId: null,
+      followerMemberId: null,
+      creatorMemberId: MEMBERS[0].id,
+      followUpAt: null,
+    };
+    const { form } = buildReserveHousingEditFormState(row);
+    expect(form.salesmanMemberId).toBe('');
+    const body = buildReserveHousingFormBody({
+      form: { ...form, remark: '测试-勿用 只改备注' },
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
+    // 空值折成 null，服务端据此「不改派」，而不是写成当前用户。
+    expect(body.salesmanMemberId).toBeNull();
+    expect(body.remark).toBe('测试-勿用 只改备注');
+  });
+
+  it('缺押金键旧行经接口回显 *** 时，编辑表单锁定押金输入', () => {
+    const row: ReserveHousingRow = {
+      id: '11111111-2222-4222-8222-000000000002',
+      storeId: STORES[0].id,
+      storeName: STORES[0].storeName,
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      auditStatus: 'PENDING',
+      propertyAddress: '测试-勿用 小区F1 缺押金键',
+      ownerSurname: '测试-勿用 王五',
+      ownerPhoneMasked: '138****0000',
+      sourceChannelCode: null,
+      renovationState: null,
+      expectedPrice: '1800.00',
+      salesmanMemberId: MEMBERS[0].id,
+      followerMemberId: null,
+      creatorMemberId: MEMBERS[0].id,
+      followUpAt: null,
+      trusteeshipInfo: { renovationCost: '10000.00', deposit: REDACTED_MONEY },
+    };
+    const { form, depositHidden } = buildReserveHousingEditFormState(row);
+    expect(depositHidden).toBe(true);
+    expect(form.trusteeshipInfo.deposit).toBe('');
+    const html = renderForm(form, { mode: 'edit', trusteeshipDepositHidden: true });
+    expect(html).toContain('无权查看，保持原押金');
+    expect(html).toMatch(/aria-label="押金"[^>]*disabled/);
   });
 });
 

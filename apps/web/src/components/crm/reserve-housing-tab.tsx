@@ -106,6 +106,75 @@ export interface ReserveHousingOperationLogRow {
   summary: string | null;
 }
 
+/**
+ * 编辑回显：旧行没有业务员时保持空，不能用当前登录人补位，
+ * 否则只改备注也会把房源无意改派给当前用户。押金 / 底价遮蔽时也不回填真值。
+ */
+export function buildReserveHousingEditFormState(row: ReserveHousingRow): {
+  form: ReserveHousingFormState;
+  priceHidden: boolean;
+  depositHidden: boolean;
+} {
+  const priceHidden = row.expectedPrice === REDACTED_MONEY;
+  const depositHidden = row.trusteeshipInfo?.deposit === REDACTED_MONEY;
+  const detailInfo = {
+    // 旧的自拟「方正」并入户型评价；旧「通风」不在采集原文中，但作为未展示存量键由服务端保留。
+    layoutComment: row.detailInfo?.layoutComment ?? row.detailInfo?.squareness ?? '',
+    lighting: row.detailInfo?.lighting ?? '',
+    noise: row.detailInfo?.noise ?? '',
+    communityFacilities: row.detailInfo?.communityFacilities ?? '',
+    busStation: row.detailInfo?.busStation ?? '',
+    subwayStation: row.detailInfo?.subwayStation ?? '',
+  };
+  const trusteeshipInfo = {
+    renovationCost: row.trusteeshipInfo?.renovationCost ?? '',
+    furnitureCost: row.trusteeshipInfo?.furnitureCost ?? '',
+    marketSituation: row.trusteeshipInfo?.marketSituation ?? '',
+    tenantGroup: row.trusteeshipInfo?.tenantGroup ?? '',
+    estimatedProfit: row.trusteeshipInfo?.estimatedProfit ?? '',
+    trusteeshipYears: row.trusteeshipInfo?.trusteeshipYears ?? '',
+    totalRentFreeDays: row.trusteeshipInfo?.totalRentFreeDays ?? '',
+    deposit: depositHidden ? '' : row.trusteeshipInfo?.deposit ?? '',
+    evaluationPrice: row.trusteeshipInfo?.evaluationPrice ?? '',
+  };
+  return {
+    priceHidden,
+    depositHidden,
+    form: {
+      storeId: row.storeId,
+      // 旧数据本来没有来源 / 委托类型时保持空，不要顺手写上一个默认值。
+      sourceChannelCode: row.sourceChannelCode ? formatReserveHousingSourceChannel(row.sourceChannelCode) ?? '' : '',
+      ownerSurname: row.ownerSurname || '',
+      ownerSalutation: row.ownerSalutation || '',
+      propertyAddress: row.propertyAddress,
+      buildingNo: row.buildingNo || '',
+      floorNo: row.floorNo || '',
+      unitNo: row.unitNo || '',
+      layoutRooms: row.layoutRooms != null ? String(row.layoutRooms) : '',
+      layoutHalls: row.layoutHalls != null ? String(row.layoutHalls) : '',
+      layoutBaths: row.layoutBaths != null ? String(row.layoutBaths) : '',
+      layoutKitchens: row.layoutKitchens != null ? String(row.layoutKitchens) : '',
+      doorNumber: row.doorNumber || '',
+      // 旧「精装 / walk_in」折成 batch-E 展示原文，避免编辑下拉掉回「请选择」。
+      renovationState: formatReserveHousingRenovationState(row.renovationState) ?? '',
+      expectedPrice: priceHidden ? '' : row.expectedPrice || '',
+      salesmanMemberId: row.salesmanMemberId || '',
+      suitableTypes: (row.suitableTypes ?? []) as ReserveHousingFormState['suitableTypes'],
+      ownerPhone: '',
+      buildingArea: row.buildingArea || '',
+      innerArea: row.innerArea || '',
+      expectedPayment: row.expectedPayment || '',
+      entrustType: row.entrustType || '',
+      keyNote: row.keyNote || '',
+      detailInfo,
+      trusteeshipInfo,
+      detailInfoOriginal: { ...detailInfo },
+      trusteeshipInfoOriginal: { ...trusteeshipInfo },
+      remark: row.remark || '',
+    },
+  };
+}
+
 export interface ReserveHousingTabProps {
   tabButtons: React.ReactNode;
   canBatchSalesman: boolean;
@@ -366,64 +435,11 @@ export function ReserveHousingTab({
     setFormMode('edit');
     setFormBusinessType(row.businessType);
     setFormPlateType(row.plateType);
-    // 接口在底价不可见时返回占位符；此时表单显示空，保存时也不带该键，避免清掉真值。
-    const priceHidden = row.expectedPrice === REDACTED_MONEY;
+    // 接口在底价 / 押金不可见时返回占位符；此时表单显示空并锁定，保存时也不带该键。
+    const { form, priceHidden, depositHidden } = buildReserveHousingEditFormState(row);
     setExpectedPriceUnchanged(priceHidden);
-    // 托管押金同样按字段权限遮蔽，回显占位时不写入表单，提交时保持服务端原值。
-    const depositHidden = row.trusteeshipInfo?.deposit === REDACTED_MONEY;
     setTrusteeshipDepositHidden(depositHidden);
-    const detailInfo = {
-      // 旧的自拟「方正」并入户型评价；旧「通风」不在采集原文中，但作为未展示存量键由服务端保留。
-      layoutComment: row.detailInfo?.layoutComment ?? row.detailInfo?.squareness ?? '',
-      lighting: row.detailInfo?.lighting ?? '',
-      noise: row.detailInfo?.noise ?? '',
-      communityFacilities: row.detailInfo?.communityFacilities ?? '',
-      busStation: row.detailInfo?.busStation ?? '',
-      subwayStation: row.detailInfo?.subwayStation ?? '',
-    };
-    const trusteeshipInfo = {
-      renovationCost: row.trusteeshipInfo?.renovationCost ?? '',
-      furnitureCost: row.trusteeshipInfo?.furnitureCost ?? '',
-      marketSituation: row.trusteeshipInfo?.marketSituation ?? '',
-      tenantGroup: row.trusteeshipInfo?.tenantGroup ?? '',
-      estimatedProfit: row.trusteeshipInfo?.estimatedProfit ?? '',
-      trusteeshipYears: row.trusteeshipInfo?.trusteeshipYears ?? '',
-      totalRentFreeDays: row.trusteeshipInfo?.totalRentFreeDays ?? '',
-      deposit: depositHidden ? '' : row.trusteeshipInfo?.deposit ?? '',
-      evaluationPrice: row.trusteeshipInfo?.evaluationPrice ?? '',
-    };
-    setFormState({
-      storeId: row.storeId,
-      // 旧数据本来没有来源 / 委托类型时保持空，不要顺手写上一个默认值。
-      sourceChannelCode: row.sourceChannelCode ? formatReserveHousingSourceChannel(row.sourceChannelCode) ?? '' : '',
-      ownerSurname: row.ownerSurname || '',
-      ownerSalutation: row.ownerSalutation || '',
-      propertyAddress: row.propertyAddress,
-      buildingNo: row.buildingNo || '',
-      floorNo: row.floorNo || '',
-      unitNo: row.unitNo || '',
-      layoutRooms: row.layoutRooms != null ? String(row.layoutRooms) : '',
-      layoutHalls: row.layoutHalls != null ? String(row.layoutHalls) : '',
-      layoutBaths: row.layoutBaths != null ? String(row.layoutBaths) : '',
-      layoutKitchens: row.layoutKitchens != null ? String(row.layoutKitchens) : '',
-      doorNumber: row.doorNumber || '',
-      // 旧「精装 / walk_in」折成 batch-E 展示原文，避免编辑下拉掉回「请选择」。
-      renovationState: formatReserveHousingRenovationState(row.renovationState) ?? '',
-      expectedPrice: priceHidden ? '' : row.expectedPrice || '',
-      salesmanMemberId: row.salesmanMemberId || profileMemberId || '',
-      suitableTypes: (row.suitableTypes ?? []) as ReserveHousingFormState['suitableTypes'],
-      ownerPhone: '',
-      buildingArea: row.buildingArea || '',
-      innerArea: row.innerArea || '',
-      expectedPayment: row.expectedPayment || '',
-      entrustType: row.entrustType || '',
-      keyNote: row.keyNote || '',
-      detailInfo,
-      trusteeshipInfo,
-      detailInfoOriginal: { ...detailInfo },
-      trusteeshipInfoOriginal: { ...trusteeshipInfo },
-      remark: row.remark || '',
-    });
+    setFormState(form);
     setFormOpen(true);
   };
 

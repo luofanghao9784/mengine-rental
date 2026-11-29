@@ -47,23 +47,33 @@ export function ReserveHousingPreferenceModal({
   const [attachmentRequired, setAttachmentRequired] = useState<'' | 'REQUIRED' | 'OPTIONAL'>('');
   const [saving, setSaving] = useState(false);
   const [auditLinkNotice, setAuditLinkNotice] = useState<string | null>(null);
+  const [auditTouched, setAuditTouched] = useState(false);
   const wasOpenRef = useRef(false);
   const sessionRef = useRef(0);
 
   useEffect(() => {
     const becameOpen = open && !wasOpenRef.current;
     wasOpenRef.current = open;
-    if (!becameOpen) return;
-    sessionRef.current += 1;
-    setActiveSection('audit');
-    setAuditEnabled(Boolean(protectRules?.reserveHousingRequireAudit));
-    setPrivateProtectEnabled(false);
-    setShareHideDoorNumber(false);
-    setShareHideBuildingUnit(false);
-    setAttachmentRequired('');
-    setAuditLinkNotice(null);
-    // 正在编辑时规则刷新不得悄悄重置开关：只在弹窗从关到开时初始化。
-  }, [open, protectRules]);
+    if (becameOpen) {
+      sessionRef.current += 1;
+      // 重开时清掉上一次请求遗留的「保存中」；旧请求的 finally 会按会话跳过清理。
+      setSaving(false);
+      setAuditTouched(false);
+      setActiveSection('audit');
+      setAuditEnabled(Boolean(protectRules?.reserveHousingRequireAudit));
+      setPrivateProtectEnabled(false);
+      setShareHideDoorNumber(false);
+      setShareHideBuildingUnit(false);
+      setAttachmentRequired('');
+      setAuditLinkNotice(null);
+      return;
+    }
+    // 先开窗、后加载规则：用户还没动过开关时回填真实值，避免拿 false 直接保存把审核关掉。
+    if (open && !auditTouched && protectRules) {
+      setAuditEnabled(Boolean(protectRules.reserveHousingRequireAudit));
+    }
+    // 正在编辑时规则刷新不得悄悄重置开关：用户改过之后就不再回填。
+  }, [open, protectRules, auditTouched]);
 
   if (!open) return null;
 
@@ -139,7 +149,10 @@ export function ReserveHousingPreferenceModal({
                     role="switch"
                     aria-label="开启拿房审核"
                     checked={auditEnabled}
-                    onChange={(e) => setAuditEnabled(e.target.checked)}
+                    onChange={(e) => {
+                      setAuditTouched(true);
+                      setAuditEnabled(e.target.checked);
+                    }}
                   />
                   <span>开启拿房审核</span>
                 </label>

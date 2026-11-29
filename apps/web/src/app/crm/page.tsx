@@ -103,8 +103,19 @@ function CrmContent() {
   }, [members]);
 
   const protectFormInitializedRef = useRef(false);
+  const customerProtectSessionRef = useRef(0);
+  const customerProtectVisibleRef = useRef(false);
+  const [customerAuditTouched, setCustomerAuditTouched] = useState(false);
+  const customerProtectVisible = tab === 'customers' && protectModalOpen;
   useEffect(() => {
-    if (!protectModalOpen) {
+    if (customerProtectVisible !== customerProtectVisibleRef.current) {
+      // 每次真正打开 / 关闭客源弹窗都是一个新会话：
+      // 关闭时让在途旧请求失效，打开时重置「用户是否改过审核开关」。
+      customerProtectSessionRef.current += 1;
+      if (customerProtectVisible) setCustomerAuditTouched(false);
+    }
+    customerProtectVisibleRef.current = customerProtectVisible;
+    if (!customerProtectVisible) {
       protectFormInitializedRef.current = false;
       return;
     }
@@ -112,7 +123,7 @@ function CrmContent() {
     if (!protectRuleData || protectFormInitializedRef.current) return;
     setCustomerProtectForm({ ...protectRuleData });
     protectFormInitializedRef.current = true;
-  }, [protectModalOpen, protectRuleData]);
+  }, [customerProtectVisible, protectRuleData]);
 
   const handleSaveCustomerProtectRules = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,9 +133,11 @@ function CrmContent() {
       setErrorMsg('企业保护规则尚未加载，暂不能保存');
       return;
     }
+    const session = customerProtectSessionRef.current;
     try {
-      const auditChanged =
-        customerProtectForm.reserveHousingRequireAudit !== protectRuleData.reserveHousingRequireAudit;
+      // 只有用户在本次草稿里真正改过审核开关才写这个键。
+      // 不能拿草稿与后台刷新后的值比较：那会把别人刚改的开关误判为本人改动并写回旧值。
+      const auditChanged = customerAuditTouched;
       const { reserveHousingRequireAudit, ...customerRules } = customerProtectForm;
       await apiRequest('/api/v1/crm/protect-rules', {
         method: 'PUT',
@@ -144,10 +157,12 @@ function CrmContent() {
         });
       }
       await queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
+      // 保存期间关闭再打开的是新草稿，旧请求成功不得把它关掉。
+      if (customerProtectSessionRef.current !== session) return;
       setProtectModalOpen(false);
       setStatusNotice('已保存企业私客/私盘自动掉公保护规则');
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      if (customerProtectSessionRef.current === session) setErrorMsg((err as Error).message);
     }
   };
 
@@ -318,12 +333,13 @@ function CrmContent() {
                   <input
                     type="checkbox"
                     checked={customerProtectForm.reserveHousingRequireAudit}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setCustomerAuditTouched(true);
                       setCustomerProtectForm({
                         ...customerProtectForm,
                         reserveHousingRequireAudit: e.target.checked,
-                      })
-                    }
+                      });
+                    }}
                   />
                   <span>储备房源转正式房源前强制走拿房审批流</span>
                 </label>
