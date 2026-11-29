@@ -78,6 +78,7 @@ import { ButlerAssignModal, type ButlerAssignTarget } from '@/components/propert
 import { ClassicSplitView } from '@/components/property/classic-split-view';
 import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
 import { PendingCollectionModal } from '@/components/property/pending-collection-modal';
+import { PendingCollectionConfirmButton } from '@/components/property/pending-collection-confirm-button';
 import { LandlordDetailModal, type LandlordDetailTabKey } from '@/components/property/landlord-detail-modal';
 import {
   ExtendedRoomFilters,
@@ -1334,26 +1335,9 @@ export function PropertyContent() {
     }
   };
 
-  const handleConfirmSublease = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!matchedContract) return;
-    setModalError(null);
-    try {
-      await apiRequest(`/api/v1/contracts/${matchedContract.id}/sublease`, {
-        method: 'POST',
-        body: {
-          ...subleaseForm,
-          newRentPrice: subleaseModalRoom?.pricingAmount,
-          newDepositMoney: subleaseModalRoom?.pricingAmount,
-          version: matchedContract.version,
-        },
-      });
-      setSubleaseModalRoom(null);
-      setStatusNotice(subleaseForm.markOnly ? '已为房间标注“待转租”控制状态' : '已完成转租承接换签');
-      await refreshRooms();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
+  const closePendingSublease = (notice: string) => {
+    setSubleaseModalRoom(null);
+    setStatusNotice(notice);
   };
 
   const handleConfirmRenew = async (e: React.FormEvent) => {
@@ -1381,26 +1365,9 @@ export function PropertyContent() {
     }
   };
 
-  const handleConfirmExtend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!matchedContract) return;
-    setModalError(null);
-    try {
-      await apiRequest(`/api/v1/contracts/${matchedContract.id}/extend`, {
-        method: 'POST',
-        body: {
-          newContractEnd: extendForm.newContractEnd,
-          extendRentPrice: normalizeMoneyInput(extendForm.extendRentPrice),
-          remark: extendForm.remark || undefined,
-          version: matchedContract.version,
-        },
-      });
-      setExtendModalRoom(null);
-      setStatusNotice(`合同 ${matchedContract.contractNo} 已延期至 ${extendForm.newContractEnd}（智能门锁同步顺延）`);
-      await refreshRooms();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
+  const closePendingExtend = (notice: string) => {
+    setExtendModalRoom(null);
+    setStatusNotice(notice);
   };
 
   const handleGrantCoupon = async (e: React.FormEvent) => {
@@ -4705,7 +4672,7 @@ export function PropertyContent() {
         {/* Sublease Modal */}
         {subleaseModalRoom && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleConfirmSublease(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
+            <form onSubmit={(e) => e.preventDefault()} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
                 转租办理 — {subleaseModalRoom.houseCode} · {subleaseModalRoom.roomNumber}
               </h3>
@@ -4731,7 +4698,13 @@ export function PropertyContent() {
               )}
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setSubleaseModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" disabled={!matchedContract} className="mw-btn-primary px-4 py-2 text-[13px] font-medium">提交转租处理</button>
+                <PendingCollectionConfirmButton
+                  flow="转租"
+                  onBlocked={closePendingSublease}
+                  className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
+                >
+                  提交转租处理（待采集，暂不提交）
+                </PendingCollectionConfirmButton>
               </div>
             </form>
           </div>
@@ -4843,7 +4816,7 @@ export function PropertyContent() {
         {/* Drawer Extend Modal */}
         {extendModalRoom && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleConfirmExtend(e)} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
+            <form onSubmit={(e) => e.preventDefault()} className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
                 合同延期 — {extendModalRoom.houseCode} · {extendModalRoom.roomNumber}
               </h3>
@@ -4870,17 +4843,13 @@ export function PropertyContent() {
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setExtendModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button
-                  type="submit"
-                  disabled={
-                    !matchedContract
-                    || matchedContractFetching
-                    || Boolean(extendModalRoom.activeContractId && matchedContract?.id !== extendModalRoom.activeContractId)
-                  }
+                <PendingCollectionConfirmButton
+                  flow="延期"
+                  onBlocked={closePendingExtend}
                   className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
                 >
-                  确认延期并顺延门锁
-                </button>
+                  确认延期（待采集，暂不提交）
+                </PendingCollectionConfirmButton>
               </div>
             </form>
           </div>

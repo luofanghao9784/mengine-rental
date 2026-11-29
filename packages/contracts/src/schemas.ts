@@ -1981,6 +1981,8 @@ export const PropertyOwnershipSchema = z.object({
   additionalOwners: z
     .array(
       z.object({
+        /** 稳定行标识：前端生成/读取回填，编辑时按它合并旧行密文。 */
+        rowKey: z.string().min(1).max(64).optional(),
         ownerName: z.string().max(120).nullable().optional(),
         ownerIdType: z.string().max(32).nullable().optional(),
         ownerIdCard: z.string().max(64).nullable().optional(),

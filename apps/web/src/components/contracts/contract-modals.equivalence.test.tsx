@@ -445,7 +445,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     ]);
   });
 
-  it('旧原条件平移内部实现保留，提交 ORIGINAL_TERMS 且不冒充全房通原条件换房表单', async () => {
+  it('旧原条件平移不再提交换房，只提示待采集且不冒充全房通原条件换房表单', async () => {
     await act(async () => {
       root.render(
         <Harness>
@@ -472,25 +472,12 @@ describe('合同弹窗搬家后的请求等价', () => {
     });
     await setInputValue(inputByLabel(host, '退房时间*'), '2026-12-01');
     expect(host.querySelector('[data-testid="exchange-legacy-original-terms"]')?.textContent).toContain('未与全房通核对');
-    await clickText(host, '原条件迁移房间并重设门锁');
+    await clickText(host, '原条件迁移房间并重设门锁（待采集，暂不提交）');
     await settle();
-    expect(postCalls('/exchange')).toEqual([
-      {
-        path: '/api/v1/contracts/c-1/exchange',
-        method: 'POST',
-        withIdempotency: false,
-        body: {
-          targetRoomId: 'room-b',
-          exchangeDate: '2026-12-01',
-          mode: 'ORIGINAL_TERMS',
-          newRentPrice: '1500.00',
-          newDepositMoney: '1500.00',
-          paymentMethodCode: 'monthly',
-          serviceFee: '0.00',
-          version: 3,
-        },
-      },
-    ]);
+    expect(postCalls('/exchange')).toEqual([]);
+    expect(host.querySelector('[data-testid="exchange-legacy-original-terms-blocked"]')?.textContent).toContain(
+      '未发起换房、未迁移房间或门锁权限',
+    );
   });
 
   it('退房提交的路径、请求体和幂等标记与搬家前一致', async () => {
@@ -622,10 +609,11 @@ describe('合同弹窗搬家后的请求等价', () => {
     const blocked = Array.from(host.querySelectorAll('div')).find((el) => el.textContent?.trim() === '金额不可见，请填写新租金和新押金');
     expect(blocked?.textContent?.trim()).toBe('金额不可见，请填写新租金和新押金');
 
-    // 旧内部实现仍保留，但同样不能把遮蔽金额当默认值提交。
-    await clickText(host, '原条件迁移房间并重设门锁');
+    // 旧原条件入口也不再提交，并明确提示待采集。
+    await clickText(host, '原条件迁移房间并重设门锁（待采集，暂不提交）');
     await settle();
     expect(postCalls('/exchange')).toEqual([]);
+    expect(host.querySelector('[data-testid="exchange-legacy-original-terms-blocked"]')?.textContent).toContain('待采集');
 
     await setInputValue(inputByLabel(host, '新月租'), '1600.00');
     await setInputValue(inputByLabel(host, '新押金'), '1600.00');

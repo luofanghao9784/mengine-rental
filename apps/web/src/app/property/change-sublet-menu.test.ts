@@ -104,8 +104,23 @@ describe('已租「更多」· 换房 / 原条件换房 / 延期 / 转租', () =
     expect(pendingBadgeButton('换房').querySelector('[data-pending-collection]')).toBeNull();
   });
 
-  it('延期 / 转租现有内部表单保留，但明确标注未与全房通核对', () => {
+  it('延期 / 转租内部表单保留，但确认只提示待采集，不再提交延期或转租请求', () => {
     expect(PAGE_SOURCE).toContain('全房通「延期」办理表单待采集');
     expect(PAGE_SOURCE).toContain('全房通「转租」办理表单待采集');
+
+    // 旧确认按钮不再走会改到期日/顺延门锁、或改房间/合同状态的真实提交。
+    expect(PAGE_SOURCE).not.toContain('handleConfirmExtend');
+    expect(PAGE_SOURCE).not.toContain('handleConfirmSublease');
+    expect(PAGE_SOURCE).not.toContain('/extend');
+    expect(PAGE_SOURCE).not.toContain('/sublease');
+    expect(PAGE_SOURCE).not.toContain('智能门锁同步顺延');
+    expect(PAGE_SOURCE).not.toContain('已完成转租承接换签');
+    expect(PAGE_SOURCE).not.toContain('已为房间标注“待转租”控制状态');
+
+    expect(PAGE_SOURCE).toContain('<PendingCollectionConfirmButton');
+    expect(PAGE_SOURCE).toContain('flow="延期"');
+    expect(PAGE_SOURCE).toContain('flow="转租"');
+    expect(PAGE_SOURCE).toContain('确认延期（待采集，暂不提交）');
+    expect(PAGE_SOURCE).toContain('提交转租处理（待采集，暂不提交）');
   });
 });
