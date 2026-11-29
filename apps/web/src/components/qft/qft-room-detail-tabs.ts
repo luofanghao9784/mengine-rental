@@ -54,6 +54,9 @@ export const QFT_ROOM_DETAIL_ROW2: Array<{ key: QftRoomDetailTabKey; label: stri
 export const QFT_ROOM_DETAIL_IMPLEMENTED: QftRoomDetailTabKey[] = [
   'info',
   'tenant_bills',
+  'other_plans',
+  'finance_flows',
+  'arrears',
   'follow_ups',
   'memos',
   'deposits',
