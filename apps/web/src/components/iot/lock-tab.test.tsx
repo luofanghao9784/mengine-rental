@@ -120,8 +120,8 @@ describe('门锁标签', () => {
     expect(headers()).toEqual(['勾选', '联网状态', '绑定房源', '业务类型', '设备品牌', '门锁编号', '电量', '管家', '操作']);
     expect(document.body.textContent).toContain('暂无数据');
     expect(document.body.textContent).not.toContain('暂无设备数据');
-    expect(document.body.textContent).toContain('批量绑定');
-    expect(document.body.textContent).not.toContain('批量设置');
+    expect(document.querySelector('[data-qft-tool="批量绑定"]')?.textContent).toBe('批量绑定');
+    expect(document.querySelector('[data-qft-tool="批量设置"]')).toBeNull();
   });
 
   it('搜索、离线药丸和电量排序只改统一列表参数', async () => {

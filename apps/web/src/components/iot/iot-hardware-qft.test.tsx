@@ -156,7 +156,7 @@ describe('智能硬件 batch-E 对齐', () => {
     await update(() => button(host, '采集器').click());
     expect(toolNames()).toEqual(['设备异常', '设备授权', '硬件配置']);
     expect(button(host, '新增采集器')).toBeInstanceOf(HTMLButtonElement);
-    expect(host.textContent).not.toContain('批量绑定');
+    expect(host.textContent?.includes('批量绑定')).toBe(false);
   });
 
   it('设备异常在采集时禁用，不打开臆造弹窗', async () => {
@@ -173,9 +173,9 @@ describe('智能硬件 batch-E 对齐', () => {
     await render();
     const before = apiRequest.mock.calls.length;
     await update(() => button(host, '批量绑定').click());
-    expect(host.textContent).toContain('至少选择一条数据！');
+    expect(host.textContent?.includes('至少选择一条数据！')).toBe(true);
     await update(() => button(host, '电表批量设置').click());
-    expect(host.textContent).toContain('至少选择一条数据！');
+    expect(host.textContent?.includes('至少选择一条数据！')).toBe(true);
     expect(apiRequest.mock.calls.length).toBe(before);
     const paths = apiRequest.mock.calls.map(([path]) => String(path));
     expect(paths.some((path) => /\/commands|\/passwords|\/webhooks|batch-bind/.test(path))).toBe(false);
@@ -190,7 +190,7 @@ describe('智能硬件 batch-E 对齐', () => {
     await update(() => checkbox?.click());
     const before = apiRequest.mock.calls.length;
     await update(() => button(host, '电表批量设置').click());
-    expect(host.textContent).toContain('弹窗内容待采集');
+    expect(host.textContent?.includes('弹窗内容待采集')).toBe(true);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(apiRequest.mock.calls.length).toBe(before);
   });
@@ -199,11 +199,11 @@ describe('智能硬件 batch-E 对齐', () => {
     await render(<IotDeviceAuthDialog onClose={vi.fn()} />);
     const panel = dialog();
     expect(panel.getAttribute('aria-label')).toBe('授权账号');
-    expect(panel.textContent).toContain('当前还没有可用的授权账号，请先完成授权后再继续绑定门锁。');
+    expect(panel.textContent?.includes('当前还没有可用的授权账号，请先完成授权后再继续绑定门锁。')).toBe(true);
     expect(Array.from(panel.querySelectorAll('thead th')).map((th) => th.textContent)).toEqual([
       '账号自定义名称', '供应商品牌', '供应商账号', '账号下设备数量', '授权日期', '授权状态', '操作',
     ]);
-    expect(panel.textContent).toContain('暂无数据');
+    expect(panel.textContent?.includes('暂无数据')).toBe(true);
     expect(SUPPLIER_BRANDS).toEqual([
       '云丁', '超仪', '智房', '科技侠', '蜂电', '智房门锁', '领虎', '辰域', '创佳门锁', '慧享佳', '宜管家', '集社',
       '乐开', '凯迪仕', '科德', '全民认证', '久婵物联', '小之物联', '合众致达', '汉光', '雷优', '威流', '若禅',
@@ -217,7 +217,7 @@ describe('智能硬件 batch-E 对齐', () => {
 
     const before = apiRequest.mock.calls.length;
     await update(() => button(panel, '添加授权').click());
-    expect(panel.textContent).toContain('添加授权表单待采集');
+    expect(panel.textContent?.includes('添加授权表单待采集')).toBe(true);
     expect(apiRequest.mock.calls.length).toBe(before);
   });
 
@@ -233,13 +233,13 @@ describe('智能硬件 batch-E 对齐', () => {
     await update(() => button(panel, '电表配置').click());
     const price = input(panel, '价格');
     expect(price.value).toBe('');
-    expect(panel.textContent).not.toContain('0.59');
-    expect(panel.textContent).toContain('全局默认价格，如有特殊价格请去房间内单独设置');
+    expect(panel.textContent?.includes('0.59')).toBe(false);
+    expect(panel.textContent?.includes('全局默认价格，如有特殊价格请去房间内单独设置')).toBe(true);
 
     const before = apiRequest.mock.calls.length;
     await update(() => button(panel, '保存当前配置').click());
-    expect(panel.textContent).toContain('保存接口与生效逻辑待采集');
-    expect(panel.textContent).toContain('未下发控制指令');
+    expect(panel.textContent?.includes('保存接口与生效逻辑待采集')).toBe(true);
+    expect(panel.textContent?.includes('未下发控制指令')).toBe(true);
     expect(apiRequest.mock.calls.length).toBe(before);
     const paths = apiRequest.mock.calls.map(([path]) => String(path));
     expect(paths.some((path) => /\/commands|\/passwords|\/webhooks|\/utility-rules|\/devices|batch-bind/.test(path))).toBe(false);

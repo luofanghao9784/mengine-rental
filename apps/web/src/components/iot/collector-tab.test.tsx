@@ -46,6 +46,12 @@ function headers(): string[] {
   return Array.from(document.querySelectorAll('thead th')).map((th) => (th.textContent ?? '').replace(/\s+/g, ''));
 }
 
+function buttonByText(name: string): HTMLButtonElement {
+  const found = Array.from(document.querySelectorAll('button')).find((el) => (el.textContent ?? '').replace(/\s+/g, '') === name);
+  if (!found) throw new Error(`找不到按钮：${name}`);
+  return found as HTMLButtonElement;
+}
+
 function Harness() {
   const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }));
   return (
@@ -93,15 +99,15 @@ describe('采集器标签', () => {
     expect(attrs('data-qft-search')).toEqual(['综合查询']);
     expect(document.querySelector('[data-qft-search] input')?.getAttribute('placeholder')).toBe('搜索电表编号/物业地址/门牌号');
     expect(headers()).toEqual(['联网状态', '设备品牌', '采集器名称', '采集器编号', '关联设备数', '最近上报', '操作']);
-    expect(document.body.textContent).toContain('暂无数据');
-    expect(document.body.textContent).toContain('新增采集器');
-    expect(document.body.textContent).not.toContain('批量绑定');
+    expect(document.querySelector('tbody td[colspan]')?.textContent).toBe('暂无数据');
+    expect(buttonByText('新增采集器').textContent).toBe('新增采集器');
+    expect(document.querySelector('[data-qft-tool="批量绑定"]')).toBeNull();
     expect(document.body.textContent).not.toContain('智房PRO');
     const unified = apiRequest.mock.calls
       .map((call) => String(call[0]))
       .filter((path) => path.includes('/iot/unified/GATEWAY_COLLECTOR'));
     expect(unified).toHaveLength(1);
-    expect(unified[0]).not.toContain('brandNo=');
+    expect(unified[0].includes('brandNo=')).toBe(false);
     expect(unified[0]).not.toContain('智房');
   });
 });

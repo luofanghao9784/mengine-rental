@@ -156,7 +156,7 @@ describe('电表与水表标签', () => {
     expect(document.body.textContent).toContain('暂无数据');
     expect(document.body.textContent).not.toContain('电表设置');
     expect(document.body.textContent).not.toContain('电表批量设置');
-    expect(document.body.textContent).toContain('水表批量设置');
+    expect(document.querySelector('[data-qft-bottom="水表批量设置"]')?.textContent).toBe('水表批量设置');
 
     act(() => root.unmount());
     host.remove();
