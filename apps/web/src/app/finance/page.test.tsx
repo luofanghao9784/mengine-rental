@@ -122,6 +122,16 @@ interface BillFixture {
   version: number;
 }
 
+interface CollectionRecordFixture {
+  id: string;
+  billId: string;
+  registeredByMemberId: string;
+  registeredByName: string;
+  registeredAt: string;
+  remark: string;
+  createdAt: string;
+}
+
 interface FlowFixture {
   id: string;
   serialNumber: string;
@@ -236,6 +246,20 @@ function fixtureFlow(overrides: Partial<FlowFixture> = {}): FlowFixture {
 
 let billCatalog: BillFixture[] = [];
 let flowCatalog: FlowFixture[] = [];
+let collectionCatalog: CollectionRecordFixture[] = [];
+
+function fixtureCollectionRecord(overrides: Partial<CollectionRecordFixture> = {}): CollectionRecordFixture {
+  return {
+    id: 'collection-1',
+    billId: 'bill-1',
+    registeredByMemberId: 'member-a',
+    registeredByName: '测试-勿用 财务',
+    registeredAt: '2026-11-29',
+    remark: '测试-勿用 第一次催收',
+    createdAt: '2026-11-29T09:00:00.000Z',
+    ...overrides,
+  };
+}
 
 function isApiPath(path: string, prefix: string): boolean {
   return path === prefix || path.startsWith(`${prefix}?`);
@@ -267,6 +291,15 @@ async function click(element: Element | null) {
   if (!element) throw new Error('找不到要点击的元素');
   await act(async () => {
     (element as HTMLElement).click();
+  });
+  await settle();
+}
+
+async function typeTextarea(element: HTMLTextAreaElement, value: string) {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+    setter?.call(element, value);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
   });
   await settle();
 }
@@ -304,6 +337,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
   beforeEach(() => {
     billCatalog = [fixtureBill()];
     flowCatalog = [fixtureFlow()];
+    collectionCatalog = [];
     navState.searchParams = new URLSearchParams('tab=bills');
     navState.replace.mockReset();
     authState.allowed = new Set<string>(Object.values(AUTH_CODES));
@@ -312,6 +346,19 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     apiRequest.mockImplementation(async (path: string) => {
       if (isApiPath(path, '/api/v1/finance/bills')) {
         return { data: billCatalog, meta: { pagination: { total: billCatalog.length, page: 1, pageSize: 30 } } };
+      }
+      if (path.startsWith('/api/v1/finance/bills/bill-1/collection-records')) {
+        return { data: { ...fixtureCollectionRecord({ remark: '测试-勿用 已保存' }) } };
+      }
+      if (path === '/api/v1/finance/bills/bill-1') {
+        return {
+          data: {
+            ...fixtureBill(),
+            items: [],
+            flows: [],
+            collectionRecords: collectionCatalog,
+          },
+        };
       }
       if (isApiPath(path, '/api/v1/finance/flows')) {
         return { data: flowCatalog, meta: { pagination: { total: flowCatalog.length, page: 1, pageSize: 30 } } };
@@ -356,8 +403,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(menuButtons(menu!)).toEqual(['添加催收过程', '修改', '删除', '发送催收短信']);
 
     const menuItems = Array.from(menu!.querySelectorAll('button'));
-    expect(menuItems[0]!.disabled).toBe(true);
-    expect(menuItems[0]!.title).toBe('待采集');
+    expect(menuItems[0]!.disabled).toBe(false);
     expect(menuItems[2]!.disabled).toBe(true);
     expect(menuItems[2]!.title).toBe('待采集');
     expect(menuItems[3]!.disabled).toBe(true);
@@ -370,8 +416,16 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     const before = apiRequest.mock.calls.length;
 
     await click(rowMoreButtons(host, 'bill')[0]!);
-    const menu = host.querySelector('[aria-label="账单更多操作"]')!;
+    let menu = host.querySelector('[aria-label="账单更多操作"]')!;
     await click(menu.querySelectorAll('button')[0]!);
+    expect(apiRequest.mock.calls.length).toBe(before);
+    const collectionDialog = host.querySelector('[role="dialog"][aria-label="催收记录"]');
+    expect(collectionDialog).not.toBeNull();
+    await click(buttonByText(collectionDialog!, '关闭'));
+    expect(host.querySelector('[role="dialog"][aria-label="催收记录"]')).toBeNull();
+
+    await click(rowMoreButtons(host, 'bill')[0]!);
+    menu = host.querySelector('[aria-label="账单更多操作"]')!;
     await click(menu.querySelectorAll('button')[2]!);
     await click(menu.querySelectorAll('button')[3]!);
     expect(apiRequest.mock.calls.length).toBe(before);
@@ -581,5 +635,96 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(buttonsByText(host, '红冲')).toHaveLength(0);
     expect(buttonsByText(host, '推进审级')).toHaveLength(0);
     expect(buttonsByText(host, '代付')).toHaveLength(0);
+  });
+
+  it('账单行「添加催收过程」打开「催收记录」表单：字段、占位、0/200、说明原文、关闭/保存', async () => {
+    await mount('bills');
+    await click(rowMoreButtons(host, 'bill')[0]!);
+    await click(buttonByText(host.querySelector('[aria-label="账单更多操作"]')!, '添加催收过程'));
+
+    const dialog = host.querySelector('[role="dialog"][aria-label="催收记录"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('登记时间');
+    expect(dialog!.textContent).toContain('登记人');
+    expect(dialog!.textContent).toContain('备注');
+    expect(dialog!.textContent).toContain('0/200');
+    expect(dialog!.textContent).toContain(
+      '催收过程可以多次添加，新加的催收过程会在列表中替换之前的催收过程。点击列表中催收过程可查看该项的所有催收过程。',
+    );
+
+    const textarea = dialog!.querySelector('textarea')!;
+    expect(textarea.placeholder).toBe('请输入备注内容');
+    expect(textarea.getAttribute('maxlength')).toBe('200');
+
+    const readOnlyInputs = Array.from(dialog!.querySelectorAll('input')).filter((input) => input.readOnly);
+    expect(readOnlyInputs).toHaveLength(2);
+    expect(readOnlyInputs[0]!.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(readOnlyInputs[1]!.value).toBe('测试-勿用 财务');
+
+    await click(buttonByText(dialog!, '关闭'));
+    expect(host.querySelector('[role="dialog"][aria-label="催收记录"]')).toBeNull();
+    expect(apiCallsTo('/api/v1/finance/bills/bill-1/collection-records')).toHaveLength(0);
+
+    await click(rowMoreButtons(host, 'bill')[0]!);
+    await click(buttonByText(host.querySelector('[aria-label="账单更多操作"]')!, '添加催收过程'));
+    const secondDialog = host.querySelector('[role="dialog"][aria-label="催收记录"]')!;
+    const remark = '测试-勿用 催收备注';
+    await typeTextarea(secondDialog.querySelector('textarea')!, remark);
+    expect(secondDialog.textContent).toContain(`${remark.length}/200`);
+    await click(buttonByText(secondDialog, '保存'));
+
+    const post = apiCallsTo('/api/v1/finance/bills/bill-1/collection-records').find(
+      (call) => String(call[0]) === '/api/v1/finance/bills/bill-1/collection-records',
+    );
+    expect(post?.[1]).toEqual({ method: 'POST', body: { remark } });
+    expect(host.querySelector('[role="dialog"][aria-label="催收记录"]')).toBeNull();
+  });
+
+  it('备注超过 200 字不能保存', async () => {
+    await mount('bills');
+    await click(rowMoreButtons(host, 'bill')[0]!);
+    await click(buttonByText(host.querySelector('[aria-label="账单更多操作"]')!, '添加催收过程'));
+    const dialog = host.querySelector('[role="dialog"][aria-label="催收记录"]')!;
+    const before = apiCallsTo('/api/v1/finance/bills/bill-1/collection-records').length;
+
+    await typeTextarea(dialog.querySelector('textarea')!, '测'.repeat(201));
+    expect(dialog.textContent).toContain('201/200');
+    const save = buttonByText(dialog, '保存');
+    expect(save.disabled).toBe(true);
+    await click(save);
+    expect(apiCallsTo('/api/v1/finance/bills/bill-1/collection-records')).toHaveLength(before);
+  });
+
+  it('查看详情里链接名为「添加催收记录」，默认展示最新一条并可展开全部', async () => {
+    collectionCatalog = [
+      fixtureCollectionRecord({
+        id: 'collection-2',
+        remark: '测试-勿用 第二次催收',
+        createdAt: '2026-11-29T10:00:00.000Z',
+      }),
+      fixtureCollectionRecord({
+        id: 'collection-1',
+        remark: '测试-勿用 第一次催收',
+        createdAt: '2026-11-29T09:00:00.000Z',
+      }),
+    ];
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+
+    const collectionTab = Array.from(host.querySelectorAll('button')).find((button) =>
+      button.textContent?.startsWith('催收记录'),
+    );
+    expect(collectionTab).toBeDefined();
+    await click(collectionTab!);
+
+    expect(host.textContent).toContain('添加催收记录');
+    expect(host.textContent).toContain('测试-勿用 第二次催收');
+    expect(host.textContent).not.toContain('测试-勿用 第一次催收');
+
+    await click(buttonByText(host, '查看全部催收过程（2）'));
+    expect(host.textContent).toContain('测试-勿用 第一次催收');
+
+    await click(buttonByText(host, '添加催收记录'));
+    expect(host.querySelector('[role="dialog"][aria-label="催收记录"]')).not.toBeNull();
   });
 });

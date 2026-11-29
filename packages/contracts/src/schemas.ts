@@ -947,6 +947,10 @@ export const DeleteFinanceBillRequestSchema = z.object({
   version: z.number().int().min(1),
 });
 
+export const CreateFinanceCollectionRecordRequestSchema = z.object({
+  remark: z.string().max(200, '备注不能超过 200 字'),
+});
+
 export const UpdateInvoiceStatusRequestSchema = z.object({
   invoiceStatus: z.enum(['ISSUED', 'RED_OFFSET', 'CANCELLED']),
   invoiceNo: z.string().max(64).optional(),

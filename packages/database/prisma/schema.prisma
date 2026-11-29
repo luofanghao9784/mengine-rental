@@ -374,6 +374,7 @@ model Company {
   paymentMerchantWallets   PaymentMerchantWallet[]
   financeBills             FinanceBill[]
   financeBillItems         FinanceBillItem[]
+  financeCollectionRecords FinanceCollectionRecord[]
   financeFlowRecords       FinanceFlowRecord[]
   financeFlowAllocations   FinanceFlowAllocation[]
   entrustPayoutOrders      EntrustPayoutOrder[]
@@ -858,6 +859,7 @@ model CompanyMember {
   outingRecords          HrOutingRecord[]           @relation("OutingMember")
   assignedLandlordJoins  WechatLandlordJoin[]       @relation("LandlordJoinAssignee")
   createdIncomePlans     IncomeExpenditurePlan[]    @relation("PlanCreator")
+  registeredCollectionRecords FinanceCollectionRecord[] @relation("CollectionRegistrar")
 
   @@unique([companyId, userId])
   @@unique([companyId, userNumber])
@@ -1701,6 +1703,7 @@ model FinanceBill {
   flowAllocations FinanceFlowAllocation[]
   invoiceRecords  InvoiceRecord[]
   incomePlanPeriods IncomeExpenditurePlanPeriod[]
+  collectionRecords FinanceCollectionRecord[]
 
   @@unique([companyId, billCode])
   @@index([companyId, billStatus, tradeDirection, tradeDate])
@@ -1708,6 +1711,24 @@ model FinanceBill {
   @@index([companyId, roomId])
   @@index([companyId, helperMemberId])
   @@map("finance_bills")
+}
+
+model FinanceCollectionRecord {
+  id                  String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId           String         @map("company_id") @db.Uuid
+  billId              String         @map("bill_id") @db.Uuid
+  registeredByMemberId String        @map("registered_by_member_id") @db.Uuid
+  registeredAt        DateTime       @map("registered_at") @db.Date
+  remark              String         @db.VarChar(200)
+  createdAt           DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  bill         FinanceBill   @relation(fields: [billId], references: [id], onDelete: Cascade)
+  registeredBy CompanyMember @relation("CollectionRegistrar", fields: [registeredByMemberId], references: [id])
+
+  @@index([companyId, billId, registeredAt, createdAt], map: "finance_collection_records_company_bill_time_idx")
+  @@map("finance_collection_records")
 }
 
 model FinanceBillItem {

@@ -6,6 +6,7 @@ import {
   BatchSettleBillsRequestSchema,
   CreateEntrustPayoutRequestSchema,
   CreateFinanceBillRequestSchema,
+  CreateFinanceCollectionRecordRequestSchema,
   CreateInvoiceRequestSchema,
   CreateWalletRequestSchema,
   DeleteFinanceBillRequestSchema,
@@ -143,6 +144,40 @@ export class FinanceController {
   @RequirePermission(AUTH_CODES.FINANCE_BILL_VIEW)
   getBillDetail(@CurrentTenant() tenant: TenantContext, @Param('billId', ParseUUIDPipe) billId: string) {
     return this.financeService.getBillDetail(tenant, billId);
+  }
+
+  @Get('bills/:billId/collection-records')
+  @RequirePermission(AUTH_CODES.FINANCE_BILL_VIEW)
+  listCollectionRecords(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('billId', ParseUUIDPipe) billId: string,
+    @Query('all') all?: string,
+  ) {
+    return this.financeService.listCollectionRecords(tenant, billId, {
+      all: all === 'true' || all === '1',
+    });
+  }
+
+  @Post('bills/:billId/collection-records')
+  @RequirePermission(AUTH_CODES.FINANCE_BILL_CREATE)
+  createCollectionRecord(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('billId', ParseUUIDPipe) billId: string,
+    @Body(new ZodValidationPipe(CreateFinanceCollectionRecordRequestSchema))
+    body: ReturnType<typeof CreateFinanceCollectionRecordRequestSchema.parse>,
+  ) {
+    return this.financeService.createCollectionRecord(tenant, billId, body);
+  }
+
+  @Delete('bills/:billId/collection-records/:recordId')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(AUTH_CODES.FINANCE_BILL_VIEW)
+  deleteCollectionRecord(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('billId', ParseUUIDPipe) billId: string,
+    @Param('recordId', ParseUUIDPipe) recordId: string,
+  ) {
+    return this.financeService.deleteCollectionRecord(tenant, billId, recordId);
   }
 
   @Patch('bills/:billId')

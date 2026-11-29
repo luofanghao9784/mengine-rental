@@ -142,6 +142,17 @@ interface BillDetail extends BillRow {
     isReversed: boolean;
     transactionAt: string;
   }>;
+  collectionRecords?: CollectionRecordRow[];
+}
+
+interface CollectionRecordRow {
+  id: string;
+  billId: string;
+  registeredByMemberId: string;
+  registeredByName: string;
+  registeredAt: string;
+  remark: string;
+  createdAt: string;
 }
 
 interface FlowRow {
@@ -281,7 +292,11 @@ function FinanceContent() {
     transactionAt: new Date().toISOString().slice(0, 16),
   });
   const [billDetailId, setBillDetailId] = useState<string | null>(null);
-  const [billDetailTab, setBillDetailTab] = useState<'info' | 'items' | 'flows'>('info');
+  const [billDetailTab, setBillDetailTab] = useState<'info' | 'items' | 'flows' | 'collections'>('info');
+  const [collectionBillTarget, setCollectionBillTarget] = useState<BillRow | null>(null);
+  const [collectionRemark, setCollectionRemark] = useState('');
+  const [collectionSaving, setCollectionSaving] = useState(false);
+  const [collectionExpanded, setCollectionExpanded] = useState(false);
   const [flowDetail, setFlowDetail] = useState<FlowRow | null>(null);
   const [flowDetailTab, setFlowDetailTab] = useState<'basic' | 'items' | 'audit'>('basic');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -319,6 +334,13 @@ function FinanceContent() {
       window.removeEventListener('keydown', onKey);
     };
   }, [billActionMenu]);
+
+  useEffect(() => {
+    setCollectionExpanded(false);
+    setCollectionBillTarget(null);
+    setCollectionRemark('');
+    setModalError(null);
+  }, [billDetailId]);
 
   useEffect(() => {
     if (!flowActionMenu) return;
@@ -710,6 +732,55 @@ function FinanceContent() {
       await refreshFinance();
     } catch (err) {
       setModalError((err as Error).message);
+    }
+  };
+
+  const openCollectionForm = (bill: BillRow) => {
+    setModalError(null);
+    setStatusNotice(null);
+    setCollectionRemark('');
+    setCollectionBillTarget(bill);
+  };
+
+  const handleSaveCollectionRecord = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!collectionBillTarget) return;
+    if (collectionRemark.length > 200) {
+      setModalError('备注不能超过 200 字');
+      return;
+    }
+    setCollectionSaving(true);
+    setModalError(null);
+    setStatusNotice(null);
+    try {
+      await apiRequest(`/api/v1/finance/bills/${collectionBillTarget.id}/collection-records`, {
+        method: 'POST',
+        body: { remark: collectionRemark },
+      });
+      setCollectionBillTarget(null);
+      setCollectionRemark('');
+      setCollectionExpanded(false);
+      setStatusNotice('催收记录已保存');
+      await queryClient.invalidateQueries({ queryKey: ['finance-bill-detail'] });
+    } catch (err) {
+      setModalError((err as Error).message);
+    } finally {
+      setCollectionSaving(false);
+    }
+  };
+
+  const handleDeleteCollectionRecord = async (recordId: string) => {
+    if (!billDetail) return;
+    setErrorMsg(null);
+    setStatusNotice(null);
+    try {
+      await apiRequest(`/api/v1/finance/bills/${billDetail.id}/collection-records/${recordId}`, {
+        method: 'DELETE',
+      });
+      setStatusNotice('已删除该条催收记录');
+      await queryClient.invalidateQueries({ queryKey: ['finance-bill-detail'] });
+    } catch (err) {
+      setErrorMsg((err as Error).message);
     }
   };
 
@@ -2711,11 +2782,14 @@ function FinanceContent() {
           >
             <button
               type="button"
-              disabled
-              title="待采集"
-              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+              onClick={() => {
+                const b = billActionMenu.bill;
+                setBillActionMenu(null);
+                openCollectionForm(b);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
             >
-              <Send className="h-3.5 w-3.5 text-[#8b8fa3]" />
+              <Send className="h-3.5 w-3.5 text-[#526077]" />
               添加催收过程
             </button>
             <button
@@ -2904,6 +2978,7 @@ function FinanceContent() {
             { key: 'info', label: '基本信息' },
             { key: 'items', label: '费用明细', count: billDetail?.items.length ?? 0 },
             { key: 'flows', label: '关联流水', count: billDetail?.flows?.length ?? 0 },
+            { key: 'collections', label: '催收记录', count: billDetail?.collectionRecords?.length ?? 0 },
           ]}
           activeTab={billDetailTab}
           onTabChange={(k) => setBillDetailTab(k as typeof billDetailTab)}
@@ -3070,6 +3145,78 @@ function FinanceContent() {
                 )}
               </tbody>
             </table>
+          )}
+
+          {billDetail && billDetailTab === 'collections' && (
+            <div className="space-y-3 text-[12.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-[#191b2e]">催收记录</div>
+                {hasPermission(AUTH_CODES.FINANCE_BILL_CREATE) && (
+                  <button
+                    type="button"
+                    onClick={() => openCollectionForm(billDetail)}
+                    className="text-[12px] font-medium text-[#245ce5] hover:underline"
+                  >
+                    添加催收记录
+                  </button>
+                )}
+              </div>
+              {(() => {
+                const records = billDetail.collectionRecords ?? [];
+                if (records.length === 0) {
+                  return (
+                    <div className="rounded-lg border border-dashed border-[#dce4ec] bg-[#fafcff] px-4 py-8 text-center text-[#8b8fa3]">
+                      暂无催收记录
+                    </div>
+                  );
+                }
+                const visible = collectionExpanded ? records : records.slice(0, 1);
+                return (
+                  <div className="space-y-2">
+                    {visible.map((record) => (
+                      <div
+                        key={record.id}
+                        className="flex items-start justify-between gap-3 rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setCollectionExpanded((prev) => !prev)}
+                          aria-label={`查看催收过程 ${record.registeredAt}`}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span className="font-medium text-[#191b2e]">{record.registeredByName || '—'}</span>
+                            <span className="font-mono text-[11px] text-[#647189]">{record.registeredAt}</span>
+                          </div>
+                          <div className="mt-1 whitespace-pre-wrap break-words text-[#475569]">
+                            {record.remark || '—'}
+                          </div>
+                        </button>
+                        {hasPermission(AUTH_CODES.FINANCE_BILL_VIEW) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCollectionRecord(record.id)}
+                            aria-label={`删除催收记录 ${record.registeredAt}`}
+                            className="shrink-0 rounded-[6px] px-2 py-1 text-[12px] text-[#a43e42] hover:bg-[#fff1f0]"
+                          >
+                            删除
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {records.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setCollectionExpanded((prev) => !prev)}
+                        className="text-[12px] text-[#245ce5] hover:underline"
+                      >
+                        {collectionExpanded ? '收起催收过程' : `查看全部催收过程（${records.length}）`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
           )}
         </QftDetailModal>
 
@@ -3686,6 +3833,80 @@ function FinanceContent() {
                 </button>
                 <button type="button" onClick={() => setEditBillTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
                 <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">保存账单修改</button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* 催收记录表单：账单行「添加催收过程」与查看详情「添加催收记录」共用 */}
+        {collectionBillTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
+            <form
+              onSubmit={(e) => void handleSaveCollectionRecord(e)}
+              role="dialog"
+              aria-label="催收记录"
+              className="w-full max-w-lg space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl"
+            >
+              <h3 className="text-[16px] font-semibold text-[#191b2e]">催收记录</h3>
+              {renderModalError()}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[12px] text-[#526077]">登记时间</label>
+                  <input
+                    readOnly
+                    value={new Date().toISOString().slice(0, 10)}
+                    className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] bg-[#f8fafc] px-2.5 text-[13px] text-[#647189]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[12px] text-[#526077]">登记人</label>
+                  <input
+                    readOnly
+                    value={profile?.displayName || ''}
+                    className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] bg-[#f8fafc] px-2.5 text-[13px] text-[#647189]"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-[12px] text-[#526077]">备注</label>
+                <textarea
+                  rows={4}
+                  maxLength={200}
+                  value={collectionRemark}
+                  onChange={(e) => setCollectionRemark(e.target.value)}
+                  placeholder="请输入备注内容"
+                  className="mt-1 w-full resize-y rounded-[8px] border border-[#dce4ec] px-2.5 py-2 text-[13px]"
+                />
+                <div
+                  className={`mt-1 text-right text-[11px] ${
+                    collectionRemark.length > 200 ? 'text-[#a43e42]' : 'text-[#8b8fa3]'
+                  }`}
+                >
+                  {collectionRemark.length}/200
+                </div>
+              </div>
+              <div className="rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-[12px] leading-5 text-[#526077]">
+                催收过程可以多次添加，新加的催收过程会在列表中替换之前的催收过程。点击列表中催收过程可查看该项的所有催收过程。
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCollectionBillTarget(null);
+                    setCollectionRemark('');
+                    setModalError(null);
+                  }}
+                  className="mw-btn-secondary px-3.5 py-2 text-[13px]"
+                >
+                  关闭
+                </button>
+                <button
+                  type="submit"
+                  disabled={collectionSaving || collectionRemark.length > 200}
+                  className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
+                >
+                  保存
+                </button>
               </div>
             </form>
           </div>

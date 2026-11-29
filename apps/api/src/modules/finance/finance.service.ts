@@ -591,6 +591,10 @@ export class FinanceService {
           butler: { select: { displayName: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
+          collectionRecords: {
+            orderBy: [{ registeredAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+            include: { registeredBy: { select: { displayName: true } } },
+          },
         },
       });
       if (!bill) {
@@ -632,7 +636,128 @@ export class FinanceService {
           isReversed: al.flow.isReversed,
           transactionAt: al.flow.transactionAt.toISOString(),
         })),
+        collectionRecords: bill.collectionRecords.map((record) => this.serializeCollectionRecord(record)),
       };
+    });
+  }
+
+  private serializeCollectionRecord(record: {
+    id: string;
+    billId: string;
+    registeredByMemberId: string;
+    registeredAt: Date;
+    remark: string;
+    createdAt: Date;
+    registeredBy?: { displayName: string } | null;
+  }) {
+    return {
+      id: record.id,
+      billId: record.billId,
+      registeredByMemberId: record.registeredByMemberId,
+      registeredByName: record.registeredBy?.displayName ?? '',
+      registeredAt: record.registeredAt.toISOString().slice(0, 10),
+      remark: record.remark,
+      createdAt: record.createdAt.toISOString(),
+    };
+  }
+
+  private async assertFinanceBillInScope(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    billId: string,
+  ): Promise<void> {
+    const scopeWhere = buildFinanceBillScopeWhere(tenant);
+    const bill = await tx.financeBill.findFirst({
+      where: { AND: [scopeWhere, { id: billId }] },
+      select: { id: true },
+    });
+    if (!bill) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance bill not found');
+    }
+  }
+
+  async listCollectionRecords(
+    tenant: TenantContext,
+    billId: string,
+    options: { all?: boolean } = {},
+  ) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await this.assertFinanceBillInScope(tx, tenant, billId);
+      const where: Prisma.FinanceCollectionRecordWhereInput = {
+        companyId: tenant.companyId,
+        billId,
+      };
+      const [total, records] = await Promise.all([
+        tx.financeCollectionRecord.count({ where }),
+        tx.financeCollectionRecord.findMany({
+          where,
+          orderBy: [{ registeredAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+          ...(options.all ? {} : { take: 1 }),
+          include: { registeredBy: { select: { displayName: true } } },
+        }),
+      ]);
+      return {
+        items: records.map((record) => this.serializeCollectionRecord(record)),
+        total,
+      };
+    });
+  }
+
+  async createCollectionRecord(
+    tenant: TenantContext,
+    billId: string,
+    input: { remark: string },
+  ) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await this.assertFinanceBillInScope(tx, tenant, billId);
+      const registeredAt = new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
+      const record = await tx.financeCollectionRecord.create({
+        data: {
+          companyId: tenant.companyId,
+          billId,
+          registeredByMemberId: tenant.memberId,
+          registeredAt,
+          remark: input.remark,
+        },
+        include: { registeredBy: { select: { displayName: true } } },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'FinanceCollectionRecord',
+        entityId: record.id,
+        actionCode: 'COLLECTION_RECORD_CREATED',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        afterState: { billId, registeredAt: this.serializeCollectionRecord(record).registeredAt, remark: record.remark },
+      });
+      return this.serializeCollectionRecord(record);
+    });
+  }
+
+  async deleteCollectionRecord(tenant: TenantContext, billId: string, recordId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await this.assertFinanceBillInScope(tx, tenant, billId);
+      const record = await tx.financeCollectionRecord.findFirst({
+        where: { id: recordId, billId, companyId: tenant.companyId },
+      });
+      if (!record) {
+        throw new DomainHttpException(
+          HttpStatus.NOT_FOUND,
+          ERROR_CODES.NOT_FOUND,
+          'Collection record not found',
+        );
+      }
+      await tx.financeCollectionRecord.delete({ where: { id: record.id } });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId,
+        entityType: 'FinanceCollectionRecord',
+        entityId: record.id,
+        actionCode: 'COLLECTION_RECORD_DELETED',
+        actorMemberId: tenant.memberId,
+        requestId: tenant.requestId,
+        beforeState: { billId, registeredAt: record.registeredAt.toISOString().slice(0, 10), remark: record.remark },
+      });
+      return { id: record.id, deleted: true };
     });
   }
 
