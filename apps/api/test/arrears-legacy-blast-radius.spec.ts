@@ -305,6 +305,22 @@ describe('旧欠款接口 blast-radius（/finance/arrears）', () => {
     ]);
   });
 
+  it('账单列表/详情保留 7.1 新字段，且不反灌旧欠款字段集', async () => {
+    const list = await req('GET', `/api/v1/finance/bills?keyword=${encodeURIComponent(scopeTag)}`, { token: adminToken });
+    expect(list.status).toBe(200);
+    const listRow = list.json.data.find((r: { id: string }) => r.id === fixtureBillId);
+    expect(listRow).toBeDefined();
+    expect(listRow).toHaveProperty('receivedWithoutFlow');
+    expect(listRow).not.toHaveProperty('counterpartyPhone');
+    expect(listRow).not.toHaveProperty('counterpartyType');
+
+    const detail = await req('GET', `/api/v1/finance/bills/${fixtureBillId}`, { token: adminToken });
+    expect(detail.status).toBe(200);
+    expect(detail.json.data).toHaveProperty('counterpartyPhone');
+    expect(detail.json.data).toHaveProperty('receivedWithoutFlow');
+    expect(detail.json.data).not.toHaveProperty('counterpartyType');
+  });
+
   it('R6 旧接口列表姓名掩码、export 金额列为 ***', async () => {
     const legacyR6 = await req('GET', '/api/v1/finance/arrears', { token: r6Token });
     expect(legacyR6.status).toBe(200);
