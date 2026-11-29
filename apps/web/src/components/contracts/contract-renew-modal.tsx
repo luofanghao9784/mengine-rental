@@ -28,6 +28,8 @@ export interface ContractRenewTarget {
   counterpartyNameSnapshot?: string;
   salesmanName?: string | null;
   advanceDays?: number;
+  advanceType?: 'ADVANCE' | 'POSTPONE' | 'FIXED' | null;
+  fixedDay?: number | null;
 }
 
 export const EARLY_RENEW_CONFIRM_PREFIX =
@@ -224,19 +226,39 @@ export function ContractRenewModal({
   };
 
   // 与 renewContract 共用合同分期试算。应收日为期首，提前天数单独保存在合同上。
-  const buildPreviewBody = (depositDifference: string) => ({
-    rentType: 'TENANT_RECEIVABLE',
-    businessType: contract.businessType ?? 'WHOLE',
-    housingId: contract.housingId,
-    roomId: contract.roomId,
-    contractStart: nextStart,
-    contractEnd: form.newContractEnd,
-    rentPrice: normalizeMoneyInput(form.newRentPrice),
-    depositMoney: depositDifference,
-    paymentMethodCode: form.paymentMethodCode,
-    freeRentDays: form.freeRentDays,
-    applyEarnestDeduction: false,
-  });
+  const buildPreviewBody = (depositDifference: string) => {
+    const paymentMethodNumber =
+      form.paymentMethodCode === 'quarterly'
+        ? 3
+        : form.paymentMethodCode === 'half_yearly' || form.paymentMethodCode === 'semi_annual'
+          ? 6
+          : form.paymentMethodCode === 'yearly' || form.paymentMethodCode === 'annual'
+            ? 12
+            : form.paymentMethodCode === 'one_time'
+              ? 0
+              : 1;
+    // 同时带全房通字段，让续约预览走新账单引擎（押金单列、首期应收日=新起租日）。
+    return {
+      rentType: 'TENANT_RECEIVABLE',
+      businessType: contract.businessType ?? 'WHOLE',
+      housingId: contract.housingId,
+      roomId: contract.roomId,
+      contractStart: nextStart,
+      contractEnd: form.newContractEnd,
+      leaseStarttime: nextStart,
+      leaseEndtime: form.newContractEnd,
+      rentPrice: normalizeMoneyInput(form.newRentPrice),
+      leasePrice: normalizeMoneyInput(form.newRentPrice),
+      depositMoney: depositDifference,
+      paymentMethodCode: form.paymentMethodCode,
+      paymentMethod: paymentMethodNumber,
+      beforePostpone: contract.advanceType ?? 'ADVANCE',
+      advanceDay: form.advanceDays,
+      fixedDay: contract.fixedDay ?? null,
+      freeRentDays: form.freeRentDays,
+      applyEarnestDeduction: false,
+    };
+  };
 
   const buildRenewBody = () => ({
     newContractEnd: form.newContractEnd,

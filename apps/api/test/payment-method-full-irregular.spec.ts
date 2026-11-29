@@ -63,17 +63,15 @@ const YEAR_TOTALS: MoneyTotals = { rent: YEAR_RENT, deposit: YEAR_DEPOSIT, recei
 function stagesOf(
   spans: Array<[string, string]>,
   gross: string,
-  firstDeposit: string,
-  firstReceivable: string,
-  laterReceivable: string,
 ): StageExpect[] {
-  return spans.map(([startDate, endDate], index) => ({
+  // 全房通口径：合同押金已单列押金单，分期不再带押金，本期应收=本期房租。
+  return spans.map(([startDate, endDate]) => ({
     startDate,
     endDate,
     dueDate: startDate,
     grossRent: gross,
-    depositAmount: index === 0 ? firstDeposit : '0.00',
-    netPayableOrReceivable: index === 0 ? firstReceivable : laterReceivable,
+    depositAmount: '0.00',
+    netPayableOrReceivable: gross,
   }));
 }
 
@@ -127,8 +125,8 @@ const IRREGULAR_STAGES: StageExpect[] = [
     endDate: '2026-02-28',
     dueDate: '2026-01-01',
     grossRent: '3200.00',
-    depositAmount: '1600.00',
-    netPayableOrReceivable: '4800.00',
+    depositAmount: '0.00',
+    netPayableOrReceivable: '3200.00',
   },
   {
     startDate: '2026-03-01',
@@ -288,7 +286,7 @@ describe('缴费方式解析：全额支付与不规则分期', () => {
     expect(renewStart === -1).toBe(false);
     expect(renewEnd > renewStart).toBe(true);
     const renewBody = service.slice(renewStart, renewEnd);
-    expect(renewBody.includes('generateContractRentStages')).toBe(true);
+    expect(renewBody.includes('previewTenantReceivableBillsQft')).toBe(true);
     expect(renewBody.includes('parseTenantPaymentMethod')).toBe(false);
     expect(renewBody.includes('previewQftTenantSchedule')).toBe(false);
     const wechat = readFileSync(
@@ -557,6 +555,13 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(data?.totalAmount).toBe(totals.receivable);
     expect(data?.otherDepositsTotal).toBe('0.00');
     expect(data?.otherFeesTotal).toBe('0.00');
+    const depositBill = data?.depositBill as { name?: string; amount?: string } | null | undefined;
+    if (totals.deposit === '0.00') {
+      expect(depositBill ?? null).toBeNull();
+    } else {
+      expect(depositBill?.name).toBe('缴纳押金');
+      expect(depositBill?.amount).toBe(totals.deposit);
+    }
     expect(data?.earnestDeduction).toBe('0.00');
     expect(data?.couponDeduction).toBe('0.00');
     const rows = data?.stages as JsonRecord[] | undefined;
@@ -742,7 +747,7 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(byNumber.status, JSON.stringify(byNumber.json)).toBe(200);
     expectSnapshot(
       byNumber.json.data,
-      stagesOf(FULL_SPAN, YEAR_RENT, YEAR_DEPOSIT, YEAR_RECEIVABLE, YEAR_RECEIVABLE),
+      stagesOf(FULL_SPAN, YEAR_RENT),
       YEAR_TOTALS,
     );
     const byString = await preview(adminToken, yearPreviewBody(room, { paymentMethod: '0' }));
@@ -759,18 +764,18 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(res.status, JSON.stringify(res.json)).toBe(200);
     expectSnapshot(
       res.json.data,
-      stagesOf(HALF_YEAR_SPANS, '18000.00', YEAR_DEPOSIT, '21000.00', '18000.00'),
+      stagesOf(HALF_YEAR_SPANS, '18000.00'),
       YEAR_TOTALS,
     );
   });
 
   it('月付、二月付、季付、四月付、年付逐字段与改前相同', async () => {
     const cases: Array<{ method: number; stages: StageExpect[] }> = [
-      { method: 1, stages: stagesOf(MONTHLY_SPANS, '3000.00', YEAR_DEPOSIT, '6000.00', '3000.00') },
-      { method: 2, stages: stagesOf(TWO_MONTH_SPANS, '6000.00', YEAR_DEPOSIT, '9000.00', '6000.00') },
-      { method: 3, stages: stagesOf(QUARTER_SPANS, '9000.00', YEAR_DEPOSIT, '12000.00', '9000.00') },
-      { method: 4, stages: stagesOf(FOUR_MONTH_SPANS, '12000.00', YEAR_DEPOSIT, '15000.00', '12000.00') },
-      { method: 12, stages: stagesOf(FULL_SPAN, YEAR_RENT, YEAR_DEPOSIT, YEAR_RECEIVABLE, YEAR_RECEIVABLE) },
+      { method: 1, stages: stagesOf(MONTHLY_SPANS, '3000.00') },
+      { method: 2, stages: stagesOf(TWO_MONTH_SPANS, '6000.00') },
+      { method: 3, stages: stagesOf(QUARTER_SPANS, '9000.00') },
+      { method: 4, stages: stagesOf(FOUR_MONTH_SPANS, '12000.00') },
+      { method: 12, stages: stagesOf(FULL_SPAN, YEAR_RENT) },
     ];
     for (const item of cases) {
       const res = await preview(
@@ -790,7 +795,7 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(monthly.status, JSON.stringify(monthly.json)).toBe(200);
     expectSnapshot(
       monthly.json.data,
-      stagesOf(MONTHLY_SPANS, '3000.00', YEAR_DEPOSIT, '6000.00', '3000.00'),
+      stagesOf(MONTHLY_SPANS, '3000.00'),
       YEAR_TOTALS,
     );
     const oneTime = await preview(
@@ -862,14 +867,16 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     );
     expect(registered.status, JSON.stringify(registered.json)).toBe(201);
     const bills = await loadBills(registered.json.data?.id as string);
-    expect(bills).toHaveLength(3);
-    expect(bills.map((bill) => toMoneyStr(bill.receivableAmount))).toEqual(['4800.00', '3000.00', '3400.00']);
+    expect(bills).toHaveLength(4);
+    expect(bills[0]?.billTerm).toBe('押金');
+    expect(toMoneyStr(bills[0]!.receivableAmount)).toBe(IRREGULAR_DEPOSIT);
+    expect(bills.slice(1).map((bill) => toMoneyStr(bill.receivableAmount))).toEqual(['3200.00', '3000.00', '3400.00']);
     let sum = toDecimal(0);
     for (const bill of bills) sum = sum.plus(toMoneyStr(bill.receivableAmount));
     expect(toMoneyStr(sum)).toBe(IRREGULAR_TOTAL);
   });
 
-  it('登记全额支付出 1 张账单，收 39000 后已收款，再收 0.01 被拒', async () => {
+  it('登记全额支付出押金单 + 1 张房租账单，房租收 36000 后已收款，再收 0.01 被拒', async () => {
     const room = await createRoom('lump');
     const registered = await registerTenant(room, { paymentMethod: 0 });
     expect(registered.status, JSON.stringify(registered.json)).toBe(201);
@@ -880,11 +887,13 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(detail.json.data?.rentStages?.[0]?.stageAmount).toBe(YEAR_RENT);
 
     const bills = await loadBills(contractId);
-    expect(bills).toHaveLength(1);
-    const bill = bills[0];
-    if (!bill) throw new Error('登记后应有 1 张账单');
-    expect(toMoneyStr(bill.receivableAmount)).toBe(YEAR_RECEIVABLE);
-    expect(toMoneyStr(bill.debtAmount)).toBe(YEAR_RECEIVABLE);
+    expect(bills).toHaveLength(2);
+    const depositBill = bills.find((row) => row.billTerm === '押金');
+    const bill = bills.find((row) => row.billTerm !== '押金');
+    if (!bill || !depositBill) throw new Error('登记后应有押金单和 1 张房租账单');
+    expect(toMoneyStr(depositBill.receivableAmount)).toBe(YEAR_DEPOSIT);
+    expect(toMoneyStr(bill.receivableAmount)).toBe(YEAR_RENT);
+    expect(toMoneyStr(bill.debtAmount)).toBe(YEAR_RENT);
     expect(bill.billStatus).toBe('PENDING');
 
     const settled = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, {
@@ -892,7 +901,7 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
       headers: { 'idempotency-key': `pm22-settle-${randomUUID()}` },
       body: {
         paymentMethodCode: 'CASH',
-        tradeAmount: YEAR_RECEIVABLE,
+        tradeAmount: YEAR_RENT,
         transactionAt: '2026-01-02T08:00:00.000Z',
         evidencePictureUrls: [],
         version: bill.version,
@@ -901,15 +910,16 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(settled.status, JSON.stringify(settled.json)).toBe(200);
 
     const paid = await loadBills(contractId);
-    expect(paid).toHaveLength(1);
-    expect(paid[0]?.billStatus).toBe('SETTLED');
-    expect(toMoneyStr(paid[0]!.realAmount)).toBe(YEAR_RECEIVABLE);
-    expect(toMoneyStr(paid[0]!.debtAmount)).toBe('0.00');
-    const flowIds = [...new Set(paid[0]!.flowAllocations.map((row) => row.flowId))];
+    expect(paid).toHaveLength(2);
+    const paidRent = paid.find((row) => row.billTerm !== '押金')!;
+    expect(paidRent.billStatus).toBe('SETTLED');
+    expect(toMoneyStr(paidRent.realAmount)).toBe(YEAR_RENT);
+    expect(toMoneyStr(paidRent.debtAmount)).toBe('0.00');
+    const flowIds = [...new Set(paidRent.flowAllocations.map((row) => row.flowId))];
     expect(flowIds).toHaveLength(1);
     let allocated = toDecimal(0);
-    for (const row of paid[0]!.flowAllocations) allocated = allocated.plus(toMoneyStr(row.allocatedAmount));
-    expect(toMoneyStr(allocated)).toBe(YEAR_RECEIVABLE);
+    for (const row of paidRent.flowAllocations) allocated = allocated.plus(toMoneyStr(row.allocatedAmount));
+    expect(toMoneyStr(allocated)).toBe(YEAR_RENT);
 
     const overpay = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, {
       token: adminToken,
@@ -919,15 +929,16 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
         tradeAmount: '0.01',
         transactionAt: '2026-01-03T08:00:00.000Z',
         evidencePictureUrls: [],
-        version: paid[0]!.version,
+        version: bill.version,
       },
     });
     expect(overpay.status, JSON.stringify(overpay.json)).toBe(409);
     const stillPaid = await loadBills(contractId);
-    expect(stillPaid[0]?.billStatus).toBe('SETTLED');
-    expect(toMoneyStr(stillPaid[0]!.realAmount)).toBe(YEAR_RECEIVABLE);
-    expect(toMoneyStr(stillPaid[0]!.debtAmount)).toBe('0.00');
-    const flowsAfter = [...new Set(stillPaid[0]!.flowAllocations.map((row) => row.flowId))];
+    const stillPaidRent = stillPaid.find((row) => row.billTerm !== '押金')!;
+    expect(stillPaidRent.billStatus).toBe('SETTLED');
+    expect(toMoneyStr(stillPaidRent.realAmount)).toBe(YEAR_RENT);
+    expect(toMoneyStr(stillPaidRent.debtAmount)).toBe('0.00');
+    const flowsAfter = [...new Set(stillPaidRent.flowAllocations.map((row) => row.flowId))];
     expect(flowsAfter).toHaveLength(1);
   });
 
@@ -1088,16 +1099,22 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     const freshContract = await registerTenant(fresh, { paymentMethod: 0 });
     expect(freshContract.status, JSON.stringify(freshContract.json)).toBe(201);
     const freshBills = await loadBills(freshContract.json.data?.id as string);
-    expect(freshBills).toHaveLength(1);
-    expect(toMoneyStr(freshBills[0]!.receivableAmount)).toBe(YEAR_RECEIVABLE);
+    expect(freshBills).toHaveLength(2);
+    const freshRent = freshBills.find((row) => row.billTerm !== '押金')!;
+    const freshDeposit = freshBills.find((row) => row.billTerm === '押金')!;
+    expect(toMoneyStr(freshRent.receivableAmount)).toBe(YEAR_RENT);
+    expect(toMoneyStr(freshDeposit.receivableAmount)).toBe(YEAR_DEPOSIT);
 
     const after = await req('GET', `/api/v1/contracts/${contractId}`, { token: adminToken });
     expect(after.status).toBe(200);
     expect(after.json.data?.rentStages).toHaveLength(12);
     expect(after.json.data?.rentStages?.[0]?.stageAmount).toBe(MONTHLY_RENT);
     const historicalBills = await loadBills(contractId);
-    expect(historicalBills).toHaveLength(12);
-    expect(toMoneyStr(historicalBills[0]!.receivableAmount)).toBe('6000.00');
+    expect(historicalBills).toHaveLength(13);
+    const historicalDeposit = historicalBills.find((row) => row.billTerm === '押金')!;
+    expect(toMoneyStr(historicalDeposit.receivableAmount)).toBe(YEAR_DEPOSIT);
+    const firstHistoricalRent = historicalBills.find((row) => row.billTerm === '1/12期')!;
+    expect(toMoneyStr(firstHistoricalRent.receivableAmount)).toBe('3000.00');
     const stored = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.contractTreaty.findFirst({ where: { id: contractId }, select: { paymentMethodCode: true } }),
     );

@@ -36,6 +36,17 @@ function addDaysUtc(date: Date, days: number): Date {
 }
 
 /**
+ * 旧英文缴费方式码 → 月数（monthly=1、quarterly=3、half_yearly/semi_annual=6、yearly/annual=12，其余默认 1）。
+ * 单一口径：旧 bill 引擎与 app 侧全房通账期换算都复用这里，避免各自手写映射。
+ */
+export function paymentMethodCodeToMonths(code: string): number {
+  if (code === 'quarterly') return 3;
+  if (code === 'half_yearly' || code === 'semi_annual') return 6;
+  if (code === 'yearly' || code === 'annual') return 12;
+  return 1;
+}
+
+/**
  * Generates installment payment stages for contracts when custom rentStages are not provided.
  */
 export function generateContractRentStages(input: {
@@ -52,14 +63,7 @@ export function generateContractRentStages(input: {
     throw new Error('contractEnd must be >= contractStart');
   }
 
-  const periodMonths =
-    input.paymentMethodCode === 'quarterly'
-      ? 3
-      : input.paymentMethodCode === 'half_yearly'
-        ? 6
-        : input.paymentMethodCode === 'yearly'
-          ? 12
-          : 1;
+  const periodMonths = paymentMethodCodeToMonths(input.paymentMethodCode);
 
   const monthlyRent = new Decimal(input.rentPrice);
   const annualRate = input.annualEscalationPct ? new Decimal(input.annualEscalationPct).div(100) : new Decimal(0);

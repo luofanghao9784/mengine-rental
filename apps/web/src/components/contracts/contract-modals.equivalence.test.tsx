@@ -10,6 +10,7 @@ import { ContractCheckoutModal } from '@/components/contracts/contract-checkout-
 import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
 import { ContractListShell } from '@/components/contracts/contract-list-shell';
 import { ContractRenewModal } from '@/components/contracts/contract-renew-modal';
+import { ContractBillPreviewStep } from '@/components/contract-bill-preview-panel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -160,6 +161,63 @@ describe('合同弹窗搬家后的请求等价', () => {
     document.body.innerHTML = '';
   });
 
+  it('续约预览列表第一行显示「缴纳押金」；脱敏时金额显示 ***', async () => {
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractBillPreviewStep
+            preview={{
+              totalStages: 1,
+              billsToGenerateCount: 1,
+              totalAmount: '***',
+              totalRentAmount: '1500.00',
+              depositAmount: '***',
+              depositBill: {
+                name: '缴纳押金',
+                startDate: '2026-11-27',
+                endDate: '2027-11-26',
+                dueDate: '2026-11-27',
+                amount: '***',
+              },
+              earnestDeduction: '0.00',
+              couponDeduction: '0.00',
+              otherFeesTotal: '0.00',
+              stages: [
+                {
+                  payCount: 1,
+                  startDate: '2026-11-27',
+                  endDate: '2027-11-26',
+                  dueDate: '2026-11-27',
+                  freeRentDays: 0,
+                  willGenerateBill: true,
+                  grossRentAmount: '1500.00',
+                  netRentAmount: '1500.00',
+                  depositAmount: '0.00',
+                  earnestDeducted: '0.00',
+                  couponDeducted: '0.00',
+                  otherFeesAmount: '0.00',
+                  otherFeeItems: [],
+                  stageTotalAmount: '1500.00',
+                },
+              ],
+            }}
+            submitting={false}
+            error={null}
+            onBack={() => undefined}
+            onCancel={() => undefined}
+            onConfirmSubmit={() => undefined}
+          />
+        </Harness>,
+      );
+    });
+    await settle();
+    const rows = host.querySelectorAll('tbody tr');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.textContent).toContain('缴纳押金');
+    expect(rows[0]?.textContent).toContain('***');
+    expect(rows[0]?.textContent).not.toContain('3000.00');
+  });
+
   it.each([
     { newDeposit: '1500.00', difference: '0.00', advanceDays: 15, method: 'quarterly' },
     { newDeposit: '1700.00', difference: '200.00', advanceDays: 0, method: 'quarterly' },
@@ -177,9 +235,19 @@ describe('合同弹窗搬家后的请求等价', () => {
           data: {
             totalStages: 1,
             billsToGenerateCount: 1,
-            totalAmount: '1500.00',
+            totalAmount: Number(difference) > 0 ? '1700.00' : '1500.00',
             totalRentAmount: '1500.00',
-            depositAmount: '0.00',
+            depositAmount: difference,
+            depositBill:
+              Number(difference) > 0
+                ? {
+                    name: '缴纳押金',
+                    startDate: '2026-11-27',
+                    endDate: '2027-11-26',
+                    dueDate: '2026-11-27',
+                    amount: difference,
+                  }
+                : null,
             earnestDeduction: '0.00',
             couponDeduction: '0.00',
             otherFeesTotal: '0.00',
@@ -251,11 +319,19 @@ describe('合同弹窗搬家后的请求等价', () => {
       body: {
         rentType: 'TENANT_RECEIVABLE', businessType: 'WHOLE', housingId: 'h-a', roomId: 'room-a',
         contractStart: '2026-11-27', contractEnd: '2027-11-26',
-        rentPrice: '1500.00', depositMoney: difference, paymentMethodCode: method,
+        leaseStarttime: '2026-11-27', leaseEndtime: '2027-11-26',
+        rentPrice: '1500.00', leasePrice: '1500.00', depositMoney: difference,
+        paymentMethodCode: method, paymentMethod: method === 'quarterly' ? 3 : 1,
+        beforePostpone: 'ADVANCE', advanceDay: advanceDays, fixedDay: null,
         freeRentDays: 0, applyEarnestDeduction: false,
       },
     }]);
     await settle();
+    if (Number(difference) > 0) {
+      const previewRows = host.querySelectorAll('tbody tr');
+      expect(previewRows[0]?.textContent).toContain('缴纳押金');
+      expect(previewRows[0]?.textContent).toContain(difference);
+    }
     await clickText(document, '确认无误并提交签约');
     await settle();
     const hint = Array.from(host.querySelectorAll('h4')).find((title) => title.textContent === '续租提示')?.parentElement;

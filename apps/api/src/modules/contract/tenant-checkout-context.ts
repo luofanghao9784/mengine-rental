@@ -34,6 +34,8 @@ function sumItemReal(bill: CycleBill, level2Code: string): string {
 
 function findContainingCycleBill(bills: CycleBill[], checkoutDate: string): CycleBill | null {
   for (const bill of bills) {
+    // 独立押金单的账期覆盖整份合同，不能抢在当期房租账单前面；只认带租金/物管费分项的账单。
+    if (!bill.items.some((item) => item.level2Code === 'rent' || item.level2Code === 'tenant_mgmt')) continue;
     const bounds = billPeriodBounds(bill);
     if (!bounds) continue;
     if (checkoutDate >= bounds.start && checkoutDate <= bounds.end) return bill;

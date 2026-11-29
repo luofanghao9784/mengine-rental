@@ -16,6 +16,10 @@ import {
   encryptPii,
   evaluateFieldPermissions,
   generateContractRentStages,
+  splitBillingPeriodsQft,
+  computeStageDueDateQft,
+  paymentMethodCodeToMonths,
+  previewTenantReceivableBillsQft,
   resolveBillAmountVisible,
   resolveFieldVisible,
   hmacBlindIndex,
@@ -35,9 +39,77 @@ import {
   toMoneyStr,
   type CheckoutAdjustmentItem,
   type LandlordPayableAdjustmentTerms,
+  type QftDepositBill,
   type RentStagePreview,
+  type TenantBillPreviewInput,
 } from '@mengine/domain-rules';
 import { parseHostingBillPeriodIndex } from '../property/hosting-bill-term';
+
+/** 旧英文缴费码换算为月数；英文码复用 domain-rules 的统一映射，仅全额支付 0 为 QFT 专属语义。 */
+function paymentMethodCodeToNumber(code: string | number | null | undefined): number {
+  if (typeof code === 'number' && Number.isSafeInteger(code)) return code;
+  const raw = String(code ?? '').trim();
+  if (/^-?\d+$/.test(raw)) return Number(raw);
+  if (raw === 'one_time') return 0;
+  return paymentMethodCodeToMonths(raw);
+}
+
+/** 登记房东：金额/递增/免租沿用 generateContractRentStages，账期与应付日改用全房通口径。 */
+function buildLandlordStagesQft(input: {
+  contractStart: string;
+  contractEnd: string;
+  rentPrice: string;
+  paymentMethodCode: string;
+  freeRentDays: number;
+  annualEscalationPct: number;
+  beforePostpone: 'ADVANCE' | 'POSTPONE' | 'FIXED';
+  advanceDay: number;
+  fixedDay: number | null;
+}): RentStagePreview[] {
+  const stages = generateContractRentStages({
+    contractStart: input.contractStart,
+    contractEnd: input.contractEnd,
+    rentPrice: input.rentPrice,
+    paymentMethodCode: input.paymentMethodCode,
+    freeRentDays: input.freeRentDays,
+    annualEscalationPct: input.annualEscalationPct,
+  });
+  const periods = splitBillingPeriodsQft(
+    input.contractStart,
+    input.contractEnd,
+    paymentMethodCodeToNumber(input.paymentMethodCode),
+  );
+  if (periods.length !== stages.length) {
+    throw new Error(
+      `房东分期账期划分不一致：generateContractRentStages=${stages.length} 期，splitBillingPeriodsQft=${periods.length} 期（paymentMethodCode=${input.paymentMethodCode}）`,
+    );
+  }
+  return stages.map((stage, idx) => {
+    const period = periods[idx]!;
+    return {
+      ...stage,
+      startDate: period.startDate,
+      endDate: period.endDate,
+      dueDate: computeStageDueDateQft(
+        idx + 1,
+        period.startDate,
+        input.beforePostpone,
+        input.advanceDay,
+        input.fixedDay,
+      ),
+    };
+  });
+}
+
+/** 其他押金之和：全房通口径下合同押金单列，只有其他押金仍并入第 1 期（待采集）。 */
+function sumOtherDeposits(rows: Array<{ costMethod?: number; costMoney?: string | number }> | null | undefined): string {
+  let total = toDecimal(0);
+  for (const row of rows ?? []) {
+    if (row.costMethod === 0) continue;
+    total = total.plus(toDecimal(row.costMoney ?? '0'));
+  }
+  return toMoneyStr(total);
+}
 
 function maskIdCard(val: string): string {
   const trimmed = val.trim();
@@ -91,6 +163,7 @@ function landlordBillNetByPayCount(
   const sources = new Map<number, string>();
   for (const bill of bills) {
     if (bill.billStatus === 'CANCELLED') continue;
+    if (bill.billTerm === '押金') continue;
     const payCount = parseHostingBillPeriodIndex(bill.billTerm);
     if (payCount == null) continue;
     const existing = sources.get(payCount);
@@ -1698,7 +1771,9 @@ export class ContractService {
       addressSnapshot: string;
       counterpartyName: string;
       stages: RentStagePreview[];
+      /** 仅其他押金；合同押金走独立的 depositBill。 */
       depositAmount: string;
+      depositBill?: QftDepositBill | null;
       otherFees?: Array<{ feeSubjectId: string; amount: string; remark?: string }>;
       earnestDeduction?: string;
       couponAmount?: string;
@@ -1716,6 +1791,58 @@ export class ContractService {
     const depositSubj = await tx.feeSubject.findFirst({
       where: { groupCode: '121', subjectCode: 'deposit' },
     });
+
+    const tradeDirForDeposit = params.rentType === 'TENANT_RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
+    const bearingPartyForDeposit = params.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'COMPANY';
+    // 全房通口径：合同押金独立一张账单（sourceType 仍为 CONTRACT_CYCLE，不能用定金 DEPOSIT_EARNEST）。
+    // 押金单不关联 contractRentStage.generatedBillId，期数账单只数房租期。
+    if (params.depositBill && toDecimal(params.depositBill.amount).greaterThan(0) && depositSubj) {
+      const depositBillCode = `ZD-${Date.now().toString().slice(-7)}-${randomUUID().slice(0, 4).toUpperCase()}`;
+      const depositTradeDate = new Date(`${params.depositBill.dueDate}T00:00:00Z`);
+      const depositBill = await tx.financeBill.create({
+        data: {
+          companyId: params.companyId,
+          billCode: depositBillCode,
+          storeId: params.storeId,
+          housingId: params.housingId,
+          roomId: params.roomId,
+          contractId: params.contractId,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: tradeDirForDeposit,
+          counterpartyType: params.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'LANDLORD',
+          counterpartyName: params.counterpartyName,
+          propertyAddressSnapshot: params.addressSnapshot,
+          houseCodeSnapshot: params.houseCodeSnapshot,
+          billTerm: '押金',
+          billPeriodStart: new Date(`${params.depositBill.startDate}T00:00:00Z`),
+          billPeriodEnd: new Date(`${params.depositBill.endDate}T00:00:00Z`),
+          tradeDate: depositTradeDate,
+          receivableAmount: params.depositBill.amount,
+          realAmount: '0.00',
+          debtAmount: params.depositBill.amount,
+          billStatus: 'PENDING',
+          salesmanMemberId: params.actorMemberId,
+          helperMemberId: params.helperMemberId ?? null,
+          butlerMemberId: params.butlerMemberId ?? null,
+        },
+      });
+      await tx.financeBillItem.create({
+        data: {
+          companyId: params.companyId,
+          billId: depositBill.id,
+          billItemCode: `ZDMX-${randomUUID().slice(0, 8).toUpperCase()}`,
+          feeSubjectId: depositSubj.id,
+          level1Code: depositSubj.groupCode,
+          level2Code: depositSubj.subjectCode,
+          tradeDirection: tradeDirForDeposit,
+          itemTradeDate: depositTradeDate,
+          periodStart: new Date(`${params.depositBill.startDate}T00:00:00Z`),
+          periodEnd: new Date(`${params.depositBill.endDate}T00:00:00Z`),
+          amount: params.depositBill.amount,
+          costBearingParty: bearingPartyForDeposit,
+        },
+      });
+    }
 
     const otherFeeIds = Array.from(new Set((params.otherFees || []).map((f) => f.feeSubjectId)));
     const otherSubjs = otherFeeIds.length > 0 ? await tx.feeSubject.findMany({ where: { id: { in: otherFeeIds } } }) : [];
@@ -2038,6 +2165,7 @@ export class ContractService {
       });
 
       let stages: RentStagePreview[];
+      let depositBill: QftDepositBill | null = null;
       if (input.rentStages && input.rentStages.length > 0) {
         stages = input.rentStages;
       } else if (input.isQftPayload) {
@@ -2063,8 +2191,23 @@ export class ContractService {
           endDate: s.endDate,
           dueDate: s.dueDate,
           freeRentDays: s.freeRentDays,
-          stageAmount: s.grossRentAmount,
+          // 分期金额=房租-赠送天数抵扣；押金/杂费仍由 generateScheduleBillsInTx 单独加。
+          stageAmount: toMoneyStr(toDecimal(s.grossRentAmount).minus(s.freeRentDeduction)),
         }));
+        depositBill = preview.depositBill;
+      } else if (input.rentType === 'LANDLORD_PAYABLE') {
+        // 房东登记：账期/应付日全房通口径，金额与免租沿用现有工具。
+        stages = buildLandlordStagesQft({
+          contractStart: input.contractStart,
+          contractEnd: preSign.effectiveContractEnd,
+          rentPrice: input.rentPrice,
+          paymentMethodCode: input.paymentMethodCode,
+          freeRentDays: input.freeRentDays,
+          annualEscalationPct: input.annualEscalationPct,
+          beforePostpone: input.beforePostpone,
+          advanceDay: input.advanceDay,
+          fixedDay: input.fixedDay,
+        });
       } else {
         stages = generateContractRentStages({
           contractStart: input.contractStart,
@@ -2074,6 +2217,17 @@ export class ContractService {
           freeRentDays: input.freeRentDays,
           annualEscalationPct: input.annualEscalationPct,
         });
+      }
+
+      // 合同押金独立一张账单；押金为 0 不生成。租客/房东两种方向同款。
+      if (!depositBill && toDecimal(input.depositMoney).greaterThan(0)) {
+        depositBill = {
+          name: '缴纳押金',
+          startDate: input.contractStart,
+          endDate: preSign.effectiveContractEnd,
+          dueDate: input.contractStart,
+          amount: toMoneyStr(input.depositMoney),
+        };
       }
 
       for (const s of stages) {
@@ -2106,7 +2260,9 @@ export class ContractService {
         addressSnapshot,
         counterpartyName: input.counterpartyName,
         stages,
-        depositAmount: input.depositMoney,
+        // 合同押金已在押金单；这里只放其他押金（待采集，仍并入第 1 期）。
+        depositAmount: sumOtherDeposits(input.otherDeposits),
+        depositBill,
         otherFees: input.legacyOtherFees,
         earnestDeduction,
         couponAmount: input.couponAmount,
@@ -3153,13 +3309,76 @@ export class ContractService {
         },
       });
 
-      const stages = generateContractRentStages({
-        contractStart: nextStartStr,
-        contractEnd: input.newContractEnd,
-        rentPrice: input.newRentPrice,
-        paymentMethodCode: paymentMethod,
-        freeRentDays: input.freeRentDays ?? 0,
-      });
+      let stages: RentStagePreview[];
+      let depositBill: QftDepositBill | null = null;
+      if (parent.rentType === 'TENANT_RECEIVABLE') {
+        // 续约：新合同分期按全房通引擎（第 1 期应收日=新起日、月末链式）。
+        // 押金处理全房通「待采集」：金额仍按现有续约补差口径，>0 时改为独立押金单（推断，待核）。
+        const renewalExtras = (parent.contractExtrasJson ?? {}) as Record<string, unknown>;
+        const escalationValues = Array.isArray(renewalExtras.escalationValues)
+          ? (renewalExtras.escalationValues as unknown[]).filter((v): v is number => typeof v === 'number')
+          : undefined;
+        const renewalPreview = previewTenantReceivableBillsQft({
+          leaseStarttime: nextStartStr,
+          leaseEndtime: input.newContractEnd,
+          leasePrice: input.newRentPrice,
+          // 续约沿用旧接口口径：newRentPrice 视为月租金。
+          priceUnit: 'PER_MONTH',
+          depositMoney: extraDepositToBill,
+          paymentMethod: paymentMethodCodeToNumber(paymentMethod),
+          beforePostpone:
+            parent.advanceType === 'POSTPONE'
+              ? 'POSTPONE'
+              : parent.advanceType === 'FIXED'
+                ? 'FIXED'
+                : 'ADVANCE',
+          advanceDay: input.advanceDays ?? parent.advanceDays ?? 5,
+          fixedDay: parent.fixedDay ?? null,
+          giveDays: input.freeRentDays ?? 0,
+          addType: (parent.escalationType ?? 0) as 0 | 1 | 2 | 3,
+          escalationValues,
+          irregularIncreaseList: Array.isArray(parent.escalationConfig)
+            ? undefined
+            : ((parent.escalationConfig as Record<string, unknown> | null)?.irregularIncreaseList as
+                | TenantBillPreviewInput['irregularIncreaseList']
+                | undefined),
+        });
+        stages = renewalPreview.stages.map((s) => ({
+          payCount: s.payCount,
+          startDate: s.startDate,
+          endDate: s.endDate,
+          dueDate: s.dueDate,
+          freeRentDays: s.freeRentDays,
+          stageAmount: toMoneyStr(toDecimal(s.grossRent).minus(s.freeRentDeduction)),
+        }));
+        depositBill = renewalPreview.depositBill;
+      } else {
+        stages = buildLandlordStagesQft({
+          contractStart: nextStartStr,
+          contractEnd: input.newContractEnd,
+          rentPrice: input.newRentPrice,
+          paymentMethodCode: paymentMethod,
+          freeRentDays: input.freeRentDays ?? 0,
+          annualEscalationPct: 0,
+          beforePostpone:
+            parent.advanceType === 'POSTPONE'
+              ? 'POSTPONE'
+              : parent.advanceType === 'FIXED'
+                ? 'FIXED'
+                : 'ADVANCE',
+          advanceDay: input.advanceDays ?? parent.advanceDays ?? 5,
+          fixedDay: parent.fixedDay ?? null,
+        });
+        if (toDecimal(extraDepositToBill).greaterThan(0)) {
+          depositBill = {
+            name: '缴纳押金',
+            startDate: nextStartStr,
+            endDate: input.newContractEnd,
+            dueDate: nextStartStr,
+            amount: extraDepositToBill,
+          };
+        }
+      }
       for (const s of stages) {
         await tx.contractRentStage.create({
           data: {
@@ -3187,7 +3406,9 @@ export class ContractService {
         addressSnapshot: `${renewed.propertyAddressSnapshot}${renewed.roomNumberSnapshot ? `-${renewed.roomNumberSnapshot}` : ''}`,
         counterpartyName: renewed.counterpartyNameSnapshot,
         stages,
-        depositAmount: extraDepositToBill,
+        // 续约押金补差已单列（推断，待核），不再并入第 1 期。
+        depositAmount: '0.00',
+        depositBill,
       });
 
       if (parent.roomId && parent.rentType === 'TENANT_RECEIVABLE') {

@@ -1060,8 +1060,10 @@ describe('合同设置与审批开关', () => {
       receivableAmount: bill.receivableAmount.toFixed(2),
       billStatus: bill.billStatus,
     }));
-    expect(beforeSnap).toHaveLength(6);
+    // 6 期房租 + 1 张独立押金单；第 1 期不再并入押金。
+    expect(beforeSnap).toHaveLength(7);
     expect(beforeSnap.map((bill) => bill.billStatus)).toEqual([
+      'PENDING',
       'PENDING',
       'PENDING',
       'PENDING',
@@ -1075,7 +1077,8 @@ describe('合同设置与审批开关', () => {
       '3000.00',
       '3000.00',
       '3000.00',
-      '6000.00',
+      '3000.00',
+      '3000.00',
     ]);
     const saved = await req('PATCH', '/api/v1/contract-gates', {
       token: adminToken,

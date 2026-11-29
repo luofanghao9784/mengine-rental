@@ -34,9 +34,18 @@ export interface ContractBillPreviewStage {
   stageTotalAmount: string;
 }
 
+export interface ContractBillDepositBill {
+  name: '缴纳押金';
+  startDate: string;
+  endDate: string;
+  dueDate: string;
+  amount: string;
+}
+
 export interface ContractBillPreviewResponse {
   totalStages: number;
   billsToGenerateCount: number;
+  depositBill?: ContractBillDepositBill | null;
   totalAmount: string;
   totalRentAmount: string;
   depositAmount: string;
@@ -276,6 +285,25 @@ export function ContractBillPreviewStep({
             </tr>
           </thead>
           <tbody className="divide-y divide-[#f3f6fa]">
+            {preview.depositBill ? (
+              <tr className="bg-[#fffdf5]">
+                <td className="px-2.5 py-2">
+                  <div className="font-medium text-[#191b2e]">{preview.depositBill.name}</div>
+                  <div className="font-mono text-[10.5px] text-[#647189]">
+                    {preview.depositBill.startDate} ~ {preview.depositBill.endDate}
+                  </div>
+                </td>
+                <td className="whitespace-nowrap px-2.5 py-2 font-mono">{preview.depositBill.dueDate}</td>
+                <td className="whitespace-nowrap px-2.5 py-2 font-mono">—</td>
+                <td className="whitespace-nowrap px-2.5 py-2 font-mono">
+                  {preview.depositBill.amount.includes('*') ? preview.depositBill.amount : `押¥${preview.depositBill.amount}`}
+                </td>
+                <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[#216c54]">—</td>
+                <td className="whitespace-nowrap px-2.5 py-2 font-mono font-semibold text-[#191b2e]">
+                  {preview.depositBill.amount.includes('*') ? preview.depositBill.amount : `¥${preview.depositBill.amount}`}
+                </td>
+              </tr>
+            ) : null}
             {preview.stages.map((s) => (
               <tr key={s.payCount} className={s.willGenerateBill ? 'bg-white' : 'bg-[#f8fbff]/60 text-[#8b8fa3]'}>
                 <td className="px-2.5 py-2">

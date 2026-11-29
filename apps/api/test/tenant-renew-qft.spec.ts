@@ -356,7 +356,13 @@ describe('全房通租客续约 QFT（PR15）', () => {
   async function cycleBills(contractId: string) {
     return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.financeBill.findMany({
-        where: { contractId, deletedAt: null, sourceType: 'CONTRACT_CYCLE', billPeriodStart: { not: null } },
+        where: {
+          contractId,
+          deletedAt: null,
+          sourceType: 'CONTRACT_CYCLE',
+          billPeriodStart: { not: null },
+          billTerm: { not: '押金' },
+        },
         orderBy: { billPeriodStart: 'asc' },
         select: { id: true, version: true, tradeDate: true, debtAmount: true, receivableAmount: true },
       }),
@@ -678,7 +684,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
 
   it.each([
     { deposit: '600.00', difference: '0.00', first: '1560.00', total: '6240.00', advance: 15 },
-    { deposit: '800.00', difference: '200.00', first: '1760.00', total: '6440.00', advance: 0 },
+    { deposit: '800.00', difference: '200.00', first: '1560.00', total: '6440.00', advance: 0 },
   ])('押金 $deposit：预览与财务实账的四期金额、合计和应收日一致', async ({ deposit, difference, first, total, advance }) => {
     const parent = await registerBaseTenant(`PREVIEW-${advance}`, { advanceDays: 11 });
     const preview = await req('POST', '/api/v1/contracts/preview-bills', {
@@ -686,19 +692,30 @@ describe('全房通租客续约 QFT（PR15）', () => {
       body: {
         rentType: 'TENANT_RECEIVABLE', businessType: 'WHOLE', housingId: parent.housing.housingId,
         roomId: parent.housing.roomId, contractStart: '2027-11-27', contractEnd: RENEW_END,
-        rentPrice: '520.00', depositMoney: difference, paymentMethodCode: 'quarterly',
+        leaseStarttime: '2027-11-27', leaseEndtime: RENEW_END,
+        rentPrice: '520.00', leasePrice: '520.00', depositMoney: difference,
+        paymentMethodCode: 'quarterly', paymentMethod: 3,
+        beforePostpone: 'ADVANCE', advanceDay: advance,
         freeRentDays: 0, applyEarnestDeduction: false,
       },
     });
     expectOk(preview, 200);
-    const dates = ['2027-11-27', '2028-02-27', '2028-05-27', '2028-08-27'];
+    const dates =
+      advance === 0
+        ? ['2027-11-27', '2028-02-27', '2028-05-27', '2028-08-27']
+        : ['2027-11-27', '2028-02-12', '2028-05-12', '2028-08-12'];
     const amounts = [first, '1560.00', '1560.00', '1560.00'];
     expect(preview.json.data).toMatchObject({
       totalStages: 4, billsToGenerateCount: 4, totalAmount: total, totalRentAmount: '6240.00', depositAmount: difference,
-      stages: dates.map((dueDate, i) => ({
-        dueDate, netRentAmount: '1560.00', depositAmount: i === 0 ? difference : '0.00', stageTotalAmount: amounts[i],
+      stages: dates.map((dueDate) => ({
+        dueDate, netRentAmount: '1560.00', depositAmount: '0.00', stageTotalAmount: '1560.00',
       })),
     });
+    if (difference === '0.00') {
+      expect(preview.json.data.depositBill ?? null).toBeNull();
+    } else {
+      expect(preview.json.data.depositBill).toMatchObject({ name: '缴纳押金', amount: difference });
+    }
     const renewed = await renewParent(parent.id, parent.version, { newDepositMoney: deposit, advanceDays: advance });
     expectOk(renewed, 201);
     const childId = renewed.json.data.id as string;
@@ -722,7 +739,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
 
     const bills = await cycleBills(contractA.id);
     expect(bills).toHaveLength(4);
-    await settleBill(bills[0]!, 0, '2100.00');
+    await settleBill(bills[0]!, 0, '1500.00');
     await settleBill(bills[1]!, 3, '1500.00');
 
     const detailA = await req('GET', `/api/v1/contracts/${contractA.id}`, { token: adminToken });

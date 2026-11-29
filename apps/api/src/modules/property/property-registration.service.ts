@@ -24,6 +24,9 @@ import {
   maskPersonName,
   maskPhone,
   previewLandlordPayableBills,
+  resolveLandlordPayableAllocationWindow,
+  splitBillingPeriodsQft,
+  computeStageDueDateQft,
   decryptPii,
   displayLandlordRentStageAmounts,
   grossRentFromLegacyNetPayable,
@@ -151,6 +154,7 @@ function billNetByPayCount(
   const sources = new Map<number, string>();
   for (const bill of bills) {
     if (bill.billStatus === 'CANCELLED') continue;
+    if (bill.billTerm === '押金') continue;
     const payCount = parseHostingBillPeriodIndex(bill.billTerm);
     if (payCount == null) continue;
     const existing = sources.get(payCount);
@@ -164,11 +168,161 @@ function billNetByPayCount(
 
 type ContractRentStageInput = z.infer<typeof ContractRentStageInputSchema>;
 
+type LandlordDepositBill = {
+  name: '缴纳押金';
+  startDate: string;
+  endDate: string;
+  dueDate: string;
+  amount: string;
+};
+
 type LandlordExpendPreviewPayload = ReturnType<typeof previewLandlordPayableBills> & {
   annualFreeRentDays?: number[];
   extendedEndDate?: string | null;
   expendBillList?: ReturnType<typeof previewLandlordPayableBills>['stages'];
+  /** 房东押金独立一张应付单；仅押金 > 0 时生成（0 押金实测无押金单）。推断，待核。 */
+  depositBill?: LandlordDepositBill | null;
 };
+
+/**
+ * 房东侧全房通口径：账期改链式切分、应付日第 1 期取起日；押金从第 1 期拆成独立应付单。
+ * 金额/递增/免租仍沿用 previewLandlordPayableBills 的结果。
+ */
+function applyLandlordQftPreview(
+  result: ReturnType<typeof previewLandlordPayableBills>,
+  input: LandlordBillPreviewInput,
+): ReturnType<typeof previewLandlordPayableBills> & { depositBill: LandlordDepositBill | null } {
+  // 有前置免租/免租分配时，账期从分配窗口起点开始；押金单仍覆盖整份合同。
+  const allocationWindow = resolveLandlordPayableAllocationWindow({
+    hostingStartTime: input.hostingStartTime,
+    hostingEndTime: input.hostingEndTime,
+    freeRentType: input.freeRentType ?? 0,
+    externalPreFreeRentDays: input.externalPreFreeRentDays,
+    freeRentYear: input.freeRentYear,
+    freeRentMonth: input.freeRentMonth,
+    freeRentDay: input.freeRentDay,
+  });
+  const periods =
+    input.paymentMethod === -1
+      ? []
+      : splitBillingPeriodsQft(allocationWindow.allocationStart, allocationWindow.allocationEnd, input.paymentMethod);
+  const beforePostpone = input.beforePostpone ?? 'ADVANCE';
+  const advanceDay = input.advanceDay ?? 5;
+  const stages = result.stages.map((stage, idx) => {
+    const period = periods.length === result.stages.length ? periods[idx] : undefined;
+    const startDate = period?.startDate ?? stage.startDate;
+    const endDate = period?.endDate ?? stage.endDate;
+    return {
+      ...stage,
+      startDate,
+      endDate,
+      dueDate:
+        input.paymentMethod === -1
+          ? stage.dueDate
+          : computeStageDueDateQft(idx + 1, startDate, beforePostpone, advanceDay, input.fixedDay ?? null),
+    };
+  });
+
+  const depositAmount = toDecimal(input.depositMoney ?? '0');
+  const depositBill: LandlordDepositBill | null = depositAmount.gt(0)
+    ? {
+        name: '缴纳押金',
+        startDate: input.hostingStartTime,
+        endDate: input.hostingEndTime,
+        dueDate: input.hostingStartTime,
+        amount: toMoneyStr(depositAmount),
+      }
+    : null;
+
+  const stagesWithoutDeposit = depositBill
+    ? stages.map((stage) => {
+        const dep = toDecimal(stage.depositAmount);
+        if (!dep.gt(0)) return stage;
+        const net = toDecimal(stage.netPayableOrReceivable).minus(dep);
+        return {
+          ...stage,
+          depositAmount: '0.00',
+          netPayableOrReceivable: toMoneyStr(net.isNegative() ? toDecimal(0) : net),
+        };
+      })
+    : stages;
+
+  return {
+    ...result,
+    stages: stagesWithoutDeposit,
+    // 汇总仍含押金，与总应付一致；分期账单之和 = 总应付 - 押金。
+    totalDeposit: toMoneyStr(depositAmount),
+    depositBill,
+  };
+}
+
+/** 房东押金独立账单：sourceType 仍为 CONTRACT_CYCLE，不关联 contractRentStage.generatedBillId。 */
+async function createLandlordDepositBillInTx(
+  tx: Prisma.TransactionClient,
+  input: {
+    companyId: string;
+    storeId: string;
+    housingId: string;
+    roomId: string | null;
+    contractId: string;
+    counterpartyName: string;
+    addressSnapshot: string;
+    houseCodeSnapshot: string;
+    salesmanMemberId: string | null;
+    helperMemberId: string | null;
+    butlerMemberId: string | null;
+    depositBill: LandlordDepositBill;
+  },
+): Promise<string | null> {
+  if (!toDecimal(input.depositBill.amount).gt(0)) return null;
+  const depositSubj = await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'deposit' } });
+  if (!depositSubj) return null;
+  const tradeDate = parseIsoDate(input.depositBill.dueDate, 'depositBill.dueDate');
+  const bill = await tx.financeBill.create({
+    data: {
+      companyId: input.companyId,
+      billCode: buildRandomCode('LDB'),
+      storeId: input.storeId,
+      housingId: input.housingId,
+      roomId: input.roomId,
+      contractId: input.contractId,
+      sourceType: 'CONTRACT_CYCLE',
+      tradeDirection: 'PAYABLE',
+      counterpartyType: 'LANDLORD',
+      counterpartyName: input.counterpartyName.slice(0, 120),
+      propertyAddressSnapshot: input.addressSnapshot.slice(0, 255),
+      houseCodeSnapshot: input.houseCodeSnapshot,
+      billTerm: '押金',
+      billPeriodStart: parseIsoDate(input.depositBill.startDate, 'depositBill.startDate'),
+      billPeriodEnd: parseIsoDate(input.depositBill.endDate, 'depositBill.endDate'),
+      tradeDate,
+      receivableAmount: input.depositBill.amount,
+      realAmount: '0.00',
+      debtAmount: input.depositBill.amount,
+      billStatus: 'PENDING',
+      salesmanMemberId: input.salesmanMemberId,
+      helperMemberId: input.helperMemberId,
+      butlerMemberId: input.butlerMemberId,
+    },
+  });
+  await tx.financeBillItem.create({
+    data: {
+      companyId: input.companyId,
+      billId: bill.id,
+      billItemCode: buildRandomCode('LDMX'),
+      feeSubjectId: depositSubj.id,
+      level1Code: depositSubj.groupCode,
+      level2Code: depositSubj.subjectCode,
+      tradeDirection: 'PAYABLE',
+      itemTradeDate: tradeDate,
+      periodStart: parseIsoDate(input.depositBill.startDate, 'depositBill.startDate'),
+      periodEnd: parseIsoDate(input.depositBill.endDate, 'depositBill.endDate'),
+      amount: input.depositBill.amount,
+      costBearingParty: 'COMPANY',
+    },
+  });
+  return bill.id;
+}
 
 function maskLandlordExpendPreviewAmounts(
   preview: LandlordExpendPreviewPayload,
@@ -212,6 +366,9 @@ function maskLandlordExpendPreviewAmounts(
     totalOtherDeduct: maskRent(preview.totalOtherDeduct),
     stages,
     expendBillList: (preview.expendBillList ?? stages).map(mapStage),
+    depositBill: preview.depositBill
+      ? { ...preview.depositBill, amount: maskDeposit(preview.depositBill.amount) }
+      : null,
   };
 }
 
@@ -2182,7 +2339,7 @@ export class PropertyRegistrationService {
         paymentMethod === -1 ? resolveIrregularPayTermsFromInput(rawInput) : undefined,
     };
 
-    const result = previewLandlordPayableBills(previewInput);
+    const result = applyLandlordQftPreview(previewLandlordPayableBills(previewInput), previewInput);
     const freeRentYears =
       previewInput.limitYear && previewInput.limitYear > 0
         ? previewInput.limitYear
@@ -3504,6 +3661,24 @@ export class PropertyRegistrationService {
             },
           });
         }
+
+        if (preview.depositBill) {
+          const depositBillId = await createLandlordDepositBillInTx(tx, {
+            companyId: tenant.companyId,
+            storeId,
+            housingId: housing.id,
+            roomId: createdRooms.length === 1 ? createdRooms[0].id : null,
+            contractId: contract.id,
+            counterpartyName,
+            addressSnapshot: addrSnapshot,
+            houseCodeSnapshot: houseCode,
+            salesmanMemberId: housingSalesmanId,
+            helperMemberId: housingHelperId,
+            butlerMemberId: housingButlerId,
+            depositBill: preview.depositBill,
+          });
+          if (depositBillId) billCount += 1;
+        }
       }
 
       if (
@@ -4771,6 +4946,7 @@ export class PropertyRegistrationService {
 
         // Check settled/partial bills alignment BEFORE mutating bills/stages when remaking bills
         const settledBillIdByPayCount = new Map<number, string>();
+        let settledDepositBillId: string | null = null;
         if (preview) {
           const settledBills = await tx.financeBill.findMany({
             where: {
@@ -4793,6 +4969,19 @@ export class PropertyRegistrationService {
 
           if (settledBills.length > 0) {
             for (const sb of settledBills) {
+              // 押金单不参与期次匹配；金额不一致直接拒绝，避免重复出押金单。
+              if (sb.billTerm === '押金') {
+                const expected = preview.depositBill?.amount ?? null;
+                if (expected == null || toMoneyStr(sb.receivableAmount) !== expected) {
+                  throw new DomainHttpException(
+                    HttpStatus.BAD_REQUEST,
+                    ERROR_CODES.VALIDATION_ERROR,
+                    `已结算押金单 ${sb.id} 金额与重算押金不一致，无法复用已结账单`,
+                  );
+                }
+                settledDepositBillId = sb.id;
+                continue;
+              }
               const sbStart = formatDateOnly(sb.billPeriodStart);
               const sbEnd = formatDateOnly(sb.billPeriodEnd);
               const matchedStage = preview.stages.find((stage) => {
@@ -5056,6 +5245,23 @@ export class PropertyRegistrationService {
                 stageAmount: landlordExpendStageRentAmount(stage),
                 generatedBillId: billId,
               },
+            });
+          }
+
+          if (preview.depositBill && !settledDepositBillId) {
+            await createLandlordDepositBillInTx(tx, {
+              companyId: tenant.companyId,
+              storeId: updated.storeId,
+              housingId: updated.id,
+              roomId: landlordContract.roomId,
+              contractId: landlordContract.id,
+              counterpartyName: updated.landlordName ?? landlordContract.counterpartyNameSnapshot,
+              addressSnapshot: `${existing.community.address} ${updated.doorNumber}`.trim(),
+              houseCodeSnapshot: updated.houseCode,
+              salesmanMemberId: updated.salesmanMemberId,
+              helperMemberId: updated.helperMemberId,
+              butlerMemberId: updated.butlerMemberId,
+              depositBill: preview.depositBill,
             });
           }
         }
@@ -5344,7 +5550,9 @@ export class PropertyRegistrationService {
               })(),
               bills: lc.financeBills.map((b) => {
                 const fromTerm = parseHostingBillPeriodIndex(b.billTerm);
-                const billPayCount = fromTerm ?? 2;
+                // 独立押金单的账期是整份合同，不能按第 2 期规则只看房价权限。
+                const isDepositBill = b.billTerm === '押金';
+                const billPayCount = fromTerm ?? (isDepositBill ? depositStagePayCount : 2);
                 const maskAmt = (v: string | number | { toString(): string }) =>
                   maskCompositeMoney(toMoneyStr(v), billPayCount);
                 return {

@@ -34,8 +34,11 @@ const GROSS_RENT = '9000.00';
 const PERIOD_DEPOSIT = '3000.00';
 const REPAIR_BEFORE = '500.00';
 const REPAIR_AFTER = '800.00';
+const REGISTER_NET = '8500.00';
+/** 旧数据注入用的历史净额（含押金 3000）。 */
 const NET_BEFORE = '11500.00';
-const NET_AFTER_REMAKE = '11200.00';
+/** 押金单列后，重算期 1 账单 = 9000 - 800。 */
+const NET_AFTER_REMAKE = '8200.00';
 const PERIOD2_RENT = '9000.00';
 const BILL_TOTAL_AFTER_REMAKE = '20200.00';
 const STAGE_TOTAL = '18000.00';
@@ -293,7 +296,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
       const stage = await tx.contractRentStage.findFirst({
         where: { contractId: contract!.id, payCount: 1 },
       });
-      expect(toMoneyStr(bill!.receivableAmount), `${label} 登记期 1 账单应为手算净应付`).toBe(NET_BEFORE);
+      expect(toMoneyStr(bill!.receivableAmount), `${label} 登记期 1 账单应为房租减维修（押金已单列）`).toBe(REGISTER_NET);
       expect(toMoneyStr(stage!.stageAmount), `${label} 登记期 1 分期应为毛租`).toBe(GROSS_RENT);
     });
     return housingId;
@@ -339,6 +342,22 @@ describe('房东合同不规则付款旧净额冻结', () => {
           where: { companyId: DEMO_IDS.companyAlpha, contractId: contract!.id, payCount: 1 },
           data: { stageAmount: options.stage1Amount },
         });
+      }
+      // 旧数据形态（4.2a 之前）：押金并入第 1 期账单（第 1 期含 121/deposit 明细），没有独立押金单。
+      // 本 PR 的展示/回推只排除 4.2a 起新增的独立押金单，旧形态第 1 期账单本身含押金，
+      // 故把登记时拆出的押金单并回第 1 期并撤销该押金单，才能忠实模拟「旧净额合同」。
+      const depositBill = await tx.financeBill.findFirst({
+        where: { companyId: DEMO_IDS.companyAlpha, contractId: contract!.id, billTerm: '押金', deletedAt: null },
+      });
+      if (depositBill) {
+        await tx.financeBill.updateMany({
+          where: { companyId: DEMO_IDS.companyAlpha, contractId: contract!.id, billTerm: '第1期', deletedAt: null },
+          data: {
+            receivableAmount: { increment: depositBill.receivableAmount },
+            debtAmount: { increment: depositBill.receivableAmount },
+          },
+        });
+        await tx.financeBill.update({ where: { id: depositBill.id }, data: { deletedAt: new Date() } });
       }
     });
   }
@@ -487,7 +506,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     await app?.close();
   });
 
-  it('金额核对：仅保存改月付和维修后冻结毛租，重算账单为11200', async () => {
+  it('金额核对：仅保存改月付和维修后冻结毛租，重算账单为8200（押金单列）', async () => {
     const housingId = await registerIrregularLandlord('flow');
     await rewriteLegacyNet(housingId, [
       { payCount: 1, ...PERIOD1, netPayableOrReceivable: NET_BEFORE },
@@ -526,7 +545,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(remake.status, '改回不规则并重算应成功').toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(stageOf(after, 1), '重算后期 1 当期租金仍是毛租').toBe(GROSS_RENT);
-    expect(billOf(after, '第1期'), '重算后期 1 账单为 9000+3000-800').toBe(NET_AFTER_REMAKE);
+    expect(billOf(after, '第1期'), '重算后期 1 账单为 9000-800（押金单列）').toBe(NET_AFTER_REMAKE);
     expect(stageOf(after, 2), '期 2 当期租金仍是毛租').toBe(PERIOD2_RENT);
     expect(billOf(after, '第2期'), '期 2 无押金无首期维修').toBe(PERIOD2_RENT);
 
@@ -613,7 +632,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(remake.status, '完整新分期应返回 200 而不是被旧期号打成 400').toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(stageOf(after, 1), '期 1 按新列表毛租 8000').toBe('8000.00');
-    expect(billOf(after, '第1期'), '期 1 账单 8000+3000-800').toBe('10200.00');
+    expect(billOf(after, '第1期'), '期 1 账单 8000-800（押金单列）').toBe('7200.00');
     expect(stageOf(after, 2), '期 2 按新列表毛租 7000').toBe('7000.00');
     expect(billOf(after, '第2期'), '期 2 无押金无首期维修').toBe('7000.00');
   });
@@ -651,7 +670,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(remake.status, '重算应成功').toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(stageOf(after, 1), '重算后期 1 当期租金仍是毛租').toBe(GROSS_RENT);
-    expect(billOf(after, '第1期'), '重算后期 1 账单为 9000+3000-800').toBe(NET_AFTER_REMAKE);
+    expect(billOf(after, '第1期'), '重算后期 1 账单为 9000-800（押金单列）').toBe(NET_AFTER_REMAKE);
   });
 
   it('非法其他费用金额仅保存返回400且详情仍可打开', async () => {
@@ -724,7 +743,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(remake.status, 'expendBillList 新分期应返回 200 而不是被旧期号打成 400').toBe(200);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(stageOf(after, 1), '期 1 按新列表毛租 8000').toBe('8000.00');
-    expect(billOf(after, '第1期'), '期 1 账单 8000+3000-800').toBe('10200.00');
+    expect(billOf(after, '第1期'), '期 1 账单 8000-800（押金单列）').toBe('7200.00');
     expect(billOf(after, '第2期'), '期 2 无押金无首期维修').toBe('7000.00');
   });
 
@@ -822,7 +841,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
 
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(after.status).toBe(200);
-    expect(billOf(after, '第1期'), '第 1 期账单仍为 11500.00').toBe(NET_BEFORE);
+    expect(billOf(after, '第1期'), '第 1 期账单仍为旧净额 11500.00').toBe(NET_BEFORE);
     expect(stageOf(after, 1), '保存后详情当期租金仍为 9000.00').toBe(GROSS_RENT);
   });
 
@@ -850,7 +869,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(stageOf(after, 1), '当期租金必须按写入账单时的旧维修 500 回推为 9000，而不是按新维修 800 得到 9300').toBe(
       GROSS_RENT,
     );
-    expect(billOf(after, '第1期'), '账单净额保持写入时的 11500').toBe(NET_BEFORE);
+    expect(billOf(after, '第1期'), '账单净额保持写入时的旧净额 11500').toBe(NET_BEFORE);
     const saved = await loadContract(housingId);
     expect(saved.irregularPayConfig, '非不规则合同不得凭空写入不规则配置').toBeNull();
     expect((saved.contractExtrasJson as JsonRecord).rentStageAmountKind, '展示口径与冻结一样打上 GROSS').toBe('GROSS');
@@ -1173,7 +1192,7 @@ describe('房东合同不规则付款旧净额冻结', () => {
     expect(byAdmin.stage, '只由 R1 操作的期 1 毛租').toBe(GROSS_RENT);
     expect(bySalesman.bill, 'R4 仅保存后再由 R1 重算的账单必须与只由 R1 操作一致').toBe(byAdmin.bill);
     expect(bySalesman.stage, '两边冻结出的毛租必须一致').toBe(byAdmin.stage);
-    expect(bySalesman.bill, '账单金额字面量 11200.00').toBe(NET_AFTER_REMAKE);
+    expect(bySalesman.bill, '账单金额字面量 8200.00').toBe(NET_AFTER_REMAKE);
     expect(bySalesman.stage, '毛租字面量 9000.00').toBe(GROSS_RENT);
   });
 });

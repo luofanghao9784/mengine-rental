@@ -1,0 +1,1039 @@
+import 'reflect-metadata';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import dotenv from 'dotenv';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { generateContractRentStages, hashPassword, toDecimal, toMoneyStr } from '@mengine/domain-rules';
+import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import { AppModule } from '../src/app.module';
+import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import { ContractService } from '../src/modules/contract/contract.service';
+import { computeCheckoutDeposit } from '../src/modules/contract/checkout-finalizer';
+
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+const SEED_PASSWORD = process.env.E2E_SEED_PASSWORD;
+if (!SEED_PASSWORD) throw new Error('E2E_SEED_PASSWORD must be set for qft-bill-engine-wiring.spec.ts');
+
+const TEST_PREFIX = '测试-勿用';
+
+// 测试内的 JSON 响应结构随断言展开，统一用 any 读取字段。
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ApiResult = { status: number; json: any };
+
+describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东、续约、退房', () => {
+  let app: NestFastifyApplication;
+  let tenantPrisma: TenantPrismaService;
+  let contractService: ContractService;
+  let adminToken = '';
+  let communityId = '';
+  let seq = 0;
+  let readOnlyDepositToken = '';
+  let fullMoneyToken = '';
+  const createdHousingIds: string[] = [];
+  const createdContractIds: string[] = [];
+
+  async function req(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    url: string,
+    opts?: { token?: string; body?: unknown; headers?: Record<string, string> },
+  ): Promise<ApiResult> {
+    const res = await app.inject({
+      method,
+      url,
+      headers: {
+        ...(opts?.token ? { authorization: `Bearer ${opts.token}` } : {}),
+        ...(opts?.body ? { 'content-type': 'application/json' } : {}),
+        ...(opts?.headers ?? {}),
+      },
+      payload: opts?.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = res.body;
+    return { status: res.statusCode, json: text ? JSON.parse(text) : {} };
+  }
+
+  function nextPhone(): string {
+    seq += 1;
+    return `1390001${String(seq).padStart(4, '0')}`;
+  }
+
+  function coreSlice(rentVisible: boolean, depositVisible: boolean) {
+    return {
+      landlordFields: {
+        landlordName: true,
+        landlordPhone: false,
+        purchasePrice: rentVisible,
+        houseDeposit: depositVisible,
+      },
+      tenantFields: {
+        tenantName: true,
+        tenantPhone: false,
+        leasePrice: rentVisible,
+        tenantDeposit: depositVisible,
+      },
+      creatorSelfBypass: false,
+      salesmanSelfBypass: false,
+      butlerSelfBypass: false,
+    };
+  }
+
+  function visibleRange(storeIds: string[]) {
+    return {
+      viewRefineDataMode: 1,
+      primaryScopeMode: 'ALL',
+      canSeeCityIds: [],
+      canSeeStoreIds: storeIds,
+      canSeeStoreGroupIds: [],
+      canSeeOtherDepositStatus: false,
+      canSeeOtherTreatCheckOut: false,
+      canSeeOtherTreatBarter: false,
+      canSeeOtherTreatSublease: false,
+      canSeeRoomIsFreeze: false,
+      otherStoreCityIds: [],
+      otherStoreIds: [],
+      otherStoreGroupIds: [],
+      otherStoreNotRented: false,
+      otherStoreOneselfDepositStatus: false,
+      otherStoreOneselfAlreadyRented: false,
+      otherStoreOneselfAlreadyRecv: false,
+      otherStoreOtherTreatCheckOut: false,
+      otherStoreOtherTreatBarter: false,
+      otherStoreOtherTreatSublease: false,
+      otherStoreRoomIsFreeze: false,
+    };
+  }
+
+  async function createStaff(input: {
+    roleCode: string;
+    roleName: string;
+    rentVisible: boolean;
+    depositVisible: boolean;
+  }): Promise<string> {
+    const pos = await req('POST', '/api/v1/rbac/positions', {
+      token: adminToken,
+      body: {
+        roleCode: input.roleCode,
+        roleName: input.roleName,
+        dataRange: 'STORE',
+        viewHousingDataMode: 1,
+        authCodes: ['contract:treaty:view', 'contract:treaty:create', 'contract:treaty:sign'],
+        fieldMaskingConfig: {
+          viewLeasePrice: input.rentVisible,
+          viewHouseJoePrice: input.rentVisible,
+          viewTenantsDepositMoney: input.depositVisible,
+          viewHouseDepositMoney: input.depositVisible,
+        },
+        corePermissions: {
+          WHOLE: coreSlice(input.rentVisible, input.depositVisible),
+          JOINT: coreSlice(input.rentVisible, input.depositVisible),
+          CENTRALIZED: coreSlice(input.rentVisible, input.depositVisible),
+        },
+        visibleRangePolicy: visibleRange([DEMO_IDS.storePudong]),
+      },
+    });
+    expect(pos.status, JSON.stringify(pos.json)).toBe(201);
+    const positionId = pos.json.data?.id as string;
+    const userId = randomUUID();
+    const memberId = randomUUID();
+    await tenantPrisma.runtime.userAccount.create({
+      data: {
+        id: userId,
+        username: `${input.roleCode.toLowerCase()}@demo.local`,
+        realName: input.roleName,
+        phoneEncrypted: `enc-${userId}`,
+        phoneHash: `ph-${userId}`,
+        phoneMasked: '139****0000',
+        passwordHash: hashPassword(SEED_PASSWORD!),
+        status: 'ACTIVE',
+      },
+    });
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.create({
+        data: {
+          id: memberId,
+          companyId: DEMO_IDS.companyAlpha,
+          userId,
+          displayName: input.roleName,
+          userNumber: input.roleCode,
+          departmentId: DEMO_IDS.deptAlphaPudong,
+          storeId: DEMO_IDS.storePudong,
+          positionId,
+          employmentStatus: 'ACTIVE',
+        },
+      });
+    });
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: {
+        account: `${input.roleCode.toLowerCase()}@demo.local`,
+        password: SEED_PASSWORD,
+        companyId: DEMO_IDS.companyAlpha,
+      },
+    });
+    expect(login.status, JSON.stringify(login.json)).toBe(200);
+    return login.json.data?.tokens?.accessToken as string;
+  }
+
+  async function createRoom(label: string): Promise<{ housingId: string; roomId: string }> {
+    seq += 1;
+    const created = await req('POST', '/api/v1/housings', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        communityId,
+        businessType: 'WHOLE',
+        doorNumber: `${TEST_PREFIX}-${label}-${seq}`,
+        houseCode: `${TEST_PREFIX}-${label}-${seq}`,
+        roomCount: 1,
+        defaultPricingAmount: '3000.00',
+      },
+    });
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    const housingId = created.json.data?.id as string;
+    const roomId = created.json.data?.rooms?.[0]?.id as string;
+    createdHousingIds.push(housingId);
+    return { housingId, roomId };
+  }
+
+  function tenantBody(room: { housingId: string; roomId: string }, overrides: Record<string, unknown>) {
+    return {
+      rentType: 'TENANT_RECEIVABLE',
+      businessType: 'WHOLE',
+      housingId: room.housingId,
+      roomId: room.roomId,
+      leaseStarttime: '2026-01-01',
+      leaseEndtime: '2026-12-31',
+      leasePrice: '3000.00',
+      depositMoney: '3000.00',
+      paymentMethod: 1,
+      beforePostpone: 'ADVANCE',
+      advanceDay: 15,
+      giveDays: 0,
+      addType: 0,
+      priceUnit: 'PER_MONTH',
+      applyEarnestDeduction: false,
+      alignLandlord: false,
+      tenantNature: 'PERSONAL',
+      name: `${TEST_PREFIX} 租客${seq}`,
+      phone: nextPhone(),
+      ...overrides,
+    };
+  }
+
+  async function registerTenant(room: { housingId: string; roomId: string }, overrides: Record<string, unknown>) {
+    const res = await req('POST', '/api/v1/contracts/register-tenant', {
+      token: adminToken,
+      body: tenantBody(room, overrides),
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(201);
+    const id = res.json.data?.id as string;
+    createdContractIds.push(id);
+    return id;
+  }
+
+  async function signContract(contractId: string) {
+    const res = await req('POST', `/api/v1/contracts/${contractId}/sign`, {
+      token: adminToken,
+      body: { signMode: 'PAPER_UPLOAD', paperFileUrls: ['https://example.com/测试-勿用-签约.pdf'] },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+  }
+
+  async function loadBills(contractId: string) {
+    return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financeBill.findMany({
+        where: { contractId, deletedAt: null },
+        include: { items: true },
+        orderBy: [{ billPeriodStart: 'asc' }, { createdAt: 'asc' }],
+      }),
+    );
+  }
+
+  async function loadStages(contractId: string) {
+    return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.contractRentStage.findMany({ where: { contractId }, orderBy: { payCount: 'asc' } }),
+    );
+  }
+
+  function dateOnly(value: Date | null | undefined): string {
+    return value ? value.toISOString().slice(0, 10) : '';
+  }
+
+  async function settleBill(billId: string, amount: string, version: number) {
+    const res = await req('POST', `/api/v1/finance/bills/${billId}/settle`, {
+      token: adminToken,
+      headers: { 'idempotency-key': `qftwire-${randomUUID()}` },
+      body: {
+        paymentMethodCode: 'CASH',
+        tradeAmount: amount,
+        transactionAt: '2026-01-01T08:00:00.000Z',
+        evidencePictureUrls: [],
+        version,
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+  }
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(
+      AppModule,
+      new FastifyAdapter({ logger: false, bodyLimit: 20 * 1024 * 1024, maxParamLength: 2048 }),
+      { logger: false },
+    );
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    tenantPrisma = app.get(TenantPrismaService);
+    contractService = app.get(ContractService);
+
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.status, JSON.stringify(login.json)).toBe(200);
+    adminToken = login.json.data?.tokens?.accessToken as string;
+
+    const community = await req('POST', '/api/v1/properties/communities', {
+      token: adminToken,
+      body: {
+        cityId: DEMO_IDS.cityShanghai,
+        communityName: `${TEST_PREFIX} 账单引擎小区-${Date.now().toString().slice(-6)}`,
+        address: `${TEST_PREFIX} 示例路 1 号`,
+      },
+    });
+    expect(community.status, JSON.stringify(community.json)).toBe(201);
+    communityId = community.json.data?.id as string;
+
+    fullMoneyToken = await createStaff({
+      roleCode: `QFTW-FULL-${Date.now().toString().slice(-6)}`,
+      roleName: `${TEST_PREFIX} 全金额`,
+      rentVisible: true,
+      depositVisible: true,
+    });
+    readOnlyDepositToken = await createStaff({
+      roleCode: `QFTW-NODEP-${Date.now().toString().slice(-6)}`,
+      roleName: `${TEST_PREFIX} 无押金权限`,
+      rentVisible: true,
+      depositVisible: false,
+    });
+  });
+
+  afterAll(async () => {
+    // 软删除本文件造的房源，避免空置房进入其他用例的工作台/统计列表。
+    if (createdHousingIds.length > 0) {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.housing.updateMany({
+          where: { id: { in: createdHousingIds } },
+          data: { deletedAt: new Date() },
+        });
+      });
+    }
+    await app.close();
+  });
+
+  it('登记租客 RC-01 月付：押金单列、13 张账单、预览/落库/权限逐一一致', async () => {
+    const room = await createRoom('rc01');
+    const body = tenantBody(room, {});
+    const preview = await req('POST', '/api/v1/contracts/preview-bills', { token: adminToken, body });
+    expect(preview.status, JSON.stringify(preview.json)).toBe(200);
+    expect(preview.json.data.totalStages).toBe(12);
+    expect(preview.json.data.depositBill).toEqual({
+      name: '缴纳押金',
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+      dueDate: '2026-01-01',
+      amount: '3000.00',
+    });
+    expect(preview.json.data.totalRentAmount).toBe('36000.00');
+    expect(preview.json.data.depositAmount).toBe('3000.00');
+    expect(preview.json.data.totalAmount).toBe('39000.00');
+    expect(preview.json.data.stages).toHaveLength(12);
+    expect(preview.json.data.stages[0]?.depositAmount).toBe('0.00');
+    expect(preview.json.data.stages[0]?.netPayableOrReceivable).toBe('3000.00');
+
+    const contractId = await registerTenant(room, {});
+    const bills = await loadBills(contractId);
+    expect(bills).toHaveLength(13);
+
+    const depositBill = bills[0]!;
+    expect(depositBill.billTerm).toBe('押金');
+    expect(depositBill.sourceType).toBe('CONTRACT_CYCLE');
+    expect(depositBill.tradeDirection).toBe('RECEIVABLE');
+    expect(dateOnly(depositBill.billPeriodStart)).toBe('2026-01-01');
+    expect(dateOnly(depositBill.billPeriodEnd)).toBe('2026-12-31');
+    expect(dateOnly(depositBill.tradeDate)).toBe('2026-01-01');
+    expect(toMoneyStr(depositBill.receivableAmount)).toBe('3000.00');
+    expect(toMoneyStr(depositBill.debtAmount)).toBe('3000.00');
+    expect(depositBill.items).toHaveLength(1);
+    expect(depositBill.items[0]?.level1Code).toBe('121');
+    expect(depositBill.items[0]?.level2Code).toBe('deposit');
+    expect(toMoneyStr(depositBill.items[0]!.amount)).toBe('3000.00');
+
+    const rentBills = bills.slice(1);
+    const expectedDueDates = [
+      '2026-01-01',
+      '2026-01-17',
+      '2026-02-14',
+      '2026-03-17',
+      '2026-04-16',
+      '2026-05-17',
+      '2026-06-16',
+      '2026-07-17',
+      '2026-08-17',
+      '2026-09-16',
+      '2026-10-17',
+      '2026-11-16',
+    ];
+    expect(rentBills.map((b) => b.billTerm)).toEqual(
+      Array.from({ length: 12 }, (_, idx) => `${idx + 1}/12期`),
+    );
+    rentBills.forEach((bill, index) => {
+      expect(toMoneyStr(bill.receivableAmount), `第 ${index + 1} 期应收`).toBe('3000.00');
+      expect(dateOnly(bill.tradeDate), `第 ${index + 1} 期应收日`).toBe(expectedDueDates[index]);
+      const depositItems = bill.items.filter((item) => item.level2Code === 'deposit');
+      expect(depositItems, `第 ${index + 1} 期不应再带押金明细`).toHaveLength(0);
+    });
+    const total = rentBills.reduce((sum, bill) => sum.plus(toMoneyStr(bill.receivableAmount)), toDecimal(0)).plus(toMoneyStr(depositBill.receivableAmount));
+    expect(toMoneyStr(total)).toBe('39000.00');
+
+    const stages = await loadStages(contractId);
+    expect(stages).toHaveLength(12);
+    expect(stages[0]?.payCount).toBe(1);
+    expect(dateOnly(stages[0]?.startDate)).toBe('2026-01-01');
+    expect(dateOnly(stages[0]?.dueDate)).toBe('2026-01-01');
+    expect(dateOnly(stages[11]?.startDate)).toBe('2026-12-01');
+    expect(dateOnly(stages[11]?.dueDate)).toBe('2026-11-16');
+
+    // 预览与落库逐项一致（押金单 + 12 期房租）。
+    const persistedPreviewRows = bills.map((bill) => ({
+      term: bill.billTerm,
+      start: dateOnly(bill.billPeriodStart),
+      end: dateOnly(bill.billPeriodEnd),
+      due: dateOnly(bill.tradeDate),
+      amount: toMoneyStr(bill.receivableAmount),
+    }));
+    const previewRows = [
+      {
+        term: '押金',
+        start: preview.json.data.depositBill.startDate,
+        end: preview.json.data.depositBill.endDate,
+        due: preview.json.data.depositBill.dueDate,
+        amount: preview.json.data.depositBill.amount,
+      },
+      ...preview.json.data.stages.map((s: { payCount: number; startDate: string; endDate: string; dueDate: string; stageTotalAmount: string }) => ({
+        term: `${s.payCount}/12期`,
+        start: s.startDate,
+        end: s.endDate,
+        due: s.dueDate,
+        amount: s.stageTotalAmount,
+      })),
+    ];
+    expect(persistedPreviewRows).toEqual(previewRows);
+
+    // 押金权限：有权限 3000.00；无押金权限 ***（双向）。
+    const fullPreview = await req('POST', '/api/v1/contracts/preview-bills', { token: fullMoneyToken, body });
+    expect(fullPreview.status, JSON.stringify(fullPreview.json)).toBe(200);
+    expect(fullPreview.json.data.depositBill.amount).toBe('3000.00');
+    const noDepositPreview = await req('POST', '/api/v1/contracts/preview-bills', { token: readOnlyDepositToken, body });
+    expect(noDepositPreview.status, JSON.stringify(noDepositPreview.json)).toBe(200);
+    expect(noDepositPreview.json.data.depositBill.amount).toBe('***');
+  });
+
+  it('登记租客 RC-02 季付月末起租：链式 4 期与手写日期一致，押金单独立', async () => {
+    const room = await createRoom('rc02');
+    const contractId = await registerTenant(room, {
+      leaseStarttime: '2026-01-31',
+      leaseEndtime: '2027-01-30',
+      paymentMethod: 3,
+    });
+    const bills = await loadBills(contractId);
+    expect(bills).toHaveLength(5);
+    expect(bills[0]?.billTerm).toBe('押金');
+    expect(toMoneyStr(bills[0]!.receivableAmount)).toBe('3000.00');
+    const rentBills = bills.slice(1);
+    expect(rentBills.map((bill) => bill.billTerm)).toEqual(['1/4期', '2/4期', '3/4期', '4/4期']);
+    expect(rentBills.map((bill) => [dateOnly(bill.billPeriodStart), dateOnly(bill.billPeriodEnd)])).toEqual([
+      ['2026-01-31', '2026-04-29'],
+      ['2026-04-30', '2026-07-29'],
+      ['2026-07-30', '2026-10-29'],
+      ['2026-10-30', '2027-01-30'],
+    ]);
+    expect(rentBills.map((bill) => dateOnly(bill.tradeDate))).toEqual([
+      '2026-01-31',
+      '2026-04-15',
+      '2026-07-15',
+      '2026-10-15',
+    ]);
+    expect(rentBills.map((bill) => toMoneyStr(bill.receivableAmount))).toEqual([
+      '9000.00',
+      '9000.00',
+      '9000.00',
+      '9000.00',
+    ]);
+  });
+
+  it('登记租客押金 0：不生成押金单，只有房租期', async () => {
+    const room = await createRoom('nodep');
+    const contractId = await registerTenant(room, { depositMoney: '0.00' });
+    const bills = await loadBills(contractId);
+    expect(bills).toHaveLength(12);
+    expect(bills.every((bill) => bill.billTerm !== '押金')).toBe(true);
+    expect(bills[0]?.billTerm).toBe('1/12期');
+  });
+
+  it('登记房东：押金 0 只有房租期；押金 2000 多一张 PAYABLE 押金单', async () => {
+    const createLandlordHousing = async (label: string, depositMoney: string) => {
+      seq += 1;
+      const res = await req('POST', '/api/v1/housings/register', {
+        token: adminToken,
+        body: {
+          storeId: DEMO_IDS.storePudong,
+          communityId,
+          businessType: 'WHOLE',
+          trustType: 'LEASED_FROM_LANDLORD',
+          houseCode: `${TEST_PREFIX}-LD-${label}-${seq}`,
+          doorNumber: `${TEST_PREFIX}-LD-${label}-${seq}`,
+          roomCount: 1,
+          defaultPricingAmount: '3000.00',
+          landlordNature: 'PERSONAL',
+          landlordName: `${TEST_PREFIX} 房东${seq}`,
+          landlordPhone: nextPhone(),
+          hostingStartTime: '2026-01-01',
+          hostingEndTime: '2026-12-31',
+          joePrice: '2000.00',
+          depositMoney,
+          paymentMethod: 1,
+          advanceType: 'ADVANCE',
+          advanceDays: 5,
+        },
+      });
+      expect(res.status, JSON.stringify(res.json)).toBe(201);
+      createdHousingIds.push(res.json.data?.id as string);
+      return res.json.data as { id: string; landlordContractId: string; billCount: number };
+    };
+
+    const zero = await createLandlordHousing('zero', '0.00');
+    const zeroContractId = zero.landlordContractId;
+    createdContractIds.push(zeroContractId);
+    const zeroBills = await loadBills(zeroContractId);
+    expect(zeroBills).toHaveLength(12);
+    expect(zeroBills.every((bill) => bill.billTerm !== '押金')).toBe(true);
+    expect(zeroBills.map((bill) => dateOnly(bill.tradeDate)).slice(0, 3)).toEqual([
+      '2026-01-01',
+      '2026-01-27',
+      '2026-02-24',
+    ]);
+    expect(zeroBills.map((bill) => toMoneyStr(bill.receivableAmount)).slice(0, 3)).toEqual([
+      '2000.00',
+      '2000.00',
+      '2000.00',
+    ]);
+    expect(zero.billCount).toBe(12);
+
+    const withDeposit = await createLandlordHousing('dep', '2000.00');
+    const depContractId = withDeposit.landlordContractId;
+    createdContractIds.push(depContractId);
+    const depBills = await loadBills(depContractId);
+    expect(depBills).toHaveLength(13);
+    const depositBill = depBills.find((bill) => bill.billTerm === '押金');
+    expect(depositBill).toBeTruthy();
+    expect(depositBill!.sourceType).toBe('CONTRACT_CYCLE');
+    expect(depositBill!.tradeDirection).toBe('PAYABLE');
+    expect(dateOnly(depositBill!.billPeriodStart)).toBe('2026-01-01');
+    expect(dateOnly(depositBill!.billPeriodEnd)).toBe('2026-12-31');
+    expect(dateOnly(depositBill!.tradeDate)).toBe('2026-01-01');
+    expect(toMoneyStr(depositBill!.receivableAmount)).toBe('2000.00');
+    expect(depositBill!.items).toHaveLength(1);
+    expect(depositBill!.items[0]?.level2Code).toBe('deposit');
+    expect(withDeposit.billCount).toBe(13);
+
+    // 房东预览同样返回押金单。
+    const depPreview = await req('POST', '/api/v1/housings/preview-bills', {
+      token: adminToken,
+      body: {
+        trustType: 'LEASED_FROM_LANDLORD',
+        hostingStartTime: '2026-01-01',
+        hostingEndTime: '2026-12-31',
+        joePrice: '2000.00',
+        depositMoney: '2000.00',
+        paymentMethod: 1,
+        beforePostpone: 'ADVANCE',
+        advanceDay: 5,
+      },
+    });
+    expect(depPreview.status, JSON.stringify(depPreview.json)).toBe(200);
+    expect(depPreview.json.data.depositBill).toEqual({
+      name: '缴纳押金',
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+      dueDate: '2026-01-01',
+      amount: '2000.00',
+    });
+  });
+
+  it('登记房东 createContract 路径：账期/应付日全房通口径，押金 2000 单列 PAYABLE', async () => {
+    const room = await createRoom('ld-contract');
+    const res = await req('POST', '/api/v1/contracts', {
+      token: adminToken,
+      body: {
+        rentType: 'LANDLORD_PAYABLE',
+        businessType: 'WHOLE',
+        housingId: room.housingId,
+        roomId: room.roomId,
+        counterpartyName: `${TEST_PREFIX} 房东合同`,
+        counterpartyPhone: nextPhone(),
+        contractStart: '2026-01-01',
+        contractEnd: '2026-12-31',
+        rentPrice: '2000.00',
+        depositMoney: '2000.00',
+        paymentMethodCode: 'monthly',
+        beforePostpone: 'ADVANCE',
+        advanceDay: 5,
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(201);
+    const contractId = res.json.data?.id as string;
+    createdContractIds.push(contractId);
+    const bills = await loadBills(contractId);
+    expect(bills).toHaveLength(13);
+    const depositBill = bills.find((bill) => bill.billTerm === '押金')!;
+    expect(depositBill.tradeDirection).toBe('PAYABLE');
+    expect(toMoneyStr(depositBill.receivableAmount)).toBe('2000.00');
+    const rentBills = bills.filter((bill) => bill.billTerm !== '押金');
+    expect(rentBills.map((bill) => dateOnly(bill.tradeDate)).slice(0, 3)).toEqual([
+      '2026-01-01',
+      '2026-01-27',
+      '2026-02-24',
+    ]);
+    expect(rentBills.map((bill) => toMoneyStr(bill.receivableAmount)).slice(0, 3)).toEqual([
+      '2000.00',
+      '2000.00',
+      '2000.00',
+    ]);
+  });
+
+  it('房东详情：押金 2000 单列，第 1 期 stageAmount = 房租净额 2000.00（不回推押金）', async () => {
+    seq += 1;
+    const res = await req('POST', '/api/v1/housings/register', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        communityId,
+        businessType: 'WHOLE',
+        trustType: 'LEASED_FROM_LANDLORD',
+        houseCode: `${TEST_PREFIX}-LD-DETAIL-${seq}`,
+        doorNumber: `${TEST_PREFIX}-LD-DETAIL-${seq}`,
+        roomCount: 1,
+        defaultPricingAmount: '3000.00',
+        landlordNature: 'PERSONAL',
+        landlordName: `${TEST_PREFIX} 房东详情${seq}`,
+        landlordPhone: nextPhone(),
+        hostingStartTime: '2026-01-01',
+        hostingEndTime: '2026-12-31',
+        joePrice: '2000.00',
+        depositMoney: '2000.00',
+        paymentMethod: 1,
+        advanceType: 'ADVANCE',
+        advanceDays: 5,
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(201);
+    const housingId = res.json.data?.id as string;
+    createdHousingIds.push(housingId);
+    createdContractIds.push(res.json.data?.landlordContractId as string);
+
+    const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    expect(detail.status, JSON.stringify(detail.json)).toBe(200);
+    const stages = detail.json.data.landlordContract.rentStages as Array<{ payCount: number; stageAmount: string }>;
+    expect(stages).toHaveLength(12);
+    // 第 1 期只有房租净额，不含押金（押金单列）。
+    expect(stages[0]?.stageAmount).toBe('2000.00');
+    expect(stages[1]?.stageAmount).toBe('2000.00');
+    const bills = detail.json.data.landlordContract.bills as Array<{ billTerm: string; receivableAmount: string }>;
+    const depositBill = bills.find((bill) => bill.billTerm === '押金');
+    expect(depositBill).toBeTruthy();
+    expect(depositBill!.receivableAmount).toBe('2000.00');
+    const rentBills = bills.filter((bill) => bill.billTerm !== '押金');
+    expect(rentBills).toHaveLength(12);
+    // 第 1 期房租账单 = 房租净额 2000，押金不并入（押金单列）。
+    expect(rentBills[0]?.receivableAmount).toBe('2000.00');
+  });
+
+  it('登记房东免租 15 天：分期金额与 generateContractRentStages 一致，账期仍全房通口径', async () => {
+    const room = await createRoom('ld-freerent');
+    const res = await req('POST', '/api/v1/contracts', {
+      token: adminToken,
+      body: {
+        rentType: 'LANDLORD_PAYABLE',
+        businessType: 'WHOLE',
+        housingId: room.housingId,
+        roomId: room.roomId,
+        counterpartyName: `${TEST_PREFIX} 免租房东`,
+        counterpartyPhone: nextPhone(),
+        contractStart: '2026-01-01',
+        contractEnd: '2026-12-31',
+        rentPrice: '2000.00',
+        depositMoney: '0.00',
+        paymentMethodCode: 'monthly',
+        beforePostpone: 'ADVANCE',
+        advanceDay: 5,
+        freeRentDays: 15,
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(201);
+    const contractId = res.json.data?.id as string;
+    createdContractIds.push(contractId);
+    const stages = await loadStages(contractId);
+    expect(stages).toHaveLength(12);
+    const expected = generateContractRentStages({
+      contractStart: '2026-01-01',
+      contractEnd: '2026-12-31',
+      rentPrice: '2000.00',
+      paymentMethodCode: 'monthly',
+      freeRentDays: 15,
+    });
+    expect(stages.map((s) => toMoneyStr(s.stageAmount))).toEqual(expected.map((s) => s.stageAmount));
+    // 首期免租 15 天：2000 × (31-15)/31，其余期数全额。
+    expect(toMoneyStr(stages[0]!.stageAmount)).toBe('1032.26');
+    expect(toMoneyStr(stages[1]!.stageAmount)).toBe('2000.00');
+    // 账期仍为全房通链式口径：首期应付日 = 起租日。
+    expect(dateOnly(stages[0]!.dueDate)).toBe('2026-01-01');
+  });
+
+  it('续约押金补差 ≤ 0：不生成押金单，只有 12 期房租', async () => {
+    const room = await createRoom('renew-nodep');
+    const parentId = await registerTenant(room, {});
+    await signContract(parentId);
+    const detail = await req('GET', `/api/v1/contracts/${parentId}`, { token: adminToken });
+    expect(detail.status, JSON.stringify(detail.json)).toBe(200);
+    const renew = await req('POST', `/api/v1/contracts/${parentId}/renew`, {
+      token: adminToken,
+      body: {
+        newContractEnd: '2027-12-31',
+        newRentPrice: '3000.00',
+        // 新押金 2000 < 旧押金 3000，补差为负 → 不生成押金单。
+        newDepositMoney: '2000.00',
+        paymentMethodCode: 'monthly',
+        freeRentDays: 0,
+        advanceDays: 15,
+        version: detail.json.data.version,
+      },
+    });
+    expect(renew.status, JSON.stringify(renew.json)).toBe(201);
+    const renewedId = renew.json.data.id as string;
+    createdContractIds.push(renewedId);
+    const renewedBills = await loadBills(renewedId);
+    expect(renewedBills).toHaveLength(12);
+    expect(renewedBills.every((bill) => bill.billTerm !== '押金')).toBe(true);
+  });
+
+  it('房东重算：已结算押金单，未改押金只改 advanceDay 不报 400，改押金金额报 400', async () => {
+    seq += 1;
+    const res = await req('POST', '/api/v1/housings/register', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        communityId,
+        businessType: 'WHOLE',
+        trustType: 'LEASED_FROM_LANDLORD',
+        houseCode: `${TEST_PREFIX}-LD-UPD-${seq}`,
+        doorNumber: `${TEST_PREFIX}-LD-UPD-${seq}`,
+        roomCount: 1,
+        defaultPricingAmount: '3000.00',
+        landlordNature: 'PERSONAL',
+        landlordName: `${TEST_PREFIX} 房东更新${seq}`,
+        landlordPhone: nextPhone(),
+        hostingStartTime: '2026-01-01',
+        hostingEndTime: '2026-12-31',
+        joePrice: '2000.00',
+        depositMoney: '2000.00',
+        paymentMethod: 1,
+        advanceType: 'ADVANCE',
+        advanceDays: 5,
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(201);
+    const housingId = res.json.data?.id as string;
+    createdHousingIds.push(housingId);
+    const landlordContractId = res.json.data?.landlordContractId as string;
+
+    // 模拟已结算押金单（直接落库，绕开 PAYABLE 收付口径差异）。
+    const depBill = (await loadBills(landlordContractId)).find((bill) => bill.billTerm === '押金')!;
+    expect(depBill).toBeTruthy();
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.update({
+        where: { id: depBill.id },
+        data: { billStatus: 'SETTLED', realAmount: '2000.00' },
+      });
+    });
+
+    const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    expect(detail.status, JSON.stringify(detail.json)).toBe(200);
+
+    // 未改押金，只改 advanceDay → 不报 400。
+    const ok = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: { version: detail.json.data.version, needRemakeBill: true, advanceDay: 20 },
+    });
+    expect(ok.status, JSON.stringify(ok.json)).toBe(200);
+
+    // 改押金金额（2000 → 4000）→ 已结算押金单金额不一致报 400。
+    const detail2 = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
+    const bad = await req('PUT', `/api/v1/housings/${housingId}/landlord`, {
+      token: adminToken,
+      body: { version: detail2.json.data.version, needRemakeBill: true, depositMoney: '4000.00' },
+    });
+    expect(bad.status, JSON.stringify(bad.json)).toBe(400);
+  });
+
+  it('续约：新合同第 1 期应收日 2027-01-01、第 2 期 2027-01-17，押金补差单列，旧合同账单不变', async () => {
+    const room = await createRoom('renew');
+    const parentId = await registerTenant(room, {});
+    await signContract(parentId);
+    const beforeBills = await loadBills(parentId);
+    expect(beforeBills).toHaveLength(13);
+
+    const detail = await req('GET', `/api/v1/contracts/${parentId}`, { token: adminToken });
+    expect(detail.status, JSON.stringify(detail.json)).toBe(200);
+    const renew = await req('POST', `/api/v1/contracts/${parentId}/renew`, {
+      token: adminToken,
+      body: {
+        newContractEnd: '2027-12-31',
+        newRentPrice: '3000.00',
+        newDepositMoney: '4000.00',
+        paymentMethodCode: 'monthly',
+        freeRentDays: 0,
+        advanceDays: 15,
+        version: detail.json.data.version,
+      },
+    });
+    expect(renew.status, JSON.stringify(renew.json)).toBe(201);
+    const renewedId = renew.json.data.id as string;
+    createdContractIds.push(renewedId);
+    const renewedBills = await loadBills(renewedId);
+    expect(renewedBills).toHaveLength(13);
+    expect(renewedBills[0]?.billTerm).toBe('押金');
+    expect(toMoneyStr(renewedBills[0]!.receivableAmount)).toBe('1000.00');
+    const rentBills = renewedBills.slice(1);
+    expect(rentBills[0]?.billTerm).toBe('1/12期');
+    expect(dateOnly(rentBills[0]!.tradeDate)).toBe('2027-01-01');
+    expect(dateOnly(rentBills[1]!.tradeDate)).toBe('2027-01-17');
+    expect(rentBills).toHaveLength(12);
+
+    const afterBills = await loadBills(parentId);
+    expect(
+      afterBills.map((bill) => ({
+        term: bill.billTerm,
+        amount: toMoneyStr(bill.receivableAmount),
+        status: bill.billStatus,
+      })),
+    ).toEqual(
+      beforeBills.map((bill) => ({
+        term: bill.billTerm,
+        amount: toMoneyStr(bill.receivableAmount),
+        status: bill.billStatus,
+      })),
+    );
+  });
+
+  it('退房：新形态押金单已收→应退 3000；未收→不算应退且作为未收押金计入欠款', async () => {
+    // (a) 押金单已全额收款。
+    const paidRoom = await createRoom('co-paid');
+    const paidContractId = await registerTenant(paidRoom, {});
+    await signContract(paidContractId);
+    const paidBills = await loadBills(paidContractId);
+    const paidDeposit = paidBills.find((bill) => bill.billTerm === '押金')!;
+    await settleBill(paidDeposit.id, '3000.00', paidDeposit.version);
+    const paidPreview = await req(
+      'GET',
+      `/api/v1/contracts/${paidContractId}/checkout-preview?actualCheckoutDate=2026-01-01`,
+      { token: adminToken },
+    );
+    expect(paidPreview.status, JSON.stringify(paidPreview.json)).toBe(200);
+    expect(paidPreview.json.data.depositHeld).toBe('3000.00');
+
+    // (b) 押金单未收：不是应退；先付第 1 期房租，使未收项只剩押金。
+    const unpaidRoom = await createRoom('co-unpaid');
+    const unpaidContractId = await registerTenant(unpaidRoom, {});
+    await signContract(unpaidContractId);
+    const unpaidBills = await loadBills(unpaidContractId);
+    const firstRent = unpaidBills.find((bill) => bill.billTerm === '1/12期')!;
+    await settleBill(firstRent.id, '3000.00', firstRent.version);
+    const unpaidPreview = await req(
+      'GET',
+      `/api/v1/contracts/${unpaidContractId}/checkout-preview?actualCheckoutDate=2026-01-01`,
+      { token: adminToken },
+    );
+    expect(unpaidPreview.status, JSON.stringify(unpaidPreview.json)).toBe(200);
+    expect(unpaidPreview.json.data.depositHeld).toBe('0.00');
+    expect(unpaidPreview.json.data.unpaidBillsTotal).toBe('3000.00');
+    // 未收押金不算应退：净额为负（租客仍欠公司），未把 3000 作为退款加回。
+    expect(toDecimal(unpaidPreview.json.data.netRefundOrCollect).isNegative()).toBe(true);
+    expect(unpaidPreview.json.data.netRefundOrCollect).not.toBe('3000.00');
+  });
+
+  it('退房旧形态：第 1 期账单内 121/deposit 明细仍按已收押金汇总', async () => {
+    const room = await createRoom('co-legacy');
+    const contractId = await registerTenant(room, { depositMoney: '0.00' });
+    const contract = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.contractTreaty.findFirst({ where: { id: contractId }, select: { id: true, storeId: true, housingId: true, roomId: true } }),
+    );
+    expect(contract).toBeTruthy();
+    const depositSubj = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'deposit' } }),
+    );
+    const rentSubj = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'rent' } }),
+    );
+    expect(depositSubj).toBeTruthy();
+    expect(rentSubj).toBeTruthy();
+
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const billId = randomUUID();
+      await tx.financeBill.create({
+        data: {
+          id: billId,
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `ZD-OLD-${billId.slice(0, 8)}`,
+          storeId: contract!.storeId,
+          housingId: contract!.housingId,
+          roomId: contract!.roomId,
+          contractId: contract!.id,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: `${TEST_PREFIX} 旧形态`,
+          propertyAddressSnapshot: `${TEST_PREFIX} 示例小区`,
+          houseCodeSnapshot: `${TEST_PREFIX}-OLD`,
+          billTerm: '1/1期',
+          billPeriodStart: new Date('2026-02-01T00:00:00.000Z'),
+          billPeriodEnd: new Date('2026-02-28T00:00:00.000Z'),
+          tradeDate: new Date('2026-02-01T00:00:00.000Z'),
+          receivableAmount: '6000.00',
+          realAmount: '6000.00',
+          debtAmount: '0.00',
+          billStatus: 'SETTLED',
+        },
+      });
+      const depositItemId = randomUUID();
+      await tx.financeBillItem.createMany({
+        data: [
+          {
+            id: randomUUID(),
+            companyId: DEMO_IDS.companyAlpha,
+            billId,
+            billItemCode: `ZDMX-OLD-R-${billId.slice(0, 6)}`,
+            feeSubjectId: rentSubj!.id,
+            level1Code: '121',
+            level2Code: 'rent',
+            tradeDirection: 'RECEIVABLE',
+            itemTradeDate: new Date('2026-02-01T00:00:00.000Z'),
+            amount: '3000.00',
+            realAmount: '3000.00',
+            costBearingParty: 'TENANT',
+          },
+          {
+            id: depositItemId,
+            companyId: DEMO_IDS.companyAlpha,
+            billId,
+            billItemCode: `ZDMX-OLD-D-${billId.slice(0, 6)}`,
+            feeSubjectId: depositSubj!.id,
+            level1Code: '121',
+            level2Code: 'deposit',
+            tradeDirection: 'RECEIVABLE',
+            itemTradeDate: new Date('2026-02-01T00:00:00.000Z'),
+            amount: '3000.00',
+            realAmount: '3000.00',
+            costBearingParty: 'TENANT',
+          },
+        ],
+      });
+      const flowId = randomUUID();
+      await tx.financeFlowRecord.create({
+        data: {
+          id: flowId,
+          companyId: DEMO_IDS.companyAlpha,
+          serialNumber: `LS-OLD-${flowId.slice(0, 8)}`,
+          walletId: DEMO_IDS.walletAlpha,
+          storeId: contract!.storeId,
+          tradeDirection: 'RECEIVABLE',
+          paymentMethodCode: 'cash',
+          tradeAmount: '6000.00',
+          auditStatus: 'APPROVED',
+          reviewStatus: 'APPROVED',
+          ledgerStatus: 'SPLIT_SUCCESS',
+          transactionAt: new Date('2026-02-01T12:00:00.000Z'),
+        },
+      });
+      await tx.financeFlowAllocation.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          flowId,
+          billId,
+          billItemId: depositItemId,
+          allocatedAmount: '3000.00',
+        },
+      });
+    });
+
+    const depositHeld = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const c = await tx.contractTreaty.findFirstOrThrow({ where: { id: contractId } });
+      return computeCheckoutDeposit(tx, c);
+    });
+    expect(depositHeld).toBe('3000.00');
+  });
+
+  it('隔离：同房间存在独立押金单时，定金抵扣仍只认 DEPOSIT_EARNEST', async () => {
+    const room = await createRoom('earnest');
+    await registerTenant(room, {});
+    const earnestSubj = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'deposit' } }),
+    );
+    expect(earnestSubj).toBeTruthy();
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const roomRow = await tx.room.findFirstOrThrow({ where: { id: room.roomId } });
+      await tx.room.update({ where: { id: room.roomId }, data: { leaseState: 'RESERVED' } });
+      const bill = await tx.financeBill.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `ZD-EARN-${randomUUID().slice(0, 8)}`,
+          storeId: roomRow.storeId,
+          housingId: room.housingId,
+          roomId: room.roomId,
+          sourceType: 'DEPOSIT_EARNEST',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: `${TEST_PREFIX} 定金客`,
+          propertyAddressSnapshot: `${TEST_PREFIX} 示例小区`,
+          houseCodeSnapshot: `${TEST_PREFIX}-EARN`,
+          billTerm: '定金锁定',
+          tradeDate: new Date('2026-01-01T00:00:00.000Z'),
+          receivableAmount: '500.00',
+          realAmount: '0.00',
+          debtAmount: '500.00',
+          billStatus: 'PENDING',
+        },
+      });
+      await tx.financeBillItem.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          billId: bill.id,
+          billItemCode: `ZDMX-EARN-${randomUUID().slice(0, 6)}`,
+          feeSubjectId: earnestSubj!.id,
+          level1Code: '121',
+          level2Code: 'deposit',
+          tradeDirection: 'RECEIVABLE',
+          itemTradeDate: new Date('2026-01-01T00:00:00.000Z'),
+          amount: '500.00',
+          costBearingParty: 'TENANT',
+        },
+      });
+    });
+
+    const deduction = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      (contractService as unknown as {
+        getRoomEarnestDeductionInTx: (tx: unknown, roomId: string) => Promise<string>;
+      }).getRoomEarnestDeductionInTx(tx, room.roomId),
+    );
+    expect(deduction).toBe('500.00');
+  });
+});

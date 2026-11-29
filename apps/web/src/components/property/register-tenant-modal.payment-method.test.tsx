@@ -66,6 +66,13 @@ const fullPaymentPreview = {
   otherFeesTotal: '0.00',
   earnestDeduction: '0.00',
   couponDeduction: '0.00',
+  depositBill: {
+    name: '缴纳押金',
+    startDate: '2026-12-01',
+    endDate: '2027-11-30',
+    dueDate: '2026-12-01',
+    amount: '3000.00',
+  },
   stages: [
     {
       payCount: 1,
@@ -75,11 +82,11 @@ const fullPaymentPreview = {
       freeRentDays: 0,
       grossRentAmount: '36000.00',
       netRentAmount: '36000.00',
-      depositAmount: '3000.00',
+      depositAmount: '0.00',
       earnestDeducted: '0.00',
       couponDeducted: '0.00',
       otherFeesAmount: '0.00',
-      stageTotalAmount: '39000.00',
+      stageTotalAmount: '36000.00',
     },
   ],
 };
@@ -184,7 +191,11 @@ describe('登记租客弹窗的缴费方式提交值', () => {
     );
 
     await clickButton(container, '核对账单');
-    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+    const rows = container.querySelectorAll('tbody tr');
+    expect(rows).toHaveLength(2);
+    // 预览第一行固定显示独立押金单。
+    expect(rows[0]?.textContent).toContain('缴纳押金');
+    expect(rows[0]?.textContent).toContain('3000.00');
 
     await clickButton(container, '确认签约并生成账单');
 
@@ -194,5 +205,33 @@ describe('登记租客弹窗的缴费方式提交值', () => {
     if (!registerCall) throw new Error('未提交租客登记请求');
     const body = (registerCall[1] as { body?: { paymentMethod?: unknown } } | undefined)?.body;
     expect(body?.paymentMethod).toBe(0);
+  });
+
+  it('预览列表第一行显示「缴纳押金」；无押金权限时金额显示 ***', async () => {
+    vi.mocked(apiRequest).mockImplementation(async (path: string) => {
+      if (String(path).includes('/contracts/preview-bills')) {
+        return ok({
+          ...fullPaymentPreview,
+          depositAmount: '***',
+          depositBill: { ...fullPaymentPreview.depositBill, amount: '***' },
+        });
+      }
+      return ok({});
+    });
+    renderModal();
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="请输入真实姓名"]') as HTMLInputElement,
+      '测试-勿用 张三',
+    );
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="11位手机号"]') as HTMLInputElement,
+      '13800000001',
+    );
+    await clickButton(container, '核对账单');
+    const rows = container.querySelectorAll('tbody tr');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.textContent).toContain('缴纳押金');
+    expect(rows[0]?.textContent).toContain('***');
+    expect(rows[0]?.textContent).not.toContain('3000.00');
   });
 });

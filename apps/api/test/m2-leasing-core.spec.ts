@@ -1504,7 +1504,8 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       const stages = await tx.contractRentStage.count({
         where: { contractId: landlordContract?.id },
       });
-      expect(payableBills).toBe(4);
+      // 房东押金 > 0 时多一张独立押金单（规则 C）。
+      expect(payableBills).toBe(5);
       expect(stages).toBe(4);
     });
     const concRoomId = (concA.json.data.rooms?.[0]?.id ?? concB.json.data.rooms?.[0]?.id) as string | undefined;
@@ -2021,7 +2022,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       expect(firstBill).toBeTruthy();
       expect(firstStage).toBeTruthy();
       expect(toMoneyStr(firstStage!.stageAmount)).toBe('9300.00');
-      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('13500.00');
+      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('9300.00');
       expect(toMoneyStr(contract!.depositMoney)).toBe('4200.00');
     });
 
@@ -2202,10 +2203,11 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       expect(cfg[0].startDate).toBe('2026-06-01');
       expect(cfg[1].stageAmount).toBe('27000.00');
       const depositLines = contract!.financeBills.filter((b) => b.billTerm?.includes('押金'));
-      expect(depositLines).toHaveLength(0);
+      expect(depositLines).toHaveLength(1);
+      expect(toMoneyStr(depositLines[0]!.receivableAmount)).toBe('3000.00');
       const firstBill = contract!.financeBills.find((b) => b.billTerm === '第1期');
       expect(firstBill).toBeTruthy();
-      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('12000.00');
+      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('9000.00');
       const billsTotal = contract!.financeBills.reduce(
         (sum, b) => sum + Number(toMoneyStr(b.receivableAmount)),
         0,
@@ -2235,7 +2237,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       expect(cfg[0]?.stageAmount).toBe('9000.00');
       const firstBill = contract!.financeBills.find((b) => b.billTerm === '第1期');
       expect(firstBill).toBeTruthy();
-      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('12000.00');
+      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('9000.00');
     });
 
     const regExpend = await req('POST', '/api/v1/housings/register', {
@@ -2322,7 +2324,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       const cfg = contract!.irregularPayConfig as Array<{ grossRentAmount?: string; stageAmount: string }>;
       expect(cfg[0]?.stageAmount).toBe('36000.00');
       const firstBill = contract!.financeBills.find((b) => b.billTerm === '第1期');
-      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('38000.00');
+      expect(toMoneyStr(firstBill!.receivableAmount)).toBe('36000.00');
     });
   });
 
@@ -3294,7 +3296,8 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       },
     });
     expect(tPrev.status).toBe(200);
-    expect(tPrev.json.data.stages[0].dueDate).toBe('2026-11-21');
+    // 全房通口径：第 1 期应收日 = 账期起日，不再提前。
+    expect(tPrev.json.data.stages[0].dueDate).toBe('2026-12-01');
     expect(Number(tPrev.json.data.stages[0].netRentAmount)).toBeLessThan(3000);
 
     // Item 10: RENTAL_DEFAULT age limit (18..65)
@@ -3913,13 +3916,16 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     expect(lc2.escalationConfig).toMatchObject({ escalationValues: [0, 200] });
 
     const pendingBills2 = lc2.bills.filter((b: { billStatus: string }) => b.billStatus === 'PENDING');
-    expect(pendingBills2.length).toBe(8);
+    // 8 期房租 + 1 张独立押金单。
+    expect(pendingBills2.length).toBe(9);
+    const p1 = pendingBills2.find((b: { billTerm: string }) => b.billTerm === '第1期');
     // Stage 1 starts 2026-01-01 -> POSTPONE 7 days = 2026-01-08
-    expect(pendingBills2[0].tradeDate).toBe('2026-01-08');
-    // Stage 1 has 10 days free rent deduction (1000.00): 3000*3 + 3000 deposit - 1000 = 11000.00
-    expect(Number(pendingBills2[0].receivableAmount)).toBe(11000);
+    expect(p1.tradeDate).toBe('2026-01-08');
+    // Stage 1 has 10 days free rent deduction (1000.00): 3000*3 - 1000 = 8000.00（押金已单列）。
+    expect(Number(p1.receivableAmount)).toBe(8000);
     // Year 2 Stage 5 (2027-01-01..2027-03-31) uses escalated 3200/mo -> 9600.00
-    expect(Number(pendingBills2[4].receivableAmount)).toBe(9600);
+    const p5 = pendingBills2.find((b: { billTerm: string }) => b.billTerm === '第5期');
+    expect(Number(p5.receivableAmount)).toBe(9600);
 
     // 5b. updateHousingLandlord with backend aliases & needRemakeBill=true
     const updAliases = await req('PATCH', `/api/v1/housings/${housingId}`, {
@@ -3945,10 +3951,12 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     expect(lc3.fixedDay).toBe(20);
     expect(lc3.escalationType).toBe(1);
     const pendingBills3 = lc3.bills.filter((b: { billStatus: string }) => b.billStatus === 'PENDING');
-    expect(pendingBills3[0].tradeDate).toBe('2026-01-20');
-    expect(pendingBills3[1].tradeDate).toBe('2026-04-20');
+    const rentBills3 = pendingBills3.filter((b: { billTerm: string }) => b.billTerm !== '押金');
+    // 独立押金单期初即到期，房租期仍按 FIXED 每月 20 日。
+    expect(rentBills3[0].tradeDate).toBe('2026-01-20');
+    expect(rentBills3[1].tradeDate).toBe('2026-04-20');
     // Year 2 +10% => 3300/mo * 3 = 9900
-    expect(Number(pendingBills3[4].receivableAmount)).toBe(9900);
+    expect(Number(rentBills3[4].receivableAmount)).toBe(9900);
 
     // 5c. needRemakeBill=false saves terms without regenerating existing PENDING bills
     const updNoRemake = await req('PATCH', `/api/v1/housings/${housingId}`, {
@@ -3974,10 +3982,11 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     expect(lc4.freeRentDays).toBe(0);
     expect(lc4.escalationType).toBe(0);
     const pendingBills4 = lc4.bills.filter((b: { billStatus: string }) => b.billStatus === 'PENDING');
-    // Existing bills untouched
-    expect(pendingBills4[0].id).toBe(pendingBills3[0].id);
-    expect(pendingBills4[0].tradeDate).toBe('2026-01-20');
-    expect(Number(pendingBills4[4].receivableAmount)).toBe(9900);
+    const rentBills4 = pendingBills4.filter((b: { billTerm: string }) => b.billTerm !== '押金');
+    // Existing bills untouched（独立押金单也在，但期次账单 ids/日期不变）
+    expect(rentBills4[0].id).toBe(rentBills3[0].id);
+    expect(rentBills4[0].tradeDate).toBe('2026-01-20');
+    expect(Number(rentBills4[4].receivableAmount)).toBe(9900);
 
     // 5d. Invalid boundary parameters -> 400
     const badInputs = [

@@ -11,7 +11,7 @@ import {
   evaluateCoreFieldEffectiveAccess,
   hmacBlindIndex,
   isMaskedPlaceholder,
-  previewTenantReceivableBills,
+  previewTenantReceivableBillsQft,
   redactAggregate,
   redactMoney,
   resolveEffectiveRules,
@@ -985,7 +985,7 @@ export function previewQftTenantSchedule(
     );
   }
 
-  let result: ReturnType<typeof previewTenantReceivableBills>;
+  let result: ReturnType<typeof previewTenantReceivableBillsQft>;
   try {
     const leasePrice = assertNonNegativeMoney(raw.leasePrice ?? raw.rentPrice ?? '0', 'leasePrice');
     const depositMoney = assertNonNegativeMoney(raw.depositMoney ?? '0', 'depositMoney');
@@ -1039,7 +1039,7 @@ export function previewQftTenantSchedule(
       irregularPayList,
     };
 
-    result = previewTenantReceivableBills(previewInput);
+    result = previewTenantReceivableBillsQft(previewInput);
   } catch (err) {
     if (err instanceof DomainHttpException) throw err;
     throw new DomainHttpException(
@@ -1051,6 +1051,8 @@ export function previewQftTenantSchedule(
   return {
     totalStages: result.stages.length,
     billsToGenerateCount: result.stages.length,
+    // 押金单独立一行，不计入房租期数；前端预览把它放在第一行。
+    depositBill: result.depositBill,
     totalAmount: result.totalReceivable,
     totalRentAmount: result.totalRent,
     depositAmount: result.totalDeposit,
@@ -1129,6 +1131,10 @@ function isPositivePlainMoney(value: unknown): boolean {
 /** 预览里只要有一笔正数押金，应收汇总就要同时受押金权限约束。 */
 export function tenantPreviewHasDepositSignal(preview: Record<string, unknown>): boolean {
   const candidates: unknown[] = [preview.depositAmount, preview.totalDeposit];
+  const depositBill = preview.depositBill;
+  if (depositBill && typeof depositBill === 'object' && !Array.isArray(depositBill)) {
+    candidates.push((depositBill as Record<string, unknown>).amount);
+  }
   if (Array.isArray(preview.stages)) {
     for (const stage of preview.stages) {
       if (stage && typeof stage === 'object') {
@@ -1151,6 +1157,12 @@ export function redactTenantReceivablePreview<T extends Record<string, unknown>>
     return preview;
   }
   const next = structuredClone(preview) as Record<string, unknown>;
+  const depositBill = next.depositBill;
+  if (depositBill && typeof depositBill === 'object' && !Array.isArray(depositBill)) {
+    if (!visibility.depositVisible || !visibility.receivableVisible) {
+      hideMoneyField(depositBill as Record<string, unknown>, 'amount');
+    }
+  }
   for (const listKey of ['stages', 'incomeList'] as const) {
     const list = next[listKey];
     if (!Array.isArray(list)) continue;

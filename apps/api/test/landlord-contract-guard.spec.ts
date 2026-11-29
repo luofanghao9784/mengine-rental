@@ -27,6 +27,9 @@ const SEED_PASSWORD = requireE2ESeedPassword();
 const LANDLORD_SEED_DEPOSIT = '5200.00';
 const PERIOD1_NET_WITHOUT_FEE = '11500.00';
 const PERIOD1_NET_WITH_FEE = '11300.00';
+/** 押金单列后重算出的期 1 账单（房租 − 维修/扣款）。 */
+const PERIOD1_BILL_WITHOUT_FEE = '8500.00';
+const PERIOD1_BILL_WITH_FEE = '8300.00';
 const GROSS_STAGE = '9000.00';
 const GROSS_STAGE_WITH_WITHDRAW_FEE = '9200.00';
 const LEGACY_STAGE1_NET_STORED = '11500.00';
@@ -821,12 +824,12 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     expect(r9.status).toBe(404);
   });
 
-  it('金额：不规则旧净额无 withdraw 重算期1应付为 11500（手算）', async () => {
+  it('金额：不规则旧净额无 withdraw 重算期1应付为 8500（押金单列后手算）', async () => {
     const { housingId } = await seedLegacyLandlordNetOnly();
     await redoLandlordBills(housingId);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
-    expect(bill1?.receivableAmount).toBe(PERIOD1_NET_WITHOUT_FEE);
+    expect(bill1?.receivableAmount).toBe(PERIOD1_BILL_WITHOUT_FEE);
   });
 
   it.each([
@@ -834,14 +837,14 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
       label: '整数 costMethod 1',
       costMethod: 1,
       period1Net: PERIOD1_NET_WITH_FEE,
-      period1Bill: PERIOD1_NET_WITH_FEE,
+      period1Bill: PERIOD1_BILL_WITH_FEE,
       apiWithdraw: [{ ...WITHDRAW_FEE_ROW, costMethod: 1 }],
     },
     {
       label: '库内字符串 "1"',
       costMethod: '1',
       period1Net: PERIOD1_NET_WITH_FEE,
-      period1Bill: PERIOD1_NET_WITH_FEE,
+      period1Bill: PERIOD1_BILL_WITH_FEE,
       apiWithdraw: undefined,
     },
   ] as const)(
@@ -857,12 +860,12 @@ describe('房东合同越权修改守卫与 costMethod 口径', () => {
     },
   );
 
-  it('金额（重算后 GROSS）：库内 costMethod "1.0" 重算期1为 11500', async () => {
+  it('金额（重算后 GROSS）：库内 costMethod "1.0" 重算期1为 8500', async () => {
     const { housingId } = await seedLegacyLandlordWithWithdrawSnapshot('1.0', PERIOD1_NET_WITHOUT_FEE);
     await redoLandlordBills(housingId);
     const after = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     const bill1 = after.json.data?.landlordContract?.bills?.find((b) => b.billTerm === '第1期');
-    expect(bill1?.receivableAmount).toBe(PERIOD1_NET_WITHOUT_FEE);
+    expect(bill1?.receivableAmount).toBe(PERIOD1_BILL_WITHOUT_FEE);
     const stage1 = after.json.data?.landlordContract?.rentStages?.find((s) => s.payCount === 1);
     expect(stage1?.stageAmount).toBe(GROSS_STAGE);
   });
