@@ -20,7 +20,8 @@
       "@/*": ["./src/*"],
       "@mengine/contracts": ["../../packages/contracts/src/index.ts"],
       "@mengine/domain-rules": ["../../packages/domain-rules/src/index.ts"],
-      "@mengine/domain-rules/redacted-money": ["../../packages/domain-rules/src/redacted-money.ts"]
+      "@mengine/domain-rules/redacted-money": ["../../packages/domain-rules/src/redacted-money.ts"],
+      "@mengine/domain-rules/overdue-fee": ["../../packages/domain-rules/src/overdue-fee.ts"]
     }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
