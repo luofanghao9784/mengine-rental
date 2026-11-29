@@ -139,6 +139,19 @@ describe('房间「更多」菜单分组', () => {
     expect(html).toContain('>待采集<');
   });
 
+  it('已租菜单「延期」「原条件换房」「转租」带待采集角标，其余办理项不带', () => {
+    const rendered = renderMenu({
+      room: { leaseState: 'LEASED' },
+      groups: buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS),
+    });
+    root = rendered.root;
+    const badged = [...rendered.host.querySelectorAll('button[type="button"]')]
+      .filter((button) => button.querySelector('[data-pending-collection]'))
+      .map((button) => button.textContent?.replace('待采集', '').trim());
+    expect(badged).toEqual(['延期', '原条件换房', '转租']);
+    expect(rendered.host.querySelectorAll('[data-pending-collection]')).toHaveLength(3);
+  });
+
   it('无批量修改业务员或删除权限时不渲染对应菜单项', () => {
     const groups = buildQftRoomMoreGroups(
       { leaseState: 'LEASED' },

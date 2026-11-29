@@ -72,6 +72,8 @@ import {
 } from '@/components/property/batch-transfer-salesman-modal';
 import { ButlerAssignModal, type ButlerAssignTarget } from '@/components/property/butler-assign-modal';
 import { ClassicSplitView } from '@/components/property/classic-split-view';
+import { ContractExchangeModal } from '@/components/contracts/contract-exchange-modal';
+import { PendingCollectionModal } from '@/components/property/pending-collection-modal';
 import { LandlordDetailModal, type LandlordDetailTabKey } from '@/components/property/landlord-detail-modal';
 import {
   ExtendedRoomFilters,
@@ -667,15 +669,7 @@ export function PropertyContent() {
   });
 
   const [exchangeModalRoom, setExchangeModalRoom] = useState<RoomRow | null>(null);
-  const [exchangeForm, setExchangeForm] = useState({
-    targetRoomId: '',
-    exchangeDate: new Date().toISOString().slice(0, 10),
-    mode: 'RE_SIGN' as 'RE_SIGN' | 'ORIGINAL_TERMS',
-    newRentPrice: '2800.00',
-    newDepositMoney: '2800.00',
-    paymentMethodCode: 'monthly',
-    serviceFee: '0.00',
-  });
+  const [pendingCollectionFlow, setPendingCollectionFlow] = useState<{ flowName: string } | null>(null);
 
   const [subleaseModalRoom, setSubleaseModalRoom] = useState<RoomRow | null>(null);
   const [subleaseForm, setSubleaseForm] = useState({
@@ -1354,42 +1348,6 @@ export function PropertyContent() {
     }
   };
 
-  const handleConfirmExchange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!matchedContract || !exchangeForm.targetRoomId) return;
-    setModalError(null);
-    try {
-      await apiRequest(`/api/v1/contracts/${matchedContract.id}/exchange`, {
-        method: 'POST',
-        body: {
-          targetRoomId: exchangeForm.targetRoomId,
-          exchangeDate: exchangeForm.exchangeDate,
-          mode: exchangeForm.mode,
-          newRentPrice:
-            exchangeForm.mode === 'ORIGINAL_TERMS'
-              ? matchedContract.rentPrice
-              : normalizeMoneyInput(exchangeForm.newRentPrice),
-          newDepositMoney:
-            exchangeForm.mode === 'ORIGINAL_TERMS'
-              ? matchedContract.depositMoney
-              : normalizeMoneyInput(exchangeForm.newDepositMoney),
-          paymentMethodCode: exchangeForm.paymentMethodCode,
-          serviceFee: normalizeMoneyInput(exchangeForm.serviceFee, '0.00'),
-          version: matchedContract.version,
-        },
-      });
-      setExchangeModalRoom(null);
-      setStatusNotice(
-        exchangeForm.mode === 'ORIGINAL_TERMS'
-          ? '已完成原条件换房迁移并重设新房门锁密码'
-          : '已完成换房重签，原房释放为空置脏房且新房自动置为在租中',
-      );
-      await refreshRooms();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
   const handleConfirmSublease = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matchedContract) return;
@@ -1745,34 +1703,12 @@ export function PropertyContent() {
         extendFormSyncedKey.current = null;
         setExtendModalRoom(targetRoom);
         break;
-      case 'exchange': {
-        const firstVacant = (vacantRoomsForPicker || []).find((x) => x.id !== targetRoom.id);
-        setExchangeForm({
-          targetRoomId: firstVacant?.id || '',
-          exchangeDate: new Date().toISOString().slice(0, 10),
-          mode: 'RE_SIGN',
-          newRentPrice: firstVacant?.pricingAmount || targetRoom.pricingAmount,
-          newDepositMoney: firstVacant?.pricingAmount || targetRoom.pricingAmount,
-          paymentMethodCode: 'monthly',
-          serviceFee: '0.00',
-        });
+      case 'exchange':
         setExchangeModalRoom(targetRoom);
         break;
-      }
-      case 'original_exchange': {
-        const firstVacant = (vacantRoomsForPicker || []).find((x) => x.id !== targetRoom.id);
-        setExchangeForm({
-          targetRoomId: firstVacant?.id || '',
-          exchangeDate: new Date().toISOString().slice(0, 10),
-          mode: 'ORIGINAL_TERMS',
-          newRentPrice: targetRoom.pricingAmount,
-          newDepositMoney: targetRoom.pricingAmount,
-          paymentMethodCode: 'monthly',
-          serviceFee: '0.00',
-        });
-        setExchangeModalRoom(targetRoom);
+      case 'original_exchange':
+        setPendingCollectionFlow({ flowName: '原条件换房' });
         break;
-      }
       // 新版「更多」菜单用 sublease，旧版房间详情「办理转租换签」仍传 transfer，二者共用转租办理弹窗。
       case 'transfer':
       case 'sublease':
@@ -4752,78 +4688,34 @@ export function PropertyContent() {
           </div>
         )}
 
-        {/* Room Exchange Modal */}
-        {exchangeModalRoom && (
+        {/* Room Exchange Modal — 按第一轮「租客换房」已采字段校准，共用合同弹窗 */}
+        {exchangeModalRoom && matchedContract && matchedContract.id === exchangeModalRoom.activeContractId && (
+          <ContractExchangeModal
+            contract={{ ...matchedContract, roomId: exchangeModalRoom.id }}
+            companyId={profile?.companyId ?? null}
+            vacantRooms={vacantRoomsForPicker}
+            showLegacyOriginalTerms
+            onClose={() => setExchangeModalRoom(null)}
+            onCompleted={(notice) => {
+              setExchangeModalRoom(null);
+              setStatusNotice(notice);
+              void refreshRooms();
+            }}
+          />
+        )}
+        {exchangeModalRoom && (!matchedContract || matchedContract.id !== exchangeModalRoom.activeContractId) && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleConfirmExchange(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">
-                租客换房办理 — {exchangeModalRoom.houseCode} · {exchangeModalRoom.roomNumber}
-              </h3>
-              {renderModalError()}
-              <div className="grid grid-cols-2 gap-2 text-[12px]">
-                <button
-                  type="button"
-                  onClick={() => setExchangeForm({ ...exchangeForm, mode: 'RE_SIGN' })}
-                  className={`rounded-[8px] border py-2 font-medium ${exchangeForm.mode === 'RE_SIGN' ? 'border-[#245ce5] bg-[#e4eeff] text-[#185bb1]' : 'border-[#dce4ec] text-[#526077]'}`}
-                >
-                  重签新租金合同
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExchangeForm({ ...exchangeForm, mode: 'ORIGINAL_TERMS' })}
-                  className={`rounded-[8px] border py-2 font-medium ${exchangeForm.mode === 'ORIGINAL_TERMS' ? 'border-[#245ce5] bg-[#e4eeff] text-[#185bb1]' : 'border-[#dce4ec] text-[#526077]'}`}
-                >
-                  按原条件平移换房
-                </button>
-              </div>
-              <div>
-                <label className="text-[12px] font-medium text-[#526077]">迁入新空置房间</label>
-                <MwSelect
-                  required
-                  size="md"
-                  value={exchangeForm.targetRoomId}
-                  onChange={(e) => setExchangeForm({ ...exchangeForm, targetRoomId: e.target.value })}
-                  className="mt-1 w-full"
-                >
-                  {(vacantRoomsForPicker || [])
-                    .filter((x) => x.id !== exchangeModalRoom.id)
-                    .map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.communityName} · {v.doorNumber} · {v.roomNumber} (¥{v.pricingAmount}/月)
-                      </option>
-                    ))}
-                </MwSelect>
-              </div>
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">换房日期</label>
-                  <input type="date" required value={exchangeForm.exchangeDate} onChange={(e) => setExchangeForm({ ...exchangeForm, exchangeDate: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 text-[12px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">换房服务费 (元)</label>
-                  <input value={exchangeForm.serviceFee} onChange={(e) => setExchangeForm({ ...exchangeForm, serviceFee: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                </div>
-              </div>
-              {exchangeForm.mode === 'RE_SIGN' && (
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="text-[12px] font-medium text-[#526077]">新房月租</label>
-                    <input required value={exchangeForm.newRentPrice} onChange={(e) => setExchangeForm({ ...exchangeForm, newRentPrice: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                  </div>
-                  <div>
-                    <label className="text-[12px] font-medium text-[#526077]">新房押金</label>
-                    <input required value={exchangeForm.newDepositMoney} onChange={(e) => setExchangeForm({ ...exchangeForm, newDepositMoney: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                  </div>
-                </div>
-              )}
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setExchangeModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" disabled={!matchedContract} className="mw-btn-primary px-4 py-2 text-[13px] font-medium">
-                  {exchangeForm.mode === 'ORIGINAL_TERMS' ? '原条件平移换房' : '确认换房并重签'}
-                </button>
-              </div>
-            </form>
+            <div className="w-full max-w-sm rounded-[20px] bg-white p-6 text-center text-[13px] text-[#526077] shadow-2xl">
+              正在加载当前合同信息…
+            </div>
           </div>
+        )}
+
+        {pendingCollectionFlow && (
+          <PendingCollectionModal
+            flowName={pendingCollectionFlow.flowName}
+            onClose={() => setPendingCollectionFlow(null)}
+          />
         )}
 
         {/* Sublease Modal */}
@@ -4833,6 +4725,9 @@ export function PropertyContent() {
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
                 转租办理 — {subleaseModalRoom.houseCode} · {subleaseModalRoom.roomNumber}
               </h3>
+              <p data-testid="pending-collection-note" className="rounded-[8px] border border-[#f3d9a8] bg-[#fef7ec] px-2.5 py-1.5 text-[12px] text-[#9a5b10]">
+                全房通「转租」办理表单待采集；以下为现有内部实现字段，未与全房通核对。
+              </p>
               {renderModalError()}
               <label className="flex items-center gap-2 text-[13px] text-[#293746]">
                 <input type="checkbox" checked={subleaseForm.markOnly} onChange={(e) => setSubleaseForm({ ...subleaseForm, markOnly: e.target.checked })} />
@@ -4968,6 +4863,9 @@ export function PropertyContent() {
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
                 合同延期 — {extendModalRoom.houseCode} · {extendModalRoom.roomNumber}
               </h3>
+              <p data-testid="pending-collection-note" className="rounded-[8px] border border-[#f3d9a8] bg-[#fef7ec] px-2.5 py-1.5 text-[12px] text-[#9a5b10]">
+                全房通「延期」办理表单待采集；以下为现有内部实现字段，未与全房通核对。
+              </p>
               {renderModalError()}
               {extendModalRoom.activeContractId && (matchedContractFetching || !matchedContract) && (
                 <p className="text-[12px] text-[#647189]">正在加载当前合同信息…</p>

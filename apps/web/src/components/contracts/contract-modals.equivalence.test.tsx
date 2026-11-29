@@ -412,8 +412,8 @@ describe('合同弹窗搬家后的请求等价', () => {
     await settle();
     expect(recordedCalls().some((call) => call.path === '/api/v1/rooms?leaseState=VACANT&pageSize=50' && call.method === 'GET')).toBe(true);
 
-    const combo = host.querySelector('[role="combobox"]');
-    if (!(combo instanceof HTMLButtonElement)) throw new Error('找不到空置房间下拉');
+    const combo = host.querySelector('[role="combobox"][aria-label="选择新房间"]');
+    if (!(combo instanceof HTMLButtonElement)) throw new Error('找不到新房间下拉');
     await act(async () => {
       combo.click();
     });
@@ -422,8 +422,8 @@ describe('合同弹窗搬家后的请求等价', () => {
     await act(async () => {
       option.click();
     });
-    await setInputValue(inputByLabel(host, '换房生效日期'), '2026-12-01');
-    await clickText(host, '确认换房并重签');
+    await setInputValue(inputByLabel(host, '退房时间*'), '2026-12-01');
+    await clickText(host, '保存');
     await settle();
 
     expect(postCalls('/exchange')).toEqual([
@@ -435,6 +435,54 @@ describe('合同弹窗搬家后的请求等价', () => {
           targetRoomId: 'room-b',
           exchangeDate: '2026-12-01',
           mode: 'RE_SIGN',
+          newRentPrice: '1500.00',
+          newDepositMoney: '1500.00',
+          paymentMethodCode: 'monthly',
+          serviceFee: '0.00',
+          version: 3,
+        },
+      },
+    ]);
+  });
+
+  it('旧原条件平移内部实现保留，提交 ORIGINAL_TERMS 且不冒充全房通原条件换房表单', async () => {
+    await act(async () => {
+      root.render(
+        <Harness>
+          <ContractExchangeModal
+            contract={CONTRACT}
+            companyId="company-a"
+            showLegacyOriginalTerms
+            onClose={() => undefined}
+            onCompleted={() => undefined}
+          />
+        </Harness>,
+      );
+    });
+    await settle();
+    const combo = host.querySelector('[role="combobox"][aria-label="选择新房间"]');
+    if (!(combo instanceof HTMLButtonElement)) throw new Error('找不到新房间下拉');
+    await act(async () => {
+      combo.click();
+    });
+    const option = Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent?.includes('202'));
+    if (!(option instanceof HTMLButtonElement)) throw new Error('找不到第二间空置房');
+    await act(async () => {
+      option.click();
+    });
+    await setInputValue(inputByLabel(host, '退房时间*'), '2026-12-01');
+    expect(host.querySelector('[data-testid="exchange-legacy-original-terms"]')?.textContent).toContain('未与全房通核对');
+    await clickText(host, '原条件迁移房间并重设门锁');
+    await settle();
+    expect(postCalls('/exchange')).toEqual([
+      {
+        path: '/api/v1/contracts/c-1/exchange',
+        method: 'POST',
+        withIdempotency: false,
+        body: {
+          targetRoomId: 'room-b',
+          exchangeDate: '2026-12-01',
+          mode: 'ORIGINAL_TERMS',
           newRentPrice: '1500.00',
           newDepositMoney: '1500.00',
           paymentMethodCode: 'monthly',
@@ -531,7 +579,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     expect(inputByLabel(host, '退款银行卡号').value).toBe('6222000000000000');
   });
 
-  it('遮蔽金额不会变成续约或换房的默认值，原条件换房不提交星号或 0.00', async () => {
+  it('遮蔽金额不会变成续约或换房的默认值，换房不提交星号或 0.00', async () => {
     const hidden = { ...CONTRACT, contractStart: '2025-11-27', rentPrice: '***', depositMoney: '***', contractEnd: '***' };
     await act(async () => {
       root.render(
@@ -550,15 +598,15 @@ describe('合同弹窗搬家后的请求等价', () => {
     await act(async () => {
       root.render(
         <Harness>
-          <ContractExchangeModal contract={hidden} companyId="company-a" onClose={() => undefined} onCompleted={() => undefined} />
+          <ContractExchangeModal contract={hidden} companyId="company-a" showLegacyOriginalTerms onClose={() => undefined} onCompleted={() => undefined} />
         </Harness>,
       );
     });
     await settle();
     expect(inputByLabel(host, '新月租').value).toBe('');
     expect(inputByLabel(host, '新押金').value).toBe('');
-    const combo = host.querySelector('[role="combobox"]');
-    if (!(combo instanceof HTMLButtonElement)) throw new Error('找不到空置房间下拉');
+    const combo = host.querySelector('[role="combobox"][aria-label="选择新房间"]');
+    if (!(combo instanceof HTMLButtonElement)) throw new Error('找不到新房间下拉');
     await act(async () => {
       combo.click();
     });
@@ -567,18 +615,21 @@ describe('合同弹窗搬家后的请求等价', () => {
     await act(async () => {
       option.click();
     });
-    await setInputValue(inputByLabel(host, '换房生效日期'), '2026-12-01');
-    await clickText(host, '按原合同条件平移换房');
-    await clickText(host, '原条件迁移房间并重设门锁');
+    await setInputValue(inputByLabel(host, '退房时间*'), '2026-12-01');
+    await clickText(host, '保存');
     await settle();
     expect(postCalls('/exchange')).toEqual([]);
     const blocked = Array.from(host.querySelectorAll('div')).find((el) => el.textContent?.trim() === '金额不可见，请填写新租金和新押金');
     expect(blocked?.textContent?.trim()).toBe('金额不可见，请填写新租金和新押金');
 
-    await clickText(host, '重签新租金合同');
+    // 旧内部实现仍保留，但同样不能把遮蔽金额当默认值提交。
+    await clickText(host, '原条件迁移房间并重设门锁');
+    await settle();
+    expect(postCalls('/exchange')).toEqual([]);
+
     await setInputValue(inputByLabel(host, '新月租'), '1600.00');
     await setInputValue(inputByLabel(host, '新押金'), '1600.00');
-    await clickText(host, '确认换房并重签');
+    await clickText(host, '保存');
     await settle();
     expect(postCalls('/exchange')).toEqual([
       {
