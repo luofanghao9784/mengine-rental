@@ -109,7 +109,17 @@ export function CollectorTab() {
           onChange={(value) => {
             setPage(1);
             setOnlineState(value);
-            setPill(value === '1' ? 'online' : value === '0' ? 'offline' : 'all');
+            setPill(
+              value === '1'
+                ? 'online'
+                : value === '0'
+                  ? 'offline'
+                  : linkState === 'LINKED'
+                    ? 'linked'
+                    : linkState === 'UNLINKED'
+                      ? 'unlinked'
+                      : 'all',
+            );
           }}
         />
         <SelectFilter
@@ -126,7 +136,17 @@ export function CollectorTab() {
           onChange={(value) => {
             setPage(1);
             setLinkState(value);
-            setPill(value === 'LINKED' ? 'linked' : value === 'UNLINKED' ? 'unlinked' : 'all');
+            setPill(
+              value === 'LINKED'
+                ? 'linked'
+                : value === 'UNLINKED'
+                  ? 'unlinked'
+                  : onlineState === '1'
+                    ? 'online'
+                    : onlineState === '0'
+                      ? 'offline'
+                      : 'all',
+            );
           }}
         />
         <FilterField label="搜索">

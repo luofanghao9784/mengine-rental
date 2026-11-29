@@ -105,7 +105,6 @@ interface MeterFilters {
   propertyKeyword: string;
   brandNo: string;
   butlerKeyword: string;
-  relayState: string;
 }
 
 const EMPTY_FILTERS: MeterFilters = {
@@ -115,7 +114,6 @@ const EMPTY_FILTERS: MeterFilters = {
   propertyKeyword: '',
   brandNo: '',
   butlerKeyword: '',
-  relayState: '',
 };
 
 export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomId?: string; onClearRoom?: () => void }) {
@@ -163,7 +161,7 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
     roomId: canSeeHousing ? roomId : undefined,
     brandNo: filters.brandNo || undefined,
     butlerKeyword: filters.butlerKeyword || undefined,
-    relayState: pill === 'on' ? '1' : pill === 'off' ? '0' : filters.relayState || undefined,
+    relayState: pill === 'on' ? '1' : pill === 'off' ? '0' : undefined,
     lowSurplus: pill === 'low' ? 'true' : undefined,
   };
   const query = useIotUnified(kind, {
@@ -180,7 +178,6 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
   function patch(partial: Partial<MeterFilters>) {
     setPage(1);
     setFilters((prev) => ({ ...prev, ...partial }));
-    setPill('all');
   }
 
   function resetAll() {
@@ -238,9 +235,12 @@ export function MeterTab({ kind, roomId, onClearRoom }: { kind: MeterKind; roomI
         <TextFilter label="管家" value={filters.butlerKeyword} placeholder="管家姓名" onChange={(value) => patch({ butlerKeyword: value })} />
         <SelectFilter
           label={copy.relayFilter}
-          value={filters.relayState}
+          value={pill === 'on' ? '1' : pill === 'off' ? '0' : ''}
           options={[{ value: '', label: '全部' }, { value: '1', label: copy.relayOn }, { value: '0', label: copy.relayOff }]}
-          onChange={(value) => patch({ relayState: value })}
+          onChange={(value) => {
+            setPage(1);
+            setPill(value === '1' ? 'on' : value === '0' ? 'off' : 'all');
+          }}
         />
         <SelectFilter
           label="单表配置"

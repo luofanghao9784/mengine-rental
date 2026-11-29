@@ -52,6 +52,35 @@ function buttonByText(name: string): HTMLButtonElement {
   return found as HTMLButtonElement;
 }
 
+async function chooseFilter(label: string, optionText: string) {
+  const trigger = document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  if (!trigger) throw new Error(`找不到筛选：${label}`);
+  await act(async () => {
+    trigger.click();
+  });
+  const option = Array.from(document.querySelectorAll('[role="option"]')).find((el) => (el.textContent ?? '').trim() === optionText);
+  if (!option) throw new Error(`找不到选项：${optionText}`);
+  await act(async () => {
+    option.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  await settle();
+}
+
+function latestCollectorQuery(): string {
+  return apiRequest.mock.calls
+    .map((call) => String(call[0]))
+    .filter((path) => path.includes('/iot/unified/GATEWAY_COLLECTOR'))
+    .at(-1) ?? '';
+}
+
+function pillPressed(label: string): string | null {
+  return document.querySelector(`[data-qft-pill="${label}"]`)?.getAttribute('aria-pressed') ?? null;
+}
+
+function filterTrigger(label: string): HTMLButtonElement | null {
+  return document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+}
+
 function Harness() {
   const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }));
   return (
@@ -184,5 +213,54 @@ describe('采集器标签', () => {
     expect(lastQuery().includes('linkState=UNLINKED')).toBe(false);
     expect(document.querySelector('[data-qft-pill="已关联"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(document.querySelector('[data-qft-pill="未关联"]')?.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('先离线再选已关联，把关联状态改回全部后仍按离线恢复高亮', async () => {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    await settle();
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-qft-pill="离线"]')?.click();
+    });
+    await settle();
+    expect(latestCollectorQuery().includes('onlineState=0')).toBe(true);
+
+    await chooseFilter('关联状态', '已关联');
+    expect(latestCollectorQuery().includes('onlineState=0')).toBe(true);
+    expect(latestCollectorQuery().includes('linkState=LINKED')).toBe(true);
+    expect(pillPressed('已关联')).toBe('true');
+
+    await chooseFilter('关联状态', '全部');
+    expect(latestCollectorQuery().includes('onlineState=0')).toBe(true);
+    expect(latestCollectorQuery().includes('linkState=')).toBe(false);
+    expect(pillPressed('离线')).toBe('true');
+    expect(pillPressed('全部')).toBe('false');
+    expect(pillPressed('已关联')).toBe('false');
+    expect(filterTrigger('关联状态')?.textContent).toBe('全部');
+  });
+
+  it('先选已关联再选离线，把联网状态改回全部后仍按已关联恢复高亮', async () => {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    await settle();
+
+    await chooseFilter('关联状态', '已关联');
+    expect(latestCollectorQuery().includes('linkState=LINKED')).toBe(true);
+
+    await chooseFilter('联网状态', '离线');
+    expect(latestCollectorQuery().includes('linkState=LINKED')).toBe(true);
+    expect(latestCollectorQuery().includes('onlineState=0')).toBe(true);
+    expect(pillPressed('离线')).toBe('true');
+
+    await chooseFilter('联网状态', '全部');
+    expect(latestCollectorQuery().includes('onlineState=')).toBe(false);
+    expect(latestCollectorQuery().includes('linkState=LINKED')).toBe(true);
+    expect(pillPressed('已关联')).toBe('true');
+    expect(pillPressed('全部')).toBe('false');
+    expect(pillPressed('离线')).toBe('false');
+    expect(filterTrigger('联网状态')?.textContent).toBe('全部');
   });
 });
