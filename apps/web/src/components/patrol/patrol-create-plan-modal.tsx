@@ -9,6 +9,10 @@ type PlanMode = 'BY_HOUSING' | 'BY_BUTLER';
 
 const EMPTY_COUNTS = { CENTRALIZED: 0, JOINT: 0, WHOLE: 0, total: 0 };
 
+const PATROL_TYPE_OPTIONS = ['自定义选择房源', '巡空置房源', '巡装修中房源', '巡已租房源'] as const;
+const BUTLER_PATROL_TYPE_OPTIONS = ['全部房源', '巡空置房源', '巡已租房源', '巡装修中房源'] as const;
+const DATE_MODE_OPTIONS = ['自定义选择日期', '每周固定', '每月固定'] as const;
+
 function countLabel(counts: { CENTRALIZED: number; JOINT: number; WHOLE: number }) {
   return `集中 ${counts.CENTRALIZED} 套、合租 ${counts.JOINT} 套、整租 ${counts.WHOLE} 套`;
 }
@@ -34,11 +38,16 @@ export function PatrolCreatePlanModal({
   /** 计划名称不是全房通采集到的必填项，留空时由服务端生成「按房源巡房 / 按管家巡房」默认名。 */
   const [ruleName, setRuleName] = useState('');
   const [businessType, setBusinessType] = useState<'CENTRALIZED' | 'JOINT' | 'WHOLE'>('CENTRALIZED');
+  const [patrolTypeLabel, setPatrolTypeLabel] = useState<(typeof PATROL_TYPE_OPTIONS)[number]>('自定义选择房源');
   const [includeFrozen, setIncludeFrozen] = useState(false);
   const [storeId, setStoreId] = useState('');
+  const [communityName, setCommunityName] = useState('');
   const [floorNumber, setFloorNumber] = useState('');
   const [doorNumber, setDoorNumber] = useState('');
   const [roomIds, setRoomIds] = useState<string[]>([]);
+  const [roomItemChecked, setRoomItemChecked] = useState(true);
+  const [publicItemChecked, setPublicItemChecked] = useState(false);
+  const [dateMode, setDateMode] = useState<(typeof DATE_MODE_OPTIONS)[number]>('自定义选择日期');
   const [dateStart, setDateStart] = useState('');
   const [dateEnd, setDateEnd] = useState('');
   const [skipHolidays, setSkipHolidays] = useState(false);
@@ -47,21 +56,28 @@ export function PatrolCreatePlanModal({
   const [inspectorSource, setInspectorSource] = useState<'CUSTOM' | 'HOUSING_BUTLER'>('CUSTOM');
   const [inspectorMemberId, setInspectorMemberId] = useState('');
   const [butlerMemberId, setButlerMemberId] = useState('');
+  const [butlerPatrolType, setButlerPatrolType] = useState<(typeof BUTLER_PATROL_TYPE_OPTIONS)[number]>('全部房源');
   const [overdueRemind, setOverdueRemind] = useState<'NONE' | 'STORE_MANAGER'>('NONE');
   const [abnormalRemind, setAbnormalRemind] = useState<'NONE' | 'STORE_MANAGER'>('NONE');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const communities = useMemo(
+    () => [...new Set(rooms.map((room) => room.communityName).filter((name): name is string => Boolean(name)))],
+    [rooms],
+  );
+
   const visibleRooms = useMemo(() => {
     return rooms.filter((room) => {
       if (room.businessType !== businessType) return false;
       if (storeId && room.storeId !== storeId) return false;
+      if (communityName && room.communityName !== communityName) return false;
       if (!includeFrozen && room.isFrozen) return false;
       if (floorNumber && String(room.floorNumber ?? '') !== floorNumber) return false;
       if (doorNumber && room.doorNumber !== doorNumber) return false;
       return true;
     });
-  }, [rooms, businessType, storeId, includeFrozen, floorNumber, doorNumber]);
+  }, [rooms, businessType, storeId, communityName, includeFrozen, floorNumber, doorNumber]);
 
   const countQuery = useQuery({
     queryKey: ['patrol-butler-counts', butlerMemberId, includeFrozen, storeId],
@@ -98,6 +114,11 @@ export function PatrolCreatePlanModal({
       setError('请选择巡房管家');
       return;
     }
+    const itemConfig = {
+      roomItemPreset: PATROL_ROOM_ITEM_PRESET,
+      publicAreaItemPreset: null,
+      checklistItems: roomItemChecked ? [{ itemName: PATROL_ROOM_ITEM_PRESET, required: true }] : [],
+    };
     const body =
       mode === 'BY_HOUSING'
         ? {
@@ -112,7 +133,7 @@ export function PatrolCreatePlanModal({
             storeId: storeId || null,
             inspectorSource,
             inspectorMemberId: inspectorSource === 'CUSTOM' ? inspectorMemberId : undefined,
-            itemConfig: { roomItemPreset: PATROL_ROOM_ITEM_PRESET, publicAreaItemPreset: null, checklistItems: [{ itemName: PATROL_ROOM_ITEM_PRESET, required: true }] },
+            itemConfig,
             dateStart,
             dateEnd,
             skipHolidays,
@@ -128,7 +149,7 @@ export function PatrolCreatePlanModal({
             includeFrozen,
             storeId: storeId || null,
             butlerMemberId,
-            itemConfig: { roomItemPreset: PATROL_ROOM_ITEM_PRESET, publicAreaItemPreset: null, checklistItems: [{ itemName: PATROL_ROOM_ITEM_PRESET, required: true }] },
+            itemConfig,
             dateStart,
             dateEnd,
             skipHolidays,
@@ -184,8 +205,8 @@ export function PatrolCreatePlanModal({
             *业务类型
             <select className="mw-input" aria-label="业务类型" value={businessType} onChange={(event) => setBusinessType(event.target.value as typeof businessType)}>
               <option value="CENTRALIZED">集中</option>
-              <option value="JOINT">合租</option>
               <option value="WHOLE">整租</option>
+              <option value="JOINT">合租</option>
             </select>
           </label>
         ) : (
@@ -202,14 +223,51 @@ export function PatrolCreatePlanModal({
           </label>
         )}
 
-        <div className="text-[12px] text-[#526077]">
-          <div>*巡房类型</div>
-          {mode === 'BY_HOUSING' ? (
-            <div>自定义选择，已选 {roomIds.length} 套</div>
-          ) : (
-            <div>全部房源，{butlerMemberId ? countLabel(counts) : '集中 0 套、合租 0 套、整租 0 套'}</div>
-          )}
-        </div>
+        {mode === 'BY_HOUSING' ? (
+          <div className="text-[12px] text-[#526077]">
+            <label className="flex flex-col gap-1">
+              *巡房类型
+              <select
+                className="mw-input"
+                aria-label="巡房类型"
+                value={patrolTypeLabel}
+                onChange={(event) => setPatrolTypeLabel(event.target.value as (typeof PATROL_TYPE_OPTIONS)[number])}
+              >
+                {PATROL_TYPE_OPTIONS.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="mt-1">已选择 {roomIds.length} 套房源</div>
+            {patrolTypeLabel !== '自定义选择房源' ? (
+              <p className="mt-1 text-[#8b8fa3]">巡空置 / 已租 / 装修中房源范围待采集，确认时仍按自定义选择房源生成。</p>
+            ) : null}
+          </div>
+        ) : (
+          <div className="text-[12px] text-[#526077]">
+            <label className="flex flex-col gap-1">
+              *巡房类型
+              <select
+                className="mw-input"
+                aria-label="巡房类型"
+                value={butlerPatrolType}
+                onChange={(event) => setButlerPatrolType(event.target.value as (typeof BUTLER_PATROL_TYPE_OPTIONS)[number])}
+              >
+                {BUTLER_PATROL_TYPE_OPTIONS.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="mt-1">已选择 {butlerMemberId ? countLabel(counts) : '集中 0 套、合租 0 套、整租 0 套'}</div>
+            {butlerPatrolType !== '全部房源' ? (
+              <p className="mt-1 text-[#8b8fa3]">该巡房类型范围待采集，确认时仍按全部房源生成。</p>
+            ) : null}
+          </div>
+        )}
 
         <fieldset className="text-[12px] text-[#526077]">
           <legend>*包含冻结房源</legend>
@@ -224,7 +282,7 @@ export function PatrolCreatePlanModal({
         <label className="flex flex-col gap-1 text-[12px] text-[#526077]">
           店面
           <select className="mw-input" aria-label="店面" value={storeId} onChange={(event) => setStoreId(event.target.value)}>
-            <option value="">全部</option>
+            <option value="">请选择店面</option>
             {stores.map((store) => (
               <option key={store.id} value={store.id}>
                 {store.storeName}
@@ -235,6 +293,17 @@ export function PatrolCreatePlanModal({
 
         {mode === 'BY_HOUSING' && (
           <>
+            <label className="flex flex-col gap-1 text-[12px] text-[#526077]">
+              选择房源 · 物业
+              <select className="mw-input" aria-label="物业" value={communityName} onChange={(event) => setCommunityName(event.target.value)}>
+                <option value="">请选择</option>
+                {communities.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
             <div className="grid grid-cols-2 gap-2">
               <label className="flex flex-col gap-1 text-[12px] text-[#526077]">
                 楼层
@@ -268,21 +337,51 @@ export function PatrolCreatePlanModal({
 
         <div className="text-[12px] text-[#526077]">
           <div>*事项配置</div>
-          <label className="mt-1 flex flex-col gap-1">
+          <label className="mt-1 flex items-center gap-2">
+            <input
+              type="checkbox"
+              aria-label="房间巡房事项"
+              checked={roomItemChecked}
+              onChange={(event) => setRoomItemChecked(event.target.checked)}
+            />
             房间巡房事项
-            <select className="mw-input" aria-label="房间巡房事项" defaultValue={PATROL_ROOM_ITEM_PRESET}>
-              <option value={PATROL_ROOM_ITEM_PRESET}>{PATROL_ROOM_ITEM_PRESET}</option>
-            </select>
           </label>
-          <label className="mt-1 flex flex-col gap-1">
+          <select className="mw-input mt-1" aria-label="房间巡房事项名称" disabled={!roomItemChecked} defaultValue={PATROL_ROOM_ITEM_PRESET}>
+            <option value={PATROL_ROOM_ITEM_PRESET}>{PATROL_ROOM_ITEM_PRESET}</option>
+          </select>
+          <label className="mt-2 flex items-center gap-2">
+            <input
+              type="checkbox"
+              aria-label="集中公区巡房事项"
+              checked={publicItemChecked}
+              onChange={(event) => setPublicItemChecked(event.target.checked)}
+            />
             集中公区巡房事项
-            <input className="mw-input" aria-label="集中公区巡房事项" placeholder="待采集" readOnly />
           </label>
+          <select className="mw-input mt-1" aria-label="集中公区巡房事项名称" disabled={!publicItemChecked} defaultValue="">
+            <option value="">请选择</option>
+          </select>
+          {publicItemChecked ? <p className="mt-1 text-[#8b8fa3]">集中公区巡房事项选项待采集。</p> : null}
         </div>
 
+        <label className="flex flex-col gap-1 text-[12px] text-[#526077]">
+          *计划巡房日期
+          <select
+            className="mw-input"
+            aria-label="计划巡房日期方式"
+            value={dateMode}
+            onChange={(event) => setDateMode(event.target.value as (typeof DATE_MODE_OPTIONS)[number])}
+          >
+            {DATE_MODE_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
+          </select>
+        </label>
         <div className="grid grid-cols-2 gap-2">
           <label className="flex flex-col gap-1 text-[12px] text-[#526077]">
-            *计划巡房日期
+            开始日期
             <input className="mw-input" data-testid="patrol-date-start" type="date" aria-label="计划巡房开始日期" value={dateStart} onChange={(event) => setDateStart(event.target.value)} required />
           </label>
           <label className="flex flex-col gap-1 text-[12px] text-[#526077]">
@@ -290,9 +389,11 @@ export function PatrolCreatePlanModal({
             <input className="mw-input" data-testid="patrol-date-end" type="date" aria-label="计划巡房结束日期" value={dateEnd} onChange={(event) => setDateEnd(event.target.value)} required />
           </label>
         </div>
-        <label className="text-[12px] text-[#526077]" title="待复核：规格原文为「过遮节假日」">
+        {dateMode !== '自定义选择日期' ? (
+          <p className="text-[12px] text-[#8b8fa3]">每周固定 / 每月固定待采集，确认时仍按上面自定义日期生成。</p>
+        ) : null}
+        <label className="text-[12px] text-[#526077]">
           <input type="checkbox" checked={skipHolidays} onChange={(event) => setSkipHolidays(event.target.checked)} /> 过滤节假日
-          <span className="ml-2 text-[#8b8fa3]">待复核</span>
         </label>
 
         <div className="grid grid-cols-2 gap-2">
@@ -308,12 +409,17 @@ export function PatrolCreatePlanModal({
 
         {mode === 'BY_HOUSING' ? (
           <div className="text-[12px] text-[#526077]">
-            <div>*巡房人</div>
-            <label className="mr-3">
-              <input type="radio" name="inspectorSource" checked={inspectorSource === 'CUSTOM'} onChange={() => setInspectorSource('CUSTOM')} /> 自定义
-            </label>
-            <label>
-              <input type="radio" name="inspectorSource" checked={inspectorSource === 'HOUSING_BUTLER'} onChange={() => setInspectorSource('HOUSING_BUTLER')} /> 读取【房源管家】
+            <label className="flex flex-col gap-1">
+              *巡房人
+              <select
+                className="mw-input"
+                aria-label="巡房人来源"
+                value={inspectorSource}
+                onChange={(event) => setInspectorSource(event.target.value as 'CUSTOM' | 'HOUSING_BUTLER')}
+              >
+                <option value="CUSTOM">自定义巡房人</option>
+                <option value="HOUSING_BUTLER">读取【房源管家】作为巡房人</option>
+              </select>
             </label>
             {inspectorSource === 'CUSTOM' ? (
               <select className="mw-input mt-1" data-testid="patrol-inspector" aria-label="巡房人" value={inspectorMemberId} onChange={(event) => setInspectorMemberId(event.target.value)}>
@@ -332,6 +438,7 @@ export function PatrolCreatePlanModal({
           任务逾期提醒
           <select className="mw-input" aria-label="任务逾期提醒" value={overdueRemind} onChange={(event) => setOverdueRemind(event.target.value as typeof overdueRemind)}>
             <option value="STORE_MANAGER">店长</option>
+            <option value="CUSTOM" disabled>选择提醒人（待采集）</option>
             <option value="NONE">不提醒</option>
           </select>
           <span>未接入</span>
@@ -340,6 +447,7 @@ export function PatrolCreatePlanModal({
           结果异常提醒
           <select className="mw-input" aria-label="结果异常提醒" value={abnormalRemind} onChange={(event) => setAbnormalRemind(event.target.value as typeof abnormalRemind)}>
             <option value="STORE_MANAGER">店长</option>
+            <option value="CUSTOM" disabled>选择提醒人（待采集）</option>
             <option value="NONE">不提醒</option>
           </select>
           <span>未接入</span>
