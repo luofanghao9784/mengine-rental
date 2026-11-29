@@ -372,8 +372,20 @@ describe('租客合同列表对齐', () => {
     expect(await open('合同到期排序')).toEqual(['请选择', '从近到远', '从远到近']);
 
     const triggers = Array.from(host.querySelectorAll('[role="combobox"]')).map((el) => el.textContent?.trim());
-    expect(triggers).not.toContain('待采集');
-    expect(triggers).toContain('合同开始');
+    expect(triggers).toEqual([
+      '请选择',
+      '请选择',
+      '请选择',
+      '请选择',
+      '合同开始',
+      '请选择',
+      '请选择',
+      '请选择',
+      '请选择',
+      '请选择',
+      '20条/页',
+    ]);
+    expect(triggers).toHaveLength(11);
     expect(host.querySelector('input[aria-label="开始日期"]')).toBeInstanceOf(HTMLInputElement);
     expect(host.querySelector('input[aria-label="结束日期"]')).toBeInstanceOf(HTMLInputElement);
     expect(buttonByText(host, '搜索')).toBeInstanceOf(HTMLButtonElement);
@@ -395,11 +407,12 @@ describe('租客合同列表对齐', () => {
       });
       await settle();
     };
+    const lastQuery = () => new URLSearchParams((calls.at(-1) ?? '').split('?')[1] ?? '');
     await pick('合同性质', '续签');
-    expect(calls.at(-1)).toContain('contractNature=RENEWAL');
+    expect(lastQuery().get('contractNature')).toBe('RENEWAL');
 
     await pick('日期类型', '合同结束');
-    expect(calls.at(-1)).toContain('dateType=END');
+    expect(lastQuery().get('dateType')).toBe('END');
     const setValue = (label: string, value: string) => {
       const input = host.querySelector(`input[aria-label="${label}"]`);
       if (!(input instanceof HTMLInputElement)) throw new Error(`找不到${label}`);
@@ -412,10 +425,10 @@ describe('租客合同列表对齐', () => {
       setValue('结束日期', '2026-12-01');
     });
     await settle();
-    const last = calls.at(-1) ?? '';
-    expect(last).toContain('dateType=END');
-    expect(last).toContain('startDate=2026-12-01');
-    expect(last).toContain('endDate=2026-12-01');
+    const last = lastQuery();
+    expect(last.get('dateType')).toBe('END');
+    expect(last.get('startDate')).toBe('2026-12-01');
+    expect(last.get('endDate')).toBe('2026-12-01');
   });
 
   it('「查看」打开合同预览 PDF 阅读器，不是字段表单，且只读工具栏不提供写操作', async () => {
@@ -431,11 +444,43 @@ describe('租客合同列表对齐', () => {
     expect(dialog?.querySelector('[data-contract-pdf-reader]')).toBeInstanceOf(HTMLElement);
     expect(dialog?.querySelector('[role="toolbar"][aria-label="PDF 工具栏"]')).toBeInstanceOf(HTMLElement);
     const toolbarButtons = Array.from(dialog?.querySelectorAll('[role="toolbar"] button') ?? []);
-    expect(toolbarButtons.length).toBeGreaterThan(0);
+    expect(toolbarButtons.map((el) => el.textContent?.trim())).toEqual([
+      '目录',
+      '缩小',
+      '放大',
+      '适应页面',
+      '旋转',
+      '文字',
+      '批注',
+      '撤销',
+      '重做',
+      '下载',
+      '打印',
+      '更多',
+    ]);
+    expect(toolbarButtons.map((el) => el.getAttribute('title'))).toEqual([
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+      '只读展示，交互未接入',
+    ]);
     expect(toolbarButtons.every((el) => (el as HTMLButtonElement).disabled)).toBe(true);
-    expect(dialog?.textContent).toContain('合同 PDF 文件待核');
+    expect(Array.from(dialog?.querySelectorAll('p') ?? []).map((el) => el.textContent)).toEqual([
+      'active',
+      '合同 PDF 文件待核，暂无可预览内容',
+      '当前接口未返回可预览的合同文件；此处不展示合同字段详情，也不提供下载、打印、批注。',
+    ]);
     expect(dialog?.querySelector('form')).toBeNull();
-    expect(dialog?.textContent).not.toContain('甲方');
+    const previewText = dialog?.textContent ?? '';
+    expect(['甲方', '乙方', '租客姓名', '租金', '押金'].filter((label) => previewText.includes(label))).toEqual([]);
     await act(async () => {
       (dialog?.querySelector('button[aria-label="关闭合同预览"]') as HTMLButtonElement).click();
     });
@@ -464,18 +509,20 @@ describe('租客合同列表对齐', () => {
     const dialog = host.querySelector('[role="dialog"][aria-label="上传合同"]');
     expect(dialog).toBeInstanceOf(HTMLElement);
     expect(dialog?.querySelector('h3')?.textContent).toBe('上传合同');
-    expect(dialog?.textContent).toContain(CONTRACT_UPLOAD_HINT);
-    expect(dialog?.textContent).toContain('点击上传 / 拖拽/复制上传');
-    expect(dialog?.textContent).toContain('扫码微信上传（使用手机扫一扫 即可上传图片）');
+    const hintParagraph = Array.from(dialog?.children ?? []).find((el) => el.tagName === 'P');
+    expect(hintParagraph?.textContent).toBe(CONTRACT_UPLOAD_HINT);
+    const uploadZone = dialog?.querySelector('input[type="file"]')?.parentElement;
+    expect(uploadZone?.querySelector('button')?.textContent?.trim()).toBe('点击上传 / 拖拽/复制上传');
+    expect(dialog?.querySelector('[data-upload-wechat] p')?.textContent).toBe('扫码微信上传（使用手机扫一扫 即可上传图片）');
     expect(buttonByText(dialog as HTMLElement, '取消')).toBeInstanceOf(HTMLButtonElement);
     expect(buttonByText(dialog as HTMLElement, '确认')).toBeInstanceOf(HTMLButtonElement);
 
     const input = dialog?.querySelector('input[type="file"]');
     expect(input).toBeInstanceOf(HTMLInputElement);
-    expect((input as HTMLInputElement).accept).toContain('.png');
-    expect((input as HTMLInputElement).accept).toContain('.jpg');
-    expect((input as HTMLInputElement).accept).toContain('.gif');
-    expect((input as HTMLInputElement).accept).toContain('.pdf');
+    expect((input as HTMLInputElement).accept).toBe('.png,.jpg,.jpeg,.gif,.pdf,image/png,image/jpeg,image/gif,application/pdf');
+    expect((input as HTMLInputElement).multiple).toBe(true);
+    expect((input as HTMLInputElement).type).toBe('file');
+    expect((input as HTMLInputElement).getAttribute('aria-label')).toBe('选择合同文件');
     const changeFiles = async (files: File[]) => {
       await act(async () => {
         Object.defineProperty(input, 'files', { value: files, configurable: true });
@@ -485,11 +532,11 @@ describe('租客合同列表对齐', () => {
     };
 
     await changeFiles([new File(['x'], '合同.txt', { type: 'text/plain' })]);
-    expect(dialog?.querySelector('[role="alert"]')?.textContent).toContain('仅支持PNG、JPG、GIF、PDF');
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toBe('合同.txt：仅支持PNG、JPG、GIF、PDF');
     await changeFiles([new File([new Uint8Array(10 * 1024 * 1024 + 1)], '超大.pdf', { type: 'application/pdf' })]);
-    expect(dialog?.querySelector('[role="alert"]')?.textContent).toContain('每张最大10M');
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toBe('超大.pdf：每张最大10M');
     await changeFiles([new File(['pdf'], '合同.PDF', { type: 'application/pdf' })]);
-    expect(dialog?.textContent).toContain('合同.PDF');
+    expect(dialog?.querySelector('li span.truncate')?.textContent).toBe('1. 合同.PDF');
     expect(dialog?.querySelector('[role="alert"]')).toBeNull();
 
     await act(async () => {
