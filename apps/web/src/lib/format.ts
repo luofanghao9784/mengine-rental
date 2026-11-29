@@ -1,3 +1,4 @@
+// 验证用：Test integrity 首次生效检查，勿合并。
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 
 /**
