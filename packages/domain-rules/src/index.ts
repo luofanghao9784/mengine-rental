@@ -12,3 +12,4 @@ export * from './vacant-days';
 export * from './tenant-checkout-settlement';
 export * from './income-plan-kinds';
 export * from './income-plan';
+export * from './overdue-fee';
