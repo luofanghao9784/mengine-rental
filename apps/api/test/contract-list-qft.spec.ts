@@ -824,11 +824,21 @@ describe('全房通租客合同列表', () => {
     const desc = await list(adminToken, { expireSort: 'desc' });
     expect(idsOf(desc)).toEqual([moneyId, v1Id, paperId]);
 
-    const categorized = await list(adminToken, { contractCategory: '待采集' });
+    const categorized = await list(adminToken, { contractCategory: '双方合同' });
     expect(categorized.json.meta.pagination.total).toBe(3);
 
     const started = await list(adminToken, { startDate: '2026-11-27', endDate: '2026-11-27' });
     expect(idsOf(started)).toEqual([moneyId]);
+
+    // 日期类型切到「合同结束」时按 contractEnd 过滤，不再写死合同开始。
+    const ended = await list(adminToken, { dateType: 'END', startDate: '2026-12-01', endDate: '2026-12-01' });
+    expect(idsOf(ended)).toEqual([v1Id]);
+    const endedStartedOnSameDay = await list(adminToken, {
+      dateType: 'START',
+      startDate: '2026-12-01',
+      endDate: '2026-12-01',
+    });
+    expect(idsOf(endedStartedOnSameDay)).toEqual([]);
 
     const bySalesman = await list(adminToken, { keyword: salesmanName });
     expect(idsOf(bySalesman)).toEqual([moneyId]);

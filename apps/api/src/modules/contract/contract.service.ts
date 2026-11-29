@@ -303,27 +303,33 @@ interface ContractListQuery {
   storeId?: string;
   startDate?: string;
   endDate?: string;
-  /** F2：日期类型默认合同开始，可切到合同结束。与 8.1 共用参数名。 */
-  dateType?: string;
   keyword?: string;
   isUploaded?: string;
   isSigned?: string;
   expireSort?: string;
   contractKind?: string;
   contractCategory?: string;
+  /** 日期范围按哪个日期过滤：START=合同开始（默认），END=合同结束。F1/F2 共用参数名。 */
+  dateType?: string;
 }
 
-/** 待与全房通核对：合同类别选项未采集，这个筛选不收窄结果。 */
+/**
+ * 合同类别（双方合同 / 三方合同）已在 F1 采集，但本库没有对应字段；
+ * 前端按原文铺出选项，筛选能力标待采集，这里不收窄结果。
+ */
 function contractCategoryWhere(_category: string | undefined): Prisma.ContractTreatyWhereInput {
   return {};
 }
 
-/** F2：合同种类选项为租赁合同 / 非租赁合同，但本库暂无合同种类字段，筛选能力待采集，不收窄结果。 */
+/**
+ * 合同种类（租赁合同 / 非租赁合同）已在 F1/F2 采集，但本库没有对应字段；
+ * 电子合同 / 纸质合同是合同类型，用 contractType。这里不收窄结果。
+ */
 function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
   return {};
 }
 
-/** 待与全房通核对：是否上传暂按纸质扫描件 paperFilesJson 是否为空数组。 */
+/** 是否上传暂按纸质扫描件 paperFilesJson 是否为空数组。 */
 function contractUploadedWhere(flag: string | undefined): Prisma.ContractTreatyWhereInput {
   if (flag === 'true') return { NOT: { paperFilesJson: { equals: [] } } };
   if (flag === 'false') return { paperFilesJson: { equals: [] } };
@@ -462,7 +468,7 @@ function contractDateRangeWhere(
   const start = filters.startDate ? new Date(`${filters.startDate}T00:00:00Z`) : undefined;
   const end = filters.endDate ? new Date(`${filters.endDate}T23:59:59Z`) : undefined;
   if (!start && !end) return {};
-  // F2：日期类型默认「合同开始」，可切到「合同结束」；日期范围按所选日期字段过滤。
+  // F1/F2：日期类型默认「合同开始」，可切到「合同结束」；日期范围按所选日期字段过滤。
   const byEnd = filters.dateType === 'END';
   const range: Prisma.ContractTreatyWhereInput = byEnd
     ? { contractEnd: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } }
