@@ -63,6 +63,43 @@ const COST_BEARING_LABELS: Record<string, string> = {
   SHARED: '分摊',
 };
 
+/** 流水汇总的交易方式展示。收款弹窗仍只有现网 4 种，这里只补线上收款的历史展示文案。 */
+const FLOW_PAYMENT_LABELS: Record<string, string> = {
+  ...PAYMENT_METHOD_LABELS,
+  online_collect: '线上收款',
+};
+
+function qftBillStatusText(bill: { billStatus: string; tradeDirection: 'RECEIVABLE' | 'PAYABLE' }): string {
+  if (bill.billStatus === 'SETTLED') {
+    return bill.tradeDirection === 'PAYABLE' ? '已付款' : '已收款';
+  }
+  return (BILL_STATUS_BADGES[bill.billStatus] || BILL_STATUS_BADGES.PENDING).label;
+}
+
+function signedBillMoney(direction: 'RECEIVABLE' | 'PAYABLE', amount: string): string {
+  return direction === 'PAYABLE' ? `-¥${amount}` : `+¥${amount}`;
+}
+
+function billItemOutstanding(item: {
+  amount: string;
+  realAmount: string;
+  couponMoney: string;
+  earnestMoney: string;
+  discountMoney: string;
+  rentFreeMoney: string;
+}): string {
+  if (isMoneyRedacted(item.amount)) return '***';
+  const net = (
+    Number(item.amount) -
+    Number(item.realAmount) -
+    Number(item.couponMoney) -
+    Number(item.earnestMoney) -
+    Number(item.discountMoney) -
+    Number(item.rentFreeMoney)
+  );
+  return Math.max(0, net).toFixed(2);
+}
+
 const FEE_LEVEL1_LABELS: Record<string, string> = {
   RENT: '租金类',
   rent: '租金类',
@@ -91,6 +128,7 @@ interface BillRow {
   sourceType?: string;
   tradeDirection: 'RECEIVABLE' | 'PAYABLE';
   counterpartyName: string;
+  counterpartyPhone?: string | null;
   propertyAddressSnapshot: string | null;
   billTerm: string | null;
   billPeriodStart?: string | null;
@@ -107,6 +145,8 @@ interface BillRow {
   isBadDebt?: boolean;
   isFrozen?: boolean;
   remark?: string | null;
+  evidencePictures?: string[];
+  receivedWithoutFlow?: boolean;
   version: number;
 }
 
@@ -122,6 +162,7 @@ interface BillDetail extends BillRow {
     level2Code: string;
     subjectName?: string | null;
     remark?: string | null;
+    itemTradeDate?: string;
     amount: string;
     realAmount: string;
     couponMoney: string;
@@ -141,6 +182,7 @@ interface BillDetail extends BillRow {
     finalAuditStatus: string;
     isReversed: boolean;
     transactionAt: string;
+    remark?: string | null;
   }>;
   collectionRecords?: CollectionRecordRow[];
 }
@@ -292,7 +334,6 @@ function FinanceContent() {
     transactionAt: new Date().toISOString().slice(0, 16),
   });
   const [billDetailId, setBillDetailId] = useState<string | null>(null);
-  const [billDetailTab, setBillDetailTab] = useState<'info' | 'items' | 'flows' | 'collections'>('info');
   const [collectionBillTarget, setCollectionBillTarget] = useState<BillRow | null>(null);
   const [collectionRemark, setCollectionRemark] = useState('');
   const [collectionSaving, setCollectionSaving] = useState(false);
@@ -1202,7 +1243,6 @@ function FinanceContent() {
         }}
         onResetFilters={resetFilters}
         onViewBill={(id) => {
-          setBillDetailTab('info');
           setBillDetailId(id);
         }}
         onSettleBill={(row) => {
@@ -1932,7 +1972,11 @@ function FinanceContent() {
                                 </span>
                               );
                             case 'realAmount':
-                              return <span className="font-mono text-[#216c54]">¥{b.realAmount}</span>;
+                              return (
+                                <span className="font-mono text-[#216c54]">
+                                  ¥{b.receivedWithoutFlow && !isMoneyRedacted(b.realAmount) ? '0.00' : b.realAmount}
+                                </span>
+                              );
                             case 'billStatus':
                               return (
                                 <div className="flex items-center gap-1">
@@ -1974,10 +2018,7 @@ function FinanceContent() {
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setBillDetailTab('info');
-                                    setBillDetailId(b.id);
-                                  }}
+                                  onClick={() => setBillDetailId(b.id)}
                                   className="mw-qft-btn-view"
                                 >
                                   查看
@@ -2900,18 +2941,22 @@ function FinanceContent() {
           </div>
         )}
 
-        {/* Centered QFT 3-Tab Bill Detail Modal */}
+        {/* QFT 查看详情：单一滚动分区，顺序为 基本信息 → 明细 → 流水汇总 → 备注 → 图片 → 催收记录 */}
         <QftDetailModal
           open={Boolean(billDetail)}
-          title={`账单详情 · ${billDetail?.billCode || ''}`}
-          subtitle={billDetail?.propertyAddressSnapshot || '综合手工账单'}
+          title="查看详情"
+          subtitle={
+            billDetail
+              ? `${billDetail.billCode} · ${billDetail.propertyAddressSnapshot || '综合手工账单'}`
+              : undefined
+          }
           badges={
             billDetail
               ? (() => {
                   const sb = BILL_STATUS_BADGES[billDetail.billStatus] || BILL_STATUS_BADGES.PENDING;
                   return [
                     { label: billDetail.tradeDirection === 'PAYABLE' ? '应付账单' : '应收账单', className: 'rounded-full border border-[#bfd6ff] bg-[#e4eeff] px-2.5 py-0.5 text-[11px] font-medium text-[#185bb1]' },
-                    { label: sb.label, className: sb.className },
+                    { label: qftBillStatusText(billDetail), className: sb.className },
                     ...(billDetail.isFrozen ? [{ label: '已冻结', className: 'rounded-full border border-[#cbd5e1] bg-[#f1f5f9] px-2 py-0.5 text-[11px] text-[#475569]' }] : []),
                   ];
                 })()
@@ -2974,246 +3019,344 @@ function FinanceContent() {
               </>
             )
           }
-          tabs={[
-            { key: 'info', label: '基本信息' },
-            { key: 'items', label: '费用明细', count: billDetail?.items.length ?? 0 },
-            { key: 'flows', label: '关联流水', count: billDetail?.flows?.length ?? 0 },
-            { key: 'collections', label: '催收记录', count: billDetail?.collectionRecords?.length ?? 0 },
-          ]}
-          activeTab={billDetailTab}
-          onTabChange={(k) => setBillDetailTab(k as typeof billDetailTab)}
-          rightRail={
-            billDetail && (
-              <div className="space-y-3 text-[12px]">
-                <div className="rounded-lg border border-[#e2e8f0] bg-white p-3">
-                  <div className="mb-2 font-semibold text-[#191b2e]">账单金额概览</div>
-                  <div className="space-y-1.5 text-[#475569]">
-                    <div className="flex justify-between">
-                      <span>应收付总额</span>
-                      <span className="font-mono font-semibold text-[#191b2e]">¥{billDetail.receivableAmount}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>已核销实收付</span>
-                      <span className="font-mono font-semibold text-[#216c54]">¥{billDetail.realAmount}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>待核销欠款</span>
-                      <span className="font-mono font-semibold text-[#a43e42]">¥{billDetail.debtAmount}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>滞纳金</span>
-                      <span className="font-mono text-[#9a5b10]">¥{billDetail.lateFeeAmount}</span>
-                    </div>
-                  </div>
-                </div>
-                <div className="rounded-lg border border-[#e2e8f0] bg-white p-3 text-[#475569] space-y-1.5">
-                  <div className="flex justify-between">
-                    <span>应收付日</span>
-                    <span className="font-mono text-[#191b2e]">{billDetail.tradeDate}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>归属门店</span>
-                    <span className="text-[#191b2e]">{billDetail.store?.storeName || billDetail.storeName || '—'}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>房源编号</span>
-                    <span className="font-mono text-[#191b2e]">{billDetail.housing?.houseCode || billDetail.houseCode || '—'}</span>
-                  </div>
-                </div>
-              </div>
-            )
-          }
           onClose={() => setBillDetailId(null)}
         >
-          {billDetail && billDetailTab === 'info' && (
-            <div className="grid grid-cols-2 gap-3 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-4 text-[12.5px]">
-              <div>
-                <span className="text-[#647189]">账单来源：</span>
-                <strong className="text-[#191b2e]">
-                  {billDetail.sourceType ? BILL_SOURCE_LABELS[billDetail.sourceType] || billDetail.sourceType : '日常账单'}
-                </strong>
-              </div>
-              <div>
-                <span className="text-[#647189]">收付款人：</span>
-                <strong className="text-[#191b2e]">{billDetail.counterpartyName}</strong>
-              </div>
-              <div>
-                <span className="text-[#647189]">账期范围：</span>
-                <span className="font-mono text-[#191b2e]">
-                  {billDetail.billPeriodStart && billDetail.billPeriodEnd
-                    ? `${billDetail.billPeriodStart} ~ ${billDetail.billPeriodEnd}`
-                    : billDetail.billTerm || '—'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[#647189]">所属小区/区域：</span>
-                <span className="text-[#191b2e]">
-                  {billDetail.housing?.community?.name
-                    ? `${billDetail.housing.community.name}${billDetail.housing.community.areaName ? ` (${billDetail.housing.community.areaName})` : ''}`
-                    : billDetail.areaName || '—'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[#647189]">业务员 / 管家：</span>
-                <span className="text-[#191b2e]">
-                  {billDetail.salesman?.displayName || billDetail.salesmanName || '—'} / {billDetail.butler?.displayName || billDetail.butlerName || '—'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[#647189]">坏账 / 逾期：</span>
-                <span className="text-[#191b2e]">
-                  {billDetail.isBadDebt ? '坏账' : '正常'} · {billDetail.isOverdue ? `逾期 ${billDetail.overdueDays} 天` : '未逾期'}
-                </span>
-              </div>
-              <div className="col-span-2">
-                <span className="text-[#647189]">账单备注：</span>
-                <span className="text-[#475569]">{billDetail.remark || '—'}</span>
-              </div>
-            </div>
-          )}
-
-          {billDetail && billDetailTab === 'items' && (
-            <table className="mw-qft-table">
-              <thead>
-                <tr>
-                  <th>子项编号</th>
-                  <th>费用科目</th>
-                  <th>应收付金额</th>
-                  <th>已核销</th>
-                  <th>代金券/定金/优惠</th>
-                  <th>滞纳金</th>
-                  <th>承担方</th>
-                  <th>备注</th>
-                </tr>
-              </thead>
-              <tbody>
-                {billDetail.items.map((it) => (
-                  <tr key={it.id}>
-                    <td className="font-mono text-[#526077]">{it.billItemCode}</td>
-                    <td className="font-medium text-[#191b2e]">
-                      {it.subjectName || FEE_LEVEL1_LABELS[it.level1Code] || '综合费用'}
-                    </td>
-                    <td className="font-mono font-semibold text-[#191b2e]">¥{it.amount}</td>
-                    <td className="font-mono text-[#216c54]">¥{it.realAmount}</td>
-                    <td className="font-mono text-[#647189]">
-                      ¥{it.couponMoney} / ¥{it.earnestMoney} / ¥{it.discountMoney}
-                    </td>
-                    <td className="font-mono text-[#9a5b10]">¥{it.lateMoney}</td>
-                    <td>{COST_BEARING_LABELS[it.costBearingParty] || it.costBearingParty}</td>
-                    <td className="text-[#647189]">{it.remark || '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-
-          {billDetail && billDetailTab === 'flows' && (
-            <table className="mw-qft-table">
-              <thead>
-                <tr>
-                  <th>流水号</th>
-                  <th>收付方向</th>
-                  <th>支付方式</th>
-                  <th>核销分摊金额</th>
-                  <th>终审状态</th>
-                  <th>交易时间</th>
-                </tr>
-              </thead>
-              <tbody>
-                {!billDetail.flows || billDetail.flows.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-[#8b8fa3]">
-                      暂无关联实收付流水记录
-                    </td>
-                  </tr>
-                ) : (
-                  billDetail.flows.map((fl) => {
-                    const st = FLOW_STAGE_BADGES[fl.finalAuditStatus] || FLOW_STAGE_BADGES.PENDING;
-                    return (
-                      <tr key={`${fl.id}:${fl.billItemId}`}>
-                        <td className="font-mono font-semibold text-[#245ce5]">{fl.serialNumber}</td>
-                        <td>{fl.tradeDirection === 'PAYABLE' ? '支出' : '收入'}</td>
-                        <td>{PAYMENT_METHOD_LABELS[fl.paymentMethodCode] || fl.paymentMethodCode}</td>
-                        <td className="font-mono font-semibold text-[#191b2e]">¥{fl.allocatedAmount}</td>
-                        <td>
-                          <span className={st.className}>{st.label}</span>
-                        </td>
-                        <td className="font-mono text-[#647189]">{String(fl.transactionAt || '').slice(0, 16).replace('T', ' ')}</td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          )}
-
-          {billDetail && billDetailTab === 'collections' && (
-            <div className="space-y-3 text-[12.5px]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-semibold text-[#191b2e]">催收记录</div>
-                {hasPermission(AUTH_CODES.FINANCE_BILL_CREATE) && (
-                  <button
-                    type="button"
-                    onClick={() => openCollectionForm(billDetail)}
-                    className="text-[12px] font-medium text-[#245ce5] hover:underline"
-                  >
-                    添加催收记录
-                  </button>
-                )}
-              </div>
+          {billDetail && (
+            <div className="space-y-4 text-[12.5px]">
               {(() => {
-                const records = billDetail.collectionRecords ?? [];
-                if (records.length === 0) {
+                const billFullyReceived =
+                  !isMoneyRedacted(billDetail.realAmount) &&
+                  !isMoneyRedacted(billDetail.receivableAmount) &&
+                  Number(billDetail.realAmount) >= Number(billDetail.receivableAmount);
+                return (
+                  <>
+              {/* 基本信息 */}
+              <section aria-label="基本信息">
+                <h3 className="mb-2 text-[13px] font-semibold text-[#191b2e]">基本信息</h3>
+                <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-4">
+                  <div>
+                    <span className="text-[#647189]">待平账金额：</span>
+                    <strong className="font-mono text-[#191b2e]">
+                      {signedBillMoney(billDetail.tradeDirection, billDetail.debtAmount)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">物业地址：</span>
+                    <span className="text-[#191b2e]">{billDetail.propertyAddressSnapshot || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">收付状态：</span>
+                    <strong className="text-[#191b2e]">{qftBillStatusText(billDetail)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">应收款日：</span>
+                    <span className="font-mono text-[#191b2e]">{billDetail.tradeDate}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">店面：</span>
+                    <span className="text-[#191b2e]">
+                      {billDetail.store?.storeName || billDetail.storeName || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">账单周期：</span>
+                    <span className="font-mono text-[#191b2e]">
+                      {billDetail.billPeriodStart && billDetail.billPeriodEnd
+                        ? `${billDetail.billPeriodStart} ~ ${billDetail.billPeriodEnd}`
+                        : billDetail.billTerm || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">应收金额：</span>
+                    <strong className="font-mono text-[#191b2e]">
+                      {signedBillMoney(billDetail.tradeDirection, billDetail.receivableAmount)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">付款方姓名：</span>
+                    <span className="text-[#191b2e]">{billDetail.counterpartyName}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">账单编号：</span>
+                    <span className="font-mono text-[#191b2e]">{billDetail.billCode}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">已收金额：</span>
+                    <strong className="font-mono text-[#216c54]">
+                      {signedBillMoney(billDetail.tradeDirection, billDetail.realAmount)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">联系电话：</span>
+                    <span className="font-mono text-[#191b2e]">{billDetail.counterpartyPhone || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#647189]">账单来源：</span>
+                    <span className="text-[#191b2e]">
+                      {billDetail.sourceType ? BILL_SOURCE_LABELS[billDetail.sourceType] || billDetail.sourceType : '日常账单'}
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              {/* 明细 */}
+              <section aria-label="明细">
+                <h3 className="mb-2 text-[13px] font-semibold text-[#191b2e]">明细</h3>
+                <div className="overflow-hidden rounded-lg border border-[#e2e8f0]">
+                  <table className="mw-qft-table">
+                    <thead>
+                      <tr>
+                        <th>名称</th>
+                        <th>金额</th>
+                        <th>实收/待收</th>
+                        <th>应收款日</th>
+                        <th>备注</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {billDetail.items.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-4 py-8 text-center text-[#8b8fa3]">
+                            暂无费用明细
+                          </td>
+                        </tr>
+                      ) : (
+                        billDetail.items.map((it) => (
+                          <tr key={it.id}>
+                            <td className="font-medium text-[#191b2e]">
+                              {it.subjectName || FEE_LEVEL1_LABELS[it.level1Code] || '综合费用'}
+                            </td>
+                            <td className="font-mono font-semibold text-[#191b2e]">¥{it.amount}</td>
+                            <td className="font-mono text-[#475569]">
+                              {`(实收${it.realAmount} 待收${billFullyReceived ? '0.00' : billItemOutstanding(it)})`}
+                            </td>
+                            <td className="font-mono text-[#647189]">
+                              应收款日【{it.itemTradeDate || billDetail.tradeDate}】
+                            </td>
+                            <td className="text-[#647189]">
+                              {it.remark && <span className="mr-1">{it.remark}</span>}
+                              <button
+                                type="button"
+                                disabled
+                                title="待采集"
+                                className="cursor-not-allowed text-[#8b8fa3]"
+                              >
+                                添加备注
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* 流水汇总 */}
+              <section aria-label="流水汇总">
+                <h3 className="mb-2 text-[13px] font-semibold text-[#191b2e]">流水汇总</h3>
+                {(() => {
+                  const activeFlows = (billDetail.flows ?? []).filter((fl) => !fl.isReversed);
+                  if (activeFlows.length === 0) {
+                    return (
+                      <div className="rounded-lg border border-dashed border-[#dce4ec] bg-[#fafcff] px-4 py-6 text-center text-[#8b8fa3]">
+                        暂无流水
+                      </div>
+                    );
+                  }
+                  const grouped = new Map<
+                    string,
+                    {
+                      total: number;
+                      redacted: boolean;
+                      paymentMethodCode: string;
+                      transactionAt: string;
+                      remark: string | null;
+                    }
+                  >();
+                  for (const fl of activeFlows) {
+                    const redacted = isMoneyRedacted(fl.allocatedAmount);
+                    const existing = grouped.get(fl.id);
+                    if (existing) {
+                      existing.redacted = existing.redacted || redacted;
+                      if (!redacted) existing.total += Number(fl.allocatedAmount);
+                    } else {
+                      grouped.set(fl.id, {
+                        total: redacted ? 0 : Number(fl.allocatedAmount),
+                        redacted,
+                        paymentMethodCode: fl.paymentMethodCode,
+                        transactionAt: fl.transactionAt,
+                        remark: fl.remark ?? null,
+                      });
+                    }
+                  }
                   return (
-                    <div className="rounded-lg border border-dashed border-[#dce4ec] bg-[#fafcff] px-4 py-8 text-center text-[#8b8fa3]">
-                      暂无催收记录
+                    <div className="space-y-2">
+                      {Array.from(grouped.values()).map((flow, idx) => {
+                        const isIncome = flow.total >= 0;
+                        const date = String(flow.transactionAt || '').slice(0, 10);
+                        const amountText = flow.redacted ? '***元' : `${Math.abs(flow.total).toFixed(2)}元`;
+                        return (
+                          <div
+                            key={`${flow.paymentMethodCode}-${idx}`}
+                            className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2"
+                          >
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span className="text-[#475569]">{isIncome ? '已收入 ' : '已支出 '}</span>
+                              <strong className={isIncome ? 'font-mono text-[#216c54]' : 'font-mono text-[#a43e42]'}>
+                                {flow.redacted ? '' : isIncome ? '+' : '-'}
+                                {amountText}
+                              </strong>
+                              <span className="text-[#475569]">
+                                {` ${FLOW_PAYMENT_LABELS[flow.paymentMethodCode] || flow.paymentMethodCode}`}
+                              </span>
+                              <span className="font-mono text-[11px] text-[#647189]">【{date}】</span>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[#475569]">
+                              <span className="break-all">备注：{flow.remark || '—'}</span>
+                              <button
+                                type="button"
+                                disabled
+                                title="待采集"
+                                className="cursor-not-allowed text-[12px] text-[#8b8fa3]"
+                              >
+                                修改备注
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   );
-                }
-                const visible = collectionExpanded ? records : records.slice(0, 1);
-                return (
-                  <div className="space-y-2">
-                    {visible.map((record) => (
-                      <div
-                        key={record.id}
-                        className="flex items-start justify-between gap-3 rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2"
-                      >
+                })()}
+              </section>
+
+              {/* 备注 */}
+              <section aria-label="备注">
+                <h3 className="mb-2 text-[13px] font-semibold text-[#191b2e]">备注</h3>
+                <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2">
+                  <span className="whitespace-pre-wrap break-words text-[#475569]">
+                    {billDetail.remark || '暂无备注'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled
+                    title="待采集"
+                    className="shrink-0 cursor-not-allowed text-[12px] text-[#8b8fa3]"
+                  >
+                    添加备注
+                  </button>
+                </div>
+              </section>
+
+              {/* 图片 */}
+              <section aria-label="图片">
+                <h3 className="mb-2 text-[13px] font-semibold text-[#191b2e]">图片</h3>
+                <div className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-[#475569]">
+                  <div>最多上传30张</div>
+                  {(billDetail.evidencePictures?.length ?? 0) === 0 ? (
+                    <div className="mt-1 text-[#8b8fa3]">暂无图片</div>
+                  ) : (
+                    <div className="mt-1 flex flex-wrap gap-2">
+                      {billDetail.evidencePictures!.map((url, idx) => (
+                        <a
+                          key={`${url}-${idx}`}
+                          href={url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[#245ce5] hover:underline"
+                        >
+                          图片{idx + 1}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* 催收记录 */}
+              <section aria-label="催收记录">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-[13px] font-semibold text-[#191b2e]">催收记录</h3>
+                  {hasPermission(AUTH_CODES.FINANCE_BILL_CREATE) && (
+                    <button
+                      type="button"
+                      onClick={() => openCollectionForm(billDetail)}
+                      className="text-[12px] font-medium text-[#245ce5] hover:underline"
+                    >
+                      添加催收记录
+                    </button>
+                  )}
+                </div>
+                {(() => {
+                  const records = billDetail.collectionRecords ?? [];
+                  if (records.length === 0) {
+                    return (
+                      <div className="rounded-lg border border-dashed border-[#dce4ec] bg-[#fafcff] px-4 py-8 text-center text-[#8b8fa3]">
+                        暂无催收记录
+                      </div>
+                    );
+                  }
+                  const visible = collectionExpanded ? records : records.slice(0, 1);
+                  return (
+                    <div className="space-y-2">
+                      {visible.map((record) => (
+                        <div
+                          key={record.id}
+                          className="flex items-start justify-between gap-3 rounded-[10px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setCollectionExpanded((prev) => !prev)}
+                            aria-label={`查看催收过程 ${record.registeredAt}`}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <span className="font-medium text-[#191b2e]">{record.registeredByName || '—'}</span>
+                              <span className="font-mono text-[11px] text-[#647189]">{record.registeredAt}</span>
+                            </div>
+                            <div className="mt-1 whitespace-pre-wrap break-words text-[#475569]">
+                              {record.remark || '—'}
+                            </div>
+                          </button>
+                          {hasPermission(AUTH_CODES.FINANCE_BILL_VIEW) && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteCollectionRecord(record.id)}
+                              aria-label={`删除催收记录 ${record.registeredAt}`}
+                              className="shrink-0 rounded-[6px] px-2 py-1 text-[12px] text-[#a43e42] hover:bg-[#fff1f0]"
+                            >
+                              删除
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      {records.length > 1 && (
                         <button
                           type="button"
                           onClick={() => setCollectionExpanded((prev) => !prev)}
-                          aria-label={`查看催收过程 ${record.registeredAt}`}
-                          className="min-w-0 flex-1 text-left"
+                          className="text-[12px] text-[#245ce5] hover:underline"
                         >
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                            <span className="font-medium text-[#191b2e]">{record.registeredByName || '—'}</span>
-                            <span className="font-mono text-[11px] text-[#647189]">{record.registeredAt}</span>
-                          </div>
-                          <div className="mt-1 whitespace-pre-wrap break-words text-[#475569]">
-                            {record.remark || '—'}
-                          </div>
+                          {collectionExpanded ? '收起催收过程' : `查看全部催收过程（${records.length}）`}
                         </button>
-                        {hasPermission(AUTH_CODES.FINANCE_BILL_VIEW) && (
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteCollectionRecord(record.id)}
-                            aria-label={`删除催收记录 ${record.registeredAt}`}
-                            className="shrink-0 rounded-[6px] px-2 py-1 text-[12px] text-[#a43e42] hover:bg-[#fff1f0]"
-                          >
-                            删除
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                    {records.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setCollectionExpanded((prev) => !prev)}
-                        className="text-[12px] text-[#245ce5] hover:underline"
-                      >
-                        {collectionExpanded ? '收起催收过程' : `查看全部催收过程（${records.length}）`}
-                      </button>
-                    )}
-                  </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </section>
+
+              {/* 7.1 底部入口：本 PR 只保证入口与文案，不改写库语义，测试不点击 */}
+              <div className="border-t border-[#edf1f7] pt-3">
+                <button
+                  type="button"
+                  disabled
+                  title="待采集（本次不写库）"
+                  className="mw-btn-primary px-3.5 py-2 text-[13px]"
+                >
+                  恢复为未收
+                </button>
+              </div>
+                  </>
                 );
               })()}
             </div>

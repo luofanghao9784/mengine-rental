@@ -322,6 +322,24 @@ export function calculateTenantCheckoutSettlement(input: TenantCheckoutSettlemen
   };
 }
 
+/**
+ * 租客退房结算流水备注。
+ *
+ * 7.3 已采：按系统给定行顺序逐条编号，不按金额正负重排；
+ * 退还类（预存/押金等）记为负数，收费类记为正数。
+ */
+export function formatTenantCheckoutSettlementRemark(
+  lines: ReadonlyArray<Pick<TenantCheckoutSettlementLine, 'feeName' | 'amount' | 'side'>>,
+): string {
+  return lines
+    .filter((line) => toDecimal(line.amount).gt(0))
+    .map((line, index) => {
+      const signed = line.side === 'REFUND' ? `-${toMoneyStr(line.amount)}` : toMoneyStr(line.amount);
+      return `${index + 1}.【${line.feeName}】${signed}`;
+    })
+    .join(';');
+}
+
 /** 注释中的金额数字替换为 REDACTED_MONEY，避免无金额权限者从注释反推 */
 export function redactSettlementCommentNumbers(comment: string): string {
   return comment.replace(/\d+(?:\.\d+)?/g, REDACTED_MONEY);

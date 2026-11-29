@@ -119,6 +119,9 @@ interface BillFixture {
   isBadDebt?: boolean;
   isFrozen?: boolean;
   remark?: string | null;
+  evidencePictures?: string[];
+  receivedWithoutFlow?: boolean;
+  counterpartyPhone?: string | null;
   version: number;
 }
 
@@ -247,6 +250,7 @@ function fixtureFlow(overrides: Partial<FlowFixture> = {}): FlowFixture {
 let billCatalog: BillFixture[] = [];
 let flowCatalog: FlowFixture[] = [];
 let collectionCatalog: CollectionRecordFixture[] = [];
+let detailOverrides: Record<string, unknown> = {};
 
 function fixtureCollectionRecord(overrides: Partial<CollectionRecordFixture> = {}): CollectionRecordFixture {
   return {
@@ -257,6 +261,26 @@ function fixtureCollectionRecord(overrides: Partial<CollectionRecordFixture> = {
     registeredAt: '2026-11-29',
     remark: '测试-勿用 第一次催收',
     createdAt: '2026-11-29T09:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function fixtureBillItem(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'item-1',
+    billItemCode: 'ITEM-001',
+    level1Code: 'RENT',
+    level2Code: 'rent',
+    subjectName: '房租',
+    remark: null,
+    amount: '100.00',
+    realAmount: '0.00',
+    couponMoney: '0.00',
+    earnestMoney: '0.00',
+    discountMoney: '0.00',
+    rentFreeMoney: '0.00',
+    lateMoney: '0.00',
+    costBearingParty: 'TENANT',
     ...overrides,
   };
 }
@@ -284,6 +308,12 @@ function buttonsByText(scope: ParentNode, name: string): HTMLButtonElement[] {
 function buttonByText(scope: ParentNode, name: string): HTMLButtonElement {
   const found = buttonsByText(scope, name)[0];
   if (!found) throw new Error(`找不到按钮：${name}`);
+  return found;
+}
+
+function rowByText(scope: ParentNode, text: string): HTMLTableRowElement {
+  const found = Array.from(scope.querySelectorAll('tr')).find((tr) => tr.textContent?.includes(text));
+  if (!found) throw new Error(`找不到行：${text}`);
   return found;
 }
 
@@ -338,6 +368,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     billCatalog = [fixtureBill()];
     flowCatalog = [fixtureFlow()];
     collectionCatalog = [];
+    detailOverrides = {};
     navState.searchParams = new URLSearchParams('tab=bills');
     navState.replace.mockReset();
     authState.allowed = new Set<string>(Object.values(AUTH_CODES));
@@ -353,10 +384,11 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
       if (path === '/api/v1/finance/bills/bill-1') {
         return {
           data: {
-            ...fixtureBill(),
+            ...(billCatalog[0] ?? fixtureBill()),
             items: [],
             flows: [],
             collectionRecords: collectionCatalog,
+            ...detailOverrides,
           },
         };
       }
@@ -711,20 +743,134 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     await mount('bills');
     await click(buttonsByText(host, '查看')[0]!);
 
-    const collectionTab = Array.from(host.querySelectorAll('button')).find((button) =>
-      button.textContent?.startsWith('催收记录'),
-    );
-    expect(collectionTab).toBeDefined();
-    await click(collectionTab!);
-
-    expect(host.textContent).toContain('添加催收记录');
-    expect(host.textContent).toContain('测试-勿用 第二次催收');
-    expect(host.textContent).not.toContain('测试-勿用 第一次催收');
+    const detailDialog = host.querySelector('[role="dialog"][aria-label="查看详情"]');
+    expect(detailDialog).not.toBeNull();
+    expect(detailDialog!.textContent).toContain('添加催收记录');
+    expect(detailDialog!.textContent).toContain('测试-勿用 第二次催收');
+    expect(detailDialog!.textContent).not.toContain('测试-勿用 第一次催收');
 
     await click(buttonByText(host, '查看全部催收过程（2）'));
     expect(host.textContent).toContain('测试-勿用 第一次催收');
 
     await click(buttonByText(host, '添加催收记录'));
     expect(host.querySelector('[role="dialog"][aria-label="催收记录"]')).not.toBeNull();
+  });
+
+  it('查看详情按已采顺序铺开六个分区，基本信息字段齐全，底部「恢复为未收」可见但不写库', async () => {
+    detailOverrides = {
+      counterpartyPhone: '138****0000',
+      remark: '测试-勿用 账单备注',
+      items: [fixtureBillItem({ remark: '测试-勿用 明细备注' })],
+      flows: [],
+      collectionRecords: [fixtureCollectionRecord()],
+      evidencePictures: [],
+    };
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+
+    const dialog = host.querySelector('[role="dialog"][aria-label="查看详情"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector('button[aria-label="关闭详情弹窗"]')).not.toBeNull();
+    const sections = Array.from(dialog!.querySelectorAll('section')).map((s) => s.getAttribute('aria-label'));
+    expect(sections).toEqual(['基本信息', '明细', '流水汇总', '备注', '图片', '催收记录']);
+    expect(dialog!.textContent?.includes('费用明细')).toBe(false);
+    expect(dialog!.textContent?.includes('关联流水')).toBe(false);
+
+    const basicLabels = Array.from(
+      dialog!.querySelectorAll('section[aria-label="基本信息"] > div > div'),
+    ).map((field) => field.querySelector('span')?.textContent);
+    expect(basicLabels).toEqual([
+      '待平账金额：',
+      '物业地址：',
+      '收付状态：',
+      '应收款日：',
+      '店面：',
+      '账单周期：',
+      '应收金额：',
+      '付款方姓名：',
+      '账单编号：',
+      '已收金额：',
+      '联系电话：',
+      '账单来源：',
+    ]);
+    expect(dialog!.textContent?.includes('138****0000')).toBe(true);
+
+    const restore = buttonsByText(dialog!, '恢复为未收');
+    expect(restore).toHaveLength(1);
+    expect(restore[0]!.disabled).toBe(true);
+    expect(restore[0]!.title).toBe('待采集（本次不写库）');
+
+    expect(buttonsByText(dialog!, '添加催收记录')).toHaveLength(1);
+    expect(buttonsByText(dialog!, '修改备注')).toHaveLength(0);
+    expect(apiCallsTo('/api/v1/finance/bills/bill-1/settle')).toHaveLength(0);
+    expect(apiCallsTo('/api/v1/finance/bills/bill-1')).toHaveLength(1);
+  });
+
+  it('流水汇总按已采形态展示已收入、交易方式、日期、备注与「修改备注」', async () => {
+    const settlementRemark =
+      '1.【预存水费】-100.00;2.【押金】-900.00;3.【保洁费】60.00;4.【预存电费】-0.31;5.【水费】287.00;6.【违约金】900.00;7.【超期房租】136.73;8.【物管费】14.65';
+    detailOverrides = {
+      items: [fixtureBillItem()],
+      flows: [
+        {
+          id: 'flow-1',
+          billItemId: 'item-1',
+          serialNumber: 'FLOW-001',
+          tradeDirection: 'RECEIVABLE',
+          paymentMethodCode: 'online_collect',
+          allocatedAmount: '398.07',
+          finalAuditStatus: 'APPROVED',
+          isReversed: false,
+          transactionAt: '2026-11-29T10:00:00.000Z',
+          remark: settlementRemark,
+        },
+      ],
+      collectionRecords: [],
+    };
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+
+    const dialog = host.querySelector('[role="dialog"][aria-label="查看详情"]')!;
+    const flowSection = dialog.querySelector('section[aria-label="流水汇总"]')!;
+    expect(flowSection.textContent?.includes('已收入 +398.07元 线上收款【2026-11-29】')).toBe(true);
+    const remark = flowSection.querySelector('.break-all');
+    expect(remark?.textContent).toBe(`备注：${settlementRemark}`);
+    expect(buttonsByText(flowSection, '修改备注')).toHaveLength(1);
+  });
+
+  it('已收但无流水：详情已收金额与应收一致、流水汇总暂无流水，列表实收付金额显示 0', async () => {
+    billCatalog = [
+      fixtureBill({
+        receivableAmount: '699.05',
+        realAmount: '699.05',
+        debtAmount: '0.00',
+        billStatus: 'SETTLED',
+        receivedWithoutFlow: true,
+      }),
+    ];
+    detailOverrides = {
+      items: [
+        fixtureBillItem({ id: 'item-rent', billItemCode: 'ITEM-RENT', subjectName: '房租', amount: '631.40' }),
+        fixtureBillItem({ id: 'item-mgmt', billItemCode: 'ITEM-MGMT', subjectName: '物管费', amount: '67.65' }),
+      ],
+      flows: [],
+      collectionRecords: [
+        fixtureCollectionRecord({ id: 'collection-2', remark: '测试-勿用 运营费扣除' }),
+      ],
+    };
+    await mount('bills');
+
+    const row = rowByText(host, 'TEST-H-1');
+    expect(row.cells[13]!.textContent).toBe('¥0.00');
+
+    await click(buttonsByText(host, '查看')[0]!);
+    const dialog = host.querySelector('[role="dialog"][aria-label="查看详情"]')!;
+    const basic = dialog.querySelector('section[aria-label="基本信息"]')!;
+    expect(basic.textContent?.includes('收付状态：已收款')).toBe(true);
+    expect(basic.textContent?.includes('已收金额：+¥699.05')).toBe(true);
+    expect(dialog.querySelector('section[aria-label="流水汇总"]')!.textContent?.includes('暂无流水')).toBe(true);
+    expect(dialog.textContent?.includes('(实收0.00 待收0.00)')).toBe(true);
+    expect(dialog.textContent?.includes('测试-勿用 运营费扣除')).toBe(true);
+    expect(apiCallsTo('/api/v1/finance/bills/bill-1/settle')).toHaveLength(0);
   });
 });
