@@ -13,6 +13,7 @@ import {
   QftFinanceFlowsPanel,
   QftOtherPlansPanel,
 } from './qft-room-detail-finance';
+import { QftCheckoutExchangePanel, QftRenewalPanel, QftSubleasePanel } from './qft-room-detail-lifecycle';
 import {
   QftAuditLogsPanel,
   QftCleaningsPanel,
@@ -231,6 +232,9 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
   const otherPlanCount = data?.tabCounts?.other_plans ?? 0;
   const financeFlowCount = data?.tabCounts?.finance_flows ?? 0;
   const arrearsCount = data?.tabCounts?.arrears ?? 0;
+  const checkoutExchangeCount = data?.tabCounts?.checkout_exchange ?? 0;
+  const subleaseCount = data?.tabCounts?.sublease ?? 0;
+  const renewalCount = data?.tabCounts?.renewal ?? 0;
   const repairCount = data?.tabCounts?.repairs ?? 0;
   const cleaningCount = data?.tabCounts?.cleanings ?? 0;
   const couponCount = data?.tabCounts?.coupons ?? 0;
@@ -489,6 +493,14 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
       {data && activeTab === 'arrears' && (
         <QftArrearsPanel hasTenant={hasTenant} total={arrearsCount} />
       )}
+
+      {data && activeTab === 'checkout_exchange' && (
+        <QftCheckoutExchangePanel total={checkoutExchangeCount} />
+      )}
+
+      {data && activeTab === 'sublease' && <QftSubleasePanel total={subleaseCount} />}
+
+      {data && activeTab === 'renewal' && <QftRenewalPanel total={renewalCount} />}
 
       {data && !QFT_ROOM_DETAIL_IMPLEMENTED.includes(activeTab) && (
         <PlaceholderPane tabLabel={activeTabLabel} />
