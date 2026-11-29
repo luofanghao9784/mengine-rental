@@ -56,6 +56,18 @@ describe('第 7 批 7.2：逾期费设置默认值、保存校验与落库（D24
     });
   }
 
+  async function putStoreOverdueFee(storeId: string, overdueFee: Record<string, unknown>, token: string) {
+    return req('PUT', `/api/v1/rules/STORE/${storeId}`, {
+      token,
+      body: {
+        ruleDomain: RULE_DOMAIN,
+        businessType: null,
+        ruleKey: RULE_KEY,
+        rulePayload: { overdueFee },
+      },
+    });
+  }
+
   async function readCompanyRule() {
     return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.businessRuleConfig.findUnique({
@@ -139,7 +151,7 @@ describe('第 7 批 7.2：逾期费设置默认值、保存校验与落库（D24
       token: adminToken,
       body: { mode: 'COMPANY' },
     });
-    expect([200, 201]).toContain(setCtx.status);
+    expect(setCtx.status).toBe(200);
 
     const agentAuth = await app.inject({
       method: 'POST',
@@ -205,11 +217,16 @@ describe('第 7 批 7.2：逾期费设置默认值、保存校验与落库（D24
     expect(overdue.recalcExisting).toBe('YES');
     expect(overdue.accountPeriod).toBe('LATEST_UNPAID');
     expect(overdue.depositScope).toBe('EXCLUDE_DEPOSIT');
-    expect(overdue.unified).toMatchObject({
+    expect(overdue.unified).toEqual({
       startFrom: 'RECEIVABLE_TIME',
       days: '7',
       basis: 'OUTSTANDING',
       rates: { outstanding: '0.5', receivable: '', monthlyRent: '' },
+    });
+    expect(overdue.separate).toEqual({
+      rent: { startFrom: '', days: '', basis: '', rates: { outstanding: '', receivable: '', monthlyRent: '' } },
+      otherFee: { startFrom: '', days: '', basis: '', rates: { outstanding: '', receivable: '', monthlyRent: '' } },
+      onAccount: { startFrom: '', days: '', basis: '', rates: { outstanding: '', receivable: '', monthlyRent: '' } },
     });
 
     const effective = await req('GET', '/api/v1/rules/effective?ruleDomain=RENTAL_DEFAULT', {
@@ -251,6 +268,15 @@ describe('第 7 批 7.2：逾期费设置默认值、保存校验与落库（D24
       { enabled: true, mode: 'UNIFIED', feeTypes: ['RENT'] },
       agentToken,
     );
-    expect([401, 403]).toContain(res.status);
+    expect(res.status).toBe(403);
+  });
+
+  it('无门店级规则权限的人提交非法逾期费时先返回 403 而不是 400', async () => {
+    const res = await putStoreOverdueFee(
+      DEMO_IDS.storePudong,
+      { enabled: true, mode: 'UNIFIED', feeTypes: [] },
+      agentToken,
+    );
+    expect(res.status, JSON.stringify(res.json)).toBe(403);
   });
 });

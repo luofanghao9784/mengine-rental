@@ -31,6 +31,20 @@ function buttonByText(host: ParentNode, text: string): HTMLButtonElement {
   return found;
 }
 
+function elementByExactText(host: ParentNode, text: string): HTMLElement {
+  const found = Array.from(host.querySelectorAll<HTMLElement>('*')).find(
+    (el) => el.children.length === 0 && el.textContent?.trim() === text,
+  );
+  if (!found) throw new Error(`找不到精确文本：${text}`);
+  return found;
+}
+
+function elementsByExactText(host: ParentNode, text: string): HTMLElement[] {
+  return Array.from(host.querySelectorAll<HTMLElement>('*')).filter(
+    (el) => el.children.length === 0 && el.textContent?.trim() === text,
+  );
+}
+
 function comboboxByLabel(host: ParentNode, label: string): HTMLElement {
   const found = host.querySelector(`[role="combobox"][aria-label="${label}"]`);
   if (!(found instanceof HTMLElement)) throw new Error(`找不到下拉：${label}`);
@@ -75,13 +89,13 @@ describe('偏好设置 - 逾期费设置（D24）', () => {
   it('默认关闭，关闭时只有开关，没有其它字段', async () => {
     await renderAndOpenBillSettings();
     const section = inputByTestId<HTMLElement>(host, 'overdue-fee-settings');
-    expect(section.textContent).toContain('逾期费设置');
-    expect(section.textContent).toContain('设置后第二天生效');
-    expect(section.textContent).toContain('启用应收账单逾期费');
+    expect(elementByExactText(section, '逾期费设置').tagName).toBe('H5');
+    expect(elementByExactText(section, '设置后第二天生效').tagName).toBe('SPAN');
+    expect(elementByExactText(section, '启用应收账单逾期费').tagName).toBe('SPAN');
     const toggle = inputByTestId<HTMLInputElement>(host, 'overdue-enabled');
     expect(toggle.checked).toBe(false);
     expect(host.querySelector('[data-testid="overdue-fee-fields"]')).toBeNull();
-    expect(section.textContent).not.toContain('已收部分');
+    expect(elementsByExactText(section, '已收部分')).toEqual([]);
   });
 
   it('打开后字段顺序与默认值符合采集原文，未勾费用类型保存时提示原文且不写库', async () => {
@@ -92,23 +106,25 @@ describe('偏好设置 - 逾期费设置（D24）', () => {
 
     const fields = inputByTestId<HTMLElement>(host, 'overdue-fee-fields');
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-received-part').checked).toBe(true);
-    expect(comboboxByLabel(host, '已收部分账期口径').textContent).toContain('账期');
-    expect(fields.textContent).toContain('不再产生逾期费');
+    expect(comboboxByLabel(host, '已收部分账期口径').textContent).toBe('账期');
+    expect(elementByExactText(fields, '不再产生逾期费').tagName).toBe('SPAN');
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-mode-unified').checked).toBe(true);
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-mode-separate').checked).toBe(false);
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-type-RENT').checked).toBe(false);
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-type-OTHER_FEE').checked).toBe(false);
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-type-ON_ACCOUNT').checked).toBe(false);
-    expect(comboboxByLabel(host, '逾期费起算时间').textContent).toContain('请选择');
+    expect(comboboxByLabel(host, '逾期费起算时间').textContent).toBe('请选择');
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-unified-block-days').value).toBe('');
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-unified-block-basis-OUTSTANDING').checked).toBe(false);
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-unified-block-basis-RECEIVABLE').checked).toBe(false);
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-unified-block-basis-MONTHLY_RENT').checked).toBe(false);
-    expect(comboboxByLabel(host, '对应账期').textContent).toContain('最近未收账期');
-    expect(comboboxByLabel(host, '押金口径').textContent).toContain('不含押金');
+    expect(comboboxByLabel(host, '对应账期').textContent).toBe('最近未收账期');
+    expect(comboboxByLabel(host, '押金口径').textContent).toBe('不含押金');
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-recalc-yes').checked).toBe(true);
-    expect(inputByTestId<HTMLElement>(host, 'overdue-fee-explain').textContent).toContain(EXPLAIN_TEXT);
-    expect(fields.textContent).not.toContain('上限');
+    const explain = inputByTestId<HTMLElement>(host, 'overdue-fee-explain');
+    expect(explain.firstElementChild?.textContent).toBe('功能说明：');
+    expect(explain.lastChild?.textContent).toBe(EXPLAIN_TEXT);
+    expect(elementsByExactText(fields, '上限')).toEqual([]);
 
     await act(async () => {
       buttonByText(host, '保存').click();
@@ -116,8 +132,12 @@ describe('偏好设置 - 逾期费设置（D24）', () => {
 
     expect(apiRequest).not.toHaveBeenCalled();
     const prompt = inputByTestId<HTMLElement>(host, 'overdue-validation-prompt');
-    expect(prompt.textContent).toContain('系统提示');
-    expect(prompt.textContent).toContain(VALIDATION_TEXT);
+    const promptTitle = prompt.querySelector('h4');
+    expect(promptTitle).toBeInstanceOf(HTMLHeadingElement);
+    expect(promptTitle?.textContent).toBe('系统提示');
+    const promptBody = prompt.querySelector('p');
+    expect(promptBody).toBeInstanceOf(HTMLParagraphElement);
+    expect(promptBody?.textContent).toBe(VALIDATION_TEXT);
   });
 
   it('按账单类型单独设置：房租块多「按当月租金」，其他费与挂账没有', async () => {
@@ -133,15 +153,18 @@ describe('偏好设置 - 逾期费设置（D24）', () => {
     const rent = inputByTestId<HTMLElement>(host, 'overdue-separate-rent');
     const otherFee = inputByTestId<HTMLElement>(host, 'overdue-separate-other-fee');
     const onAccount = inputByTestId<HTMLElement>(host, 'overdue-separate-on-account');
-    expect(rent.textContent).toContain('房租');
-    expect(rent.textContent).toContain('按账单待收金额');
-    expect(rent.textContent).toContain('按账单应收金额');
-    expect(rent.textContent).toContain('按当月租金');
-    expect(otherFee.textContent).toContain('其他费');
-    expect(otherFee.textContent).not.toContain('按当月租金');
-    expect(onAccount.textContent).toContain('挂账');
-    expect(onAccount.textContent).not.toContain('按当月租金');
-    expect(inputByTestId<HTMLInputElement>(host, 'overdue-separate-rent-basis-MONTHLY_RENT')).toBeTruthy();
+    expect(elementByExactText(rent, '房租').tagName).toBe('DIV');
+    expect(elementByExactText(rent, '按账单待收金额').tagName).toBe('SPAN');
+    expect(elementByExactText(rent, '按账单应收金额').tagName).toBe('SPAN');
+    expect(elementByExactText(rent, '按当月租金').tagName).toBe('SPAN');
+    expect(elementByExactText(otherFee, '其他费').tagName).toBe('DIV');
+    expect(elementsByExactText(otherFee, '按当月租金')).toEqual([]);
+    expect(elementByExactText(onAccount, '挂账').tagName).toBe('DIV');
+    expect(elementsByExactText(onAccount, '按当月租金')).toEqual([]);
+    const monthlyRentRadio = inputByTestId<HTMLInputElement>(host, 'overdue-separate-rent-basis-MONTHLY_RENT');
+    expect(monthlyRentRadio).toBeInstanceOf(HTMLInputElement);
+    expect(monthlyRentRadio.type).toBe('radio');
+    expect(monthlyRentRadio.checked).toBe(false);
     expect(host.querySelector('[data-testid="overdue-separate-other-fee-basis-MONTHLY_RENT"]')).toBeNull();
     expect(host.querySelector('[data-testid="overdue-separate-on-account-basis-MONTHLY_RENT"]')).toBeNull();
     expect(inputByTestId<HTMLInputElement>(host, 'overdue-recalc-yes').checked).toBe(true);

@@ -2321,16 +2321,6 @@ export class PropertyService {
       );
     }
 
-    const rulePayload: Record<string, unknown> = { ...input.rulePayload };
-    if (input.ruleKey === 'qft_lease_preferences' && rulePayload.overdueFee !== undefined) {
-      const overdueFeeMessage = validateOverdueFeeConfig(rulePayload.overdueFee);
-      if (overdueFeeMessage) {
-        // 校验在写入之前完成，失败时不会把「启用应收账单逾期费」落库为开启。
-        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, overdueFeeMessage);
-      }
-      rulePayload.overdueFee = normalizeOverdueFeeConfig(rulePayload.overdueFee) as unknown as Prisma.InputJsonValue;
-    }
-
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       if (scopeType === 'STORE') {
         if ((tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP') && !tenant.isSuperManager) {
@@ -2370,6 +2360,17 @@ export class PropertyService {
           scopeId,
           '房间不存在或超出数据权限范围',
         );
+      }
+
+      // 权限与范围检查全部通过后才做逾期费校验/规范化，避免非法 payload 抢先返回 400。
+      const rulePayload: Record<string, unknown> = { ...input.rulePayload };
+      if (input.ruleKey === 'qft_lease_preferences' && rulePayload.overdueFee !== undefined) {
+        const overdueFeeMessage = validateOverdueFeeConfig(rulePayload.overdueFee);
+        if (overdueFeeMessage) {
+          // 校验在写入之前完成，失败时不会把「启用应收账单逾期费」落库为开启。
+          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, overdueFeeMessage);
+        }
+        rulePayload.overdueFee = normalizeOverdueFeeConfig(rulePayload.overdueFee) as unknown as Prisma.InputJsonValue;
       }
 
       const saved = await tx.businessRuleConfig.upsert({
