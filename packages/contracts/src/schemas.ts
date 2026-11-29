@@ -1897,6 +1897,19 @@ export const PropertyOwnershipSchema = z.object({
   certName: z.string().max(120).nullable().optional(),
   certNo: z.string().max(120).nullable().optional(),
   parcelRightNo: z.string().max(120).nullable().optional(),
+  houseSaleContract: z.string().max(255).nullable().optional(),
+  otherProofDocs: z.string().max(255).nullable().optional(),
+  certPhotoUrls: z.array(z.string()).default([]),
+  additionalOwners: z
+    .array(
+      z.object({
+        ownerName: z.string().max(120).nullable().optional(),
+        ownerIdType: z.string().max(32).nullable().optional(),
+        ownerIdCard: z.string().max(64).nullable().optional(),
+        ownerPhone: z.string().max(32).nullable().optional(),
+      }),
+    )
+    .optional(),
   entrustDocUrls: z.array(z.string()).default([]),
 });
 

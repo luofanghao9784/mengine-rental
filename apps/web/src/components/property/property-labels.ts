@@ -45,12 +45,15 @@ export const DECORATION_STATE_OPTIONS: Array<{ value: string; label: string }> =
   { value: 'NEW', label: '新装待配置' },
 ];
 
+/**
+ * 登记房东弹窗「房屋类型」选项（规格 1.1 / 第二轮 C）。
+ * 注意：这是房屋类型，不是「装修状态」；装修状态另见 DECORATION_STATE_OPTIONS。
+ */
 export const HOUSING_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '住宅', label: '住宅' },
-  { value: '公寓', label: '公寓' },
-  { value: '商住两用', label: '商住两用' },
-  { value: '别墅', label: '别墅' },
-  { value: '其他', label: '其他' },
+  { value: '毛坯房', label: '毛坯房' },
+  { value: '简装房', label: '简装房' },
+  { value: '改装房', label: '改装房' },
+  { value: '精装房', label: '精装房' },
 ];
 
 export const PRICE_UNIT_LABELS: Record<'PER_MONTH' | 'PER_SQM_MONTH' | 'PER_HALF_MONTH' | 'PER_DAY', string> = {
@@ -124,6 +127,21 @@ export const LANDLORD_REPAIR_PLAN_LABELS: Record<number, string> = {
   3: '首次房租扣现金',
   4: '公司全部承担',
   5: '房东每年支付',
+};
+
+/**
+ * 维修方案金额框联动（规格 1.1 第二轮 C）。
+ * editable=false 时金额框禁用且不提交金额；unit 为界面单位。
+ */
+export const LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG: Record<
+  number,
+  { editable: boolean; unit: string; field: 'amount' | 'days' }
+> = {
+  1: { editable: false, unit: '元', field: 'amount' },
+  2: { editable: true, unit: '天', field: 'days' },
+  3: { editable: true, unit: '元', field: 'amount' },
+  4: { editable: false, unit: '元', field: 'amount' },
+  5: { editable: true, unit: '元/年', field: 'amount' },
 };
 
 export const COST_METHOD_OPTIONS: Array<{ value: number; label: string }> = [

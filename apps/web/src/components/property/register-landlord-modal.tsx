@@ -28,18 +28,18 @@ import {
   flattenOrgTree,
   HOUSING_TYPE_OPTIONS,
   LANDLORD_OTHER_FEE_METHOD_OPTIONS,
+  LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG,
   LANDLORD_REPAIR_PLAN_LABELS,
   PAY_DAY_TYPE_LABELS,
   PAYMENT_PERIOD_OPTIONS,
   PRICE_UNIT_LABELS,
-  PROPERTY_OWNERSHIP_TYPE_LABELS,
   RENT_FREE_MODE_LABELS,
   type DictionaryTreeCategory,
   type OrgTreeNode,
 } from '@/components/property/property-labels';
 import { SearchableMemberSelect, type SearchableOption } from '@/components/property/searchable-member-select';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
-import { RegisterProjectStepBar, useRegisterFormUnsaved, type RegisterProjectWizardStep } from '@/components/qft/register-form-qft';
+import { RegisterProjectStepBar, RegisterUncollectedStepPlaceholder, useRegisterFormUnsaved, type RegisterProjectWizardStep } from '@/components/qft/register-form-qft';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
@@ -125,6 +125,8 @@ interface LandlordDetailResp {
   floorNumber: number | null;
   totalFloors: number | null;
   hasElevator: boolean;
+  housingType?: string | null;
+  decorationStateCode?: string | null;
   ownerFloorPrice: string | null;
   joePrice: string | null;
   extendType: number | null;
@@ -301,6 +303,8 @@ export function RegisterLandlordModal({
   const [businessType, setBusinessType] = useState<'WHOLE' | 'JOINT' | 'CENTRALIZED'>(defaultBusinessType);
   const [trustType, setTrustType] = useState<'LEASED_FROM_LANDLORD' | 'SELF_OWNED'>('LEASED_FROM_LANDLORD');
   const [wizardStep, setWizardStep] = useState<RegisterProjectWizardStep>(1);
+  /** 合租「核对账单后下一步」的最小衔接：第 2 步分配房间待核，占位不编字段 */
+  const [jointStep, setJointStep] = useState<1 | 2>(1);
   /** 继续登记：房东详情异步返回时勿把用户已前进到的第 3 步打回第 2 步 */
   const continueCentralizedHydratedRef = useRef(false);
   const formUnsaved = useRegisterFormUnsaved(open, mode === 'create');
@@ -321,7 +325,7 @@ export function RegisterLandlordModal({
   const [floorNumber, setFloorNumber] = useState('3');
   const [totalFloors, setTotalFloors] = useState('18');
   const [hasElevator, setHasElevator] = useState(true);
-  const [housingType, setHousingType] = useState('住宅');
+  const [housingType, setHousingType] = useState('毛坯房');
   const [insideAreaSqm, setInsideAreaSqm] = useState('88.00');
   const [bedroomCount, setBedroomCount] = useState(3);
   const [livingRoomCount, setLivingRoomCount] = useState(1);
@@ -369,14 +373,23 @@ export function RegisterLandlordModal({
   // Ownership sub-modal
   const [ownershipModalOpen, setOwnershipModalOpen] = useState(false);
   const [ownershipInfo, setOwnershipInfo] = useState({
-    ownerName: '',
-    ownerIdType: 'ID_CARD',
-    ownerIdCard: '',
-    ownerPhone: '',
     location: '',
     certName: '不动产权证',
     certNo: '',
     parcelRightNo: '',
+    houseSaleContract: '',
+    otherProofDocs: '',
+    ownerName: '',
+    ownerIdType: '身份证',
+    ownerIdCard: '',
+    ownerPhone: '',
+    additionalOwners: [] as Array<{
+      ownerName: string;
+      ownerPhone: string;
+      ownerIdType: string;
+      ownerIdCard: string;
+    }>,
+    certPhotoUrlsText: '',
     entrustDocUrlsText: '',
   });
 
@@ -578,6 +591,7 @@ export function RegisterLandlordModal({
     setOverlapConfirm(null);
     setRemakeBillPromptOpen(false);
     setWizardStep(continueCentralizedProject ? 2 : 1);
+    setJointStep(1);
 
     if (mode === 'create' && !continueCentralizedProject) {
       setBusinessType(defaultBusinessType);
@@ -640,6 +654,21 @@ export function RegisterLandlordModal({
       setExtendDirty(false);
       setPayeeBankDirty(false);
       setOwnershipDirty(false);
+      setOwnershipInfo({
+        location: '',
+        certName: '不动产权证',
+        certNo: '',
+        parcelRightNo: '',
+        houseSaleContract: '',
+        otherProofDocs: '',
+        ownerName: '',
+        ownerIdType: '身份证',
+        ownerIdCard: '',
+        ownerPhone: '',
+        additionalOwners: [],
+        certPhotoUrlsText: '',
+        entrustDocUrlsText: '',
+      });
       setEnterpriseDirty(false);
       if (initStore) {
         void fetchNextHouseCode(initStore, defaultBusinessType);
@@ -749,6 +778,8 @@ export function RegisterLandlordModal({
     setFloorNumber(initFloor);
     setTotalFloors(initTotalFloors);
     setHasElevator(landlordDetail.hasElevator);
+    setHousingType(landlordDetail.housingType || '毛坯房');
+    setDecorationStateCode(landlordDetail.decorationStateCode || 'FINE');
     setLandlordNature(landlordDetail.landlordNature || 'PERSONAL');
     const initLandlordName = landlordDetail.landlordName || '';
     setLandlordName(initLandlordName);
@@ -877,17 +908,46 @@ export function RegisterLandlordModal({
     setInternalRemark('');
 
     if (landlordDetail.propertyOwnershipMeta) {
-      const meta = landlordDetail.propertyOwnershipMeta as Record<string, string>;
+      const meta = landlordDetail.propertyOwnershipMeta as Record<string, unknown>;
+      const extraOwners = Array.isArray(meta.additionalOwners) ? meta.additionalOwners : [];
       setOwnershipInfo({
-        ownerName: meta.ownerName || '',
-        ownerIdType: meta.ownerIdType || 'ID_CARD',
-        ownerIdCard: meta.ownerIdCard || '',
-        ownerPhone: meta.ownerPhone || '',
-        location: meta.location || '',
-        certName: meta.certName || '不动产权证',
-        certNo: meta.certNo || '',
-        parcelRightNo: meta.parcelRightNo || '',
+        location: typeof meta.location === 'string' ? meta.location : '',
+        certName: typeof meta.certName === 'string' ? meta.certName : '不动产权证',
+        certNo: typeof meta.certNo === 'string' ? meta.certNo : '',
+        parcelRightNo: typeof meta.parcelRightNo === 'string' ? meta.parcelRightNo : '',
+        houseSaleContract: typeof meta.houseSaleContract === 'string' ? meta.houseSaleContract : '',
+        otherProofDocs: typeof meta.otherProofDocs === 'string' ? meta.otherProofDocs : '',
+        ownerName: typeof meta.ownerName === 'string' ? meta.ownerName : '',
+        ownerIdType: typeof meta.ownerIdType === 'string' ? meta.ownerIdType : '身份证',
+        ownerIdCard: typeof meta.ownerIdCardMasked === 'string' ? meta.ownerIdCardMasked : '',
+        ownerPhone: typeof meta.ownerPhoneMasked === 'string' ? meta.ownerPhoneMasked : '',
+        additionalOwners: extraOwners.map((row) => {
+          const item = (row && typeof row === 'object' ? row : {}) as Record<string, unknown>;
+          return {
+            ownerName: typeof item.ownerName === 'string' ? item.ownerName : '',
+            ownerPhone: typeof item.ownerPhoneMasked === 'string' ? item.ownerPhoneMasked : '',
+            ownerIdType: typeof item.ownerIdType === 'string' ? item.ownerIdType : '身份证',
+            ownerIdCard: typeof item.ownerIdCardMasked === 'string' ? item.ownerIdCardMasked : '',
+          };
+        }),
+        certPhotoUrlsText: Array.isArray(meta.certPhotoUrls) ? meta.certPhotoUrls.join('\n') : '',
         entrustDocUrlsText: Array.isArray(meta.entrustDocUrls) ? meta.entrustDocUrls.join('\n') : '',
+      });
+    } else {
+      setOwnershipInfo({
+        location: '',
+        certName: '不动产权证',
+        certNo: '',
+        parcelRightNo: '',
+        houseSaleContract: '',
+        otherProofDocs: '',
+        ownerName: '',
+        ownerIdType: '身份证',
+        ownerIdCard: '',
+        ownerPhone: '',
+        additionalOwners: [],
+        certPhotoUrlsText: '',
+        entrustDocUrlsText: '',
       });
     }
 
@@ -1079,6 +1139,56 @@ export function RegisterLandlordModal({
     }
   };
 
+  const splitOwnershipUrls = (value: string) =>
+    value
+      .split(/\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const sanitizeOwnershipText = (value: string) => {
+    const trimmed = value.trim();
+    if (trimmed.includes('*')) return undefined;
+    return trimmed || null;
+  };
+
+  const hasOwnershipData = () =>
+    Boolean(
+      ownershipInfo.ownerName.trim() ||
+        ownershipInfo.certNo.trim() ||
+        ownershipInfo.location.trim() ||
+        ownershipInfo.parcelRightNo.trim() ||
+        ownershipInfo.houseSaleContract.trim() ||
+        ownershipInfo.otherProofDocs.trim() ||
+        ownershipInfo.certPhotoUrlsText.trim() ||
+        ownershipInfo.entrustDocUrlsText.trim() ||
+        ownershipInfo.additionalOwners.some(
+          (row) => row.ownerName.trim() || row.ownerPhone.trim() || row.ownerIdCard.trim(),
+        ),
+    );
+
+  const buildOwnershipPayload = () => ({
+    ownerName: ownershipInfo.ownerName.trim() || null,
+    ownerIdType: ownershipInfo.ownerIdType.trim() || null,
+    ownerIdCard: sanitizeOwnershipText(ownershipInfo.ownerIdCard),
+    ownerPhone: sanitizeOwnershipText(ownershipInfo.ownerPhone),
+    location: ownershipInfo.location.trim() || null,
+    certName: ownershipInfo.certName.trim() || null,
+    certNo: ownershipInfo.certNo.trim() || null,
+    parcelRightNo: ownershipInfo.parcelRightNo.trim() || null,
+    houseSaleContract: sanitizeOwnershipText(ownershipInfo.houseSaleContract),
+    otherProofDocs: sanitizeOwnershipText(ownershipInfo.otherProofDocs),
+    certPhotoUrls: splitOwnershipUrls(ownershipInfo.certPhotoUrlsText),
+    entrustDocUrls: splitOwnershipUrls(ownershipInfo.entrustDocUrlsText),
+    additionalOwners: ownershipInfo.additionalOwners
+      .map((row) => ({
+        ownerName: row.ownerName.trim() || null,
+        ownerIdType: row.ownerIdType.trim() || null,
+        ownerIdCard: sanitizeOwnershipText(row.ownerIdCard),
+        ownerPhone: sanitizeOwnershipText(row.ownerPhone),
+      }))
+      .filter((row) => row.ownerName || row.ownerPhone || row.ownerIdCard),
+  });
+
   const buildPayload = (opts?: { includeRoomTypes?: boolean }) => {
     const includeRoomTypes = opts?.includeRoomTypes !== false;
     const mappedCentralizedRoomTypes =
@@ -1209,21 +1319,8 @@ export function RegisterLandlordModal({
           operatorIdCard: enterpriseInfo.operatorIdCard.trim() || null,
         };
       }
-      if (ownershipInfo.ownerName.trim() || ownershipInfo.certNo.trim()) {
-        payload.ownershipInfo = {
-          ownerName: ownershipInfo.ownerName.trim() || null,
-          ownerIdType: ownershipInfo.ownerIdType,
-          ownerIdCard: ownershipInfo.ownerIdCard.trim() || null,
-          ownerPhone: ownershipInfo.ownerPhone.trim() || null,
-          location: ownershipInfo.location.trim() || null,
-          certName: ownershipInfo.certName || null,
-          certNo: ownershipInfo.certNo.trim() || null,
-          parcelRightNo: ownershipInfo.parcelRightNo.trim() || null,
-          entrustDocUrls: ownershipInfo.entrustDocUrlsText
-            .split(/\n+/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        };
+      if (hasOwnershipData()) {
+        payload.ownershipInfo = buildOwnershipPayload();
       }
       if (payeeAccount.transferAccounts.trim() || payeeAccount.accountNumber.trim()) {
         payload.payeeAccount = {
@@ -1468,20 +1565,7 @@ export function RegisterLandlordModal({
         };
       }
       if (ownershipDirty) {
-        payload.ownershipInfo = {
-          ownerName: ownershipInfo.ownerName.trim() || null,
-          ownerIdType: ownershipInfo.ownerIdType,
-          ownerIdCard: ownershipInfo.ownerIdCard.trim() || null,
-          ownerPhone: ownershipInfo.ownerPhone.trim() || null,
-          location: ownershipInfo.location.trim() || null,
-          certName: ownershipInfo.certName || null,
-          certNo: ownershipInfo.certNo.trim() || null,
-          parcelRightNo: ownershipInfo.parcelRightNo.trim() || null,
-          entrustDocUrls: ownershipInfo.entrustDocUrlsText
-            .split(/\n+/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        };
+        payload.ownershipInfo = buildOwnershipPayload();
       }
       const payeeAccountsChanged =
         !isPayeeAccountRestricted &&
@@ -1662,6 +1746,15 @@ export function RegisterLandlordModal({
           }
         }
       }
+      if (extendType === 2 && (!Number.isFinite(extendLeaseDay) || extendLeaseDay <= 0)) {
+        return '合同结束延长时间必须填写大于 0 的天数';
+      }
+      if (
+        (extendType === 3 || extendType === 5) &&
+        (!extendRepairAmount.trim() || Number.isNaN(Number(extendRepairAmount)) || Number(extendRepairAmount) <= 0)
+      ) {
+        return '维修方案金额必须填写大于 0 的金额';
+      }
     }
     if (continueCentralizedProject && roomTypes.some((rt) => containsMaskMarker(rt.pricingAmount))) {
       return MASKED_ROOM_PRICE_MESSAGE;
@@ -1740,7 +1833,7 @@ export function RegisterLandlordModal({
     }
   };
 
-  const runCheckAndPreview = async (skipOverlap = false) => {
+  const runCheckAndPreview = async () => {
     const err = validateForm();
     if (err) {
       setErrorMsg(err);
@@ -1762,7 +1855,6 @@ export function RegisterLandlordModal({
       if (
         mode === 'create' &&
         !continueCentralizedProject &&
-        !skipOverlap &&
         trustType === 'LEASED_FROM_LANDLORD'
       ) {
         const overlapParams = new URLSearchParams({
@@ -1893,6 +1985,13 @@ export function RegisterLandlordModal({
   };
 
   const handleConfirmFromPreview = () => {
+    if (mode === 'create' && businessType === 'JOINT') {
+      // 合租第 2 步「分配房间」在全房通须保存后才能看到，完整表单待核。
+      // 这里只做最小衔接：关闭账单预览并进入占位步骤，不提交登记。
+      setBillPreviewOpen(false);
+      setJointStep(2);
+      return;
+    }
     if (mode === 'create') {
       void executeFinalSubmit();
       return;
@@ -1939,7 +2038,7 @@ export function RegisterLandlordModal({
             className="mw-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-[12.5px] font-medium"
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
-            {loading ? '提交保存中...' : isEditOrPerfect ? '确认保存修改' : '确认登记并生成账单'}
+            {loading ? '提交保存中...' : isEditOrPerfect ? '确认保存修改' : mode === 'create' && businessType === 'JOINT' ? '下一步：分配房间' : '确认登记并生成账单'}
           </button>
         ) : isCentralizedWizard && wizardStep < 3 ? (
           <div className="flex items-center gap-2">
@@ -1975,6 +2074,23 @@ export function RegisterLandlordModal({
                   : '下一步：分配房间'}
             </button>
           </div>
+        ) : mode === 'create' && businessType === 'JOINT' && jointStep === 2 ? (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setJointStep(1)}
+              className="mw-btn-secondary px-3.5 py-1.5 text-[12.5px]"
+            >
+              上一步
+            </button>
+            <button
+              type="button"
+              onClick={requestClose}
+              className="mw-btn-primary px-4 py-1.5 text-[12.5px] font-medium"
+            >
+              关闭
+            </button>
+          </div>
         ) : (
           <div className="flex items-center gap-2">
             {isCentralizedWizard && (
@@ -1985,7 +2101,7 @@ export function RegisterLandlordModal({
             <button
               type="button"
               disabled={loading || continueDetailLoadFailed}
-              onClick={() => void runCheckAndPreview(false)}
+              onClick={() => void runCheckAndPreview()}
               className="mw-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-[12.5px] font-medium"
             >
               <Sparkles className="h-3.5 w-3.5" />
@@ -1995,7 +2111,9 @@ export function RegisterLandlordModal({
                   ? '确认保存自持房源'
                   : isEditOrPerfect && (isPriceRestricted || isDepositRestricted)
                     ? '确认保存修改'
-                    : '核对账单后保存'}
+                    : mode === 'create' && businessType === 'JOINT'
+                      ? '核对账单后下一步'
+                      : '核对账单后保存'}
             </button>
           </div>
         )}
@@ -2018,6 +2136,27 @@ export function RegisterLandlordModal({
         steps={
           isCentralizedWizard && !billPreviewOpen ? (
             <RegisterProjectStepBar current={wizardStep} onStep={(step) => setWizardStep(step)} />
+          ) : mode === 'create' && businessType === 'JOINT' && !billPreviewOpen ? (
+            <nav aria-label="登记房东步骤" className="flex flex-wrap items-center gap-2 text-[12px]">
+              <span
+                className={`rounded-full px-3 py-1 font-medium ${
+                  jointStep === 1 ? 'bg-[#e4eeff] text-[#245ce5]' : 'bg-[var(--mw-canvas)] text-[var(--mw-ink-2)]'
+                }`}
+              >
+                1. 录入项目基本信息
+              </span>
+              <span className="text-[var(--mw-ink-3)]" aria-hidden>
+                →
+              </span>
+              <span
+                className={`rounded-full px-3 py-1 font-medium ${
+                  jointStep === 2 ? 'bg-[#e4eeff] text-[#245ce5]' : 'bg-[var(--mw-canvas)] text-[var(--mw-ink-3)]'
+                }`}
+              >
+                2. 分配房间
+              </span>
+              <span className="text-[11.5px] text-[#8b8fa3]">（第 2 步待核）</span>
+            </nav>
           ) : undefined
         }
         onClose={onClose}
@@ -2033,61 +2172,45 @@ export function RegisterLandlordModal({
                   role="dialog"
                   aria-modal="true"
                   onClick={(e) => e.stopPropagation()}
-                  className="w-full max-w-xl space-y-4 rounded-[18px] bg-white p-5 shadow-2xl text-[12px]"
+                  className="w-full max-w-3xl space-y-4 rounded-[18px] bg-white p-5 shadow-2xl text-[12px]"
                 >
                   <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2.5">
-                    <h4 className="text-[15px] font-semibold text-[#191b2e]">添加 / 编辑产权人及权证信息</h4>
+                    <h4 className="text-[15px] font-semibold text-[#191b2e]">产权信息</h4>
                     <button
                       type="button"
                       onClick={() => setOwnershipModalOpen(false)}
                       className="text-[#8b8fa3] hover:text-[#191b2e]"
+                      aria-label="关闭产权信息"
                     >
                       <X className="h-4 w-4" />
                     </button>
                   </div>
+
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="mb-1 block text-[#526077]">产权人姓名</label>
+                      <label className="mb-1 block text-[#526077]">坐落</label>
                       <input
-                        value={ownershipInfo.ownerName}
+                        value={ownershipInfo.location}
                         onChange={(e) => {
                           setOwnershipDirty(true);
-                          setOwnershipInfo((p) => ({ ...p, ownerName: e.target.value }));
+                          setOwnershipInfo((p) => ({ ...p, location: e.target.value }));
                         }}
                         className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[#526077]">产权人手机号</label>
+                      <label className="mb-1 block text-[#526077]">权属证明名称</label>
                       <input
-                        value={ownershipInfo.ownerPhone}
-                        onChange={(e) => {
-                          setOwnershipDirty(true);
-                          setOwnershipInfo((p) => ({ ...p, ownerPhone: e.target.value }));
-                        }}
-                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[#526077]">权证类型</label>
-                      <MwSelect
-                        size="sm"
                         value={ownershipInfo.certName}
                         onChange={(e) => {
                           setOwnershipDirty(true);
                           setOwnershipInfo((p) => ({ ...p, certName: e.target.value }));
                         }}
-                        className="w-full"
-                      >
-                        {PROPERTY_OWNERSHIP_TYPE_LABELS.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </MwSelect>
+                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
+                      />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[#526077]">产权证编号</label>
+                      <label className="mb-1 block text-[#526077]">权属证明编号</label>
                       <input
                         value={ownershipInfo.certNo}
                         onChange={(e) => {
@@ -2098,18 +2221,7 @@ export function RegisterLandlordModal({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-[#526077]">产权人证件号</label>
-                      <input
-                        value={ownershipInfo.ownerIdCard}
-                        onChange={(e) => {
-                          setOwnershipDirty(true);
-                          setOwnershipInfo((p) => ({ ...p, ownerIdCard: e.target.value }));
-                        }}
-                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[#526077]">宗地 / 丘地权号</label>
+                      <label className="mb-1 block text-[#526077]">丘权号</label>
                       <input
                         value={ownershipInfo.parcelRightNo}
                         onChange={(e) => {
@@ -2119,49 +2231,286 @@ export function RegisterLandlordModal({
                         className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
                       />
                     </div>
-                    <div className="col-span-2">
-                      <label className="mb-1 block text-[#526077]">房产证坐落地址</label>
+                    <div>
+                      <label className="mb-1 block text-[#526077]">房屋买卖合同</label>
                       <input
-                        value={ownershipInfo.location}
+                        value={ownershipInfo.houseSaleContract}
                         onChange={(e) => {
                           setOwnershipDirty(true);
-                          setOwnershipInfo((p) => ({ ...p, location: e.target.value }));
+                          setOwnershipInfo((p) => ({ ...p, houseSaleContract: e.target.value }));
                         }}
+                        placeholder="待采集：文件编号 / 链接"
+                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[#526077]">其他证明文件</label>
+                      <input
+                        value={ownershipInfo.otherProofDocs}
+                        onChange={(e) => {
+                          setOwnershipDirty(true);
+                          setOwnershipInfo((p) => ({ ...p, otherProofDocs: e.target.value }));
+                        }}
+                        placeholder="待采集：文件编号 / 链接"
                         className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
                       />
                     </div>
                   </div>
+
+                  <div className="space-y-2 rounded-[10px] border border-[#dce4ec] p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12px] font-medium text-[#191b2e]">产权人（4 列一组，可多组）</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOwnershipDirty(true);
+                          setOwnershipInfo((p) => ({
+                            ...p,
+                            additionalOwners: [
+                              ...p.additionalOwners,
+                              { ownerName: '', ownerPhone: '', ownerIdType: '身份证', ownerIdCard: '' },
+                            ],
+                          }));
+                        }}
+                        className="mw-btn-secondary px-2.5 py-1 text-[11.5px] text-[#245ce5]"
+                      >
+                        添加产权人
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[#526077]">产权人</label>
+                        <input
+                          value={ownershipInfo.ownerName}
+                          onChange={(e) => {
+                            setOwnershipDirty(true);
+                            setOwnershipInfo((p) => ({ ...p, ownerName: e.target.value }));
+                          }}
+                          className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[#526077]">联系电话</label>
+                        <input
+                          value={ownershipInfo.ownerPhone}
+                          onChange={(e) => {
+                            setOwnershipDirty(true);
+                            setOwnershipInfo((p) => ({ ...p, ownerPhone: e.target.value }));
+                          }}
+                          className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[#526077]">证件名称</label>
+                        <input
+                          value={ownershipInfo.ownerIdType}
+                          onChange={(e) => {
+                            setOwnershipDirty(true);
+                            setOwnershipInfo((p) => ({ ...p, ownerIdType: e.target.value }));
+                          }}
+                          placeholder="待采集：证件名称选项"
+                          className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[#526077]">证件号码</label>
+                        <input
+                          value={ownershipInfo.ownerIdCard}
+                          onChange={(e) => {
+                            setOwnershipDirty(true);
+                            setOwnershipInfo((p) => ({ ...p, ownerIdCard: e.target.value }));
+                          }}
+                          className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                        />
+                      </div>
+                      {ownershipInfo.additionalOwners.map((row, idx) => (
+                        <React.Fragment key={idx}>
+                          <div className="sm:col-span-4 grid grid-cols-1 gap-2 rounded-[8px] bg-[#f8fafc] p-2 sm:grid-cols-4">
+                            <input
+                              aria-label={`产权人${idx + 2}`}
+                              value={row.ownerName}
+                              placeholder="产权人"
+                              onChange={(e) => {
+                                setOwnershipDirty(true);
+                                setOwnershipInfo((p) => ({
+                                  ...p,
+                                  additionalOwners: p.additionalOwners.map((item, i) =>
+                                    i === idx ? { ...item, ownerName: e.target.value } : item,
+                                  ),
+                                }));
+                              }}
+                              className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2"
+                            />
+                            <input
+                              aria-label={`联系电话${idx + 2}`}
+                              value={row.ownerPhone}
+                              placeholder="联系电话"
+                              onChange={(e) => {
+                                setOwnershipDirty(true);
+                                setOwnershipInfo((p) => ({
+                                  ...p,
+                                  additionalOwners: p.additionalOwners.map((item, i) =>
+                                    i === idx ? { ...item, ownerPhone: e.target.value } : item,
+                                  ),
+                                }));
+                              }}
+                              className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                            />
+                            <input
+                              aria-label={`证件名称${idx + 2}`}
+                              value={row.ownerIdType}
+                              placeholder="证件名称"
+                              onChange={(e) => {
+                                setOwnershipDirty(true);
+                                setOwnershipInfo((p) => ({
+                                  ...p,
+                                  additionalOwners: p.additionalOwners.map((item, i) =>
+                                    i === idx ? { ...item, ownerIdType: e.target.value } : item,
+                                  ),
+                                }));
+                              }}
+                              className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2"
+                            />
+                            <div className="flex items-center gap-1">
+                              <input
+                                aria-label={`证件号码${idx + 2}`}
+                                value={row.ownerIdCard}
+                                placeholder="证件号码"
+                                onChange={(e) => {
+                                  setOwnershipDirty(true);
+                                  setOwnershipInfo((p) => ({
+                                    ...p,
+                                    additionalOwners: p.additionalOwners.map((item, i) =>
+                                      i === idx ? { ...item, ownerIdCard: e.target.value } : item,
+                                    ),
+                                  }));
+                                }}
+                                className="h-[30px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                              />
+                              <button
+                                type="button"
+                                aria-label={`删除产权人${idx + 2}`}
+                                onClick={() => {
+                                  setOwnershipDirty(true);
+                                  setOwnershipInfo((p) => ({
+                                    ...p,
+                                    additionalOwners: p.additionalOwners.filter((_, i) => i !== idx),
+                                  }));
+                                }}
+                                className="shrink-0 text-[#a43e42]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[#526077]">产权证照片</label>
+                      <button
+                        type="button"
+                        className="mw-btn-secondary px-3 py-1.5 text-[12px] text-[#245ce5]"
+                        onClick={() => undefined}
+                      >
+                        上传图片
+                      </button>
+                      <textarea
+                        value={ownershipInfo.certPhotoUrlsText}
+                        onChange={(e) => {
+                          setOwnershipDirty(true);
+                          setOwnershipInfo((p) => ({ ...p, certPhotoUrlsText: e.target.value }));
+                        }}
+                        placeholder="每行一个图片链接（上传限制待采集）"
+                        className="mt-2 h-16 w-full rounded-[6px] border border-[#dce4ec] px-2.5 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[#526077]">委托书</label>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled
+                          title="发布委托书待采集"
+                          className="mw-btn-secondary px-3 py-1.5 text-[12px] text-[#8b8fa3]"
+                        >
+                          发布委托书
+                        </button>
+                        <button
+                          type="button"
+                          className="mw-btn-secondary px-3 py-1.5 text-[12px] text-[#245ce5]"
+                          onClick={() => undefined}
+                        >
+                          上传委托书
+                        </button>
+                      </div>
+                      <textarea
+                        value={ownershipInfo.entrustDocUrlsText}
+                        onChange={(e) => {
+                          setOwnershipDirty(true);
+                          setOwnershipInfo((p) => ({ ...p, entrustDocUrlsText: e.target.value }));
+                        }}
+                        placeholder="每行一个委托书文件链接（上传限制待采集）"
+                        className="mt-2 h-16 w-full rounded-[6px] border border-[#dce4ec] px-2.5 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                  </div>
+
                   <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setOwnershipModalOpen(false)}
+                      className="mw-btn-secondary px-4 py-1.5 text-[12px]"
+                    >
+                      关闭
+                    </button>
                     <button
                       type="button"
                       onClick={() => setOwnershipModalOpen(false)}
                       className="mw-btn-primary px-4 py-1.5 text-[12px]"
                     >
-                      确认暂存
+                      确认
                     </button>
                   </div>
                 </div>
               </div>
             )}
 
-            <MwConfirmDialog
-              position="stacked"
-              open={Boolean(overlapConfirm?.open)}
-              title="检测到同址重叠托管房源"
-              description={
-                overlapConfirm
-                  ? `同小区门牌号存在 ${overlapConfirm.conflicts.length} 条日期重叠或已有房源记录（如 ${overlapConfirm.conflicts[0]?.houseCode} ${overlapConfirm.conflicts[0]?.doorNumber}）。是否仍继续核对账单并录入？`
-                  : ''
-              }
-              confirmText="继续核对账单"
-              cancelText="返回修改"
-              tone="primary"
-              onCancel={() => setOverlapConfirm(null)}
-              onConfirm={() => {
-                setOverlapConfirm(null);
-                void runCheckAndPreview(true);
-              }}
-            />
+            {overlapConfirm?.open && (
+              <div
+                className="absolute inset-0 z-40 flex items-center justify-center bg-[#191b2e]/40 p-4"
+                onClick={() => setOverlapConfirm(null)}
+              >
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-md space-y-4 rounded-[20px] bg-white p-6 shadow-2xl"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#fff1f0] text-[#a43e42]">
+                      <ShieldAlert className="h-4 w-4" />
+                    </div>
+                    <div className="space-y-1">
+                      <h3 className="text-[16px] font-semibold text-[#191b2e]">系统提示</h3>
+                      <p className="text-[13px] leading-relaxed text-[#526077]">该物业地址在整租中已存相同门牌号</p>
+                    </div>
+                  </div>
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setOverlapConfirm(null)}
+                      className="mw-btn-secondary px-3.5 py-2 text-[13px]"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <MwConfirmDialog
               position="stacked"
@@ -2194,6 +2543,9 @@ export function RegisterLandlordModal({
                   formUnsaved.markUnsaved();
                   setBusinessType(bt);
                   setWizardStep(1);
+                  setJointStep(1);
+                  setBillPreviewOpen(false);
+                  setBillPreview(null);
                   if (storeId) void fetchNextHouseCode(storeId, bt);
                 }}
                 className={`px-3 py-1 font-medium transition ${
@@ -2286,6 +2638,13 @@ export function RegisterLandlordModal({
                   </tbody>
                 </table>
               </div>
+            </div>
+          ) : mode === 'create' && businessType === 'JOINT' && jointStep === 2 ? (
+            <div className="space-y-3">
+              <RegisterUncollectedStepPlaceholder step={2} title="第 2 步：分配房间（待核）" />
+              <p className="text-[11.5px] text-[#647189]">
+                待核：合租第 2 步须保存后才能在全房通看到，本版本只保留步骤入口，不编造房间分配字段。
+              </p>
             </div>
           ) : isCentralizedWizard && wizardStep === 2 ? (
             <div className="space-y-4 rounded-[14px] border border-[#dce4ec] bg-white p-4">
@@ -2636,7 +2995,7 @@ export function RegisterLandlordModal({
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
                   <div>
                     <label className="mb-1 block text-[11.5px] text-[#526077]">房屋类型</label>
-                    <MwSelect size="sm" value={housingType} onChange={(e) => setHousingType(e.target.value)} className="w-full">
+                    <MwSelect size="sm" aria-label="房屋类型" value={housingType} onChange={(e) => setHousingType(e.target.value)} className="w-full">
                       {HOUSING_TYPE_OPTIONS.map((o) => (
                         <option key={o.value} value={o.value}>
                           {o.label}
@@ -3556,6 +3915,7 @@ export function RegisterLandlordModal({
                         <label className="mb-1 block text-[11.5px] text-[#526077]">房东维修 / 装修抵扣方案</label>
                         <MwSelect
                           size="sm"
+                          aria-label="维修方案"
                           value={String(extendType)}
                           onChange={(e) => {
                             setExtendDirty(true);
@@ -3570,34 +3930,40 @@ export function RegisterLandlordModal({
                           ))}
                         </MwSelect>
                       </div>
-                      {extendType === 2 && (
-                        <div>
-                          <label className="mb-1 block text-[11.5px] text-[#526077]">延租抵扣天数 (天)</label>
-                          <input
-                            type="number"
-                            min={1}
-                            value={extendLeaseDay}
-                            onChange={(e) => {
-                              setExtendDirty(true);
-                              setExtendLeaseDay(Math.max(1, Number(e.target.value)));
-                            }}
-                            className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
-                          />
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[#526077]">维修方案金额</label>
+                        <div className="flex items-center gap-1.5">
+                          {LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG[extendType]?.field === 'days' ? (
+                            <input
+                              aria-label="维修方案金额"
+                              type="number"
+                              min={1}
+                              disabled={!LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG[extendType]?.editable}
+                              value={extendLeaseDay}
+                              onChange={(e) => {
+                                setExtendDirty(true);
+                                setExtendLeaseDay(Math.max(1, Number(e.target.value)));
+                              }}
+                              className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:cursor-not-allowed disabled:bg-[#f1f4f8] disabled:text-[#8b8fa3]"
+                            />
+                          ) : (
+                            <input
+                              aria-label="维修方案金额"
+                              inputMode="decimal"
+                              disabled={!LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG[extendType]?.editable}
+                              value={extendRepairAmount}
+                              onChange={(e) => {
+                                setExtendDirty(true);
+                                setExtendRepairAmount(e.target.value);
+                              }}
+                              className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:cursor-not-allowed disabled:bg-[#f1f4f8] disabled:text-[#8b8fa3]"
+                            />
+                          )}
+                          <span className="shrink-0 text-[11.5px] text-[#526077]">
+                            {LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG[extendType]?.unit}
+                          </span>
                         </div>
-                      )}
-                      {(extendType === 3 || extendType === 5) && (
-                        <div>
-                          <label className="mb-1 block text-[11.5px] text-[#526077]">维修 / 装修扣款金额 (元)</label>
-                          <input
-                            value={extendRepairAmount}
-                            onChange={(e) => {
-                              setExtendDirty(true);
-                              setExtendRepairAmount(e.target.value);
-                            }}
-                            className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
-                          />
-                        </div>
-                      )}
+                      </div>
                     </div>
                   </section>
 

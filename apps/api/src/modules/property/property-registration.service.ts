@@ -62,6 +62,30 @@ function maskIdCard(val: string): string {
   return '****';
 }
 
+/**
+ * 产权信息可多组产权人：对 additionalOwners 中的电话/证件号逐组加密，
+ * 避免把明文 PII 直接写进 propertyOwnershipMeta JSON。
+ */
+function encryptAdditionalOwners(rows: unknown): unknown {
+  if (!Array.isArray(rows)) return rows;
+  return rows.map((raw) => {
+    const row = raw && typeof raw === 'object' ? { ...(raw as Record<string, unknown>) } : {};
+    if (typeof row.ownerIdCard === 'string' && row.ownerIdCard.trim() && !row.ownerIdCard.includes('*')) {
+      const rawId = row.ownerIdCard.trim();
+      row.ownerIdCardEncrypted = encryptPii(rawId);
+      row.ownerIdCardMasked = maskIdCard(rawId);
+    }
+    delete row.ownerIdCard;
+    if (typeof row.ownerPhone === 'string' && row.ownerPhone.trim() && !row.ownerPhone.includes('*')) {
+      const rawPhone = row.ownerPhone.trim();
+      row.ownerPhoneEncrypted = encryptPii(rawPhone);
+      row.ownerPhoneMasked = maskPhone(rawPhone);
+    }
+    delete row.ownerPhone;
+    return row;
+  });
+}
+
 const LANDLORD_EXPEND_PREVIEW_AMOUNT_MASK = '***';
 
 /** Period rent stored on ContractRentStage (excludes deposit; repair lives in preview/bills). */
@@ -3126,6 +3150,9 @@ export class PropertyRegistrationService {
         ownershipInfo.ownerPhoneMasked = maskPhone(rawOwnPhone);
         delete ownershipInfo.ownerPhone;
       }
+      if (ownershipInfo.additionalOwners !== undefined) {
+        ownershipInfo.additionalOwners = encryptAdditionalOwners(ownershipInfo.additionalOwners);
+      }
 
       if (!housing) {
         housing = await tx.housing.create({
@@ -3814,6 +3841,15 @@ export class PropertyRegistrationService {
         assertNoMaskedValue(oi.ownerName, '产权人姓名');
         assertNoMaskedValue(oi.ownerIdCard, '产权人证件号');
         assertNoMaskedValue(oi.ownerPhone, '产权人电话');
+        if (Array.isArray(oi.additionalOwners)) {
+          oi.additionalOwners.forEach((row, idx) => {
+            if (!row || typeof row !== 'object') return;
+            const item = row as Record<string, unknown>;
+            assertNoMaskedValue(item.ownerName, `其他产权人${idx + 1}姓名`);
+            assertNoMaskedValue(item.ownerIdCard, `其他产权人${idx + 1}证件号`);
+            assertNoMaskedValue(item.ownerPhone, `其他产权人${idx + 1}电话`);
+          });
+        }
       }
       if (rawInput.partners !== undefined) assertNoMaskedValue(rawInput.partners, '合伙人(partners)');
       if (rawInput.withdraw !== undefined) assertNoMaskedValue(rawInput.withdraw, '房东扣款(withdraw)');
@@ -4156,6 +4192,19 @@ export class PropertyRegistrationService {
             delete mergedMeta.ownerPhoneEncrypted;
             delete mergedMeta.ownerPhoneMasked;
             delete mergedMeta.ownerPhone;
+          }
+          if (mergedMeta.additionalOwners !== undefined) {
+            const prevRows = Array.isArray(prevMeta.additionalOwners) ? prevMeta.additionalOwners : [];
+            if (Array.isArray(mergedMeta.additionalOwners)) {
+              mergedMeta.additionalOwners = mergedMeta.additionalOwners.map((row, idx) => {
+                const prevRow = prevRows[idx];
+                return {
+                  ...(prevRow && typeof prevRow === 'object' ? (prevRow as Record<string, unknown>) : {}),
+                  ...(row && typeof row === 'object' ? (row as Record<string, unknown>) : {}),
+                };
+              });
+            }
+            mergedMeta.additionalOwners = encryptAdditionalOwners(mergedMeta.additionalOwners);
           }
           nextOwnershipMeta = mergedMeta as Prisma.InputJsonValue;
         }
@@ -5415,6 +5464,19 @@ export class PropertyRegistrationService {
         if (!canViewLandlordPhone && 'ownerPhoneMasked' in rawMeta) {
           rawMeta.ownerPhoneMasked = null;
         }
+        if (Array.isArray(rawMeta.additionalOwners)) {
+          rawMeta.additionalOwners = rawMeta.additionalOwners.map((row) => {
+            const item = row && typeof row === 'object' ? { ...(row as Record<string, unknown>) } : {};
+            delete item.ownerIdCardEncrypted;
+            delete item.ownerPhoneEncrypted;
+            if (!canViewLandlordName && typeof item.ownerName === 'string' && item.ownerName.trim()) {
+              item.ownerName = maskPersonName(item.ownerName);
+            }
+            if (!canViewLandlordId && 'ownerIdCardMasked' in item) item.ownerIdCardMasked = null;
+            if (!canViewLandlordPhone && 'ownerPhoneMasked' in item) item.ownerPhoneMasked = null;
+            return item;
+          });
+        }
         projectedOwnershipMeta = rawMeta;
       }
 
@@ -5463,6 +5525,7 @@ export class PropertyRegistrationService {
         totalFloors: h.totalFloor,
         hasElevator: h.hasElevator,
         housingType: h.housingType,
+        decorationStateCode: h.decorationStateCode,
         insideAreaSqm: h.totalAreaSqm ? toMoneyStr(h.totalAreaSqm) : null,
         ownerFloorPrice: canViewPrice && h.ownerFloorPrice ? toMoneyStr(h.ownerFloorPrice) : null,
         joePrice: canViewPrice && h.ownerFloorPrice ? toMoneyStr(h.ownerFloorPrice) : null,
