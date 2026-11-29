@@ -10,10 +10,15 @@ import { ArrearsTabPanel, ArrearsTabRoot, ArrearsTabSubTabs, ArrearsTabToolbar }
 
 const apiRequest = vi.hoisted(() => vi.fn());
 const apiDownloadFile = vi.hoisted(() => vi.fn());
+const routerPush = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/api', () => ({
   apiRequest,
   apiDownloadFile,
+}));
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: routerPush }),
 }));
 
 interface FixtureBill {
@@ -206,6 +211,7 @@ describe('欠款统计标签（arrears-records）', () => {
     summary = { ...EMPTY_SUMMARY };
     apiRequest.mockReset();
     apiDownloadFile.mockReset();
+    routerPush.mockReset();
     apiRequest.mockImplementation(async (path: string) => {
       if (String(path).startsWith('/api/v1/finance/arrears-records')) {
         const filtered = applyServerFilters(path);
@@ -234,7 +240,7 @@ describe('欠款统计标签（arrears-records）', () => {
     await settle();
   }
 
-  it('空列表时子标签、筛选占位、导出按钮、汇总和表头与全房通列一致', async () => {
+  it('空列表时三个子标签同表头，筛选原文、导出按钮、底栏格式与空态一致', async () => {
     await mount(createElement(Harness));
 
     expect(buttonByText(host, '他人欠公司').className).toContain('font-semibold');
@@ -242,15 +248,8 @@ describe('欠款统计标签（arrears-records）', () => {
     expect(buttonByText(host, '公司欠他人').className).not.toContain('font-semibold');
     expect(buttonByText(host, '分公司之间借款').className).not.toContain('font-semibold');
     expect(host.querySelector('input[placeholder="搜索"]')).not.toBeNull();
-    expect(buttonByText(document.body, '全部')).toBeInstanceOf(HTMLButtonElement);
-    expect(buttonByText(document.body, '全部状态')).toBeInstanceOf(HTMLButtonElement);
-    expect(textIncludes(host, '重置')).toBe(true);
-    expect(textIncludes(host, '导出欠款')).toBe(true);
-    expect(textIncludes(host, '未还欠款总金额')).toBe(true);
-    expect(host.querySelector('strong.font-mono')?.textContent).toBe('¥0.00');
-    expect(textIncludes(host, '共 0 条')).toBe(true);
-    expect(host.querySelectorAll('thead th')).toHaveLength(17);
-    expect(Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim())).toEqual([
+
+    const expectedHeaders = [
       '房源编号',
       '店面',
       '区域',
@@ -268,15 +267,77 @@ describe('欠款统计标签（arrears-records）', () => {
       '录入人员',
       '还款状态',
       '操作',
+    ];
+    const headerTexts = () => Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim());
+    expect(headerTexts()).toEqual(expectedHeaders);
+    expect(headerTexts().slice(0, 16)).toEqual(expectedHeaders.slice(0, 16));
+    expect(headerTexts().includes('员工')).toBe(false);
+    expect(headerTexts().includes('部门')).toBe(false);
+
+    const statusGroup = host.querySelector('fieldset');
+    expect(statusGroup).not.toBeNull();
+    expect(Array.from(statusGroup!.querySelectorAll('label span')).map((el) => el.textContent)).toEqual([
+      '未还',
+      '已还完',
+      '坏账',
     ]);
+    expect((statusGroup!.querySelector('input[value="UNPAID"]') as HTMLInputElement).checked).toBe(true);
+    expect((statusGroup!.querySelector('input[value="SETTLED"]') as HTMLInputElement).checked).toBe(false);
+    expect((statusGroup!.querySelector('input[value="BAD_DEBT"]') as HTMLInputElement).checked).toBe(false);
+
+    const identityTrigger = host.querySelector('button[aria-label="欠款身份"]') as HTMLButtonElement;
+    expect(identityTrigger.textContent?.trim()).toBe('全部');
+    await act(async () => {
+      identityTrigger.click();
+    });
+    expect(
+      Array.from(document.querySelectorAll('[role="option"]')).map((el) => el.textContent?.trim()),
+    ).toEqual(['全部', '租客', '房东', '股东', '供应商', '装修公司', '物业', '其他']);
+    await act(async () => {
+      identityTrigger.click();
+    });
+
+    const termTrigger = host.querySelector('button[aria-label="期限"]') as HTMLButtonElement;
+    expect(termTrigger.textContent?.trim()).toBe('请选择');
+    await act(async () => {
+      termTrigger.click();
+    });
+    expect(
+      Array.from(document.querySelectorAll('[role="option"]')).map((el) => el.textContent?.trim()),
+    ).toEqual(['请选择', '逾期', '未逾期']);
+    await act(async () => {
+      termTrigger.click();
+    });
+
+    expect(textIncludes(host, '重置')).toBe(true);
+    expect(buttonByText(host, '导出欠款').className.includes('bg-[#216c54]')).toBe(true);
+    expect(textIncludes(host, '未还欠款总金额：0.00元')).toBe(true);
+    expect(host.querySelector('strong.font-mono')?.textContent).toBe('0.00元');
+    expect(textIncludes(host, '¥0.00')).toBe(false);
+    expect(textIncludes(host, '（共 0 条）')).toBe(false);
     expect(textIncludes(host, '列表中无数据存在！')).toBe(true);
+
     expect(arrearsPaths()).toHaveLength(1);
     const firstArrearsUrl = new URL(arrearsPaths()[0]!, 'http://localhost');
     expect(firstArrearsUrl.pathname).toBe('/api/v1/finance/arrears-records');
     expect(firstArrearsUrl.searchParams.get('category')).toBe('OTHER_TO_US');
+    expect(firstArrearsUrl.searchParams.get('repaymentFilter')).toBe('UNPAID');
+    expect(firstArrearsUrl.searchParams.get('overdueTerm')).toBe('ALL');
     expect(firstArrearsUrl.searchParams.get('page')).toBe('1');
     expect(firstArrearsUrl.searchParams.get('pageSize')).toBe('20');
     expect(host.querySelector('input[aria-label="统计月份"]')).toBeInstanceOf(HTMLInputElement);
+
+    const otherHeaders = headerTexts();
+    await clickText(host, '公司欠他人');
+    await settle();
+    expect(headerTexts()).toEqual(otherHeaders);
+    expect(textIncludes(host, '列表中无数据存在！')).toBe(true);
+
+    await clickText(host, '分公司之间借款');
+    await settle();
+    expect(headerTexts()).toEqual(otherHeaders);
+    expect(textIncludes(host, '列表中无数据存在！')).toBe(true);
+    expect(textIncludes(host, '暂无分公司借款数据')).toBe(false);
   });
 
   it('子标签、身份和坏账筛选发服务端请求，且切走再回来仍记住子标签', async () => {
@@ -298,7 +359,7 @@ describe('欠款统计标签（arrears-records）', () => {
 
     expect(textIncludes(host, '测试-勿用 张三')).toBe(true);
     expect(textIncludes(host, '测试-勿用 李四')).toBe(false);
-    expect(textIncludes(host, '未还')).toBe(true);
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
 
     await clickText(host, '公司欠他人');
     await settle();
@@ -311,21 +372,26 @@ describe('欠款统计标签（arrears-records）', () => {
 
     await clickText(host, '分公司之间借款');
     await settle();
-    expect(textIncludes(host, '暂无分公司借款数据')).toBe(true);
+    expect(textIncludes(host, '列表中无数据存在！')).toBe(true);
 
     await clickText(host, '他人欠公司');
-    await clickText(document.body, '全部状态');
-    await clickText(document.body, '坏账');
+    await act(async () => {
+      (host.querySelector('input[value="BAD_DEBT"]') as HTMLInputElement).click();
+    });
     await settle();
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
     expect(textIncludes(host, '坏账')).toBe(true);
     expect(textIncludes(host, '测试-勿用 李四')).toBe(false);
+    expect(arrearsPaths().some((p) => new URL(p, 'http://localhost').searchParams.get('repaymentFilter') === 'BAD_DEBT')).toBe(
+      true,
+    );
 
     await clickText(host, '公司欠他人');
     await mount(createElement(Harness, { active: false }));
     expect(host.querySelector('thead')).toBeNull();
     await mount(createElement(Harness, { active: true }));
     expect(buttonByText(host, '公司欠他人').className).toContain('font-semibold');
-    expect(buttonByText(document.body, '坏账')).toBeInstanceOf(HTMLButtonElement);
+    expect((host.querySelector('input[value="BAD_DEBT"]') as HTMLInputElement).checked).toBe(true);
   });
 
   it('关键字随查询参数发到服务端，重置清空关键字但不改子标签和身份', async () => {
@@ -424,11 +490,17 @@ describe('欠款统计标签（arrears-records）', () => {
     expect(host.querySelector('[data-probe="viewed"]')?.textContent).toBe('row-1');
   });
 
-  it('「应收账单收部分」不可点且带待采集提示', async () => {
+  it('「应收账单收部分」无 title/tooltip，点击跳到财务报表应收房租报表', async () => {
     await mount(createElement(Harness));
-    const btn = buttonByText(host, '应收账单收部分（待采集）');
-    expect(btn.disabled).toBe(true);
-    expect(btn.getAttribute('title') ?? '').toContain('待采集');
+    const btn = buttonByText(host, '应收账单收部分');
+    expect(btn.disabled).toBe(false);
+    expect(btn.getAttribute('title')).toBeNull();
+    expect(btn.getAttribute('aria-label')).toBeNull();
+    expect(btn.getAttribute('aria-describedby')).toBeNull();
+    expect(textIncludes(host, '待采集')).toBe(false);
+    await clickText(host, '应收账单收部分');
+    expect(routerPush).toHaveBeenCalledTimes(1);
+    expect(routerPush).toHaveBeenCalledWith('/statistical-statements/financial-statements?arrearsJump=1');
   });
 
   it('W1：仅 UNPAID 行展示坏账按钮，SETTLED/BAD_DEBT 不展示', async () => {
@@ -453,8 +525,23 @@ describe('欠款统计标签（arrears-records）', () => {
     summary = { totalCount: 3, unpaidDebtTotal: '60.00' };
     await mount(createElement(Harness));
 
-    const badDebtButtons = Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '坏账');
-    expect(badDebtButtons).toHaveLength(1);
-    expect(host.querySelectorAll('tbody tr')).toHaveLength(3);
+    const badDebtButtons = () =>
+      Array.from(host.querySelectorAll('button')).filter((el) => el.textContent?.trim() === '坏账');
+    expect(badDebtButtons()).toHaveLength(1);
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
+
+    await act(async () => {
+      (host.querySelector('input[value="SETTLED"]') as HTMLInputElement).click();
+    });
+    await settle();
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(badDebtButtons()).toHaveLength(0);
+
+    await act(async () => {
+      (host.querySelector('input[value="BAD_DEBT"]') as HTMLInputElement).click();
+    });
+    await settle();
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(badDebtButtons()).toHaveLength(0);
   });
 });
