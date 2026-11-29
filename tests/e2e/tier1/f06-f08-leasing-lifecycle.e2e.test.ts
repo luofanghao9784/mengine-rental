@@ -678,7 +678,11 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     expect(depositBill?.billTerm).toBe('押金');
 
     // 押金已拆成独立账单，需分别结清押金单和首期房租，押金实收后 checkout 的 depositHeld 才为合同押金。
-    for (const bill of [depositBill!, firstBill!]) {
+    const settlementTargets = [
+      { bill: depositBill!, keySuffix: 'deposit' },
+      { bill: firstBill!, keySuffix: 'rent' },
+    ];
+    for (const { bill, keySuffix } of settlementTargets) {
       assertApiSuccess(
         await client.post(
           `/api/v1/finance/bills/${bill.id}/settle`,
@@ -689,7 +693,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
             evidencePictureUrls: ['https://example.com/f7-06-test-receipt.png'],
             version: bill.version,
           },
-          { headers: { 'Idempotency-Key': uniqueTag(`f7-06-settle-${bill.billTerm}`) } },
+          { headers: { 'Idempotency-Key': uniqueTag(`f7-06-settle-${keySuffix}`) } },
         ),
         200,
       );
