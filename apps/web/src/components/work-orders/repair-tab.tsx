@@ -5,15 +5,16 @@ import { ChevronDown, RotateCcw, Search } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
 import { QftPagination } from '@/components/qft-pagination';
 import { WorkOrderMoreMenu } from './work-order-more-menu';
+import { WorkOrderMoreFiltersDrawer } from './work-order-more-filters';
 import { WorkOrderSummaryBar } from './work-order-summary-bar';
 
 /** 待与全房通核对：已采到的进展示例句，不能当成状态枚举映射。 */
 export const WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT = ['完成维修/任务', '维修任务已结束', '入户没有电源'] as const;
 
+/** 全房通 9.4 顶部 tab 原文只有维修、保洁；设置从工具栏进入。 */
 export const WORK_ORDER_PAGE_TABS = [
   { id: 'REPAIR', label: '维修' },
   { id: 'CLEANING', label: '保洁' },
-  { id: 'SHIFTS', label: '班次' },
 ] as const;
 
 export type WorkOrderPageTabId = (typeof WORK_ORDER_PAGE_TABS)[number]['id'];
@@ -31,18 +32,37 @@ export const REPAIR_COLUMN_HEADERS = [
   '责任归属',
   '登记人',
   '期望时间',
-  '客户反馈',
+  '客户电话',
   '维修人员',
   '任务领取',
   '进展',
   '完成时间',
   '收租客费',
-  '配件费',
-  '是否交回',
-  '完成结果',
+  '配件花费',
+  '是否交差',
+  '回访结果',
   '回访时间',
+  '审核入账',
+  '是否允许直接进门',
+  '派单人',
+  '派单时间',
+  '工单管家',
   '其他操作',
 ] as const;
+
+/** 维修类型下拉原文（batch-E 9.4）。 */
+export const REPAIR_TYPE_OPTIONS = ['全部', '租客报修', '空置维修', '公区维修', '在线报修'] as const;
+
+/** 保洁类型下拉原文（batch-E 9.4）。 */
+export const CLEANING_TYPE_OPTIONS = ['全部', '空房保洁', '定时保洁', '收费保洁'] as const;
+
+/** 更多筛选 · 是否交差（维修 4 项、保洁 3 项）。 */
+export const WORK_ORDER_HANDBACK_OPTIONS_REPAIR = ['请选择', '未交差', '已交差', '已暂停'] as const;
+export const WORK_ORDER_HANDBACK_OPTIONS_CLEANING = ['请选择', '未交差', '已交差'] as const;
+export const WORK_ORDER_VISIT_OPTIONS = ['请选择', '未回访', '已回访'] as const;
+export const WORK_ORDER_BUSINESS_OPTIONS = ['请选择', '集中', '整租', '合租'] as const;
+export const WORK_ORDER_DIRECT_ENTRY_OPTIONS = ['请选择', '否', '是'] as const;
+export const WORK_ORDER_CLAIM_OPTIONS = ['请选择', '未领取', '已领取'] as const;
 
 export interface WorkOrderTableRow {
   id: string;
@@ -60,6 +80,7 @@ export interface WorkOrderTableRow {
   responsibilityLabel?: string | null;
   registrarLabel?: string | null;
   expectedVisitAt?: string | null;
+  timeSlot?: string | null;
   customerFeedback?: string | null;
   customerPhone?: string | null;
   assigneeName?: string | null;
@@ -87,9 +108,82 @@ export interface WorkOrderFilterState {
   keyword: string;
 }
 
+/** 更多筛选抽屉里已采到的字段。未接后端筛选的字段先保留在本地状态，不编服务端行为。 */
+export interface WorkOrderMoreFilterState {
+  statMonth: string;
+  storeId: string;
+  categoryCode: string;
+  doorNumber: string;
+  handback: string;
+  areaName: string;
+  communityId: string;
+  building: string;
+  unit: string;
+  visitStatus: string;
+  businessType: string;
+  assigneeMemberId: string;
+  allowDirectEnter: string;
+  dispatcherMemberId: string;
+  dispatchedAtStart: string;
+  dispatchedAtEnd: string;
+  butlerMemberId: string;
+  taskClaim: string;
+  registrarMemberId: string;
+  expectedAtStart: string;
+  expectedAtEnd: string;
+  completedAtStart: string;
+  completedAtEnd: string;
+  visitAtStart: string;
+  visitAtEnd: string;
+  houseCode: string;
+  orderNo: string;
+}
+
+export const INITIAL_WORK_ORDER_MORE_FILTERS: WorkOrderMoreFilterState = {
+  statMonth: '',
+  storeId: '',
+  categoryCode: '',
+  doorNumber: '',
+  handback: '',
+  areaName: '',
+  communityId: '',
+  building: '',
+  unit: '',
+  visitStatus: '',
+  businessType: '',
+  assigneeMemberId: '',
+  allowDirectEnter: '',
+  dispatcherMemberId: '',
+  dispatchedAtStart: '',
+  dispatchedAtEnd: '',
+  butlerMemberId: '',
+  taskClaim: '',
+  registrarMemberId: '',
+  expectedAtStart: '',
+  expectedAtEnd: '',
+  completedAtStart: '',
+  completedAtEnd: '',
+  visitAtStart: '',
+  visitAtEnd: '',
+  houseCode: '',
+  orderNo: '',
+};
+
 export interface WorkOrderStoreOption {
   id: string;
   storeName: string;
+}
+
+export interface WorkOrderCommunityOption {
+  id: string;
+  communityName: string;
+  cityName?: string | null;
+  areaName?: string | null;
+}
+
+export interface WorkOrderMemberOption {
+  id: string;
+  displayName: string;
 }
 
 export interface WorkOrderSummaryNumbers {
@@ -102,11 +196,14 @@ export interface WorkOrderSummaryNumbers {
 export interface WorkOrderTabProps {
   rows: WorkOrderTableRow[];
   stores: WorkOrderStoreOption[];
+  communities: WorkOrderCommunityOption[];
+  members: WorkOrderMemberOption[];
   filters: WorkOrderFilterState;
   onFiltersChange: (next: WorkOrderFilterState) => void;
+  moreFilters: WorkOrderMoreFilterState;
+  onMoreFiltersChange: (next: WorkOrderMoreFilterState) => void;
   onReset: () => void;
-  onExport: () => void;
-  onCreate?: () => void;
+  onOpenSettings: () => void;
   canManage: boolean;
   selectedIds: string[];
   onToggleRow: (id: string, checked: boolean) => void;
@@ -162,10 +259,10 @@ export function workOrderCellText(header: string, row: WorkOrderTableRow): strin
       return textOrDash(row.responsibilityLabel || row.responsibility);
     case '登记人':
       return row.registrarLabel || '待接入';
-    case '期望时间':
-      return formatStamp(row.expectedVisitAt);
-    case '客户反馈':
-      return textOrDash(row.customerFeedback);
+    case '期望时间': {
+      const stamp = formatStamp(row.expectedVisitAt);
+      return row.timeSlot ? `${stamp} ${row.timeSlot}` : stamp;
+    }
     case '客户电话':
       return textOrDash(row.customerPhone);
     case '维修人员':
@@ -179,12 +276,10 @@ export function workOrderCellText(header: string, row: WorkOrderTableRow): strin
       return row.completedAtLabel || '待接入';
     case '收租客费':
       return `${row.collectCost} 元`;
-    case '配件费':
+    case '配件花费':
       return `${row.partsCost} 元`;
-    case '是否交回':
     case '是否交差':
       return row.handbackLabel || '未交差';
-    case '完成结果':
     case '回访结果':
       return row.visitResultLabel || '未回访';
     case '回访时间':
@@ -237,111 +332,115 @@ export function WorkOrderViewTabs({
   );
 }
 
+function typeOptionsOf(typeLabel: string): readonly string[] {
+  return typeLabel === '保洁类型' ? CLEANING_TYPE_OPTIONS : REPAIR_TYPE_OPTIONS;
+}
+
 export function FilterAndTools({
   typeLabel,
-  createLabel,
   props,
 }: {
   typeLabel: string;
-  createLabel: string;
   props: WorkOrderTabProps;
 }) {
-  const [panel, setPanel] = useState<'settings' | 'columns' | 'more' | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
   const patch = (partial: Partial<WorkOrderFilterState>) => props.onFiltersChange({ ...props.filters, ...partial });
+  const options = typeOptionsOf(typeLabel);
   return (
     <>
       <div className="mw-saas-sheet-toolbar">
-        <div className="relative flex items-center">
-          <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
-          <input
-            aria-label="综合查询"
-            value={props.filters.keyword}
-            onChange={(event) => patch({ keyword: event.target.value })}
-            placeholder="综合查询：物业地址、房源编号、门牌号"
-            className="mw-input w-72 pl-8"
-          />
-        </div>
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className="mw-btn mw-btn-outline" onClick={props.onReset}>
             默认视图
           </button>
-          <button type="button" className="mw-btn mw-btn-outline" onClick={() => setPanel(panel === 'settings' ? null : 'settings')}>
+          <button type="button" className="mw-btn mw-btn-outline" onClick={props.onOpenSettings}>
             设置
           </button>
-          <button type="button" className="mw-btn mw-btn-outline" onClick={props.onExport}>
-            导出
+          <label className="flex items-center gap-1 text-[#647189]">
+            统计月份
+            <input
+              aria-label="统计月份"
+              type="month"
+              value={props.filters.statMonth}
+              onChange={(event) => patch({ statMonth: event.target.value })}
+              className="mw-input"
+            />
+          </label>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">店面：</span>
+            <MwSelect
+              aria-label="店面"
+              size="xs"
+              value={props.filters.storeId}
+              onChange={(event) => patch({ storeId: event.target.value })}
+              className="min-w-[112px]"
+            >
+              <option value="">全部店面</option>
+              {props.stores.map((store) => (
+                <option key={store.id} value={store.id}>
+                  {store.storeName}
+                </option>
+              ))}
+            </MwSelect>
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[#647189]">{typeLabel}：</span>
+            <MwSelect
+              aria-label={typeLabel}
+              size="xs"
+              value={props.filters.categoryCode}
+              onChange={(event) => patch({ categoryCode: event.target.value === '全部' ? '' : event.target.value })}
+              className="min-w-[112px]"
+            >
+              {options.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </MwSelect>
+          </div>
+          <label className="flex items-center gap-1 text-[#647189]">
+            门牌号
+            <input
+              aria-label="门牌号"
+              value={props.filters.doorNumber}
+              onChange={(event) => patch({ doorNumber: event.target.value })}
+              className="mw-input w-28"
+            />
+          </label>
+          <button type="button" className="mw-btn mw-btn-outline" onClick={() => props.onPageChange(1)}>
+            <Search className="h-3 w-3" />
+            搜索
           </button>
-          <button type="button" className="mw-btn mw-btn-outline" onClick={() => setPanel(panel === 'columns' ? null : 'columns')}>
-            列设置
+          <button type="button" className="mw-btn mw-btn-outline" onClick={() => setMoreOpen(true)}>
+            更多筛选
           </button>
-          {props.canManage && props.onCreate && (
-            <button type="button" className="mw-btn mw-btn-primary" onClick={props.onCreate}>
-              {createLabel}
-            </button>
-          )}
+          <button type="button" className="mw-btn mw-btn-outline" onClick={props.onReset}>
+            <RotateCcw className="h-3 w-3" />
+            重置
+          </button>
         </div>
       </div>
-      {panel === 'settings' && <p className="px-4 py-2 text-[12px] text-[#8b8fa3]">设置页待采集</p>}
-      {panel === 'columns' && <p className="px-4 py-2 text-[12px] text-[#8b8fa3]">列设置待采集</p>}
-      <div className="mw-saas-sheet-filters justify-start">
-        <label className="flex items-center gap-1 text-[#647189]">
-          统计月份
-          <input
-            aria-label="统计月份"
-            type="month"
-            value={props.filters.statMonth}
-            onChange={(event) => patch({ statMonth: event.target.value })}
-            className="mw-input"
-          />
-        </label>
-        <div className="flex items-center gap-1">
-          <span className="text-[#647189]">店面：</span>
-          <MwSelect
-            aria-label="店面"
-            size="xs"
-            value={props.filters.storeId}
-            onChange={(event) => patch({ storeId: event.target.value })}
-            className="min-w-[112px]"
-          >
-            <option value="">全部店面</option>
-            {props.stores.map((store) => (
-              <option key={store.id} value={store.id}>
-                {store.storeName}
-              </option>
-            ))}
-          </MwSelect>
-        </div>
-        <label className="flex items-center gap-1 text-[#647189]">
-          {typeLabel}
-          <input
-            aria-label={typeLabel}
-            value={props.filters.categoryCode}
-            placeholder="类型待采集"
-            onChange={(event) => patch({ categoryCode: event.target.value })}
-            className="mw-input w-28"
-          />
-        </label>
-        <label className="flex items-center gap-1 text-[#647189]">
-          门牌号
-          <input
-            aria-label="门牌号"
-            value={props.filters.doorNumber}
-            onChange={(event) => patch({ doorNumber: event.target.value })}
-            className="mw-input w-28"
-          />
-        </label>
-        <button type="button" className="mw-btn mw-btn-outline" onClick={() => props.onPageChange(1)}>
-          搜索
-        </button>
-        <button type="button" className="mw-btn mw-btn-outline" onClick={() => setPanel(panel === 'more' ? null : 'more')}>
-          更多筛选
-        </button>
-        <button type="button" className="mw-btn mw-btn-outline" onClick={props.onReset}>
-          <RotateCcw className="h-3 w-3" />
-          重置
-        </button>
-      </div>
-      {panel === 'more' && <p className="px-4 py-2 text-[12px] text-[#8b8fa3]">更多筛选项待采集</p>}
+      <WorkOrderMoreFiltersDrawer
+        open={moreOpen}
+        kind={typeLabel === '保洁类型' ? 'CLEANING' : 'REPAIR'}
+        value={props.moreFilters}
+        stores={props.stores}
+        communities={props.communities}
+        members={props.members}
+        onClose={() => setMoreOpen(false)}
+        onApply={(next) => {
+          props.onMoreFiltersChange(next);
+          props.onFiltersChange({
+            ...props.filters,
+            statMonth: next.statMonth,
+            storeId: next.storeId,
+            categoryCode: next.categoryCode === '全部' ? '' : next.categoryCode,
+            doorNumber: next.doorNumber,
+          });
+          setMoreOpen(false);
+        }}
+      />
     </>
   );
 }
@@ -439,7 +538,17 @@ export function WorkOrderKindTable({
                       </td>
                     ) : (
                       <td key={header} className="whitespace-nowrap">
-                        {workOrderCellText(header, row)}
+                        {header === '进展' ? (
+                          <span
+                            data-work-order-progress-pending="true"
+                            title="进展编辑待采集"
+                            className="cursor-default"
+                          >
+                            {workOrderCellText(header, row)}
+                          </span>
+                        ) : (
+                          workOrderCellText(header, row)
+                        )}
                       </td>
                     ),
                   )}
@@ -475,8 +584,7 @@ export function WorkOrderKindTable({
 export function RepairTab(props: WorkOrderTabProps) {
   return (
     <div data-testid="repair-tab">
-      <p className="sr-only">新建表单待采集，当前沿用已有登记弹窗。</p>
-      <FilterAndTools typeLabel="维修类型" createLabel="添加外部维修" props={props} />
+      <FilterAndTools typeLabel="维修类型" props={props} />
       <WorkOrderKindTable headers={REPAIR_COLUMN_HEADERS} kind="REPAIR" emptyText="暂无数据" props={props} />
     </div>
   );

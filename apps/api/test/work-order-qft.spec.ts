@@ -101,6 +101,7 @@ interface OrderRow {
   customerName: string | null;
   customerFeedback: string | null;
   repairItemLabel: string;
+  timeSlot: string | null;
   registrarLabel: string;
   completedAtLabel: string;
   version: number;
@@ -160,6 +161,7 @@ describe('维修保洁对齐全房通', () => {
   const scopeTag = `测试-勿用 跨店${stamp}`;
   const phoneTag = `测试-勿用 管家${stamp}`;
   const selfTag = `测试-勿用 业务员${stamp}`;
+  const formTag = `测试-勿用 表单${stamp}`;
   let moneyRoomId = '';
   let moneyDoor = '';
   let xuhuiRoomId = '';
@@ -337,6 +339,9 @@ describe('维修保洁对齐全房通', () => {
     partsCost?: string;
     responsibility?: 'TENANT' | 'COMPANY';
     categoryCode?: string;
+    repairItemLabel?: string;
+    timeSlot?: string;
+    assigneeMemberId?: string;
     butlerMemberId?: string;
     directEnterRepair?: boolean;
   }) {
@@ -348,6 +353,9 @@ describe('维修保洁对齐全房通', () => {
         kind: input.kind ?? 'REPAIR',
         source: input.source ?? 'PC',
         categoryCode: input.categoryCode ?? null,
+        ...(input.repairItemLabel ? { repairItemLabel: input.repairItemLabel } : {}),
+        ...(input.timeSlot ? { timeSlot: input.timeSlot } : {}),
+        ...(input.assigneeMemberId ? { assigneeMemberId: input.assigneeMemberId } : {}),
         description: input.description,
         directEnterRepair: input.directEnterRepair ?? false,
         responsibility: input.responsibility ?? 'TENANT',
@@ -620,6 +628,27 @@ describe('维修保洁对齐全房通', () => {
     expect(orderA.progressLabel).toBe('待派单');
     expect(orderA.handbackLabel).toBe('未交差');
     expect(orderA.visitResultLabel).toBe('未回访');
+  });
+
+  it('空置维修/登记保洁表单新增字段可写入并回读：报修物品、时间段、维修人员', async () => {
+    const id = await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${formTag} 空置维修表单`,
+      collectCost: '0.00',
+      categoryCode: '空置维修',
+      repairItemLabel: '电器类/冰箱',
+      timeSlot: '上午都可以',
+      assigneeMemberId: memberIds.r5,
+    });
+    const listed = await listOrders(adminToken, `keyword=${encodeURIComponent(formTag)}&pageSize=20`);
+    expect(listed.status).toBe(200);
+    const row = rowsOf(listed).find((item) => item.id === id) as OrderRow;
+    expect(row.repairItemLabel).toBe('电器类/冰箱');
+    expect(row.timeSlot).toBe('上午都可以');
+    expect(row.progressLabel).toBe('待派单');
+    expect(row.taskClaimLabel).toBe('已领取');
+    expect(row.collectCost).toBe('0.00');
   });
 
   it('金额核对：维修含 A+B 为 350.50/80.00，保洁为 60.00，只剩 B 为 150.50/0.00', async () => {

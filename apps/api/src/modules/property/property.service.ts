@@ -6131,6 +6131,7 @@ export class PropertyService {
     return {
       modalTitle,
       roomId: r.id,
+      storeId: r.storeId,
       businessType: r.businessType,
       leaseState: r.leaseState,
       tenantIntent: {

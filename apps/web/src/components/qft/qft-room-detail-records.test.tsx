@@ -11,12 +11,14 @@ import {
   QFT_AUDIT_FILTER_LABELS,
   QFT_AUDIT_LOG_COLUMNS,
   QFT_CLEANING_COLUMNS,
+  QFT_CLEANING_ENTRY_LABELS,
   QFT_COUPON_COLUMNS,
   QFT_COUPON_NO_TENANT_TEXT,
   QFT_METER_COLUMNS,
   QFT_METER_FOOTER_ITEMS,
   QFT_RECORDS_EMPTY_TEXT,
   QFT_REPAIR_COLUMNS,
+  QFT_REPAIR_ENTRY_LABELS,
   QFT_VIEWING_COLUMNS,
   QFT_VIEWING_TIP,
   recordsPendingText,
@@ -35,12 +37,13 @@ const state = vi.hoisted(() => ({
   auditLogs: 0,
   viewings: 0,
   meters: 0,
+  canManageWorkOrder: true,
 }));
 
 vi.mock('@/lib/api', () => ({ apiRequest }));
 
 vi.mock('@/components/auth-provider', () => ({
-  useAuth: () => ({ hasPermission: () => true }),
+  useAuth: () => ({ hasPermission: () => state.canManageWorkOrder, profile: { displayName: '测试-勿用 管理员' } }),
 }));
 
 vi.mock('@tanstack/react-query', () => ({
@@ -48,6 +51,7 @@ vi.mock('@tanstack/react-query', () => ({
     data: {
       modalTitle: '示例小区A-1栋0101',
       roomId: '00000000-0000-4000-8000-000000000001',
+      storeId: '00000000-0000-4000-8000-0000000000aa',
       businessType: 'WHOLE',
       leaseState: state.hasTenant ? 'LEASED' : 'VACANT',
       tenantIntent: {
@@ -126,6 +130,7 @@ function resetState() {
   state.auditLogs = 0;
   state.viewings = 0;
   state.meters = 0;
+  state.canManageWorkOrder = true;
 }
 
 function renderModal(initialTab: QftRoomDetailTabKey) {
@@ -206,14 +211,28 @@ describe('房间详情 · 维修记录', () => {
     expect(pagination.includes('确认')).toBe(true);
   });
 
-  it('空置维修按钮为待采集禁用，点击不发写请求', () => {
+  it('空置维修入口接通补采表单，关闭不提交', () => {
     renderModal('repairs');
+    expect(QFT_REPAIR_ENTRY_LABELS).toEqual(['空置维修']);
     const button = container.querySelector<HTMLButtonElement>('[data-qft-records-action="空置维修"]');
     expect(button?.textContent?.trim()).toBe('空置维修');
-    expect(button?.disabled).toBe(true);
-    expect(button?.getAttribute('title')).toBe('待采集');
+    expect(button?.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="vacant-repair-dialog"]')).toBeNull();
     act(() => button?.click());
+    const dialog = container.querySelector('[data-testid="vacant-repair-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('空置维修');
+    const close = [...(dialog?.querySelectorAll('button') ?? [])].find((item) => item.textContent?.trim() === '关闭');
+    act(() => close?.click());
+    expect(container.querySelector('[data-testid="vacant-repair-dialog"]')).toBeNull();
     expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('无工单管理权限时房间详情不出现空置维修入口', () => {
+    state.canManageWorkOrder = false;
+    renderModal('repairs');
+    expect(container.querySelector('[data-qft-records-action="空置维修"]')).toBeNull();
+    expect(container.querySelector('[data-testid="vacant-repair-dialog"]')).toBeNull();
   });
 
   it('有计数但明细未采时只显示待采集计数，不编造维修行', () => {
@@ -250,15 +269,28 @@ describe('房间详情 · 保洁记录', () => {
     expect(columnLabels('cleanings')).toEqual([...QFT_CLEANING_COLUMNS]);
   });
 
-  it('空态为暂无数据，登记保洁按钮待采集且点击不发请求', () => {
+  it('空态为暂无数据，登记保洁入口接通补采表单且关闭不提交', () => {
     renderModal('cleanings');
     expect(emptyText('empty')).toBe('暂无数据');
+    expect(QFT_CLEANING_ENTRY_LABELS).toEqual(['登记保洁']);
     const button = container.querySelector<HTMLButtonElement>('[data-qft-records-action="登记保洁"]');
     expect(button?.textContent?.trim()).toBe('登记保洁');
-    expect(button?.disabled).toBe(true);
-    expect(button?.getAttribute('title')).toBe('待采集');
+    expect(button?.disabled).toBe(false);
     act(() => button?.click());
+    const dialog = container.querySelector('[data-testid="cleaning-register-dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('登记保洁');
+    const close = [...(dialog?.querySelectorAll('button') ?? [])].find((item) => item.textContent?.trim() === '关闭');
+    act(() => close?.click());
+    expect(container.querySelector('[data-testid="cleaning-register-dialog"]')).toBeNull();
     expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('无工单管理权限时房间详情不出现登记保洁入口', () => {
+    state.canManageWorkOrder = false;
+    renderModal('cleanings');
+    expect(container.querySelector('[data-qft-records-action="登记保洁"]')).toBeNull();
+    expect(container.querySelector('[data-testid="cleaning-register-dialog"]')).toBeNull();
   });
 
   it('有计数但明细未采时只显示待采集计数', () => {

@@ -36,8 +36,7 @@ export const CLEANING_COLUMN_HEADERS = [
 export function CleaningTab(props: WorkOrderTabProps) {
   return (
     <div data-testid="cleaning-tab">
-      <p className="sr-only">新建表单待采集，当前沿用已有登记弹窗。</p>
-      <FilterAndTools typeLabel="保洁类型" createLabel="登记保洁" props={props} />
+      <FilterAndTools typeLabel="保洁类型" props={props} />
       <WorkOrderKindTable headers={CLEANING_COLUMN_HEADERS} kind="CLEANING" emptyText="暂无数据" props={props} />
     </div>
   );

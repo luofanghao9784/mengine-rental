@@ -831,12 +831,15 @@ export const CreateWorkOrderRequestSchema = z.object({
   kind: WorkOrderKindSchema.default('REPAIR'),
   source: WorkOrderSourceSchema.default('PC'),
   categoryCode: z.string().max(64).nullable().optional(),
+  repairItemLabel: z.string().max(80).nullable().optional(),
+  timeSlot: z.string().max(32).nullable().optional(),
   description: z.string().min(2).max(2000),
   expectedVisitAt: z.string().datetime().nullable().optional(),
   directEnterRepair: z.boolean().default(false),
   responsibility: WorkOrderResponsibilitySchema.default('COMPANY'),
   collectCost: decimalMoneySchema.default('0.00'),
   partsCost: decimalMoneySchema.default('0.00'),
+  assigneeMemberId: uuidSchema.nullable().optional(),
   butlerMemberId: uuidSchema.nullable().optional(),
 });
 export const UpdateWorkOrderRequestSchema = z.object({

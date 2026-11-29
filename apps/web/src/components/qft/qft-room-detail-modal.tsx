@@ -168,6 +168,7 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
   const queryClient = useQueryClient();
   const { hasPermission, profile } = useAuth();
   const canEditTenantIntent = hasPermission(AUTH_CODES.LEASE_ROOM_STATE_CHANGE);
+  const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const [activeTab, setActiveTab] = useState<QftRoomDetailTabKey>(initialTab);
   const [formDialog, setFormDialog] = useState<'follow_up' | 'memo' | 'deposit' | null>(null);
 
@@ -472,9 +473,25 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
         />
       )}
 
-      {data && activeTab === 'repairs' && <QftRepairsPanel total={repairCount} />}
+      {data && activeTab === 'repairs' && (
+        <QftRepairsPanel
+          total={repairCount}
+          roomId={roomId}
+          storeId={data.storeId}
+          canManage={canManageWorkOrders}
+          onCreated={() => void refresh()}
+        />
+      )}
 
-      {data && activeTab === 'cleanings' && <QftCleaningsPanel total={cleaningCount} />}
+      {data && activeTab === 'cleanings' && (
+        <QftCleaningsPanel
+          total={cleaningCount}
+          roomId={roomId}
+          storeId={data.storeId}
+          canManage={canManageWorkOrders}
+          onCreated={() => void refresh()}
+        />
+      )}
 
       {data && activeTab === 'coupons' && (
         <QftCouponsPanel hasTenant={hasTenant} total={couponCount} />

@@ -2118,6 +2118,10 @@ model RepairWorkOrder {
   kind                WorkOrderKind           @default(REPAIR)
   source              WorkOrderSource         @default(PC)
   categoryCode        String?                 @map("category_code") @db.VarChar(64)
+  // 报修物品（两级级联选择后的展示值，如「电器类/冰箱」）。
+  repairItemLabel     String?                 @map("repair_item_label") @db.VarChar(80)
+  // 期望时间段（空置维修表单已采 8 项；保洁表单暂无数据）。
+  timeSlot            String?                 @map("time_slot") @db.VarChar(32)
   description         String                  @db.Text
   mediaUrls           Json                    @default("[]") @map("media_urls")
   expectedVisitAt     DateTime?               @map("expected_visit_at") @db.Timestamptz(6)

@@ -5,7 +5,11 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CLEANING_COLUMN_HEADERS, CleaningTab } from './cleaning-tab';
-import type { WorkOrderTabProps } from './repair-tab';
+import {
+  CLEANING_TYPE_OPTIONS,
+  INITIAL_WORK_ORDER_MORE_FILTERS,
+  type WorkOrderTabProps,
+} from './repair-tab';
 
 const noop = () => undefined;
 
@@ -13,10 +17,14 @@ function props(overrides: Partial<WorkOrderTabProps> = {}): WorkOrderTabProps {
   return {
     rows: [],
     stores: [],
+    communities: [],
+    members: [],
     filters: { statMonth: '', storeId: '', categoryCode: '', doorNumber: '', keyword: '' },
     onFiltersChange: noop,
+    moreFilters: INITIAL_WORK_ORDER_MORE_FILTERS,
+    onMoreFiltersChange: noop,
     onReset: noop,
-    onExport: noop,
+    onOpenSettings: noop,
     canManage: true,
     selectedIds: [],
     onToggleRow: noop,
@@ -35,6 +43,16 @@ function props(overrides: Partial<WorkOrderTabProps> = {}): WorkOrderTabProps {
   };
 }
 
+function renderTab(overrides: Partial<WorkOrderTabProps> = {}) {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(createElement(CleaningTab, props(overrides)));
+  });
+  return { host, root };
+}
+
 describe('保洁 tab', () => {
   let root: Root | null = null;
 
@@ -46,75 +64,106 @@ describe('保洁 tab', () => {
     document.body.innerHTML = '';
   });
 
-  it('保洁列头顺序与规格一致', () => {
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    root = createRoot(host);
-    act(() => {
-      root?.render(createElement(CleaningTab, props()));
-    });
-    const headers = [...host.querySelectorAll('thead th')]
+  it('保洁列头顺序与 batch-E 9.4 原文一致', () => {
+    const view = renderTab();
+    root = view.root;
+    expect(CLEANING_COLUMN_HEADERS).toEqual([
+      '保洁编号',
+      '房源编号',
+      '店面',
+      '物业地址',
+      '户型',
+      '登记时间',
+      '保洁类型',
+      '保洁详情',
+      '业务类型',
+      '责任归属',
+      '登记人',
+      '期望时间',
+      '客户电话',
+      '保洁人员',
+      '任务领取',
+      '进展',
+      '完成时间',
+      '收租客费',
+      '是否交差',
+      '回访结果',
+      '回访时间',
+      '审核入账',
+      '是否允许直接进门',
+      '派单人',
+      '派单时间',
+      '工单管家',
+      '其他操作',
+    ]);
+    const headers = [...view.host.querySelectorAll('thead th')]
       .map((cell) => cell.textContent?.trim() ?? '')
       .filter((text) => text.length > 0);
     expect(headers).toEqual([...CLEANING_COLUMN_HEADERS]);
-    expect(host.querySelector('[aria-label="保洁类型"]')).toBeTruthy();
+    expect(view.host.querySelector('[aria-label="保洁类型"]')).toBeTruthy();
+    expect(view.host.textContent).not.toContain('新建保洁');
   });
 
-  it('空态写暂无数据，底栏有确认删除和收租客费 0.00 元', () => {
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    root = createRoot(host);
+  it('保洁类型下拉原文为全部、空房保洁、定时保洁、收费保洁', () => {
+    const view = renderTab();
+    root = view.root;
+    const trigger = view.host.querySelector('button[aria-label="保洁类型"]') as HTMLButtonElement;
+    expect(trigger?.getAttribute('role')).toBe('combobox');
     act(() => {
-      root?.render(createElement(CleaningTab, props()));
+      trigger.click();
     });
-    expect(host.textContent).toContain('暂无数据');
-    expect(host.querySelector('[data-testid="cleaning-confirm-delete"]')?.textContent).toBe('确认删除');
-    expect(host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('0.00 元');
+    const options = [...document.querySelectorAll('[role="listbox"] [role="option"]')].map((item) =>
+      item.textContent?.trim(),
+    );
+    expect(options).toEqual([...CLEANING_TYPE_OPTIONS]);
+    expect(options).toEqual(['全部', '空房保洁', '定时保洁', '收费保洁']);
+  });
+
+  it('空态写暂无数据，底栏有确认删除和收租客费 0.00元，不含配件花费', () => {
+    const view = renderTab();
+    root = view.root;
+    expect(view.host.textContent).toContain('暂无数据');
+    expect(view.host.querySelector('[data-testid="cleaning-confirm-delete"]')?.textContent).toBe('确认删除');
+    expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('0.00元');
+    expect(view.host.querySelector('[data-testid="work-order-parts-total"]')).toBeNull();
+    expect(view.host.textContent).not.toContain('微信报修');
+    expect(view.host.textContent).not.toContain('员工报修');
   });
 
   it('有数据时更多菜单与维修相同，客户电话列展示掩码', () => {
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    root = createRoot(host);
-    act(() => {
-      root?.render(
-        createElement(
-          CleaningTab,
-          props({
-            rows: [
-              {
-                id: 'clean-1',
-                orderNo: 'GD-BJ-1',
-                storeName: '测试-勿用 门店A',
-                roomLabel: '测试-勿用 小区A',
-                layoutText: '2室1厅',
-                createdAt: '2026-11-28T01:02:00.000Z',
-                description: '退房保洁',
-                orderStatus: 'SUBMITTED',
-                customerPhone: '138****0000',
-                collectCost: '***',
-                partsCost: '0.00',
-                allowDirectEnterLabel: '否',
-                creditPostLabel: '未入账',
-              },
-            ],
-            summary: { wechatCount: 0, staffReportCount: 0, collectCost: '***', partsCost: '0.00' },
-            total: 1,
-          }),
-        ),
-      );
+    const view = renderTab({
+      rows: [
+        {
+          id: 'clean-1',
+          orderNo: 'GD-BJ-1',
+          storeName: '测试-勿用 门店A',
+          roomLabel: '测试-勿用 小区A',
+          layoutText: '2室1厅',
+          createdAt: '2026-11-28T01:02:00.000Z',
+          description: '退房保洁',
+          orderStatus: 'SUBMITTED',
+          customerPhone: '138****0000',
+          collectCost: '***',
+          partsCost: '0.00',
+          allowDirectEnterLabel: '否',
+          creditPostLabel: '未入账',
+        },
+      ],
+      summary: { wechatCount: 0, staffReportCount: 0, collectCost: '***', partsCost: '0.00' },
+      total: 1,
     });
-    const more = host.querySelector('button[aria-label="GD-BJ-1 更多"]');
+    root = view.root;
+    const more = view.host.querySelector('button[aria-label="GD-BJ-1 更多"]');
     act(() => {
       more?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     const menu = document.querySelector('[role="menu"][aria-label="其他操作"]');
     expect(menu?.className).toContain('fixed');
-    expect(host.contains(menu)).toBe(false);
+    expect(view.host.contains(menu)).toBe(false);
     const items = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) => item.textContent?.trim());
     expect(items).toEqual(['修改', '删除', '批量删除']);
-    expect(host.textContent).toContain('138****0000');
-    expect(host.textContent).toContain('2室1厅');
-    expect(host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('*** 元');
+    expect(view.host.textContent).toContain('138****0000');
+    expect(view.host.textContent).toContain('2室1厅');
+    expect(view.host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('***元');
   });
 });

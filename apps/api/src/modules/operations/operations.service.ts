@@ -500,10 +500,11 @@ export class OperationsService {
             description: o.description,
             businessType: o.room.businessType,
             businessTypeLabel: WORK_ORDER_BUSINESS_TEXT[o.room.businessType] ?? o.room.businessType,
-            repairItemLabel: WORK_ORDER_FIELD_PENDING,
+            repairItemLabel: o.repairItemLabel ?? WORK_ORDER_FIELD_PENDING,
             registrarLabel: WORK_ORDER_FIELD_PENDING,
             completedAtLabel: WORK_ORDER_FIELD_PENDING,
             expectedVisitAt: o.expectedVisitAt?.toISOString() ?? null,
+            timeSlot: o.timeSlot ?? null,
             directEnterRepair: o.directEnterRepair,
             allowDirectEnterLabel: o.directEnterRepair ? '是' : '否',
             preAuditStatus: o.preAuditStatus,
@@ -550,12 +551,15 @@ export class OperationsService {
       kind: 'REPAIR' | 'CLEANING' | 'PATROL';
       source: 'PC' | 'APP' | 'WECHAT_TENANT' | 'SYSTEM_AUTO';
       categoryCode?: string | null;
+      repairItemLabel?: string | null;
+      timeSlot?: string | null;
       description: string;
       expectedVisitAt?: string | null;
       directEnterRepair: boolean;
       responsibility: 'COMPANY' | 'TENANT' | 'LANDLORD' | 'THIRD_PARTY';
       collectCost: string;
       partsCost: string;
+      assigneeMemberId?: string | null;
       butlerMemberId?: string | null;
     },
   ) {
@@ -579,13 +583,17 @@ export class OperationsService {
       }
       assertStoreIdInTenantScope(tenant, store.id, 'Store not found');
 
-      if (input.butlerMemberId) {
-        const butler = await tx.companyMember.findFirst({
-          where: { id: input.butlerMemberId },
+      for (const member of [
+        { id: input.butlerMemberId, label: '工单管家' },
+        { id: input.assigneeMemberId, label: '维修/保洁人员' },
+      ]) {
+        if (!member.id) continue;
+        const found = await tx.companyMember.findFirst({
+          where: { id: member.id },
           select: { id: true },
         });
-        if (!butler) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '工单管家成员不存在');
+        if (!found) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, `${member.label}成员不存在`);
         }
       }
 
@@ -617,9 +625,12 @@ export class OperationsService {
           kind: input.kind,
           source: input.source,
           categoryCode: input.categoryCode ?? null,
+          repairItemLabel: input.repairItemLabel ?? null,
+          timeSlot: input.timeSlot ?? null,
           description: input.description,
           expectedVisitAt: input.expectedVisitAt ? new Date(input.expectedVisitAt) : null,
           directEnterRepair: input.directEnterRepair,
+          assigneeMemberId: input.assigneeMemberId ?? null,
           preAuditStatus: needPreAudit ? 'PENDING' : 'NOT_REQUIRED',
           orderStatus: needPreAudit ? 'PRE_AUDIT_PENDING' : 'SUBMITTED',
           responsibility: input.responsibility,
