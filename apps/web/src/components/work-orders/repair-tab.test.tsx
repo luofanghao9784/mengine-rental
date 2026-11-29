@@ -643,7 +643,7 @@ describe('维修 tab', () => {
       search.click();
     });
     const frozen = normalizedText(view.host.querySelector('[data-testid="work-order-frozen-conditions"]'));
-    expect(frozen).toContain('派单时间：2026-12-01 至 2026-12-02');
+    expect(frozen).toBe('已冻结条件：派单时间：2026-12-01 至 2026-12-02');
   });
 
   it('派单默认值保留工单原执行人，不回退到名单第一个人', () => {
