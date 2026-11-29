@@ -1,9 +1,9 @@
 'use client';
 
-import React, { Suspense, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bell, Check, CheckCircle2, RotateCcw, Search, Settings2, X } from 'lucide-react';
+import { Bell, Check, CheckCircle2, Settings2, X } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useAuth } from '@/components/auth-provider';
@@ -11,7 +11,20 @@ import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
 import { ApplicationsTab } from '@/components/approvals/applications-tab';
-import { BatchApproveButton } from '@/components/settings/batch-approve-button';
+import {
+  APPROVAL_BUSINESS_TYPES,
+  APPROVAL_COUPON_STATUS_OPTIONS,
+  APPROVAL_GENERAL_STATUS_OPTIONS,
+  BUSINESS_TYPE_OPTIONS,
+  CHECKOUT_NATURE_OPTIONS,
+  COUPON_NAME_OPTIONS,
+  DELIVERY_TARGET_OPTIONS,
+  LANDLORD_CHECKOUT_NATURE_OPTIONS,
+  RESERVE_APPROVAL_NOT_OPENED,
+  type BusinessApprovalColumn,
+  type BusinessApprovalExtraFilter,
+} from '@/components/approvals/approval-business-config';
+import { BATCH_APPROVE_CONFIRM_TEXT, BatchApproveButton } from '@/components/settings/batch-approve-button';
 import { ApprovalBusinessClassTabs, ApprovalSettingsDialog, type ApprovalBusinessClass } from '@/components/settings/approval-settings-dialog';
 import { apiRequest } from '@/lib/api';
 import {
@@ -22,6 +35,7 @@ import {
   SNAPSHOT_KEY_LABELS,
   WORK_ORDER_RESPONSIBILITY_LABELS,
 } from '@/lib/labels';
+import { useWorkStores } from '@/lib/work-stores';
 
 interface ApprovalRow {
   id: string;
@@ -47,22 +61,6 @@ interface AuditAlertItem {
   isAcknowledged: boolean;
   createdAt: string;
 }
-
-const QFT_10_SCENES: Array<{ code: string; label: string }> = [
-  { code: '', label: '全部场景' },
-  { code: 'TENANT_BEFORE_SIGN', label: '租客租前审核' },
-  { code: 'LANDLORD_BEFORE_SIGN', label: '房东租前审核' },
-  { code: 'TENANT_CHECKOUT', label: '租客退房审批' },
-  { code: 'DELIVERY_ORDER', label: '交割单审批' },
-  { code: 'COUPON_GRANT', label: '代金券审批' },
-  { code: 'TENANT_AFTER_SIGN', label: '租客租后审核' },
-  { code: 'LANDLORD_AFTER_SIGN', label: '房东租后审核' },
-  { code: 'LANDLORD_CHECKOUT', label: '房东退房审批' },
-  { code: 'EARNEST_REFUND', label: '定金退款审批' },
-  { code: 'EARNEST_REGISTER', label: '定金登记审批' },
-  { code: 'REPAIR_PRE_AUDIT', label: '报修前置审' },
-  { code: 'REPAIR_CREDIT_POST', label: '维修入账审' },
-];
 
 const DECISION_LABELS: Record<string, string> = {
   APPROVE: '审批通过',
@@ -182,35 +180,83 @@ const EXTRA_KEYS: Record<string, string> = {
   netRefundOrCollect: '净应退(+)/应收(-)',
 };
 
+function snapshotPick(snapshot: Record<string, unknown>, keys: string[] | undefined): unknown {
+  if (!keys) return undefined;
+  for (const key of keys) {
+    const value = snapshot[key];
+    if (value !== undefined && value !== null && String(value).trim() !== '') return value;
+  }
+  return undefined;
+}
+
+function formatCellDate(value: unknown): string {
+  if (value === undefined || value === null || String(value).trim() === '') return '—';
+  const str = String(value);
+  return str.length >= 16 ? str.slice(0, 16).replace('T', ' ') : str;
+}
+
+function formatCellAmount(value: unknown): string {
+  if (value === undefined || value === null || String(value).trim() === '') return '—';
+  const str = String(value);
+  return str.startsWith('¥') ? str : `¥${str}`;
+}
+
+function textCellValue(column: BusinessApprovalColumn, row: ApprovalRow): string {
+  const snapshot = row.payloadSnapshot || {};
+  const raw = snapshotPick(snapshot, column.snapshotKeys);
+  if (column.kind === 'amount') return formatCellAmount(raw);
+  if (column.kind === 'date') return formatCellDate(raw);
+  if (raw === undefined) return '—';
+  if (typeof raw === 'string' || typeof raw === 'number') return String(raw);
+  return JSON.stringify(raw);
+}
+
+const EMPTY_DATA_TEST_ID = 'approval-empty-state';
+
 function ApprovalsContent() {
   const { profile, hasPermission } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
+  const workStores = useWorkStores();
 
   const tabParam = searchParams.get('tab');
   const tab: 'business' | 'reserve' | 'applications' | 'todos' =
     tabParam === 'reserve' || tabParam === 'applications' || tabParam === 'todos' ? tabParam : 'business';
 
-  const [statusFilter, setStatusFilter] = useState<string>('PENDING');
-  const [sceneFilter, setSceneFilter] = useState<string>('');
-  const [keyword, setKeyword] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<string>('');
+  const [sceneFilter, setSceneFilter] = useState<string>(APPROVAL_BUSINESS_TYPES[0]!.sceneCode);
+  const [storeFilter, setStoreFilter] = useState<string>('');
+  const [groupFilter, setGroupFilter] = useState<string>('');
+  const [doorNumber, setDoorNumber] = useState<string>('');
+  const [extraFilters, setExtraFilters] = useState<Record<string, string>>({});
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [reserveStatus, setReserveStatus] = useState<string>('');
+  const [reserveDoorNumber, setReserveDoorNumber] = useState<string>('');
+  const [reserveSalesman, setReserveSalesman] = useState<string>('');
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [gateModalOpen, setGateModalOpen] = useState(false);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [unopenedNotice, setUnopenedNotice] = useState<string | null>(null);
+  const [reserveNoticeOpen, setReserveNoticeOpen] = useState(false);
   const [businessClass, setBusinessClass] = useState<ApprovalBusinessClass>('WHOLE_JOINT');
   const [detailId, setDetailId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'snapshot' | 'steps'>('snapshot');
 
-  const effectiveScene = tab === 'reserve' ? 'RESERVE_HOUSING' : sceneFilter;
+  const activeType = APPROVAL_BUSINESS_TYPES.find((item) => item.sceneCode === sceneFilter) ?? APPROVAL_BUSINESS_TYPES[0]!;
+  const effectiveScene = tab === 'reserve' ? 'RESERVE_HOUSING' : activeType.sceneCode;
+  const effectiveStatus = tab === 'reserve' ? reserveStatus : statusFilter;
+
   const params = new URLSearchParams({ pageSize: '100' });
-  if (statusFilter) params.set('auditStatus', statusFilter);
+  if (effectiveStatus) params.set('auditStatus', effectiveStatus);
   if (effectiveScene) params.set('bizScene', effectiveScene);
 
   const { data: approvals, isLoading } = useQuery({
-    queryKey: ['approvals', profile?.companyId, tab, statusFilter, effectiveScene],
+    queryKey: ['approvals', profile?.companyId, tab, effectiveStatus, effectiveScene],
     enabled: Boolean(profile && (tab === 'business' || tab === 'reserve')),
     queryFn: async () => (await apiRequest<ApprovalRow[]>(`/api/v1/approvals?${params.toString()}`)).data,
   });
@@ -245,38 +291,82 @@ function ApprovalsContent() {
     queryFn: async () => (await apiRequest<AuditAlertItem[]>('/api/v1/audit-alerts')).data,
   });
 
+  useEffect(() => {
+    if (tab === 'reserve') setReserveNoticeOpen(true);
+  }, [tab]);
+
   const switchTab = (next: 'business' | 'reserve' | 'applications' | 'todos') => {
     setPage(1);
     router.replace(`/approvals?tab=${next}`);
   };
 
+  const selectBusinessType = (sceneCode: string) => {
+    const next = APPROVAL_BUSINESS_TYPES.find((item) => item.sceneCode === sceneCode);
+    setSceneFilter(sceneCode);
+    setPage(1);
+    setExtraFilters({});
+    setMoreOpen(false);
+    setInfoNotice(null);
+    if (next?.notOpenedBody) setUnopenedNotice(next.notOpenedBody);
+  };
+
   const filteredApprovals = useMemo(() => {
     const list = approvals || [];
-    const q = keyword.trim().toLowerCase();
-    if (!q) return list;
+    const store = storeFilter.trim();
+    const door = doorNumber.trim().toLowerCase();
+    const checkoutNature = extraFilters.checkoutNature || extraFilters.landlordCheckoutNature || '';
+    const deliveryTarget = extraFilters.deliveryTarget || '';
+    const couponName = extraFilters.couponName || '';
+    const businessType = extraFilters.businessType || '';
     return list.filter((a) => {
-      const snapStr = JSON.stringify(a.payloadSnapshot || {}).toLowerCase();
-      return a.approvalNo.toLowerCase().includes(q) || snapStr.includes(q);
+      const snapshot = a.payloadSnapshot || {};
+      if (store && String(snapshot.storeName ?? '') !== store && String(snapshot.storeId ?? '') !== store) {
+        return false;
+      }
+      if (door) {
+        const property = extractSnapshotSummary(a).property.toLowerCase();
+        if (!property.includes(door)) return false;
+      }
+      if (checkoutNature) {
+        const snapshotNature = String(snapshot.checkoutNature ?? snapshot.checkoutTypeCode ?? '');
+        if (snapshotNature !== checkoutNature) return false;
+      }
+      if (deliveryTarget) {
+        const snapshotTarget = String(snapshot.targetType ?? snapshot.deliveryTarget ?? '');
+        if (snapshotTarget !== deliveryTarget) return false;
+      }
+      if (couponName && String(snapshot.couponName ?? '') !== couponName) return false;
+      if (businessType) {
+        const rawBusinessType = String(snapshot.businessType ?? '');
+        const labelBusinessType = BUSINESS_TYPE_LABELS[rawBusinessType] ?? rawBusinessType;
+        if (rawBusinessType !== businessType && labelBusinessType !== businessType) return false;
+      }
+      return true;
     });
-  }, [approvals, keyword]);
+  }, [approvals, storeFilter, doorNumber, extraFilters]);
+
+  const filteredReserveApprovals = useMemo(() => {
+    const list = approvals || [];
+    const door = reserveDoorNumber.trim().toLowerCase();
+    if (!door) return list;
+    return list.filter((a) => extractSnapshotSummary(a).property.toLowerCase().includes(door));
+  }, [approvals, reserveDoorNumber]);
 
   const pagedApprovals = useMemo(() => {
     const start = (page - 1) * pageSize;
     return filteredApprovals.slice(start, start + pageSize);
   }, [filteredApprovals, page, pageSize]);
 
+  const pagedReserveApprovals = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredReserveApprovals.slice(start, start + pageSize);
+  }, [filteredReserveApprovals, page, pageSize]);
+
   const pagedAlerts = useMemo(() => {
     const list = allAlerts || [];
     const start = (page - 1) * pageSize;
     return list.slice(start, start + pageSize);
   }, [allAlerts, page, pageSize]);
-
-  const resetApprovalsFilter = () => {
-    setStatusFilter('PENDING');
-    setSceneFilter('');
-    setKeyword('');
-    setPage(1);
-  };
 
   const handleDecision = async (a: ApprovalRow, decision: 'APPROVE' | 'REJECT' | 'RETURN_FOR_REVISION') => {
     setErrorMsg(null);
@@ -312,6 +402,114 @@ function ApprovalsContent() {
   };
 
   const totalPendingCount = Object.values(sceneCounts || {}).reduce((acc, v) => acc + v, 0);
+  const statusOptions = activeType.sceneCode === 'COUPON_GRANT' ? APPROVAL_COUPON_STATUS_OPTIONS : APPROVAL_GENERAL_STATUS_OPTIONS;
+  const canDecide = (a: ApprovalRow) =>
+    (a.auditStatus === 'PENDING' || a.auditStatus === 'IN_REVIEW') &&
+    hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE);
+
+  const handleExportReport = () => {
+    setInfoNotice('导出报表未接入，待采集；本任务不发起导出请求。');
+  };
+
+  const handleMoreFilters = () => {
+    if (activeType.moreFilters.length === 0) {
+      setInfoNotice('「更多」筛选未采集，待采集。');
+      return;
+    }
+    setMoreOpen((prev) => !prev);
+  };
+
+  const renderExtraFilter = (filter: BusinessApprovalExtraFilter) => {
+    const setExtra = (key: string, value: string) => setExtraFilters((prev) => ({ ...prev, [key]: value }));
+    if (filter === 'checkoutNature') {
+      return (
+        <div key={filter} className="flex items-center gap-1">
+          <span className="text-[#647189]">退房性质：</span>
+          <MwSelect
+            aria-label="退房性质筛选"
+            size="xs"
+            value={extraFilters.checkoutNature ?? CHECKOUT_NATURE_OPTIONS[0]}
+            onChange={(event) => setExtra('checkoutNature', event.target.value)}
+            className="min-w-[108px]"
+          >
+            {CHECKOUT_NATURE_OPTIONS.map((option) => (
+              <option key={option} value={option === '全部' ? '' : option}>{option}</option>
+            ))}
+          </MwSelect>
+        </div>
+      );
+    }
+    if (filter === 'deliveryTarget') {
+      return (
+        <div key={filter} className="flex items-center gap-1">
+          <span className="text-[#647189]">对象：</span>
+          <MwSelect
+            aria-label="对象筛选"
+            size="xs"
+            value={extraFilters.deliveryTarget ?? DELIVERY_TARGET_OPTIONS[0]}
+            onChange={(event) => setExtra('deliveryTarget', event.target.value)}
+            className="min-w-[96px]"
+          >
+            {DELIVERY_TARGET_OPTIONS.map((option) => (
+              <option key={option} value={option === '全部' ? '' : option}>{option}</option>
+            ))}
+          </MwSelect>
+        </div>
+      );
+    }
+    if (filter === 'couponName') {
+      return (
+        <div key={filter} className="flex items-center gap-1">
+          <span className="text-[#647189]">代金券名称：</span>
+          <MwSelect
+            aria-label="代金券名称筛选"
+            size="xs"
+            value={extraFilters.couponName ?? COUPON_NAME_OPTIONS[0]}
+            onChange={(event) => setExtra('couponName', event.target.value)}
+            className="min-w-[120px]"
+          >
+            {COUPON_NAME_OPTIONS.map((option) => (
+              <option key={option} value={option === '全部' ? '' : option}>{option}</option>
+            ))}
+          </MwSelect>
+        </div>
+      );
+    }
+    if (filter === 'landlordCheckoutNature') {
+      return (
+        <div key={filter} className="flex items-center gap-1">
+          <span className="text-[#647189]">退房性质：</span>
+          <MwSelect
+            aria-label="房东退房性质筛选"
+            size="xs"
+            value={extraFilters.landlordCheckoutNature ?? LANDLORD_CHECKOUT_NATURE_OPTIONS[0]}
+            onChange={(event) => setExtra('landlordCheckoutNature', event.target.value)}
+            className="min-w-[116px]"
+          >
+            {LANDLORD_CHECKOUT_NATURE_OPTIONS.map((option) => (
+              <option key={option} value={option === '全部' ? '' : option}>{option}</option>
+            ))}
+          </MwSelect>
+        </div>
+      );
+    }
+    return (
+      <div key={filter} className="flex items-center gap-1">
+        <span className="text-[#647189]">业务类型：</span>
+        <MwSelect
+          aria-label="业务类型筛选"
+          size="xs"
+          value={extraFilters.businessType ?? BUSINESS_TYPE_OPTIONS[0]}
+          onChange={(event) => setExtra('businessType', event.target.value)}
+          className="min-w-[96px]"
+        >
+          {BUSINESS_TYPE_OPTIONS.map((option) => (
+            <option key={option} value={option === '全部' ? '' : option}>{option}</option>
+          ))}
+        </MwSelect>
+      </div>
+    );
+  };
 
   return (
     <AppShell>
@@ -319,7 +517,6 @@ function ApprovalsContent() {
         <h1 className="sr-only">审批中心</h1>
 
         <div className="mw-saas-sheet flex flex-col">
-          {/* QFT Underline Module Tabs & Right Settings Action */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-white px-4">
             <div className="flex items-center gap-6">
               {[
@@ -344,7 +541,9 @@ function ApprovalsContent() {
             </div>
 
             <div className="flex items-center gap-2 py-1.5">
-              {hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && <BatchApproveButton />}
+              {hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && (
+                <BatchApproveButton onOpen={() => setBatchModalOpen(true)} />
+              )}
               {hasPermission(AUTH_CODES.SYSTEM_RULES_MANAGE) && (
                 <button
                   type="button"
@@ -371,375 +570,477 @@ function ApprovalsContent() {
               </button>
             </div>
           )}
-
-          {/* TAB 1: BUSINESS APPROVALS (Left Vertical 10+ Scene Sidebar + Right Dense Table) */}
-          {tab === 'business' && (
-            <div className="flex min-h-[540px] flex-1 flex-col">
-              <div className="border-b border-[#e5eaf2] bg-white px-4">
-                <ApprovalBusinessClassTabs value={businessClass} onChange={setBusinessClass} />
-              </div>
-              {/* 集中类是否按业态过滤待采集。当前与整租合租类显示同一组场景，标签上标明待采集。 */}
-              <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-              <aside className="w-full shrink-0 space-y-0.5 border-b border-[#e5eaf2] bg-[#fafbfd] p-2 md:w-[172px] md:border-b-0 md:border-r">
-                {QFT_10_SCENES.map((sc) => {
-                  const cnt = sc.code === '' ? totalPendingCount : (sceneCounts?.[sc.code] ?? 0);
-                  const active = sceneFilter === sc.code;
-                  return (
-                    <button
-                      key={sc.code || 'ALL'}
-                      type="button"
-                      onClick={() => {
-                        setSceneFilter(sc.code);
-                        setPage(1);
-                      }}
-                      className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-2 text-left text-[12px] transition ${
-                        active
-                          ? 'bg-[#e4eeff] font-semibold text-[#185bb1]'
-                          : 'text-[#4f5368] hover:bg-white hover:text-[#191b2e]'
-                      }`}
-                    >
-                      <span className="truncate">{sc.label}</span>
-                      {cnt > 0 && (
-                        <span
-                          className={`ml-1 rounded-full px-1.5 py-0 text-[10px] font-semibold tabular-nums ${
-                            active ? 'bg-[#245ce5] text-white' : 'bg-[#e8eef7] text-[#526077]'
-                          }`}
-                        >
-                          {cnt}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </aside>
-
-              <div className="flex min-w-0 flex-1 flex-col">
-                <div className="flex flex-wrap items-center gap-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
-                  <div className="flex items-center gap-1">
-                    <span className="text-[#647189]">审批状态：</span>
-                    <MwSelect
-                      aria-label="审批状态筛选"
-                      size="xs"
-                      value={statusFilter}
-                      onChange={(e) => {
-                        setStatusFilter(e.target.value);
-                        setPage(1);
-                      }}
-                      className="min-w-[120px]"
-                    >
-                      <option value="PENDING">待我审批</option>
-                      <option value="IN_REVIEW">转交/会签中</option>
-                      <option value="APPROVED">已通过</option>
-                      <option value="REJECTED">已驳回</option>
-                      <option value="">全部状态</option>
-                    </MwSelect>
-                  </div>
-
-                  <div className="relative flex items-center">
-                    <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
-                    <input
-                      value={keyword}
-                      onChange={(e) => {
-                        setKeyword(e.target.value);
-                        setPage(1);
-                      }}
-                      placeholder="搜审批单号 / 房源地址 / 租客姓名"
-                      className="h-[28px] w-60 rounded-[6px] border border-[#dce4ec] bg-white pl-8 pr-2.5 text-[12px] focus:border-[#245ce5] focus:outline-none"
-                    />
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={resetApprovalsFilter}
-                    className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    重置
-                  </button>
-                </div>
-
-                <div className="mw-saas-sheet-body max-h-[calc(100vh-300px)] overflow-auto">
-                  <table className="mw-qft-table">
-                    <thead>
-                      <tr>
-                        <th>审批单号</th>
-                        <th>业务场景</th>
-                        <th>房源 / 物业地址</th>
-                        <th>关联对象</th>
-                        <th>关键业务摘要</th>
-                        <th>涉及金额</th>
-                        <th>当前节点</th>
-                        <th>提交时间</th>
-                        <th>审批状态</th>
-                        <th className="mw-qft-sticky-right">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {isLoading ? (
-                        <tr>
-                          <td colSpan={10} className="px-4 py-10 text-center text-[#8b8fa3]">
-                            正在加载审批队列...
-                          </td>
-                        </tr>
-                      ) : pagedApprovals.length === 0 ? (
-                        <tr>
-                          <td colSpan={10} className="px-4 py-12 text-center text-[#8b8fa3]">
-                            当前筛选条件下暂无业务审批单
-                          </td>
-                        </tr>
-                      ) : (
-                        pagedApprovals.map((a) => {
-                          const statusBadge = APPROVAL_STATUS_BADGES[a.auditStatus] || APPROVAL_STATUS_BADGES.PENDING;
-                          const info = extractSnapshotSummary(a);
-                          return (
-                            <tr key={a.id}>
-                              <td>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDetailTab('snapshot');
-                                    setDetailId(a.id);
-                                  }}
-                                  className="font-mono font-semibold text-[#245ce5] hover:underline"
-                                >
-                                  {a.approvalNo}
-                                </button>
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2">
-                                <span className="rounded-full border border-[#bfd6ff] bg-[#e4eeff] px-2 py-0.5 text-[11px] font-medium text-[#185bb1]">
-                                  {APPROVAL_SCENE_LABELS[a.bizScene] || a.bizScene}
-                                </span>
-                              </td>
-                              <td className="max-w-[180px] truncate px-3 py-2 text-[#191b2e]" title={info.property}>
-                                {info.property}
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2 font-medium text-[#191b2e]">
-                                {info.counterparty}
-                              </td>
-                              <td className="max-w-[240px] truncate px-3 py-2 text-[#4f5368]" title={info.digest}>
-                                {info.digest}
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-[#191b2e] tabular-nums">
-                                {info.amount}
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189]">
-                                第 {a.currentStepNo} 级
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2 font-mono text-[#647189]">
-                                {a.submittedAt.slice(0, 16).replace('T', ' ')}
-                              </td>
-                              <td className="whitespace-nowrap px-3 py-2">
-                                <span className={statusBadge.className}>{statusBadge.label}</span>
-                              </td>
-                              <td className="mw-qft-sticky-right">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setDetailTab('snapshot');
-                                      setDetailId(a.id);
-                                    }}
-                                    className="mw-qft-btn-view"
-                                  >
-                                    查看
-                                  </button>
-                                  {(a.auditStatus === 'PENDING' || a.auditStatus === 'IN_REVIEW') &&
-                                    hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && (
-                                      <>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleDecision(a, 'APPROVE')}
-                                          className="mw-qft-btn-more inline-flex items-center gap-0.5"
-                                        >
-                                          <Check className="h-3 w-3" />
-                                          通过
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleDecision(a, 'RETURN_FOR_REVISION')}
-                                          className="mw-qft-btn-view inline-flex items-center gap-0.5"
-                                        >
-                                          <RotateCcw className="h-3 w-3" />
-                                          退回
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => void handleDecision(a, 'REJECT')}
-                                          className="inline-flex items-center gap-0.5 rounded-[4px] border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11.5px] text-[#a43e42] hover:bg-[#fee2e2]"
-                                        >
-                                          <X className="h-3 w-3" />
-                                          驳回
-                                        </button>
-                                      </>
-                                    )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-
-                <QftPagination
-                  page={page}
-                  pageSize={pageSize}
-                  total={filteredApprovals.length}
-                  onPageChange={setPage}
-                  onPageSizeChange={(n) => {
-                    setPageSize(n);
-                    setPage(1);
-                  }}
-                  leftSummary={
-                    <span className="text-[12px] text-[#526077] tabular-nums">
-                      全场景待审批合计：<strong className="font-semibold text-[#245ce5]">{totalPendingCount}</strong> 项
-                    </span>
-                  }
-                />
-              </div>
-            </div>
+          {infoNotice && (
+            <div className="mx-4 mt-2.5 flex items-center justify-between rounded-[10px] border border-[#dce4ec] bg-[#f8fbff] px-4 py-2 text-[12px] text-[#526077]">
+              <span data-testid="approval-info-notice">{infoNotice}</span>
+              <button type="button" onClick={() => setInfoNotice(null)} className="text-[#8b8fa3] hover:text-[#191b2e]">
+                关闭
+              </button>
             </div>
           )}
 
-          {/* TAB 2: RESERVE HOUSING APPROVALS */}
-          {tab === 'reserve' && (
-            <div className="flex flex-1 flex-col">
-              <div className="flex flex-wrap items-center gap-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
-                <div className="flex items-center gap-1">
-                  <span className="text-[#647189]">审批状态：</span>
-                  <MwSelect
-                    aria-label="储备审批状态筛选"
-                    size="xs"
-                    value={statusFilter}
-                    onChange={(e) => {
-                      setStatusFilter(e.target.value);
+          {tab === 'business' && (
+            <div className="flex min-h-[540px] flex-1 flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-white px-4">
+                <ApprovalBusinessClassTabs value={businessClass} onChange={setBusinessClass} />
+                <span className="text-[11px] text-[#8b8fa3]">两类当前共用同一组 10 种审批类型与已采筛选、列；业态差异待采集。</span>
+              </div>
+              <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+                <aside
+                  data-testid="approval-type-menu"
+                  className="w-full shrink-0 space-y-0.5 border-b border-[#e5eaf2] bg-[#fafbfd] p-2 md:w-[172px] md:border-b-0 md:border-r"
+                >
+                  {APPROVAL_BUSINESS_TYPES.map((sc) => {
+                    const cnt = sceneCounts?.[sc.sceneCode] ?? 0;
+                    const active = sceneFilter === sc.sceneCode;
+                    return (
+                      <button
+                        key={sc.sceneCode}
+                        type="button"
+                        data-testid="approval-type-item"
+                        onClick={() => selectBusinessType(sc.sceneCode)}
+                        className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-2 text-left text-[12px] transition ${
+                          active
+                            ? 'bg-[#e4eeff] font-semibold text-[#185bb1]'
+                            : 'text-[#4f5368] hover:bg-white hover:text-[#191b2e]'
+                        }`}
+                      >
+                        <span className="truncate">{sc.label}</span>
+                        {cnt > 0 && (
+                          <span
+                            className={`ml-1 rounded-full px-1.5 py-0 text-[10px] font-semibold tabular-nums ${
+                              active ? 'bg-[#245ce5] text-white' : 'bg-[#e8eef7] text-[#526077]'
+                            }`}
+                          >
+                            {cnt}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </aside>
+
+                <div className="flex min-w-0 flex-1 flex-col">
+                  <div className="space-y-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center gap-1">
+                        <span className="text-[#647189]">店面：</span>
+                        <MwSelect
+                          aria-label="店面筛选"
+                          size="xs"
+                          value={storeFilter}
+                          onChange={(event) => {
+                            setStoreFilter(event.target.value);
+                            setPage(1);
+                          }}
+                          className="min-w-[120px]"
+                        >
+                          <option value="">全部</option>
+                          {(workStores.data ?? []).map((store) => (
+                            <option key={store.id} value={store.storeName}>{store.storeName}</option>
+                          ))}
+                        </MwSelect>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <span className="text-[#647189]">分组：</span>
+                        <MwSelect
+                          aria-label="分组筛选"
+                          size="xs"
+                          value={groupFilter}
+                          onChange={(event) => {
+                            setGroupFilter(event.target.value);
+                            setPage(1);
+                          }}
+                          className="min-w-[108px]"
+                        >
+                          <option value="">请选择</option>
+                        </MwSelect>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <span className="text-[#647189]">审批状态：</span>
+                        <MwSelect
+                          aria-label="审批状态筛选"
+                          size="xs"
+                          value={statusFilter}
+                          onChange={(event) => {
+                            setStatusFilter(event.target.value);
+                            setPage(1);
+                          }}
+                          className="min-w-[108px]"
+                        >
+                          {statusOptions.map((option) => (
+                            <option key={option.value} value={option.value}>{option.label}</option>
+                          ))}
+                        </MwSelect>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <span className="text-[#647189]">门牌号：</span>
+                        <input
+                          aria-label="门牌号筛选"
+                          value={doorNumber}
+                          onChange={(event) => {
+                            setDoorNumber(event.target.value);
+                            setPage(1);
+                          }}
+                          placeholder="请输入门牌号"
+                          className="h-[30px] w-36 rounded-[6px] border border-[#dce4ec] bg-white px-2.5 text-[12px] focus:border-[#245ce5] focus:outline-none"
+                        />
+                      </div>
+
+                      {activeType.extraFilters.map(renderExtraFilter)}
+                      {activeType.extraFilters.length > 0 && (
+                        <span className="text-[11px] text-[#8b8fa3]">类型筛选项按 F4 原文铺出；无对应接口字段时待采集。</span>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPage(1);
+                          void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+                        }}
+                        className="mw-btn-primary inline-flex h-[30px] items-center px-3 text-[12px] font-medium"
+                      >
+                        搜索
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleMoreFilters}
+                        className="mw-btn-secondary inline-flex h-[30px] items-center px-3 text-[12px]"
+                      >
+                        更多
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleExportReport}
+                        className="mw-btn-secondary inline-flex h-[30px] items-center px-3 text-[12px]"
+                      >
+                        导出报表
+                      </button>
+                    </div>
+
+                    {moreOpen && (
+                      <div className="flex flex-wrap items-center gap-3 rounded-[8px] border border-[#e5eaf2] bg-white px-3 py-2 text-[12px]">
+                        {activeType.moreFilters.includes('approvalTime') && (
+                          <div className="flex items-center gap-1">
+                            <span className="text-[#647189]">审批时间：</span>
+                            <input
+                              aria-label="审批时间开始"
+                              type="date"
+                              value={extraFilters.approvalTimeStart ?? ''}
+                              onChange={(event) => setExtraFilters((prev) => ({ ...prev, approvalTimeStart: event.target.value }))}
+                              className="h-[30px] rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+                            />
+                            <span className="text-[#8b8fa3]">至</span>
+                            <input
+                              aria-label="审批时间结束"
+                              type="date"
+                              value={extraFilters.approvalTimeEnd ?? ''}
+                              onChange={(event) => setExtraFilters((prev) => ({ ...prev, approvalTimeEnd: event.target.value }))}
+                              className="h-[30px] rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+                            />
+                          </div>
+                        )}
+                        {activeType.moreFilters.includes('submitTime') && (
+                          <div className="flex items-center gap-1">
+                            <span className="text-[#647189]">提交时间：</span>
+                            <input
+                              aria-label="提交时间开始"
+                              type="date"
+                              value={extraFilters.submitTimeStart ?? ''}
+                              onChange={(event) => setExtraFilters((prev) => ({ ...prev, submitTimeStart: event.target.value }))}
+                              className="h-[30px] rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+                            />
+                            <span className="text-[#8b8fa3]">至</span>
+                            <input
+                              aria-label="提交时间结束"
+                              type="date"
+                              value={extraFilters.submitTimeEnd ?? ''}
+                              onChange={(event) => setExtraFilters((prev) => ({ ...prev, submitTimeEnd: event.target.value }))}
+                              className="h-[30px] rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
+                            />
+                          </div>
+                        )}
+                        <span className="text-[11px] text-[#8b8fa3]">审批/提交时间筛选未接接口字段，仅铺出，待采集。</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mw-saas-sheet-body max-h-[calc(100vh-340px)] overflow-auto">
+                    <table className="mw-qft-table">
+                      <thead>
+                        <tr>
+                          {activeType.columns.map((column) => (
+                            <th key={column.label} className={column.kind === 'status' || column.kind === 'action' ? 'mw-qft-sticky-right' : undefined}>
+                              {column.label}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {isLoading ? (
+                          <tr>
+                            <td colSpan={activeType.columns.length} className="px-4 py-10 text-center text-[#8b8fa3]">
+                              正在加载审批队列...
+                            </td>
+                          </tr>
+                        ) : pagedApprovals.length === 0 ? (
+                          <tr>
+                            <td data-testid={EMPTY_DATA_TEST_ID} colSpan={activeType.columns.length} className="px-4 py-12 text-center text-[#8b8fa3]">
+                              列表中无数据存在！
+                            </td>
+                          </tr>
+                        ) : (
+                          pagedApprovals.map((a) => {
+                            const statusBadge = APPROVAL_STATUS_BADGES[a.auditStatus] || APPROVAL_STATUS_BADGES.PENDING;
+                            const info = extractSnapshotSummary(a);
+                            const lastIndex = activeType.columns.length - 1;
+                            return (
+                              <tr key={a.id}>
+                                {activeType.columns.map((column, index) => {
+                                  const isLast = index === lastIndex;
+                                  if (column.label === '店面') {
+                                    return <td key={column.label} className="whitespace-nowrap px-3 py-2 text-[#191b2e]">{String(a.payloadSnapshot.storeName ?? '—')}</td>;
+                                  }
+                                  if (column.label === '物业地址 门牌号 房间号') {
+                                    return <td key={column.label} className="max-w-[220px] truncate px-3 py-2 text-[#191b2e]" title={info.property}>{info.property}</td>;
+                                  }
+                                  if (column.label === '业务类型') {
+                                    return <td key={column.label} className="whitespace-nowrap px-3 py-2 text-[#4f5368]">{info.businessType}</td>;
+                                  }
+                                  if (column.kind === 'status') {
+                                    return (
+                                      <td key={column.label} className="mw-qft-sticky-right whitespace-nowrap px-3 py-2">
+                                        <div className="flex items-center justify-end gap-1.5">
+                                          <span className={statusBadge.className}>{statusBadge.label}</span>
+                                          {isLast && canDecide(a) && (
+                                            <>
+                                              <button
+                                                type="button"
+                                                onClick={() => void handleDecision(a, 'APPROVE')}
+                                                className="mw-qft-btn-more inline-flex items-center gap-0.5"
+                                              >
+                                                <Check className="h-3 w-3" />
+                                                通过
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => void handleDecision(a, 'REJECT')}
+                                                className="inline-flex items-center gap-0.5 rounded-[4px] border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11.5px] text-[#a43e42] hover:bg-[#fee2e2]"
+                                              >
+                                                <X className="h-3 w-3" />
+                                                不通过
+                                              </button>
+                                            </>
+                                          )}
+                                        </div>
+                                      </td>
+                                    );
+                                  }
+                                  if (column.kind === 'detail') {
+                                    return (
+                                      <td key={column.label} className="whitespace-nowrap px-3 py-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setDetailTab('snapshot');
+                                            setDetailId(a.id);
+                                          }}
+                                          className="mw-qft-btn-view"
+                                        >
+                                          查看
+                                        </button>
+                                      </td>
+                                    );
+                                  }
+                                  if (column.kind === 'action') {
+                                    return (
+                                      <td key={column.label} className="mw-qft-sticky-right whitespace-nowrap px-3 py-2">
+                                        <div className="flex items-center justify-end gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setDetailTab('snapshot');
+                                              setDetailId(a.id);
+                                            }}
+                                            className="mw-qft-btn-view"
+                                          >
+                                            查看
+                                          </button>
+                                          {canDecide(a) && (
+                                            <>
+                                              <button
+                                                type="button"
+                                                onClick={() => void handleDecision(a, 'APPROVE')}
+                                                className="mw-qft-btn-more inline-flex items-center gap-0.5"
+                                              >
+                                                <Check className="h-3 w-3" />
+                                                通过
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => void handleDecision(a, 'REJECT')}
+                                                className="inline-flex items-center gap-0.5 rounded-[4px] border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11.5px] text-[#a43e42] hover:bg-[#fee2e2]"
+                                              >
+                                                <X className="h-3 w-3" />
+                                                不通过
+                                              </button>
+                                            </>
+                                          )}
+                                        </div>
+                                      </td>
+                                    );
+                                  }
+                                  return (
+                                    <td key={column.label} className="whitespace-nowrap px-3 py-2 text-[#4f5368]" title={textCellValue(column, a) === '—' ? '该字段无对应接口字段，待采集' : undefined}>
+                                      {textCellValue(column, a)}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <QftPagination
+                    page={page}
+                    pageSize={pageSize}
+                    total={filteredApprovals.length}
+                    onPageChange={setPage}
+                    onPageSizeChange={(n) => {
+                      setPageSize(n);
                       setPage(1);
                     }}
-                    className="min-w-[120px]"
-                  >
-                    <option value="PENDING">待我审批</option>
-                    <option value="IN_REVIEW">转交/会签中</option>
-                    <option value="APPROVED">已通过</option>
-                    <option value="REJECTED">已驳回</option>
-                    <option value="">全部状态</option>
-                  </MwSelect>
-                </div>
-                <div className="relative flex items-center">
-                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#8b8fa3]" />
-                  <input
-                    value={keyword}
-                    onChange={(e) => {
-                      setKeyword(e.target.value);
-                      setPage(1);
-                    }}
-                    placeholder="搜审批单号 / 物业地址 / 业主"
-                    className="h-[28px] w-60 rounded-[6px] border border-[#dce4ec] bg-white pl-8 pr-2.5 text-[12px] focus:border-[#245ce5] focus:outline-none"
+                    leftSummary={
+                      <span data-testid="approval-record-range" className="text-[12px] text-[#526077] tabular-nums">
+                        显示 {pagedApprovals.length === 0 ? 0 : (page - 1) * pageSize + 1} 到 {(page - 1) * pageSize + pagedApprovals.length} 条记录
+                      </span>
+                    }
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={resetApprovalsFilter}
-                  className="mw-btn-secondary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  重置
-                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'reserve' && (
+            <div className="flex flex-1 flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1">
+                    <span className="text-[#647189]">店面：</span>
+                    <MwSelect aria-label="储备审批店面筛选" size="xs" value="" onChange={() => undefined} className="min-w-[120px]">
+                      <option value="">全部</option>
+                      {(workStores.data ?? []).map((store) => (
+                        <option key={store.id} value={store.id}>{store.storeName}</option>
+                      ))}
+                    </MwSelect>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[#647189]">门牌号：</span>
+                    <input
+                      aria-label="储备审批门牌号筛选"
+                      value={reserveDoorNumber}
+                      onChange={(event) => {
+                        setReserveDoorNumber(event.target.value);
+                        setPage(1);
+                      }}
+                      placeholder="请输入门牌号"
+                      className="h-[30px] w-36 rounded-[6px] border border-[#dce4ec] bg-white px-2.5 text-[12px] focus:border-[#245ce5] focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[#647189]">业务员：</span>
+                    <MwSelect aria-label="储备审批业务员筛选" size="xs" value={reserveSalesman} onChange={(event) => setReserveSalesman(event.target.value)} className="min-w-[108px]">
+                      <option value="">请选择</option>
+                    </MwSelect>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className="text-[#647189]">审核状态：</span>
+                    <MwSelect
+                      aria-label="储备审批状态筛选"
+                      size="xs"
+                      value={reserveStatus}
+                      onChange={(event) => {
+                        setReserveStatus(event.target.value);
+                        setPage(1);
+                      }}
+                      className="min-w-[108px]"
+                    >
+                      <option value="">全部</option>
+                      <option value="PENDING">审核中</option>
+                      <option value="APPROVED">审核通过</option>
+                      <option value="REJECTED">审核驳回</option>
+                    </MwSelect>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPage(1);
+                      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+                    }}
+                    className="mw-btn-primary inline-flex h-[30px] items-center px-3 text-[12px] font-medium"
+                  >
+                    搜索
+                  </button>
+                </div>
+                {hasPermission(AUTH_CODES.SYSTEM_RULES_MANAGE) && (
+                  <button type="button" onClick={openGateModal} className="mw-btn-secondary inline-flex h-[30px] items-center gap-1.5 px-3 text-[12px]">
+                    <Settings2 className="h-3.5 w-3.5 text-[#245ce5]" />
+                    审批设置
+                  </button>
+                )}
               </div>
 
               <div className="mw-saas-sheet-body max-h-[calc(100vh-300px)] overflow-auto">
                 <table className="mw-qft-table">
                   <thead>
                     <tr>
-                      <th>审批单号</th>
-                      <th>拟收物业地址</th>
-                      <th>租赁业态</th>
-                      <th>业主信息</th>
-                      <th>预期拿房价</th>
-                      <th>提交时间</th>
-                      <th>审批状态</th>
-                      <th className="mw-qft-sticky-right">操作</th>
+                      {['店面', '物业地址', '适合业态', '户型', '业主报价', '评估价', '装修情况', '支付方式', '业务员', '提交人', '提交日期', '审批日期', '审核人', '查看房源'].map((title) => (
+                        <th key={title}>{title}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {isLoading ? (
+                    {pagedReserveApprovals.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="px-4 py-10 text-center text-[#8b8fa3]">
-                          正在加载储备审批队列...
-                        </td>
-                      </tr>
-                    ) : pagedApprovals.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="px-4 py-12 text-center text-[#8b8fa3]">
-                          当前筛选条件下暂无储备拿房审批单
+                        <td data-testid="reserve-empty-state" colSpan={14} className="px-4 py-12 text-center text-[#8b8fa3]">
+                          列表中无数据存在！
                         </td>
                       </tr>
                     ) : (
-                      pagedApprovals.map((a) => {
-                        const statusBadge = APPROVAL_STATUS_BADGES[a.auditStatus] || APPROVAL_STATUS_BADGES.PENDING;
+                      pagedReserveApprovals.map((a) => {
                         const info = extractSnapshotSummary(a);
                         return (
                           <tr key={a.id}>
-                            <td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.storeName ?? '—')}</td>
+                            <td className="max-w-[220px] truncate px-3 py-2" title={info.property}>{info.property}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.suitableBusinessFormat ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.layout ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{formatCellAmount(a.payloadSnapshot.ownerQuote)}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{formatCellAmount(a.payloadSnapshot.appraisalPrice)}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.decoration ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.paymentMethod ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.salesmanName ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.submitterName ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{formatCellDate(a.payloadSnapshot.submittedAt)}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{formatCellDate(a.payloadSnapshot.approvedAt)}</td>
+                            <td className="whitespace-nowrap px-3 py-2">{String(a.payloadSnapshot.approverName ?? '—')}</td>
+                            <td className="whitespace-nowrap px-3 py-2">
                               <button
                                 type="button"
                                 onClick={() => {
                                   setDetailTab('snapshot');
                                   setDetailId(a.id);
                                 }}
-                                className="font-mono font-semibold text-[#245ce5] hover:underline"
+                                className="mw-qft-btn-view"
                               >
-                                {a.approvalNo}
+                                查看房源
                               </button>
-                            </td>
-                            <td className="max-w-[220px] truncate px-4 py-2.5 text-[#191b2e]" title={info.property}>
-                              {info.property}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-2.5 text-[#4f5368]">{info.businessType}</td>
-                            <td className="whitespace-nowrap px-4 py-2.5 text-[#4f5368]">{info.ownerInfo}</td>
-                            <td className="whitespace-nowrap px-4 py-2.5 font-mono font-semibold text-[#191b2e] tabular-nums">
-                              {info.expectedPrice}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[#647189]">
-                              {a.submittedAt.slice(0, 16).replace('T', ' ')}
-                            </td>
-                            <td className="whitespace-nowrap px-4 py-2.5">
-                              <span className={statusBadge.className}>{statusBadge.label}</span>
-                            </td>
-                            <td className="mw-qft-sticky-right">
-                              <div className="flex items-center justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDetailTab('snapshot');
-                                    setDetailId(a.id);
-                                  }}
-                                  className="mw-qft-btn-view"
-                                >
-                                  查看
-                                </button>
-                                {(a.auditStatus === 'PENDING' || a.auditStatus === 'IN_REVIEW') &&
-                                  hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE) && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleDecision(a, 'APPROVE')}
-                                        className="mw-qft-btn-more inline-flex items-center gap-0.5"
-                                      >
-                                        <Check className="h-3 w-3" />
-                                        通过
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleDecision(a, 'REJECT')}
-                                        className="inline-flex items-center gap-0.5 rounded-[4px] border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11.5px] text-[#a43e42] hover:bg-[#fee2e2]"
-                                      >
-                                        <X className="h-3 w-3" />
-                                        驳回
-                                      </button>
-                                    </>
-                                  )}
-                              </div>
                             </td>
                           </tr>
                         );
@@ -752,7 +1053,7 @@ function ApprovalsContent() {
               <QftPagination
                 page={page}
                 pageSize={pageSize}
-                total={filteredApprovals.length}
+                total={filteredReserveApprovals.length}
                 onPageChange={setPage}
                 onPageSizeChange={(n) => {
                   setPageSize(n);
@@ -762,10 +1063,8 @@ function ApprovalsContent() {
             </div>
           )}
 
-          {/* TAB 3: 申请管理 */}
           {tab === 'applications' && <ApplicationsTab onNotify={(msg) => setStatusNotice(msg)} />}
 
-          {/* TAB 4: 我的待办 */}
           {tab === 'todos' && (
             <div className="flex flex-1 flex-col">
               <div className="mw-saas-sheet-body max-h-[calc(100vh-260px)] overflow-auto">
@@ -856,7 +1155,49 @@ function ApprovalsContent() {
           }}
         />
 
-        {/* Centered 2-Tab Approval Detail Modal */}
+        {unopenedNotice && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4" role="dialog" aria-label="系统提示">
+            <div className="w-full max-w-lg space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
+              <h3 className="text-[16px] font-semibold text-[#191b2e]">系统提示</h3>
+              <p className="text-[13px] leading-6 text-[#526077]">{unopenedNotice}</p>
+              <div className="flex justify-end">
+                <button type="button" className="mw-btn-secondary px-3.5 py-2 text-[12px]" onClick={() => setUnopenedNotice(null)}>
+                  关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {batchModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4" role="dialog" aria-label="批量审核提示">
+            <div className="w-full max-w-lg space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
+              <h3 className="text-[16px] font-semibold text-[#191b2e]">系统提示</h3>
+              <p className="text-[13px] leading-6 text-[#526077]">{BATCH_APPROVE_CONFIRM_TEXT}</p>
+              <p className="text-[12px] text-[#8b8fa3]">本任务仅展示已采原文，未接入批量写库，点击关闭不会提交审核。</p>
+              <div className="flex justify-end">
+                <button type="button" className="mw-btn-secondary px-3.5 py-2 text-[12px]" onClick={() => setBatchModalOpen(false)}>
+                  关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {reserveNoticeOpen && tab === 'reserve' && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4" role="dialog" aria-label="系统提示">
+            <div className="w-full max-w-lg space-y-3 rounded-[20px] bg-white p-6 shadow-2xl">
+              <h3 className="text-[16px] font-semibold text-[#191b2e]">系统提示</h3>
+              <p className="text-[13px] leading-6 text-[#526077]">{RESERVE_APPROVAL_NOT_OPENED}</p>
+              <div className="flex justify-end">
+                <button type="button" className="mw-btn-secondary px-3.5 py-2 text-[12px]" onClick={() => setReserveNoticeOpen(false)}>
+                  关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {(() => {
           const currentApproval = (approvals || []).find((a) => a.id === detailId) || null;
           const stBadge = currentApproval
