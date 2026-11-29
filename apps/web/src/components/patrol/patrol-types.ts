@@ -125,23 +125,75 @@ export const PATROL_TASK_COLUMNS = [
 ] as const;
 
 export const PATROL_PLAN_COLUMNS = [
-  '计划名称',
-  '计划巡房日期',
-  '计划周期',
+  '计划类型',
   '巡房类型',
-  '计划巡房人',
-  '店面',
+  '房源数量',
+  '计划巡房日期',
   '巡房事项',
-  '状态',
+  '计划巡房人',
+  '任务逾期提醒',
+  '结果异常提醒',
+  '创建人',
   '创建时间',
   '操作',
 ] as const;
 
-/** 待与全房通核对：房间巡房事项下拉只采集到「日常巡房」。 */
+/** 全房通计划页的巡房类型筛选原文。 */
+export const PATROL_PLAN_PATROL_TYPE_OPTIONS = [
+  '自定义选择房源',
+  '巡空置房源',
+  '巡已租房源',
+  '巡装修中房源',
+  '管家全部房源',
+] as const;
+
+/** 全房通计划页的计划类型筛选原文。 */
+export const PATROL_PLAN_TYPE_OPTIONS = ['房源计划', '管家计划'] as const;
+
+/** 全房通计划页的业务类型筛选原文。 */
+export const PATROL_PLAN_BUSINESS_TYPE_OPTIONS = ['整租', '合租', '集中'] as const;
+
+/** 采集到的房间巡房事项下拉只有「日常巡房」。 */
 export const PATROL_ROOM_ITEM_PRESET = '日常巡房';
+
+/** 巡房事项分类下拉原文。 */
+export const PATROL_ITEM_CATEGORIES = ['维修类', '保洁类', '物品增配', '宿管类', '其他'] as const;
+
+export type PatrolItemCategory = (typeof PATROL_ITEM_CATEGORIES)[number];
+
+export interface PatrolDefaultCheckItem {
+  itemName: string;
+  category: PatrolItemCategory;
+}
+
+/** 巡房事项弹窗默认 10 条检查内容，按全房通采集顺序与分类锁定。 */
+export const PATROL_DEFAULT_CHECK_ITEMS: PatrolDefaultCheckItem[] = [
+  { itemName: '墙壁是否有渗水现象', category: '维修类' },
+  { itemName: '地板是否起翘破损', category: '维修类' },
+  { itemName: '家具是否正常', category: '维修类' },
+  { itemName: '房间是否所有灯都亮', category: '维修类' },
+  { itemName: '空调是否正常', category: '维修类' },
+  { itemName: '浴霸是否正常', category: '维修类' },
+  { itemName: '淋浴设备是否正常', category: '维修类' },
+  { itemName: '厨房龙头是否摇晃', category: '维修类' },
+  { itemName: '冰箱是否制冷', category: '维修类' },
+  { itemName: '卫生间和厨房下水是否堵塞', category: '保洁类' },
+];
 
 /** 计划模式。空表示升级前的旧规则，没有创建模式。 */
 export const PATROL_PLAN_MODE_LABELS: Record<string, string> = {
   BY_HOUSING: '按房源创建',
   BY_BUTLER: '按管家创建',
+};
+
+/** 计划 tab 的计划类型列。 */
+export const PATROL_PLAN_TYPE_LABELS: Record<string, string> = {
+  BY_HOUSING: '房源计划',
+  BY_BUTLER: '管家计划',
+};
+
+/** 计划 tab 的提醒列。 */
+export const PATROL_REMIND_LABELS: Record<string, string> = {
+  STORE_MANAGER: '店长',
+  NONE: '不提醒',
 };

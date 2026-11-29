@@ -13,6 +13,9 @@ import { PATROL_TASK_COLUMNS, type PatrolOverviewData, type PatrolTaskRow } from
 
 type Pill = 'ALL' | 'PENDING' | 'DONE' | 'CANCELLED';
 
+/** 全房通巡房结果下拉原文：未开始、正常、异常。 */
+const PATROL_RESULT_FILTER_VALUES = ['NOT_STARTED', 'NORMAL', 'ABNORMAL'] as const;
+
 function formatActualTime(value: string | null): string {
   if (!value) return '-';
   return value.replace('T', ' ').slice(0, 16);
@@ -168,13 +171,12 @@ export function PatrolTaskTab() {
             <option key={store.id} value={store.id}>{store.storeName}</option>
           ))}
         </select>
-        <select className="mw-input" aria-label="巡房结果" value={resultStatus} onChange={(event) => { setResultStatus(event.target.value); setPage(1); }}>
+        <select className="mw-input" data-testid="patrol-result-status" aria-label="巡房结果" value={resultStatus} onChange={(event) => { setResultStatus(event.target.value); setPage(1); }}>
           <option value="">巡房结果</option>
-          {Object.entries(PATROL_RESULT_STATUS_LABELS).map(([key, label]) => (
-            <option key={key} value={key}>{label}</option>
+          {PATROL_RESULT_FILTER_VALUES.map((key) => (
+            <option key={key} value={key}>{PATROL_RESULT_STATUS_LABELS[key]}</option>
           ))}
         </select>
-        <span className="text-[12px] text-[#8b8fa3]">巡房结果选项待采集</span>
         <label className="text-[12px] text-[#526077]">
           计划巡房
           <input className="mw-input ml-1" type="date" aria-label="计划巡房开始" value={startDate} onChange={(event) => setStartDate(event.target.value)} />
