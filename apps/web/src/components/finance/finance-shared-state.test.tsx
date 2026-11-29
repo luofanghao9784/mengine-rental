@@ -413,6 +413,14 @@ describe('财务页拆标签后的共享状态', () => {
     return Array.from(left.querySelectorAll<HTMLButtonElement>('button'));
   }
 
+  async function clickFooterText(name: string) {
+    const found = flowFooterButtons().find((el) => el.textContent?.trim() === name);
+    if (!found) throw new Error(`找不到底栏按钮：${name}`);
+    await act(async () => {
+      found.click();
+    });
+  }
+
   function flowHeaders(): string[] {
     const table = host.querySelector('table.mw-qft-table');
     if (!table) throw new Error('找不到流水表格');
@@ -834,17 +842,18 @@ describe('财务页拆标签后的共享状态', () => {
     });
   });
 
-  it('流水第 2 页从选中行发起代付时提交该行流水与门店', async () => {
-    nav.tab = 'flows';
+  it('未出纳财务第 2 页从出纳列「未支出」发起代付时提交该行流水与门店', async () => {
+    nav.tab = 'unposted';
     const defaultRequest = apiRequest.getMockImplementation()!;
     const flow = {
       ...flowItems()[39]!,
       tradeDirection: 'PAYABLE',
+      cashierStatus: 'PENDING',
       storeId: 'store-a',
       counterpartyName: '测试-勿用 代付收款人',
     };
     apiRequest.mockImplementation(async (path: string) => {
-      if (path === '/api/v1/finance/flows?page=2&pageSize=30') {
+      if (path === '/api/v1/finance/flows?cashierStatus=PENDING&natureCode=NORMAL&page=2&pageSize=30') {
         return {
           data: [...flowItems().slice(30, 39), flow],
           meta: { pagination: { page: 2, pageSize: 30, total: 40 } },
@@ -857,7 +866,8 @@ describe('财务页拆标签后的共享状态', () => {
     await mount();
     await clickLabel(host, '下一页');
     await settle();
-    await clickText(host, '代付');
+    expect(Array.from(host.querySelectorAll('button')).some((el) => el.textContent?.trim() === '代付')).toBe(false);
+    await clickText(host, '未支出');
     await settle();
     expect(host.textContent).toContain('提交四段净额守恒代付单');
     await clickText(host, '确认代付排队');
@@ -1392,7 +1402,7 @@ describe('财务页拆标签后的共享状态', () => {
       '批量代付',
       '更多',
     ]);
-    await clickText(host, '更多');
+    await clickFooterText('更多');
     expect(flowFooterButtons().map((el) => el.textContent?.trim())).toEqual([
       '批量审核',
       '批量复核',
@@ -1429,7 +1439,7 @@ describe('财务页拆标签后的共享状态', () => {
   it('待采集按钮禁用且带 title，点击不发出请求', async () => {
     nav.tab = 'unposted';
     await mount();
-    await clickText(host, '更多');
+    await clickFooterText('更多');
     const disabled = flowFooterButtons().filter((el) => el.title === '待采集');
     expect(disabled.map((el) => el.textContent?.trim())).toEqual([
       '批量代付',

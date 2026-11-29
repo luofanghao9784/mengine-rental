@@ -5,7 +5,6 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Banknote,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -305,6 +304,7 @@ function FinanceContent() {
   const [deleteBillTarget, setDeleteBillTarget] = useState<BillRow | null>(null);
   const [deleteBillReason, setDeleteBillReason] = useState('录入重复/费用科目有误');
   const [billActionMenu, setBillActionMenu] = useState<{ bill: BillRow; x: number; y: number } | null>(null);
+  const [flowActionMenu, setFlowActionMenu] = useState<{ flow: FlowRow; x: number; y: number } | null>(null);
 
   useEffect(() => {
     if (!billActionMenu) return;
@@ -319,6 +319,20 @@ function FinanceContent() {
       window.removeEventListener('keydown', onKey);
     };
   }, [billActionMenu]);
+
+  useEffect(() => {
+    if (!flowActionMenu) return;
+    const close = () => setFlowActionMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [flowActionMenu]);
 
   const [walletOpen, setWalletOpen] = useState(false);
   const [walletForm, setWalletForm] = useState({
@@ -618,6 +632,8 @@ function FinanceContent() {
   const switchTab = (next: FinanceTab) => {
     setTab(next);
     setFlowMoreMenu(null);
+    setBillActionMenu(null);
+    setFlowActionMenu(null);
     setPage(1);
     router.replace(`/finance?tab=${next}`);
   };
@@ -1914,6 +1930,7 @@ function FinanceContent() {
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      setFlowActionMenu(null);
                                       const rect = e.currentTarget.getBoundingClientRect();
                                       setBillActionMenu({
                                         bill: b,
@@ -1922,6 +1939,7 @@ function FinanceContent() {
                                       });
                                     }}
                                     className="mw-qft-btn-more"
+                                    aria-label={`账单更多操作 ${b.billCode}`}
                                   >
                                     更多
                                     <ChevronDown className="h-3 w-3" />
@@ -2130,10 +2148,13 @@ function FinanceContent() {
                         const auditLabel = qftFlowAuditCellLabel('audit', f.auditStatus, f.tradeDirection);
                         const reviewLabel = qftFlowAuditCellLabel('review', f.reviewStatus, f.tradeDirection);
                         const cashierLabel = qftFlowAuditCellLabel('cashier', f.cashierStatus, f.tradeDirection);
-                        const qftApprovalPending =
+                        const canOpenPayoutFromCashier =
+                          tab === 'unposted' &&
+                          f.tradeDirection === 'PAYABLE' &&
+                          f.cashierStatus === 'PENDING' &&
                           !f.isReversed &&
                           f.natureCode !== 'REVERSAL' &&
-                          (f.auditStatus === 'PENDING' || f.reviewStatus === 'PENDING' || f.cashierStatus === 'PENDING');
+                          hasPermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE);
                         return (
                           <tr key={f.id} className="hover:bg-[#f8fbff]">
                             <td className="px-3 py-2">
@@ -2186,7 +2207,29 @@ function FinanceContent() {
                               <>
                                 <td className="whitespace-nowrap px-3 py-2 text-[12px] text-[#526077]">{auditLabel}</td>
                                 <td className="whitespace-nowrap px-3 py-2 text-[12px] text-[#526077]">{reviewLabel}</td>
-                                <td className="whitespace-nowrap px-3 py-2 text-[12px] text-[#526077]">{cashierLabel}</td>
+                                <td className="whitespace-nowrap px-3 py-2 text-[12px] text-[#526077]">
+                                  {canOpenPayoutFromCashier ? (
+                                    <button
+                                      type="button"
+                                      title="立即代付"
+                                      onClick={() => {
+                                        setModalError(null);
+                                        setPayoutForm((prev) => ({
+                                          ...prev,
+                                          financeFlowId: f.id,
+                                          shouldAmount: f.tradeAmount,
+                                          payeeName: f.counterpartyName || f.linkedBills?.[0]?.counterpartyName || prev.payeeName,
+                                        }));
+                                        setPayoutOpen(true);
+                                      }}
+                                      className="text-[#245ce5] hover:underline"
+                                    >
+                                      未支出
+                                    </button>
+                                  ) : (
+                                    cashierLabel
+                                  )}
+                                </td>
                               </>
                             )}
                             {tab === 'flows' && (
@@ -2204,49 +2247,24 @@ function FinanceContent() {
                                 >
                                   查看
                                 </button>
-                                {qftApprovalPending && tab === 'flows' && (
+                                {tab !== 'reversals' && hasPermission(AUTH_CODES.FINANCE_FLOW_REVERSE) && (
                                   <button
                                     type="button"
-                                    onClick={() => void advanceFlowStage(f)}
-                                    className="mw-qft-btn-more inline-flex items-center gap-0.5"
-                                  >
-                                    <Send className="h-3 w-3" />
-                                    推进审级
-                                  </button>
-                                )}
-                                {f.tradeDirection === 'PAYABLE' &&
-                                  !f.isReversed &&
-                                  f.natureCode !== 'REVERSAL' &&
-                                  hasPermission(AUTH_CODES.FINANCE_PAYOUT_MANAGE) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setModalError(null);
-                                        setPayoutForm((prev) => ({
-                                          ...prev,
-                                          financeFlowId: f.id,
-                                          shouldAmount: f.tradeAmount,
-                                          payeeName: f.counterpartyName || f.linkedBills?.[0]?.counterpartyName || prev.payeeName,
-                                        }));
-                                        setPayoutOpen(true);
-                                      }}
-                                      className="mw-qft-btn-view inline-flex items-center gap-0.5"
-                                    >
-                                      <Banknote className="h-3 w-3 text-[#245ce5]" />
-                                      代付
-                                    </button>
-                                  )}
-                                {!f.isReversed && f.natureCode !== 'REVERSAL' && hasPermission(AUTH_CODES.FINANCE_FLOW_REVERSE) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setModalError(null);
-                                      setReverseTarget(f);
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setBillActionMenu(null);
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      setFlowActionMenu({
+                                        flow: f,
+                                        x: Math.min(rect.right - 172, window.innerWidth - 184),
+                                        y: Math.min(rect.bottom + 6, window.innerHeight - 210),
+                                      });
                                     }}
-                                    className="inline-flex items-center gap-0.5 rounded-[4px] border border-[#f3c9cb] bg-[#fff6f5] px-2 py-0.5 text-[11.5px] font-medium text-[#a43e42] hover:bg-[#fee2e2]"
+                                    className="mw-qft-btn-more"
+                                    aria-label={`流水更多操作 ${f.serialNumber}`}
                                   >
-                                    <RotateCcw className="h-3 w-3" />
-                                    红冲
+                                    更多
+                                    <ChevronDown className="h-3 w-3" />
                                   </button>
                                 )}
                               </div>
@@ -2686,9 +2704,20 @@ function FinanceContent() {
         {billActionMenu && (
           <div
             onClick={(e) => e.stopPropagation()}
+            role="menu"
+            aria-label="账单更多操作"
             style={{ left: billActionMenu.x, top: billActionMenu.y }}
             className="mw-popover fixed z-50 w-32 p-1.5 text-[12px]"
           >
+            <button
+              type="button"
+              disabled
+              title="待采集"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              <Send className="h-3.5 w-3.5 text-[#8b8fa3]" />
+              添加催收过程
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -2707,22 +2736,92 @@ function FinanceContent() {
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
             >
               <Edit3 className="h-3.5 w-3.5 text-[#526077]" />
-              改价调整
+              修改
             </button>
-            <div className="my-1 border-t border-[#e8eef5]" />
             <button
               type="button"
-              onClick={() => {
-                const b = billActionMenu.bill;
-                setBillActionMenu(null);
-                setModalError(null);
-                setDeleteBillReason('录入重复/费用科目有误');
-                setDeleteBillTarget(b);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]"
+              disabled
+              title="待采集"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              作废账单
+              <Trash2 className="h-3.5 w-3.5 text-[#8b8fa3]" />
+              删除
+            </button>
+            <button
+              type="button"
+              disabled
+              title="待接入"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              <Send className="h-3.5 w-3.5 text-[#8b8fa3]" />
+              发送催收短信
+            </button>
+          </div>
+        )}
+
+        {/* Fixed Flow More Actions Popover */}
+        {flowActionMenu && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            role="menu"
+            aria-label="流水更多操作"
+            style={{ left: flowActionMenu.x, top: flowActionMenu.y }}
+            className="mw-popover fixed z-50 w-[168px] p-1.5 text-[12px]"
+          >
+            <button
+              type="button"
+              disabled
+              title="待采集"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              修改财务流水
+            </button>
+            <button
+              type="button"
+              disabled
+              title="待采集"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              删除财务
+            </button>
+            {!flowActionMenu.flow.isReversed && flowActionMenu.flow.natureCode !== 'REVERSAL' && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = flowActionMenu.flow;
+                  setFlowActionMenu(null);
+                  setModalError(null);
+                  setReverseTarget(target);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#a43e42] hover:bg-[#fff6f5]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                冲红删除
+              </button>
+            )}
+            <button
+              type="button"
+              disabled
+              title="待采集"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              打印票据
+            </button>
+            <button
+              type="button"
+              disabled
+              title="待接入"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              发送电子票据
+            </button>
+            <button
+              type="button"
+              disabled
+              title="待采集"
+              className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#8b8fa3] opacity-60"
+            >
+              复制一条
             </button>
           </div>
         )}
@@ -3570,7 +3669,21 @@ function FinanceContent() {
                   冻结账单
                 </label>
               </div>
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  title="全房通无独立作废入口，保留既有能力（待核）"
+                  onClick={() => {
+                    const target = editBillTarget;
+                    setEditBillTarget(null);
+                    setModalError(null);
+                    setDeleteBillReason('录入重复/费用科目有误');
+                    setDeleteBillTarget(target);
+                  }}
+                  className="mr-auto rounded-[8px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2 text-[13px] text-[#a43e42]"
+                >
+                  作废账单
+                </button>
                 <button type="button" onClick={() => setEditBillTarget(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
                 <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">保存账单修改</button>
               </div>
