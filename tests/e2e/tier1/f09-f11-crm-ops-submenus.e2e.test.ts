@@ -314,12 +314,12 @@ describe('Tier 1 — F10: Patrol, Work Orders, IoT, Property Verify & Hotel Orde
         responsibility: 'COMPANY',
         collectCost: '0.00',
         partsCost: '65.00',
-        butlerMemberId: DEMO_IDS.memberAlphaMgr,
+        butlerMemberId: DEMO_IDS.memberAlphaAgent,
       }),
       [200, 201],
     );
     tracker.trackWorkOrder(wo.id, client);
-    expect(wo.butlerMemberId).toBe(DEMO_IDS.memberAlphaMgr);
+    expect(wo.butlerMemberId).toBe(DEMO_IDS.memberAlphaAgent);
 
     assertApiSuccess(
       await client.patch(`/api/v1/work-orders/${wo.id}`, {

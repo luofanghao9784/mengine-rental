@@ -761,6 +761,24 @@ describe('维修保洁对齐全房通', () => {
       expect(moved.status).toBe(404);
       expect(moved.json?.error?.message).toContain('已调店或已停用');
 
+      const crossStoreButler = await req('POST', '/api/v1/work-orders', {
+        token: adminToken,
+        body: {
+          storeId: DEMO_IDS.storePudong,
+          roomId: moneyRoomId,
+          kind: 'REPAIR',
+          source: 'PC',
+          description: `${description} 跨店管家`,
+          directEnterRepair: false,
+          responsibility: 'COMPANY',
+          collectCost: '0.00',
+          partsCost: '0.00',
+          butlerMemberId: memberIds.r9,
+        },
+      });
+      expect(crossStoreButler.status).toBe(404);
+      expect(crossStoreButler.json?.error?.message).toBe('工单管家不存在、已调店或已停用');
+
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
         await tx.companyMember.update({
           where: { id: memberIds.r9 },
