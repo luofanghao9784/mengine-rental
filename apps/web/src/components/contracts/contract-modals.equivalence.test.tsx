@@ -11,6 +11,7 @@ import { ContractExchangeModal } from '@/components/contracts/contract-exchange-
 import { ContractListShell } from '@/components/contracts/contract-list-shell';
 import { ContractRenewModal } from '@/components/contracts/contract-renew-modal';
 import { ContractBillPreviewStep } from '@/components/contract-bill-preview-panel';
+import { legacyPendingConfirmNotice } from '@/lib/legacy-pending-confirm';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -475,8 +476,8 @@ describe('合同弹窗搬家后的请求等价', () => {
     await clickText(host, '原条件迁移房间并重设门锁（待采集，暂不提交）');
     await settle();
     expect(postCalls('/exchange')).toEqual([]);
-    expect(host.querySelector('[data-testid="exchange-legacy-original-terms-blocked"]')?.textContent).toContain(
-      '未发起换房、未迁移房间或门锁权限',
+    expect(host.querySelector('[data-testid="exchange-legacy-original-terms-blocked"]')?.textContent).toBe(
+      legacyPendingConfirmNotice('原条件换房'),
     );
   });
 
@@ -613,7 +614,9 @@ describe('合同弹窗搬家后的请求等价', () => {
     await clickText(host, '原条件迁移房间并重设门锁（待采集，暂不提交）');
     await settle();
     expect(postCalls('/exchange')).toEqual([]);
-    expect(host.querySelector('[data-testid="exchange-legacy-original-terms-blocked"]')?.textContent).toContain('待采集');
+    expect(host.querySelector('[data-testid="exchange-legacy-original-terms-blocked"]')?.textContent).toBe(
+      legacyPendingConfirmNotice('原条件换房'),
+    );
 
     await setInputValue(inputByLabel(host, '新月租'), '1600.00');
     await setInputValue(inputByLabel(host, '新押金'), '1600.00');

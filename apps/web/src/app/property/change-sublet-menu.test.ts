@@ -48,9 +48,9 @@ describe('已租「更多」· 换房 / 原条件换房 / 延期 / 转租', () =
 
   it('四个入口都在 #66 分组菜单里，未采集项带待采集标记，原条件换房只打开占位', () => {
     // 菜单结构以 #66 的 QftRoomMoreMenuGroups 为准，不再回退到平铺按钮。
-    expect(PAGE_SOURCE).toContain('<QftRoomMoreMenuGroups');
-    expect(PAGE_SOURCE).toContain('onAction={(action) => runRoomAction(mr, action)}');
-    expect(PAGE_SOURCE).not.toContain('QftRowActionGroup');
+    expect(PAGE_SOURCE.includes('<QftRoomMoreMenuGroups')).toBe(true);
+    expect(PAGE_SOURCE.includes('onAction={(action) => runRoomAction(mr, action)}')).toBe(true);
+    expect(PAGE_SOURCE.includes('QftRowActionGroup')).toBe(false);
 
     const leasedLabels = buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS).flatMap((group) =>
       group.items.map((item) => item.label),
@@ -58,15 +58,15 @@ describe('已租「更多」· 换房 / 原条件换房 / 延期 / 转租', () =
     expect(leasedLabels).toEqual(expect.arrayContaining(['换房', '原条件换房', '延期', '转租']));
 
     const originalExchangeBody = caseBodyThroughBreak('original_exchange');
-    expect(originalExchangeBody).toContain("setPendingCollectionFlow({ flowName: '原条件换房' })");
-    expect(originalExchangeBody).not.toContain('setExchangeForm');
-    expect(originalExchangeBody).not.toContain('setExchangeModalRoom');
-    expect(PAGE_SOURCE).toContain('<PendingCollectionModal');
+    expect(originalExchangeBody.includes("setPendingCollectionFlow({ flowName: '原条件换房' })")).toBe(true);
+    expect(originalExchangeBody.includes('setExchangeForm')).toBe(false);
+    expect(originalExchangeBody.includes('setExchangeModalRoom')).toBe(false);
+    expect(PAGE_SOURCE.includes('<PendingCollectionModal')).toBe(true);
 
     // 已采的是「租客换房」；原条件换房的差异表单未采集，列表里不得再出现自拟模式入口。
-    expect(PAGE_SOURCE).not.toContain('按原条件平移换房');
-    expect(PAGE_SOURCE).not.toContain('原条件平移换房');
-    expect(PAGE_SOURCE).not.toContain("mode: 'ORIGINAL_TERMS'");
+    expect(PAGE_SOURCE.includes('按原条件平移换房')).toBe(false);
+    expect(PAGE_SOURCE.includes('原条件平移换房')).toBe(false);
+    expect(PAGE_SOURCE.includes("mode: 'ORIGINAL_TERMS'")).toBe(false);
   });
 
   it('「转租」「原条件换房」「延期」在新菜单里带待采集角标，点击仍发出各自 action', () => {
@@ -105,22 +105,23 @@ describe('已租「更多」· 换房 / 原条件换房 / 延期 / 转租', () =
   });
 
   it('延期 / 转租内部表单保留，但确认只提示待采集，不再提交延期或转租请求', () => {
-    expect(PAGE_SOURCE).toContain('全房通「延期」办理表单待采集');
-    expect(PAGE_SOURCE).toContain('全房通「转租」办理表单待采集');
+    // 弹窗顶部说明是页面自己的整句文案；最终提示整句由 legacyPendingConfirmNotice 生成。
+    expect(PAGE_SOURCE.includes('全房通「延期」办理表单待采集；以下为现有内部实现字段，未与全房通核对。')).toBe(true);
+    expect(PAGE_SOURCE.includes('全房通「转租」办理表单待采集；以下为现有内部实现字段，未与全房通核对。')).toBe(true);
 
     // 旧确认按钮不再走会改到期日/顺延门锁、或改房间/合同状态的真实提交。
-    expect(PAGE_SOURCE).not.toContain('handleConfirmExtend');
-    expect(PAGE_SOURCE).not.toContain('handleConfirmSublease');
-    expect(PAGE_SOURCE).not.toContain('/extend');
-    expect(PAGE_SOURCE).not.toContain('/sublease');
-    expect(PAGE_SOURCE).not.toContain('智能门锁同步顺延');
-    expect(PAGE_SOURCE).not.toContain('已完成转租承接换签');
-    expect(PAGE_SOURCE).not.toContain('已为房间标注“待转租”控制状态');
+    expect(PAGE_SOURCE.includes('handleConfirmExtend')).toBe(false);
+    expect(PAGE_SOURCE.includes('handleConfirmSublease')).toBe(false);
+    expect(PAGE_SOURCE.includes('/extend')).toBe(false);
+    expect(PAGE_SOURCE.includes('/sublease')).toBe(false);
+    expect(PAGE_SOURCE.includes('智能门锁同步顺延')).toBe(false);
+    expect(PAGE_SOURCE.includes('已完成转租承接换签')).toBe(false);
+    expect(PAGE_SOURCE.includes('已为房间标注“待转租”控制状态')).toBe(false);
 
-    expect(PAGE_SOURCE).toContain('<PendingCollectionConfirmButton');
-    expect(PAGE_SOURCE).toContain('flow="延期"');
-    expect(PAGE_SOURCE).toContain('flow="转租"');
-    expect(PAGE_SOURCE).toContain('确认延期（待采集，暂不提交）');
-    expect(PAGE_SOURCE).toContain('提交转租处理（待采集，暂不提交）');
+    expect(PAGE_SOURCE.includes('<PendingCollectionConfirmButton')).toBe(true);
+    expect(PAGE_SOURCE.includes('flow="延期"')).toBe(true);
+    expect(PAGE_SOURCE.includes('flow="转租"')).toBe(true);
+    expect(PAGE_SOURCE.includes('确认延期（待采集，暂不提交）')).toBe(true);
+    expect(PAGE_SOURCE.includes('提交转租处理（待采集，暂不提交）')).toBe(true);
   });
 });

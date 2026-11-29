@@ -63,7 +63,7 @@ describe('其他产权人按稳定 rowKey 合并', () => {
     expect(afterDelete[0].rowKey).toBe('owner-b');
     expect(decryptPii(afterDelete[0].ownerIdCardEncrypted as string)).toBe(ownerB.ownerIdCard);
     expect(decryptPii(afterDelete[0].ownerPhoneEncrypted as string)).toBe(ownerB.ownerPhone);
-    expect(JSON.stringify(afterDelete)).not.toContain(ownerA.ownerIdCard);
+    expect(JSON.stringify(afterDelete).includes(ownerA.ownerIdCard)).toBe(false);
   });
 
   it('旧数据没有 rowKey 时用读取顺序标识回填，调序仍能对回原行', () => {
