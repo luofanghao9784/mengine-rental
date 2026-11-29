@@ -361,6 +361,11 @@ describe('代付管理两个 tab', () => {
       '操作',
     ]);
     expect(Array.from(host.querySelectorAll('thead th')).filter((th) => th.textContent?.trim() === '操作日期')).toHaveLength(2);
+    // 6.1 原文不含 6.2 的「支付时间」「批次号」；「店面」必须保留。
+    const billHeaders = Array.from(host.querySelectorAll('thead th')).map((th) => th.textContent?.trim());
+    expect(billHeaders).not.toContain('支付时间');
+    expect(billHeaders).not.toContain('批次号');
+    expect(billHeaders[0]).toBe('店面');
     expect(host.textContent?.includes('暂无匹配的代付流水记录')).toBe(true);
     expect(host.querySelector('[data-probe="payout-summary"]')?.textContent?.trim()).toBe(
       '总笔数：0笔 | 总账单：0.00元 | 总应付：0.00元(扣服务费0.00元) | 总实付：0.00元(含服务费0.00元) 【注：此处只统计成功的订单】',
@@ -436,21 +441,27 @@ describe('代付管理两个 tab', () => {
     await mount(<Harness />);
 
     const successCells = cellTexts(rowByText(host, '测试-勿用 张三'));
+    expect(successCells).toHaveLength(17);
     expect(successCells[0]).toBe('测试-勿用 门店A');
     expect(successCells[1]).toBe('测试-勿用 小区A 1-101');
     expect(successCells[2]).toBe('测试-勿用 张三');
     expect(successCells[3]).toBe('6222****0001');
+    expect(successCells[4]).toBe('测试银行');
     expect(successCells[5]).toBe('1000.00元');
     expect(successCells[6]).toBe('--');
     expect(successCells[7]).toBe('1000.00元');
     expect(successCells[8]).toBe('5.00元');
     expect(successCells[9]).toBe('1005.00元');
-    expect(Number(successCells[9].replace('元', ''))).toBe(
-      Number(successCells[7].replace('元', '')) + Number(successCells[8].replace('元', '')),
-    );
+    expect(successCells[10]).toBe('对私');
+    expect(successCells[11]).toBe('MCH-TEST-1');
+    expect(successCells[12]).toBe('测试-勿用 操作员甲');
     expect(successCells[13]).toBe('2026-11-27 08:10');
     expect(successCells[14]).toBe('2026-11-28 09:15');
     expect(successCells[15]).toBe('成功');
+    expect(successCells[16]).toContain('查看');
+    expect(Number(successCells[9].replace('元', ''))).toBe(
+      Number(successCells[7].replace('元', '')) + Number(successCells[8].replace('元', '')),
+    );
 
     expect(Array.from(rowByText(host, '测试-勿用 张三').querySelectorAll('button')).map((el) => el.textContent?.trim())).toEqual([
       '查看',
