@@ -189,6 +189,10 @@ describe('登记租客弹窗的缴费方式提交值', () => {
       container.querySelector<HTMLInputElement>('input[placeholder="11位手机号"]') as HTMLInputElement,
       '13800000000',
     );
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="请输入证件号（身份证自动解析年龄）"]') as HTMLInputElement,
+      '11010519491231002X',
+    );
 
     await clickButton(container, '核对账单');
     const rows = container.querySelectorAll('tbody tr');
@@ -204,7 +208,7 @@ describe('登记租客弹窗的缴费方式提交值', () => {
       '¥3000.00',
     ]);
 
-    await clickButton(container, '确认签约并生成账单');
+    await clickButton(container, '保存租客');
 
     const registerCall = vi
       .mocked(apiRequest)
@@ -233,6 +237,10 @@ describe('登记租客弹窗的缴费方式提交值', () => {
     setNativeValue(
       container.querySelector<HTMLInputElement>('input[placeholder="11位手机号"]') as HTMLInputElement,
       '13800000001',
+    );
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="请输入证件号（身份证自动解析年龄）"]') as HTMLInputElement,
+      '11010519491231002X',
     );
     await clickButton(container, '核对账单');
     const rows = container.querySelectorAll('tbody tr');

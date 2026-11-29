@@ -55,7 +55,7 @@ function paymentMethodCodeToNumber(code: string | number | null | undefined): nu
 }
 
 /** 登记房东：金额/递增/免租沿用 generateContractRentStages，账期与应付日改用全房通口径。 */
-function buildLandlordStagesQft(input: {
+export function buildLandlordStagesQft(input: {
   contractStart: string;
   contractEnd: string;
   rentPrice: string;
@@ -81,7 +81,7 @@ function buildLandlordStagesQft(input: {
   );
   if (periods.length !== stages.length) {
     throw new Error(
-      `房东分期账期划分不一致：generateContractRentStages=${stages.length} 期，splitBillingPeriodsQft=${periods.length} 期（paymentMethodCode=${input.paymentMethodCode}）`,
+      `房东分期账期划分不一致：generateContractRentStages=${stages.length} 期，splitBillingPeriodsQft=${periods.length} 期（paymentMethodCode=${input.paymentMethodCode}），期数对不上`,
     );
   }
   return stages.map((stage, idx) => {

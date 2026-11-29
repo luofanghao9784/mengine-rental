@@ -579,7 +579,7 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
     paymentMethodCode,
     paymentMethodNum,
     beforePostpone,
-    advanceDay: Number(raw.advanceDay ?? 5),
+    advanceDay: Number(raw.advanceDay ?? 15),
     fixedDay: raw.fixedDay !== undefined && raw.fixedDay !== null ? Number(raw.fixedDay) : null,
     freeRentDays: Number(raw.freeRentDays ?? raw.giveDays ?? 0),
     annualEscalationPct: Number(raw.annualEscalationPct ?? 0),
@@ -1020,7 +1020,7 @@ export function previewQftTenantSchedule(
           : raw.beforePostpone === 'FIXED'
             ? 'FIXED'
             : 'ADVANCE',
-      advanceDay: Number(raw.advanceDay ?? 5),
+      advanceDay: Number(raw.advanceDay ?? 15),
       fixedDay: raw.fixedDay !== undefined && raw.fixedDay !== null ? Number(raw.fixedDay) : null,
       giveDays: Number(raw.giveDays ?? raw.freeRentDays ?? 0),
       addType: (Number(raw.addType ?? 0) as 0 | 1 | 2 | 3) || 0,

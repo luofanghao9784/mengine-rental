@@ -1,0 +1,378 @@
+// @vitest-environment jsdom
+
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { apiRequest } from '@/lib/api';
+import { RegisterTenantModal } from './register-tenant-modal';
+
+const queryState = vi.hoisted(() => ({
+  defaultSets: {} as Record<string, unknown>,
+}));
+
+vi.mock('@tanstack/react-query', () => ({
+  useQueryClient: () => ({ invalidateQueries: async () => undefined }),
+  useQuery: (options: { queryKey?: unknown[] }) => {
+    if (options.queryKey?.[0] === 'room-sign-precheck') {
+      return { data: precheckFixture(), refetch: async () => undefined };
+    }
+    if (options.queryKey?.[0] === 'leasing-default-sets') {
+      return { data: queryState.defaultSets };
+    }
+    return { data: undefined };
+  },
+}));
+
+vi.mock('@/lib/api', () => ({
+  apiRequest: vi.fn(),
+}));
+
+function precheckFixture() {
+  return {
+    roomId: 'room-1',
+    housingId: 'housing-1',
+    businessType: 'JOINT',
+    houseCode: 'JD-1001',
+    roomNumber: '101',
+    huxing: null,
+    insideAreaSqm: null,
+    totalAreaSqm: null,
+    storeName: '测试-勿用 门店A',
+    recordedAt: '2026-11-01',
+    communityName: '测试-勿用 小区A',
+    doorNumber: '1-1',
+    leaseState: 'VACANT',
+    isFrozen: false,
+    canSign: true,
+    blockers: [],
+    warnings: [],
+    landlordEndTime: null,
+    propertyVerify: { required: false, verified: true, verifyNo: null, verifyStatus: 'PASSED' },
+    availableDeposits: [],
+    pricingAmount: '3000.00',
+  };
+}
+
+function ok<T>(data: T) {
+  return {
+    success: true as const,
+    data,
+    meta: { requestId: 'test', timestamp: '2026-11-28T00:00:00.000Z' },
+  };
+}
+
+const previewFixture = {
+  totalStages: 4,
+  totalAmount: '13000.00',
+  totalRentAmount: '12000.00',
+  depositAmount: '1000.00',
+  otherDepositsTotal: '0.00',
+  otherFeesTotal: '0.00',
+  earnestDeduction: '0.00',
+  couponDeduction: '0.00',
+  depositBill: {
+    name: '缴纳押金',
+    startDate: '2026-12-01',
+    endDate: '2027-11-30',
+    dueDate: '2026-12-01',
+    amount: '1000.00',
+  },
+  stages: [
+    {
+      payCount: 1,
+      startDate: '2026-12-01',
+      endDate: '2027-02-28',
+      dueDate: '2026-12-01',
+      freeRentDays: 0,
+      grossRentAmount: '3000.00',
+      netRentAmount: '3000.00',
+      depositAmount: '0.00',
+      earnestDeducted: '0.00',
+      couponDeducted: '0.00',
+      otherFeesAmount: '0.00',
+      stageTotalAmount: '3000.00',
+    },
+    {
+      payCount: 2,
+      startDate: '2027-03-01',
+      endDate: '2027-05-31',
+      dueDate: '2027-02-14',
+      freeRentDays: 0,
+      grossRentAmount: '3000.00',
+      netRentAmount: '3000.00',
+      depositAmount: '0.00',
+      earnestDeducted: '0.00',
+      couponDeducted: '0.00',
+      otherFeesAmount: '0.00',
+      stageTotalAmount: '3000.00',
+    },
+  ],
+};
+
+function setNativeValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+function buttonByText(scope: ParentNode, text: string): HTMLButtonElement {
+  const found = Array.from(scope.querySelectorAll('button')).find((el) => el.textContent?.trim() === text);
+  if (!found) throw new Error(`未找到按钮：${text}`);
+  return found as HTMLButtonElement;
+}
+
+async function clickButton(scope: ParentNode, text: string) {
+  const button = buttonByText(scope, text);
+  await act(async () => {
+    button.click();
+  });
+}
+
+function advanceDayInput(container: HTMLElement): HTMLInputElement {
+  const input = container.querySelector<HTMLInputElement>('input[type="number"][min="0"][max="90"]');
+  if (!input) throw new Error('未找到提前天数输入框');
+  return input;
+}
+
+function comboboxByLabel(container: HTMLElement, labelText: string): HTMLButtonElement {
+  const label = Array.from(container.querySelectorAll('label')).find((el) => el.textContent?.trim() === labelText);
+  const group = label?.closest('div')?.parentElement;
+  const trigger = group?.querySelector<HTMLButtonElement>('button[role="combobox"]');
+  if (!trigger) throw new Error(`未找到下拉：${labelText}`);
+  return trigger;
+}
+
+async function chooseOption(container: HTMLElement, labelText: string, optionText: string) {
+  const trigger = comboboxByLabel(container, labelText);
+  await act(async () => {
+    trigger.click();
+  });
+  const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+    (el) => el.textContent?.trim() === optionText,
+  );
+  if (!option) throw new Error(`未找到选项：${optionText}`);
+  await act(async () => {
+    (option as HTMLElement).click();
+  });
+}
+
+describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  function renderModal() {
+    act(() => {
+      root.render(
+        <RegisterTenantModal
+          open
+          mode="create"
+          roomId="room-1"
+          onClose={() => undefined}
+          onSuccess={() => undefined}
+        />,
+      );
+    });
+  }
+
+  function fillBasicIdentity(input: { idCard?: string; phone?: string } = {}) {
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="请输入真实姓名"]') as HTMLInputElement,
+      '测试-勿用 张三',
+    );
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="11位手机号"]') as HTMLInputElement,
+      input.phone ?? '13800000000',
+    );
+    if (input.idCard !== undefined) {
+      setNativeValue(
+        container.querySelector<HTMLInputElement>('input[placeholder="请输入证件号（身份证自动解析年龄）"]') as HTMLInputElement,
+        input.idCard,
+      );
+    }
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    Object.defineProperties(HTMLDialogElement.prototype, {
+      showModal: { configurable: true, value: vi.fn() },
+      close: { configurable: true, value: vi.fn() },
+    });
+    queryState.defaultSets = {};
+    vi.mocked(apiRequest).mockReset();
+    vi.mocked(apiRequest).mockImplementation(async (path: string) => {
+      if (String(path).includes('/contracts/preview-bills')) return ok(previewFixture);
+      if (String(path) === '/api/v1/contracts/register-tenant') return ok({ id: 'contract-1' });
+      return ok({});
+    });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it('D02 默认提前天数 15：无门店默认值时保持 15', async () => {
+    renderModal();
+    await act(async () => undefined);
+    expect(advanceDayInput(container).value).toBe('15');
+  });
+
+  it('D02 有门店默认值（10）时用门店默认值覆盖', async () => {
+    queryState.defaultSets = { tenantsAdvanceDays: 10 };
+    renderModal();
+    await act(async () => undefined);
+    expect(advanceDayInput(container).value).toBe('10');
+  });
+
+  it('D03 录入层只有「核对账单」，没有保存按钮', async () => {
+    renderModal();
+    const labels = Array.from(container.querySelectorAll('button')).map((el) => el.textContent?.trim() ?? '');
+    expect(labels).toContain('核对账单');
+    expect(labels).not.toContain('保存租客');
+    expect(labels).not.toContain('保存并打印合同');
+    expect(labels).not.toContain('确认签约并生成账单');
+  });
+
+  it('D03 预览标题「生成账单」、底部按钮「返回修改 / 保存并打印合同 / 保存租客」', async () => {
+    renderModal();
+    fillBasicIdentity({ idCard: '11010519491231002X' });
+    await clickButton(container, '核对账单');
+    const preview = container.querySelector('[role="dialog"][aria-label="生成账单"]');
+    expect(preview).toBeTruthy();
+    expect(preview?.textContent).toContain('生成账单');
+    const labels = Array.from(preview?.querySelectorAll('button') ?? []).map((el) => el.textContent?.trim() ?? '');
+    expect(labels).toContain('返回修改');
+    expect(labels).toContain('保存并打印合同');
+    expect(labels).toContain('保存租客');
+  });
+
+  it('D03 录入层点取消提示原文与「取消 / 确认」按钮', async () => {
+    renderModal();
+    setNativeValue(
+      container.querySelector<HTMLInputElement>('input[placeholder="请输入真实姓名"]') as HTMLInputElement,
+      '测试-勿用 张三',
+    );
+    await clickButton(container, '取消');
+    expect(container.textContent).toContain('租客信息还未保存，请确认是否关闭？');
+    const buttons = Array.from(container.querySelectorAll('button')).map((el) => el.textContent?.trim() ?? '');
+    expect(buttons).toContain('取消');
+    expect(buttons).toContain('确认');
+  });
+
+  it('D04 证件类型 9 项及顺序', async () => {
+    renderModal();
+    const trigger = comboboxByLabel(container, '证件类型');
+    await act(async () => {
+      trigger.click();
+    });
+    const options = Array.from(document.body.querySelectorAll('[role="option"]')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(options).toEqual([
+      '身份证',
+      '港澳通行证',
+      '台胞证',
+      '护照',
+      '社会保障卡',
+      '户口簿',
+      '临时居民身份证',
+      '外国人永久居住证',
+      '营业执照',
+    ]);
+  });
+
+  it('D04 护照号 T00000000 不做 18 位校验并可进入预览', async () => {
+    renderModal();
+    fillBasicIdentity({ idCard: 'T00000000' });
+    await chooseOption(container, '证件类型', '护照');
+    await clickButton(container, '核对账单');
+    expect(container.textContent).not.toContain('请输入正确的18位身份证号');
+    expect(container.querySelector('[role="dialog"][aria-label="生成账单"]')).toBeTruthy();
+  });
+
+  it('D04 身份证错误号被拒绝并提示原文；空证件号提示 18 位', async () => {
+    renderModal();
+    fillBasicIdentity({ idCard: '123456789012345678' });
+    await clickButton(container, '核对账单');
+    expect(container.textContent).toContain('请输入正确的18位身份证号');
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    renderModal();
+    fillBasicIdentity();
+    await clickButton(container, '核对账单');
+    expect(container.textContent).toContain('身份证号为18位数字');
+  });
+
+  it('D05 其他付费：初始不展示字段，勾选确认后出现', async () => {
+    renderModal();
+    expect(container.textContent).not.toContain('物管费');
+    await clickButton(container, '添加租客其他付费项目');
+    const chooser = container.querySelector('[role="dialog"][aria-label="租客付费信息设置（勾选显示）"]');
+    expect(chooser).toBeTruthy();
+    const optionLabels = Array.from(chooser?.querySelectorAll('label') ?? []).map((el) => el.textContent?.trim());
+    expect(optionLabels).toEqual(['物管费', '服务费', '预存费', '中介费', '宽带费']);
+    expect(chooser?.textContent).toContain('项目不够可跳转字典添加或修改');
+    const feeOption = Array.from(chooser?.querySelectorAll('label') ?? []).find(
+      (el) => el.textContent?.trim() === '物管费',
+    );
+    await act(async () => {
+      (feeOption?.querySelector('input') as HTMLInputElement).click();
+    });
+    await clickButton(chooser as HTMLElement, '确认');
+    expect(container.textContent).toContain('物管费');
+  });
+
+  it('D05 其他信息：初始无字段，勾选确认后出现；再次打开可重新勾选', async () => {
+    renderModal();
+    expect(container.textContent).not.toContain('总水表底数');
+    await clickButton(container, '添加租客其他信息项目');
+    const chooser = container.querySelector('[role="dialog"][aria-label="租客其他信息设置（勾选显示）"]');
+    expect(chooser).toBeTruthy();
+    const optionLabels = Array.from(chooser?.querySelectorAll('label') ?? []).map((el) => el.textContent?.trim());
+    expect(optionLabels).toEqual([
+      '总水表底数',
+      '总电表底数',
+      '总气表底数',
+      '总热水表底数',
+      '分水表底数',
+      '分电表底数',
+      '入住人数',
+      '性别',
+      '年龄',
+      '租客邮箱',
+      '职业',
+      'QQ/微信',
+      '公司地址',
+      '租客学历',
+      '户籍地',
+      '所在单位',
+      '联系地址',
+      '紧急联系人',
+      '紧急联系电话',
+      '首期支付金额',
+    ]);
+    const option = Array.from(chooser?.querySelectorAll('label') ?? []).find(
+      (el) => el.textContent?.trim() === '总水表底数',
+    );
+    await act(async () => {
+      (option?.querySelector('input') as HTMLInputElement).click();
+    });
+    await clickButton(chooser as HTMLElement, '确认');
+    expect(container.textContent).toContain('总水表底数');
+
+    await clickButton(container, '添加租客其他信息项目');
+    const reopened = container.querySelector('[role="dialog"][aria-label="租客其他信息设置（勾选显示）"]');
+    const checked = Array.from(reopened?.querySelectorAll('label') ?? [])
+      .filter((el) => (el.querySelector('input') as HTMLInputElement).checked)
+      .map((el) => el.textContent?.trim());
+    expect(checked).toEqual(['总水表底数']);
+  });
+});

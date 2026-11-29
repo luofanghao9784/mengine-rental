@@ -188,7 +188,7 @@ type LandlordExpendPreviewPayload = ReturnType<typeof previewLandlordPayableBill
  * 房东侧全房通口径：账期改链式切分、应付日第 1 期取起日；押金从第 1 期拆成独立应付单。
  * 金额/递增/免租仍沿用 previewLandlordPayableBills 的结果。
  */
-function applyLandlordQftPreview(
+export function applyLandlordQftPreview(
   result: ReturnType<typeof previewLandlordPayableBills>,
   input: LandlordBillPreviewInput,
 ): ReturnType<typeof previewLandlordPayableBills> & { depositBill: LandlordDepositBill | null } {
@@ -206,6 +206,14 @@ function applyLandlordQftPreview(
     input.paymentMethod === -1
       ? []
       : splitBillingPeriodsQft(allocationWindow.allocationStart, allocationWindow.allocationEnd, input.paymentMethod);
+  // 账期期数与旧预览期数对不上时直接拒绝，不再回落到旧账期起止（与落库 buildLandlordStagesQft 一致）。
+  if (input.paymentMethod !== -1 && result.stages.length > 0 && periods.length !== result.stages.length) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      `房东分期账期划分不一致：splitBillingPeriodsQft=${periods.length} 期，预览=${result.stages.length} 期（paymentMethod=${input.paymentMethod}），期数对不上`,
+    );
+  }
   const beforePostpone = input.beforePostpone ?? 'ADVANCE';
   const advanceDay = input.advanceDay ?? 5;
   const stages = result.stages.map((stage, idx) => {

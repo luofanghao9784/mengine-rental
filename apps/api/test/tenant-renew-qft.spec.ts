@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { generateContractRentStages, hashPassword } from '@mengine/domain-rules';
+import { hashPassword } from '@mengine/domain-rules';
 import { PrismaClient, runInTenantTx } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
@@ -612,7 +612,7 @@ describe('全房通租客续约 QFT（PR15）', () => {
     expect(stageAmounts(detail)).toEqual(['1560.00', '1560.00', '1560.00', '1560.00']);
   });
 
-  it('金额场景4：免租 15 天，首期 1305.65（与 generateContractRentStages 一致）', async () => {
+  it('金额场景4：免租 15 天不改变全房通续约分期金额（D01）', async () => {
     const parent = await registerBaseTenant('AMT4');
     const renewed = await renewParent(parent.id, parent.version, {
       newRentPrice: '520.00',
@@ -623,17 +623,11 @@ describe('全房通租客续约 QFT（PR15）', () => {
     const childId = renewed.json.data.id as string;
     const detail = await req('GET', `/api/v1/contracts/${childId}`, { token: adminToken });
     expectOk(detail, 200);
-    const expected = generateContractRentStages({
-      contractStart: '2027-11-27',
-      contractEnd: RENEW_END,
-      rentPrice: '520.00',
-      paymentMethodCode: 'quarterly',
-      freeRentDays: 15,
-    });
-    expect(stageAmounts(detail)).toEqual(expected.map((s) => s.stageAmount));
-    expect(stageAmounts(detail)[0]).toBe('1305.65');
+    // D01：赠送天数只保存在合同上，全房通续约引擎不再按天扣减第 1 期房租。
+    expect(stageAmounts(detail)).toEqual(['1560.00', '1560.00', '1560.00', '1560.00']);
+    expect(stageAmounts(detail)[0]).toBe('1560.00');
     const total = stageAmounts(detail).reduce((sum, cur) => sum + Number(cur), 0);
-    expect(total.toFixed(2)).toBe('5985.65');
+    expect(total.toFixed(2)).toBe('6240.00');
   });
 
   it('续约仅必填项：返回结构与续约合同关键字段一致', async () => {
