@@ -10,7 +10,9 @@ import { MwSelect } from '@/components/mw-select';
 import { QftPagination } from '@/components/qft-pagination';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { ContractRowActions } from './contract-row-actions';
+import { ContractPreviewDialog } from './contract-preview-dialog';
 import { ContractStatusHelpDialog } from './contract-status-help-dialog';
+import { ContractUploadDialog } from './contract-upload-dialog';
 
 const TABS = [
   { key: '', label: '全部', countKey: 'allCount' },
@@ -40,6 +42,8 @@ const COLUMNS = [
 
 export interface TenantContractRow {
   id: string;
+  housingId?: string;
+  roomId?: string | null;
   contractNo: string;
   version: number;
   rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
@@ -64,6 +68,7 @@ export interface TenantContractRow {
   salesmanName?: string | null;
   signedAt?: string | null;
   createdAt?: string | null;
+  previewUrl?: string | null;
   rowActions: ContractRowActionDecision;
 }
 
@@ -103,6 +108,17 @@ function termText(start: string, end: string): string {
   return `${start} 至 ${end}`;
 }
 
+function propertyAddressText(row: TenantContractRow): string {
+  return [row.propertyAddressSnapshot, row.roomNumberSnapshot].filter(Boolean).join(' ');
+}
+
+/** F1：物业地址是链接，点击进入集中管理房源页，不进合同详情。 */
+function propertyAddressHref(row: TenantContractRow): string | null {
+  const target = row.roomId || row.housingId;
+  if (!target) return null;
+  return `/renting/centralized-house?openQftRoomId=${encodeURIComponent(target)}`;
+}
+
 export function TenantContractList({
   stores,
   canCreate,
@@ -137,9 +153,14 @@ export function TenantContractList({
   const [keywordDraft, setKeywordDraft] = useState('');
   const [keyword, setKeyword] = useState('');
   const [businessType, setBusinessType] = useState('');
+  const [contractCategory, setContractCategory] = useState('');
   const [contractType, setContractType] = useState('');
   const [contractNature, setContractNature] = useState('');
+  const [dateType, setDateType] = useState('START');
+  const [contractKind, setContractKind] = useState('');
   const [storeId, setStoreId] = useState('');
+  const [isUploaded, setIsUploaded] = useState('');
+  const [isSigned, setIsSigned] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [expireSort, setExpireSort] = useState('');
@@ -148,15 +169,21 @@ export function TenantContractList({
   const [helpOpen, setHelpOpen] = useState(false);
   const [placeholder, setPlaceholder] = useState<string | null>(null);
   const [previewRow, setPreviewRow] = useState<TenantContractRow | null>(null);
+  const [uploadRow, setUploadRow] = useState<TenantContractRow | null>(null);
   const [removeRow, setRemoveRow] = useState<TenantContractRow | null>(null);
 
   const params = new URLSearchParams({ rentType: 'TENANT_RECEIVABLE', page: String(page), pageSize: String(pageSize) });
   if (tabStatus) params.set('tabStatus', tabStatus);
   if (keyword) params.set('keyword', keyword);
   if (businessType) params.set('businessType', businessType);
+  if (contractCategory) params.set('contractCategory', contractCategory);
   if (contractType) params.set('contractType', contractType);
   if (contractNature) params.set('contractNature', contractNature);
-  if (storeId) params.set('storeId', storeId);
+  params.set('dateType', dateType);
+  if (contractKind) params.set('contractKind', contractKind);
+  if (storeId && storeId !== 'ALL') params.set('storeId', storeId);
+  if (isUploaded) params.set('isUploaded', isUploaded);
+  if (isSigned) params.set('isSigned', isSigned);
   if (startDate) params.set('startDate', startDate);
   if (endDate) params.set('endDate', endDate);
   if (expireSort) params.set('expireSort', expireSort);
@@ -178,9 +205,14 @@ export function TenantContractList({
     setKeywordDraft('');
     setKeyword('');
     setBusinessType('');
+    setContractCategory('');
     setContractType('');
     setContractNature('');
+    setDateType('START');
+    setContractKind('');
     setStoreId('');
+    setIsUploaded('');
+    setIsSigned('');
     setStartDate('');
     setEndDate('');
     setExpireSort('');
@@ -243,43 +275,67 @@ export function TenantContractList({
 
       <div className="flex flex-wrap items-center gap-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
         <FilterSelect label="业务类型" value={businessType} onChange={setBusinessType} onPage={() => setPage(1)}>
-          <option value="">全部</option>
+          <option value="">请选择</option>
           <option value="WHOLE">整租</option>
           <option value="JOINT">合租</option>
           <option value="CENTRALIZED">集中</option>
         </FilterSelect>
-        <PendingSelect label="合同类别" />
+        {/* F1 原文：合同类别为双方合同 / 三方合同；本库暂无对应字段，选项先铺出，筛选能力标待采集。 */}
+        <FilterSelect label="合同类别" value={contractCategory} onChange={setContractCategory} onPage={() => setPage(1)} pending>
+          <option value="">请选择</option>
+          <option value="TWO_PARTY">双方合同</option>
+          <option value="THREE_PARTY">三方合同</option>
+        </FilterSelect>
         {/* 已复核：合同类型以 spec:484 与 G-K01 为准，电子合同 / 纸质合同。 */}
         <FilterSelect label="合同类型" value={contractType} onChange={setContractType} onPage={() => setPage(1)}>
-          <option value="">全部</option>
+          <option value="">请选择</option>
           <option value="STANDARD_ELECTRONIC">电子合同</option>
           <option value="PAPER_ARCHIVE">纸质合同</option>
         </FilterSelect>
-        {/* 新签 / 续约对应登记表单的合同性质。租赁 / 非租赁未采集。 */}
+        {/* F1 原文：新签 / 续签 / 转租 / 换房。接口枚举续签仍为 RENEWAL，只改展示，不动已有续约数据。 */}
         <FilterSelect label="合同性质" value={contractNature} onChange={setContractNature} onPage={() => setPage(1)}>
-          <option value="">全部</option>
-          <option value="NEW_SIGN">新签合同</option>
-          <option value="RENEWAL">续约合同</option>
+          <option value="">请选择</option>
+          <option value="NEW_SIGN">新签</option>
+          <option value="RENEWAL">续签</option>
+          <option value="SUBLEASE">转租</option>
+          <option value="ROOM_EXCHANGE">换房</option>
+        </FilterSelect>
+        <FilterSelect label="日期类型" value={dateType} onChange={setDateType} onPage={() => setPage(1)}>
+          <option value="START">合同开始</option>
+          <option value="END">合同结束</option>
         </FilterSelect>
         <label className="flex items-center gap-1 text-[#647189]">
-          合同开始
-          <input aria-label="合同开始起" type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
+          <input aria-label="开始日期" type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
           至
-          <input aria-label="合同开始止" type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
+          <input aria-label="结束日期" type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
         </label>
-        <PendingSelect label="合同种类" />
-        <FilterSelect label="店" value={storeId} onChange={setStoreId} onPage={() => setPage(1)}>
-          <option value="">全部</option>
+        {/* F1 原文：合同种类为租赁合同 / 非租赁合同；本库暂无对应字段，选项先铺出，筛选能力标待采集。 */}
+        <FilterSelect label="合同种类" value={contractKind} onChange={setContractKind} onPage={() => setPage(1)} pending>
+          <option value="">请选择</option>
+          <option value="LEASE">租赁合同</option>
+          <option value="NON_LEASE">非租赁合同</option>
+        </FilterSelect>
+        <FilterSelect label="店面" value={storeId} onChange={setStoreId} onPage={() => setPage(1)}>
+          <option value="">请选择</option>
+          <option value="ALL">全选</option>
           {stores.map((store) => (
             <option key={store.id} value={store.id}>{store.storeName}</option>
           ))}
         </FilterSelect>
-        <PendingSelect label="是否上传" />
-        <PendingSelect label="是否签字" />
+        <FilterSelect label="是否上传" value={isUploaded} onChange={setIsUploaded} onPage={() => setPage(1)}>
+          <option value="">请选择</option>
+          <option value="true">已上传</option>
+          <option value="false">未上传</option>
+        </FilterSelect>
+        <FilterSelect label="是否签字" value={isSigned} onChange={setIsSigned} onPage={() => setPage(1)}>
+          <option value="">请选择</option>
+          <option value="true">已签字</option>
+          <option value="false">未签字</option>
+        </FilterSelect>
         <FilterSelect label="合同到期排序" value={expireSort} onChange={setExpireSort} onPage={() => setPage(1)}>
-          <option value="">默认</option>
-          <option value="asc">升</option>
-          <option value="desc">降</option>
+          <option value="">请选择</option>
+          <option value="asc">从近到远</option>
+          <option value="desc">从远到近</option>
         </FilterSelect>
         <button
           type="button"
@@ -340,7 +396,13 @@ export function TenantContractList({
                   <td>{row.displayBadge ? `${row.displayStatus} ${row.displayBadge}` : row.displayStatus}</td>
                   <td>{kindLabel()}</td>
                   <td>{typeLabel(row.contractType)}</td>
-                  <td>{[row.propertyAddressSnapshot, row.roomNumberSnapshot].filter(Boolean).join(' ')}</td>
+                  <td>
+                    {propertyAddressHref(row) ? (
+                      <a href={propertyAddressHref(row) ?? undefined} className="text-[#245ce5] hover:underline">
+                        {propertyAddressText(row)}
+                      </a>
+                    ) : propertyAddressText(row)}
+                  </td>
                   <td>{row.counterpartyNameSnapshot}</td>
                   <td>{row.counterpartyPhoneMasked}</td>
                   <td>{termText(row.contractStart, row.contractEnd)}</td>
@@ -359,7 +421,7 @@ export function TenantContractList({
                       canEdit={canEdit}
                       onSign={() => onSign(row)}
                       onView={() => setPreviewRow(row)}
-                      onUpload={() => onNotice('上传接口未接入')}
+                      onUpload={() => setUploadRow(row)}
                       onCheckout={() => onCheckout(row)}
                       onExchange={() => onExchange(row)}
                       onRenew={() => onRenew(row)}
@@ -396,16 +458,19 @@ export function TenantContractList({
         </div>
       )}
       {previewRow && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <div role="dialog" aria-label="合同预览" className="w-full max-w-sm space-y-3 rounded-[16px] bg-white p-5">
-            <h3 className="text-[16px] font-semibold">合同预览</h3>
-            <p className="text-[13px] text-[#526077]">待采集</p>
-            <div className="flex justify-end">
-              <button type="button" onClick={() => setPreviewRow(null)} className="mw-btn-secondary px-3 py-1.5 text-[12px]">关闭</button>
-            </div>
-          </div>
-        </div>
+        <ContractPreviewDialog
+          open
+          fileUrl={previewRow.previewUrl}
+          contractNo={previewRow.contractNo}
+          onClose={() => setPreviewRow(null)}
+        />
       )}
+      <ContractUploadDialog
+        open={Boolean(uploadRow)}
+        contractNo={uploadRow?.contractNo}
+        onClose={() => setUploadRow(null)}
+        onNotice={onNotice}
+      />
       <MwConfirmDialog
         open={Boolean(removeRow)}
         title="确认删除合同"
@@ -428,16 +493,22 @@ function FilterSelect({
   value,
   onChange,
   onPage,
+  pending = false,
   children,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
   onPage: () => void;
+  pending?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <label className="flex items-center gap-1 text-[#647189]">
+    <label
+      className="flex items-center gap-1 text-[#647189]"
+      data-filter-pending={pending ? 'true' : undefined}
+      title={pending ? '选项已按 F1 铺出，筛选能力待采集' : undefined}
+    >
       {label}
       <MwSelect
         aria-label={label}
@@ -450,17 +521,6 @@ function FilterSelect({
         className="min-w-[88px]"
       >
         {children}
-      </MwSelect>
-    </label>
-  );
-}
-
-function PendingSelect({ label }: { label: string }) {
-  return (
-    <label className="flex items-center gap-1 text-[#647189]">
-      {label}
-      <MwSelect aria-label={label} size="xs" value="" onChange={() => undefined} className="min-w-[88px]">
-        <option value="">待采集</option>
       </MwSelect>
     </label>
   );

@@ -36,7 +36,7 @@ describe('合同生命周期', () => {
     ['2026-11-28', '将到期'],
     ['2026-12-27', '将到期'],
     ['2026-12-28', '在租中'],
-  ])('结束日 %s 投影为%s，操作门沿用在租中', (end, displayStatus) => {
+  ])('结束日 %s 投影为%s；今日为已到期，剩余 ≤30 天且不含今日为将到期', (end, displayStatus) => {
     const c = { ...contract, contractEnd: new Date(end) };
     expect(deriveContractDisplay(c, today)).toMatchObject({ tabStatus: '在租中', displayStatus });
     expect(contractAllowedActions(c, now)).toMatchObject({ ...unrestricted, extend: true, sublease: true });

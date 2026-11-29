@@ -101,6 +101,8 @@ export function deriveContractDisplay(c: ContractDisplayInput, today: Date) {
   if (c.housingDeletedAt) {
     displayStatus = '房源已删除';
   } else if (tabStatus === '在租中' || tabStatus === '合约中') {
+    // F1 原文：已到期含今日（contractEnd <= today）；
+    // 将到期 = 剩余时间 ≤ 30 天且不含今日。今日已在上一分支判成已到期。
     if (c.contractEnd <= today) {
       displayStatus = '已到期';
     } else if (tabStatus === '在租中' && c.contractStatus !== 'CHECKING_OUT' && c.contractStart > today) {
