@@ -4841,7 +4841,7 @@ describe('维修保洁对齐全房通', () => {
     }
   });
 
-  it('改门牌收结仅取消仍在原房源的失效申请，不影响已换到他房的有效申请与孤立态自愈', async () => {
+  it('改门牌收结仅取消仍在原房源的失效申请，不影响已换到他房的有效申请', async () => {
     const originalGate = await readAuditGatePayload();
     const housingA = await createHousing(DEMO_IDS.storePudong, `测试-勿用 原门A${stamp}`);
     const housingB = await createHousing(DEMO_IDS.storePudong, `测试-勿用 新门B${stamp}`);
@@ -5004,48 +5004,88 @@ describe('维修保洁对齐全房通', () => {
         creditPostApprovalId: raceMove.approvalId,
       });
       expect(raceAppAfter.auditStatus).toBe('PENDING');
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
 
-      // 历史脏数据兜底：工单仍为 PENDING_POST 但绑定实例已 CANCELLED 时，重提应自愈放行（200）。
-      const wOrphan = await createOrder({
-        roomId: housingB.roomId,
+  it.each([
+    { scenario: '没有历史待批实例', hasHistoricalApproval: false },
+    { scenario: '有一条历史待批实例', hasHistoricalApproval: true },
+  ])('入账绑定实例已取消、$scenario，重提成功并绑定新实例', async ({ scenario, hasHistoricalApproval }) => {
+    const originalGate = await readAuditGatePayload();
+    const housing = await createHousing(DEMO_IDS.storePudong, `测试-勿用 ${scenario}${stamp}`);
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: true });
+      const workOrderId = await createOrder({
+        roomId: housing.roomId,
         storeId: DEMO_IDS.storePudong,
-        description: `${formTag} 孤立态重提`,
+        description: `${formTag} ${scenario}重提`,
         collectCost: '66.00',
       });
-      const orphanInit = await req('POST', `/api/v1/work-orders/${wOrphan}/post-to-finance`, {
+      const initialApplication = await req('POST', `/api/v1/work-orders/${workOrderId}/post-to-finance`, {
         token: adminToken,
         body: { version: 1 },
       });
-      expect(orphanInit.status).toBe(200);
-      const staleOrphanApprovalId = (orphanInit.json?.data as { approvalId: string }).approvalId;
-      const historicalOrphan = await createHistoricalCreditPostApproval(staleOrphanApprovalId);
+      expect(initialApplication.status).toBe(200);
+      const cancelledApprovalId = (initialApplication.json?.data as { approvalId: string }).approvalId;
+      const historicalApproval = hasHistoricalApproval
+        ? await createHistoricalCreditPostApproval(cancelledApprovalId)
+        : null;
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
         tx.approvalInstance.update({
-          where: { id: staleOrphanApprovalId },
+          where: { id: cancelledApprovalId },
           data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
         }),
       );
-      const orphanReapplied = await req('POST', `/api/v1/work-orders/${wOrphan}/post-to-finance`, {
+      const pendingApprovalWhere = {
+        bizScene: 'REPAIR_CREDIT_POST',
+        bizEntityType: 'RepairWorkOrder',
+        bizEntityId: workOrderId,
+        auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+      } satisfies Prisma.ApprovalInstanceWhereInput;
+      const [orderBefore, pendingBefore] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        Promise.all([
+          tx.repairWorkOrder.findUniqueOrThrow({
+            where: { id: workOrderId },
+            select: { creditPostStatus: true, creditPostApprovalId: true },
+          }),
+          tx.approvalInstance.findMany({ where: pendingApprovalWhere, select: { id: true } }),
+        ]),
+      );
+      expect(orderBefore).toEqual({
+        creditPostStatus: 'PENDING_POST',
+        creditPostApprovalId: cancelledApprovalId,
+      });
+      expect(pendingBefore).toEqual(historicalApproval ? [historicalApproval] : []);
+
+      const reapplied = await req('POST', `/api/v1/work-orders/${workOrderId}/post-to-finance`, {
         token: adminToken,
         body: { version: 2 },
       });
-      expect(orphanReapplied.status).toBe(200);
-      const newOrphanApprovalId = (orphanReapplied.json?.data as { approvalId: string }).approvalId;
-      expect(newOrphanApprovalId).not.toBe(staleOrphanApprovalId);
-      const orphanOrderAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
-        tx.repairWorkOrder.findUniqueOrThrow({
-          where: { id: wOrphan },
-          select: { creditPostStatus: true, creditPostApprovalId: true },
-        }),
+      expect(reapplied.status).toBe(200);
+      const newApprovalId = (reapplied.json?.data as { approvalId: string }).approvalId;
+      expect(newApprovalId).not.toBe(cancelledApprovalId);
+      const [orderAfter, pendingAfter] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        Promise.all([
+          tx.repairWorkOrder.findUniqueOrThrow({
+            where: { id: workOrderId },
+            select: { creditPostStatus: true, creditPostApprovalId: true },
+          }),
+          tx.approvalInstance.findMany({ where: pendingApprovalWhere, select: { id: true } }),
+        ]),
       );
-      expect(orphanOrderAfter).toEqual({
+      expect(orderAfter).toEqual({
         creditPostStatus: 'PENDING_POST',
-        creditPostApprovalId: newOrphanApprovalId,
+        creditPostApprovalId: newApprovalId,
       });
-      const historicalOrphanAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
-        tx.approvalInstance.findUniqueOrThrow({ where: { id: historicalOrphan.id }, select: { auditStatus: true } }),
-      );
-      expect(historicalOrphanAfter.auditStatus).toBe('CANCELLED');
+      expect(pendingAfter).toEqual([{ id: newApprovalId }]);
+      if (historicalApproval) {
+        const historicalApprovalAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.approvalInstance.findUniqueOrThrow({ where: { id: historicalApproval.id }, select: { auditStatus: true } }),
+        );
+        expect(historicalApprovalAfter.auditStatus).toBe('CANCELLED');
+      }
     } finally {
       await putAuditGatePayload(originalGate);
     }
