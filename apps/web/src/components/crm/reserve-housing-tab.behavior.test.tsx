@@ -31,8 +31,17 @@ interface FilterSummaryMock {
   plateTypeCounts: { PRIVATE: number; PUBLIC: number };
   auditStatusCounts: { PENDING: number; APPROVED: number };
 }
+interface CommunityMock {
+  id: string;
+  cityId?: string;
+  cityName?: string;
+  areaName?: string | null;
+  communityName: string;
+  address?: string;
+}
 let housingPageMock: HousingPageMock;
 let filterSummaryMock: FilterSummaryMock;
+let communitiesMock: CommunityMock[];
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/api')>(),
@@ -75,7 +84,7 @@ vi.mock('@tanstack/react-query', () => ({
       return { data: [] };
     }
     if (key === 'crm-communities') {
-      return { data: [{ id: '11111111-0005-4000-8000-000000000001', communityName: '测试-勿用 小区' }] };
+      return { data: communitiesMock };
     }
     if (key === 'reserve-housing-area-options') {
       return { data: ['测试-勿用 区域当前页', '测试-勿用 区域第二页'] };
@@ -201,6 +210,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     sessionStorage.clear();
     apiRequest.mockReset();
     observed.queryKeys = [];
+    communitiesMock = [{ id: '11111111-0005-4000-8000-000000000001', communityName: '测试-勿用 小区' }];
     housingPageMock = {
       items: [MASKED_ROW, APPROVED_ROW, LEGACY_UNASSIGNED_ROW],
       total: 3,
@@ -1335,5 +1345,391 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     );
     expect(patchCall).toBeTruthy();
     expect(patchCall![1].body).toEqual({ remark: '测试-勿用 异常详情可改备注' });
+  });
+
+  it('同店分组授权撤销或恢复前未完成核验时绝不展示旧 skippedIds，且兼容旧格式恢复键', async () => {
+    const GROUP_A = '11111111-0003-4000-8000-000000000001';
+    const REVOKED_SKIPPED_ID = '99999999-aaaa-4111-8111-111111111111';
+    const REVOKED_BATCH_ID = '99999999-bbbb-4111-8111-111111111111';
+
+    // 场景 A：profilePermissionScope 中的同店分组授权被撤销后，恢复键变化，不恢复旧计划与 skippedIds。
+    const oldPermissionKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}/default/0:STORE:${STORE_ID}::ALL::${STORE_ID}:${GROUP_A}`;
+    sessionStorage.setItem(
+      oldPermissionKey,
+      JSON.stringify({
+        assignment: { oldSalesmanMemberId: MEMBER_ID, newSalesmanMemberId: MEMBER_B_ID, newFollowerMemberId: '' },
+        batches: [{ operationId: '11111111-1111-4111-8111-111111111112', ids: [REVOKED_BATCH_ID] }],
+        transferredIds: [],
+        skippedIds: [REVOKED_SKIPPED_ID],
+      }),
+    );
+
+    ({ container, root } = renderTab({
+      profilePermissionScope: {
+        dataRange: 'STORE',
+        storeId: STORE_ID,
+        groupId: null,
+        isSuperManager: false,
+        visibleRangePolicy: { primaryScopeMode: 'ALL', canSeeStoreIds: [STORE_ID], canSeeStoreGroupIds: [] },
+      },
+    }));
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(6);
+
+    let batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm.textContent?.includes(REVOKED_SKIPPED_ID)).toBe(false);
+    expect(batchForm.textContent?.includes('确认上次操作的剩余批次')).toBe(false);
+    expect(container!.textContent?.includes('批量修改业务员 (')).toBe(false);
+
+    act(() => root!.unmount());
+    container!.remove();
+    sessionStorage.clear();
+
+    // 场景 B：当前恢复键存在旧计划但当前列表 / 摘要已找不到该房源（如后台刚撤销分组授权），
+    // 打开弹窗时必须先向服务端核验权限，核验不通过则直接清除且绝不展示旧 skippedIds。
+    let resolveVerify!: (value: unknown) => void;
+    apiRequest.mockImplementation(async (url: string) => {
+      if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/filter-summary')) {
+        return await new Promise((resolve) => {
+          resolveVerify = resolve;
+        });
+      }
+      return { data: [] };
+    });
+
+    const currentKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}/default/default`;
+    sessionStorage.setItem(
+      currentKey,
+      JSON.stringify({
+        assignment: { oldSalesmanMemberId: MEMBER_ID, newSalesmanMemberId: MEMBER_B_ID, newFollowerMemberId: '' },
+        batches: [{ operationId: '11111111-1111-4111-8111-111111111113', ids: [REVOKED_BATCH_ID] }],
+        transferredIds: [],
+        skippedIds: [REVOKED_SKIPPED_ID],
+      }),
+    );
+
+    ({ container, root } = renderTab());
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(2);
+
+    // 核验尚未返回前不得展示旧计划、旧 skippedIds 或勾选旧 ID。
+    batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm.textContent?.includes(REVOKED_SKIPPED_ID)).toBe(false);
+    expect(batchForm.textContent?.includes('正在核验待恢复批量移交计划的权限')).toBe(true);
+    expect(container!.textContent?.includes('批量修改业务员 (')).toBe(false);
+
+    // 服务端核验仅返回当前授权 ID（不包含旧批次与 skippedId），拒绝恢复。
+    await act(async () => {
+      resolveVerify({ data: { items: [{ id: HOUSING_ID }] } });
+    });
+    await settle(4);
+    expect(batchForm.textContent?.includes(REVOKED_SKIPPED_ID)).toBe(false);
+    expect(batchForm.textContent?.includes('原未完成移交计划无法恢复')).toBe(true);
+    expect(sessionStorage.getItem(currentKey)).toBeNull();
+
+    act(() => root!.unmount());
+    container!.remove();
+    sessionStorage.clear();
+
+    // 场景 C：兼容 7518189 旧格式恢复键，经服务端核验仍有权时安全恢复并沿用原 operationId。
+    const LEGACY_OP = 'legacy-op-1234567890';
+    const legacyKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}`;
+    sessionStorage.setItem(
+      legacyKey,
+      JSON.stringify({
+        assignment: { oldSalesmanMemberId: MEMBER_ID, newSalesmanMemberId: MEMBER_B_ID, newFollowerMemberId: '' },
+        batches: [{ operationId: LEGACY_OP, ids: [HOUSING_ID] }],
+      }),
+    );
+    apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/filter-summary')) {
+        return { data: { items: [{ id: HOUSING_ID }] } };
+      }
+      if (opts?.method === 'POST' && url.includes('batch-salesman')) {
+        const body = opts.body as { ids?: string[] } | undefined;
+        return { data: { updatedCount: body?.ids?.length ?? 1, updatedIds: body?.ids ?? [] } };
+      }
+      return { data: [] };
+    });
+
+    ({ container, root } = renderTab());
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(6);
+
+    batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm.textContent).toMatch(/确认上次操作的剩余批次/);
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(8);
+
+    const legacyCall = apiRequest.mock.calls.find(
+      ([url, opts]) => typeof url === 'string' && url.includes('batch-salesman') && opts?.method === 'POST',
+    );
+    expect(legacyCall?.[1]?.body?.operationId).toBe(LEGACY_OP);
+    expect(legacyCall?.[1]?.body?.ids).toEqual([HOUSING_ID]);
+  });
+
+  it('切换企业后，旧企业未结束的批量改派成功或失败回调均不得把旧勾选与提示写回新页面', async () => {
+    const COMPANY_B_ID = '22222222-2222-4222-8222-222222222222';
+    const ids = Array.from({ length: 201 }, (_, index) => `66667777-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);
+    filterSummaryMock = {
+      items: ids.map((id) => ({ id, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' })),
+      total: 201,
+      plateTypeCounts: { PRIVATE: 201, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 201, APPROVED: 0 },
+    };
+
+    let rejectInFlight!: (reason: Error) => void;
+    let resolveSecondSuccess!: (value: unknown) => void;
+    let callNum = 0;
+    apiRequest.mockImplementation(async (url: string, opts?: { method?: string }) => {
+      if (opts?.method === 'POST' && url.includes('batch-salesman')) {
+        callNum += 1;
+        if (callNum === 1) {
+          return await new Promise((_resolve, reject) => {
+            rejectInFlight = reject;
+          });
+        }
+        return await new Promise((resolve) => {
+          resolveSecondSuccess = resolve;
+        });
+      }
+      return { data: [] };
+    });
+
+    const onNotice = vi.fn();
+    const onError = vi.fn();
+    const onRefresh = vi.fn(async () => undefined);
+    const propsBase = {
+      tabButtons: <span>页签</span>,
+      canBatchSalesman: true,
+      onOpenProtectSettings: vi.fn(),
+      onOpenRankings: vi.fn(),
+      onRefresh,
+      onNotice,
+      onError,
+      memberMap: new Map(MEMBERS.map((m) => [m.id, m.displayName])),
+      members: MEMBERS,
+      profileDisplayName: '测试-勿用 张三',
+      profileMemberId: MEMBER_ID,
+      rankings: undefined,
+    };
+
+    const host = document.createElement('div');
+    container = host;
+    document.body.appendChild(host);
+    const localRoot = createRoot(host);
+    root = localRoot;
+    act(() => {
+      localRoot.render(<ReserveHousingTab {...propsBase} profileCompanyId={COMPANY_ID} />);
+    });
+    await settle();
+
+    await act(async () => buttonByText(host, '批量修改业务员').click());
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    await pickSelectOption(batchForm, '原业务员', MEMBER_ID);
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_B_ID);
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(2);
+
+    // 请求尚未结束时切换到新企业，随后让旧请求失败：绝不把旧勾选、错误提示或刷新写回新页面。
+    act(() => {
+      localRoot.render(<ReserveHousingTab {...propsBase} profileCompanyId={COMPANY_B_ID} />);
+    });
+    await settle(2);
+
+    await act(async () => {
+      rejectInFlight(new Error('旧企业网络超时'));
+    });
+    await settle(6);
+
+    expect(host.textContent?.includes('批量修改业务员 (')).toBe(false);
+    expect(document.body.querySelector('form[aria-label="批量修改储备房源业务员"]')).toBeNull();
+    expect(onNotice).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    // 在新企业 B 重新发起一次请求并切回企业 A，再让 B 的成功回调返回：
+    // 不得续发第二批，也不得把 B 的结果写回企业 A 页面。
+    filterSummaryMock = {
+      items: [{ id: HOUSING_ID, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' }],
+      total: 1,
+      plateTypeCounts: { PRIVATE: 1, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 1, APPROVED: 0 },
+    };
+    await act(async () => buttonByText(host, '批量修改业务员').click());
+    await settle(4);
+    const formB = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    await pickSelectOption(formB, '原业务员', MEMBER_ID);
+    await pickSelectOption(formB, '目标新业务员', MEMBER_B_ID);
+    await act(async () => buttonByText(formB, '确认批量修改').click());
+    await settle(2);
+
+    act(() => {
+      localRoot.render(<ReserveHousingTab {...propsBase} profileCompanyId={COMPANY_ID} />);
+    });
+    await settle(2);
+
+    await act(async () => {
+      resolveSecondSuccess({ data: { updatedCount: 1, updatedIds: [HOUSING_ID] } });
+    });
+    await settle(6);
+
+    expect(onNotice).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(host.textContent?.includes('批量修改业务员 (')).toBe(false);
+  });
+
+  it('同城同名物业下拉可按地址区分，未勾选时阻断按该同名选项批量移交，勾选具体房源仍可移交', async () => {
+    const COMM_1 = '11111111-0005-4000-8000-000000000101';
+    const COMM_2 = '11111111-0005-4000-8000-000000000102';
+    communitiesMock = [
+      { id: COMM_1, cityId: 'city-sh', cityName: '上海市', areaName: '浦东', communityName: '金阳安置房', address: '东区1号' },
+      { id: COMM_2, cityId: 'city-sh', cityName: '上海市', areaName: '浦东', communityName: '金阳安置房', address: '西区2号' },
+    ];
+
+    ({ container, root } = renderTab());
+    await settle();
+    await act(async () => buttonByText(container!, '展开').click());
+    await settle(2);
+
+    const propTrigger = container!.querySelector('button[aria-label="更多筛选物业地址"]') as HTMLButtonElement;
+    await act(async () => propTrigger.click());
+    await settle(2);
+
+    const opt1 = document.body.querySelector(`[role="option"][data-value="${COMM_1}"]`) as HTMLButtonElement | null;
+    const opt2 = document.body.querySelector(`[role="option"][data-value="${COMM_2}"]`) as HTMLButtonElement | null;
+    expect(opt1?.textContent).toBe('金阳安置房（上海市 · 浦东 · 东区1号）');
+    expect(opt2?.textContent).toBe('金阳安置房（上海市 · 浦东 · 西区2号）');
+
+    await act(async () => opt1!.click());
+    await settle(3);
+
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm.textContent?.includes('存在多个同名物业「金阳安置房」')).toBe(true);
+    const confirmBtn = buttonByText(batchForm, '确认批量修改') as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    await act(async () => (batchForm.querySelector('button[aria-label="关闭批量修改业务员"]') as HTMLButtonElement).click());
+    await settle(2);
+
+    // 勾选具体房源后不再受同名筛选歧义阻断，也不透传 filters。
+    const firstCheckbox = container!.querySelector('tbody input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => firstCheckbox.click());
+    await settle(2);
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const selectedForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    const enabledBtn = buttonByText(selectedForm, '确认批量修改') as HTMLButtonElement;
+    expect(enabledBtn.disabled).toBe(false);
+    await act(async () => enabledBtn.click());
+    await settle(6);
+
+    const batchCall = apiRequest.mock.calls.find(
+      ([url, opts]) => typeof url === 'string' && url.includes('batch-salesman') && opts?.method === 'POST',
+    );
+    expect(batchCall?.[1]?.body?.ids).toEqual([HOUSING_ID]);
+    expect(batchCall?.[1]?.body?.filters).toBeUndefined();
+  });
+
+  it('响应缺少可核实 updatedIds 或成员与计数不一致时绝不猜测成功并保留待确认状态', async () => {
+    const ID_A = '77771111-0001-4111-8111-111111111111';
+    const ID_B = '77771111-0002-4111-8111-111111111111';
+    const OUTSIDER_ID = '77771111-9999-4111-8111-111111111111';
+    housingPageMock = {
+      items: [
+        { ...MASKED_ROW, id: ID_A, propertyAddress: '测试-勿用 A套' },
+        { ...MASKED_ROW, id: ID_B, propertyAddress: '测试-勿用 B套' },
+      ],
+      total: 2,
+    };
+    filterSummaryMock = {
+      items: [
+        { id: ID_A, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' },
+        { id: ID_B, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' },
+      ],
+      total: 2,
+      plateTypeCounts: { PRIVATE: 2, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 2, APPROVED: 0 },
+    };
+
+    let attempt = 0;
+    apiRequest.mockImplementation(async (url: string, opts?: { method?: string }) => {
+      if (opts?.method === 'POST' && url.includes('batch-salesman')) {
+        attempt += 1;
+        if (attempt === 1) {
+          // 缺 updatedIds，即使 updatedCount=1 也不能猜测把 A 标成成功、B 标成跳过。
+          return { data: { updatedCount: 1 } };
+        }
+        if (attempt === 2) {
+          // 返回批外 ID：绝不接受。
+          return { data: { updatedCount: 1, updatedIds: [OUTSIDER_ID] } };
+        }
+        if (attempt === 3) {
+          // 返回数量与 updatedIds 长度不一致：绝不接受。
+          return { data: { updatedCount: 1, updatedIds: [ID_A, ID_B] } };
+        }
+        return { data: { updatedCount: 1, updatedIds: [ID_B] } };
+      }
+      return { data: [] };
+    });
+
+    const onNotice = vi.fn();
+    ({ container, root } = renderTab({ onNotice }));
+    await settle();
+
+    const checkboxes = Array.from(container!.querySelectorAll('tbody input[type="checkbox"]')) as HTMLInputElement[];
+    await act(async () => {
+      checkboxes[0]!.click();
+      checkboxes[1]!.click();
+    });
+    await settle(2);
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+
+    // 第 1 次缺 updatedIds -> 保留 2 条待确认，不猜测成功/跳过，保持原 operationId。
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(6);
+    expect(onNotice).not.toHaveBeenCalled();
+    expect(batchForm.textContent).toMatch(/缺少可核实的 updatedIds/);
+    expect(batchForm.textContent).toMatch(/已成功转移\s*0\s*条/);
+    expect(batchForm.textContent).toMatch(/已确认跳过\s*0\s*条/);
+    expect(batchForm.textContent).toMatch(/待确认剩余\s*2\s*条/);
+    expect(container!.textContent).toMatch(/批量修改业务员 \(2\)/);
+
+    // 第 2 次返回批外 ID -> 同样保留待确认状态。
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(6);
+    expect(batchForm.textContent).toMatch(/非法或重复的房源 ID/);
+    expect(batchForm.textContent).toMatch(/待确认剩余\s*2\s*条/);
+
+    // 第 3 次返回数量不一致 -> 同样保留待确认状态。
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(6);
+    expect(batchForm.textContent).toMatch(/updatedIds 与 updatedCount 不一致/);
+    expect(batchForm.textContent).toMatch(/待确认剩余\s*2\s*条/);
+
+    // 第 4 次真实返回 updatedIds: [ID_B] -> 准确完成并保留跳过项 ID_A。
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(8);
+
+    const calls = apiRequest.mock.calls.filter(
+      ([url, opts]) => typeof url === 'string' && url.includes('batch-salesman') && opts?.method === 'POST',
+    );
+    expect(calls).toHaveLength(4);
+    expect(calls[1]![1].body.operationId).toBe(calls[0]![1].body.operationId);
+    expect(calls[2]![1].body.operationId).toBe(calls[0]![1].body.operationId);
+    expect(calls[3]![1].body.operationId).toBe(calls[0]![1].body.operationId);
+    expect(calls[3]![1].body.ids).toEqual([ID_A, ID_B]);
+    expect(container!.textContent).toMatch(/批量修改业务员 \(1\)/);
+    expect(onNotice).toHaveBeenCalledWith(
+      '批量修改业务员完成：已转移 1 条，已确认跳过 1 条未移交储备房源（已保留勾选以便核对）',
+    );
   });
 });

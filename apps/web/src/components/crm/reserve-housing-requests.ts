@@ -12,6 +12,7 @@ export interface ReserveHousingListQueryInput {
   sourceChannelCode?: string;
   ownerPhone?: string;
   areaName?: string;
+  propertyCommunityId?: string;
   propertyAddress?: string;
   salesmanMemberId?: string;
   layout?: string;
@@ -56,6 +57,7 @@ export function buildReserveHousingListQuery(input: ReserveHousingListQueryInput
   if (input.sourceChannelCode) p.set('sourceChannelCode', input.sourceChannelCode);
   if (input.ownerPhone) p.set('ownerPhone', input.ownerPhone);
   if (input.areaName) p.set('areaName', input.areaName);
+  if (input.propertyCommunityId) p.set('propertyCommunityId', input.propertyCommunityId);
   if (input.propertyAddress) p.set('propertyAddress', input.propertyAddress);
   if (input.salesmanMemberId) p.set('salesmanMemberId', input.salesmanMemberId);
   if (input.layout) p.set('layout', input.layout);
@@ -86,6 +88,7 @@ export function buildActiveReserveHousingTransferFilters(
     'sourceChannelCode',
     'ownerPhone',
     'areaName',
+    'propertyCommunityId',
     'propertyAddress',
     'salesmanMemberId',
     'layout',
@@ -138,6 +141,44 @@ export function chunkBatchSalesmanIds(ids: string[], size = BATCH_SALESMAN_MAX_I
     chunks.push(ids.slice(index, index + size));
   }
   return chunks;
+}
+
+export type VerifyBatchTransferResponseResult =
+  | { ok: true; updatedIds: string[]; skippedIds: string[] }
+  | { ok: false; error: string };
+
+/**
+ * 必须以服务端返回的可核实 `updatedIds` 区分成功与确认跳过；
+ * 缺少 `updatedIds`、存在批外/重复 ID 或与 `updatedCount` 不一致时，绝不按请求顺序猜测。
+ */
+export function verifyBatchTransferResponse(
+  batchIds: string[],
+  data: { updatedCount?: unknown; updatedIds?: unknown } | undefined,
+): VerifyBatchTransferResponseResult {
+  if (!data || typeof data.updatedCount !== 'number' || !Number.isInteger(data.updatedCount)) {
+    return { ok: false, error: '批量修改业务员返回结果缺少有效更新数量，已保留待确认状态，请重试确认' };
+  }
+  if (data.updatedCount < 0 || data.updatedCount > batchIds.length) {
+    return { ok: false, error: '批量修改业务员返回更新数量超出当前批次范围，已保留待确认状态，请重试确认' };
+  }
+  if (!Array.isArray(data.updatedIds)) {
+    return { ok: false, error: '批量修改业务员返回结果缺少可核实的 updatedIds，已保留待确认状态，请重试确认' };
+  }
+  const batchIdSet = new Set(batchIds);
+  const seen = new Set<string>();
+  const updatedIds: string[] = [];
+  for (const id of data.updatedIds) {
+    if (typeof id !== 'string' || !batchIdSet.has(id) || seen.has(id)) {
+      return { ok: false, error: '批量修改业务员返回结果包含非法或重复的房源 ID，已保留待确认状态，请重试确认' };
+    }
+    seen.add(id);
+    updatedIds.push(id);
+  }
+  if (updatedIds.length !== data.updatedCount) {
+    return { ok: false, error: '批量修改业务员返回 updatedIds 与 updatedCount 不一致，已保留待确认状态，请重试确认' };
+  }
+  const skippedIds = batchIds.filter((id) => !seen.has(id));
+  return { ok: true, updatedIds, skippedIds };
 }
 
 export interface ReserveHousingConvertFormValues {

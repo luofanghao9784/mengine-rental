@@ -227,6 +227,17 @@ function CrmContent() {
               profileDisplayName={profile?.displayName}
               profileMemberId={profile?.memberId}
               profileWorkContext={profile?.workContext}
+              profilePermissionScope={
+                profile
+                  ? {
+                      dataRange: profile.dataRange,
+                      groupId: profile.groupId,
+                      storeId: profile.storeId,
+                      isSuperManager: profile.isSuperManager,
+                      visibleRangePolicy: profile.visibleRangePolicy,
+                    }
+                  : null
+              }
               rankings={rankingsData}
             />
           ) : (

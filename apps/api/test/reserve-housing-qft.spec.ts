@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
 import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
@@ -3333,5 +3333,629 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       body: { detailInfo: { ventilation: false } },
     });
     expect(patchInvalidVentilation.status).toBe(400);
+  });
+
+  it('回执核验覆盖 primaryScopeMode 收窄与外店分组授权放行及撤销', async () => {
+    // 1a: STORE 角色从 ALL 收窄为 SELF_RELATED 后，原跨他人私盘回执必须 403，且不重复写。
+    const narrowToken = await createRole({
+      label: 'R3收窄',
+      account: `test.rh.narrow.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view', 'lease:housing:write', 'reserve_housing_batch_saleman'],
+      visibleRangePolicy: { primaryScopeMode: 'ALL', canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const otherPrivate = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      plateType: 'PRIVATE',
+      propertyAddress: `测试-勿用 收窄回执-${tag}`,
+    });
+    const narrowOpId = randomUUID();
+    const narrowBody = {
+      operationId: narrowOpId,
+      targetType: 'RESERVE_HOUSING',
+      ids: [otherPrivate.id],
+      newSalesmanMemberId: roleMemberIds['R2财务'],
+    };
+    const firstNarrow = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: narrowToken,
+      body: narrowBody,
+    });
+    expect(firstNarrow.status).toBe(200);
+    expect(firstNarrow.json.data.updatedIds).toEqual([otherPrivate.id]);
+
+    const narrowAuditCountBefore = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.count({ where: { afterState: { path: ['operationId'], equals: narrowOpId } } }),
+    );
+    const narrowPositionId = (
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.companyMember.findUniqueOrThrow({ where: { id: roleMemberIds['R3收窄'] }, select: { positionId: true } }),
+      )
+    ).positionId;
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.visibleRangePolicy.update({
+        where: { positionId: narrowPositionId },
+        data: { primaryScopeMode: 'SELF_RELATED' },
+      }),
+    );
+
+    const replayNarrowed = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: narrowToken,
+      body: narrowBody,
+    });
+    expect(replayNarrowed.status).toBe(403);
+    expect(JSON.stringify(replayNarrowed.json)).not.toContain(otherPrivate.id);
+    expect(JSON.stringify(replayNarrowed.json)).not.toContain('updatedIds');
+    const narrowAuditCountAfter = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.count({ where: { afterState: { path: ['operationId'], equals: narrowOpId } } }),
+    );
+    expect(narrowAuditCountAfter).toBe(narrowAuditCountBefore);
+
+    // 1b: 仅获外店分组授权的员工切到该外店改派后，同一范围重放必须 200；撤销该分组后返回 403。
+    const extGroup = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.storeGroup.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          storeId: DEMO_IDS.storeXuhui,
+          groupName: `测试-勿用 外店组-${tag}`,
+        },
+      }),
+    );
+    createdGroupIds.push(extGroup.id);
+
+    const extGroupToken = await createRole({
+      label: 'R3外店组',
+      account: `test.rh.extg.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view', 'lease:housing:write', 'reserve_housing_batch_saleman'],
+      visibleRangePolicy: {
+        primaryScopeMode: 'ALL',
+        canSeeStoreIds: [DEMO_IDS.storePudong],
+        canSeeStoreGroupIds: [extGroup.id],
+      },
+    });
+    const extRow = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      groupId: extGroup.id,
+      plateType: 'PRIVATE',
+      propertyAddress: `测试-勿用 外店分组-${tag}`,
+    });
+
+    const switchToXuhui = await req('PUT', '/api/v1/auth/work-context', {
+      token: extGroupToken,
+      body: { mode: 'STORE', storeId: DEMO_IDS.storeXuhui },
+    });
+    expect(switchToXuhui.status).toBe(200);
+
+    const extOpId = randomUUID();
+    const extBody = {
+      operationId: extOpId,
+      targetType: 'RESERVE_HOUSING',
+      ids: [extRow.id],
+      newSalesmanMemberId: roleMemberIds['R3外店组'],
+    };
+    const firstExt = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: extGroupToken,
+      body: extBody,
+    });
+    expect(firstExt.status).toBe(200);
+    expect(firstExt.json.data.updatedIds).toEqual([extRow.id]);
+
+    const extAuditBefore = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.count({ where: { actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN', entityId: roleMemberIds['R3外店组'] } }),
+    );
+    const replaySameExt = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: extGroupToken,
+      body: extBody,
+    });
+    expect(replaySameExt.status).toBe(200);
+    expect(replaySameExt.json.data).toEqual(firstExt.json.data);
+    const extAuditAfter = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.count({ where: { actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN', entityId: roleMemberIds['R3外店组'] } }),
+    );
+    expect(extAuditAfter).toBe(extAuditBefore);
+
+    // 撤销外店分组授权后，原回执不得再读取。
+    const extPositionId = (
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.companyMember.findUniqueOrThrow({ where: { id: roleMemberIds['R3外店组'] }, select: { positionId: true } }),
+      )
+    ).positionId;
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.visibleRangePolicy.update({
+        where: { positionId: extPositionId },
+        data: { canSeeStoreGroupIds: [] },
+      }),
+    );
+    const replayRevokedExt = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: extGroupToken,
+      body: extBody,
+    });
+    expect(replayRevokedExt.status).toBe(403);
+    expect(JSON.stringify(replayRevokedExt.json)).not.toContain(extRow.id);
+    expect(JSON.stringify(replayRevokedExt.json)).not.toContain('updatedIds');
+  });
+
+  it('兼容 7518189 旧回执哈希与带首尾空格的 operationId，且保留范围隔离与冲突校验', async () => {
+    const rowPudong = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 旧回执浦东-${tag}`,
+    });
+    const rowXuhui = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 旧回执徐汇-${tag}`,
+    });
+    const targetMemberId = roleMemberIds['R2财务'];
+    const legacyOpRaw = `  legacy-${randomUUID()}  `;
+    const legacyOpTrimmed = legacyOpRaw.trim();
+    const assignment = {
+      target: 'HOUSING',
+      targetType: 'RESERVE_HOUSING',
+      oldSalesmanMemberId: null,
+      newSalesmanMemberId: targetMemberId,
+      newFollowerMemberId: targetMemberId,
+    };
+    const legacyRequestHash = createHash('sha256')
+      .update(JSON.stringify([assignment, [rowPudong.id, rowXuhui.id].sort()]))
+      .digest('hex');
+
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          entityType: 'ReserveHousing',
+          entityId: targetMemberId,
+          actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN',
+          actorMemberId: targetMemberId,
+          requestId: `legacy-${tag}`,
+          afterState: {
+            ...assignment,
+            operationId: legacyOpRaw,
+            requestHash: legacyRequestHash,
+            ids: [rowPudong.id, rowXuhui.id],
+            updatedCount: 2,
+          },
+        },
+      }),
+    );
+
+    try {
+      await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'COMPANY' },
+      });
+
+      const countBatchLogs = () =>
+        prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.financialAuditLog.count({
+            where: {
+              actorMemberId: targetMemberId,
+              actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN',
+            },
+          }),
+        );
+      const beforeLogs = await countBatchLogs();
+
+      // 用带原空格的 operationId（无筛选）续办：必须直接命中旧回执返回 200。
+      const replayRaw = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body: {
+          operationId: legacyOpRaw,
+          targetType: 'RESERVE_HOUSING',
+          ids: [rowPudong.id, rowXuhui.id],
+          newSalesmanMemberId: targetMemberId,
+        },
+      });
+      expect(replayRaw.status).toBe(200);
+      expect(replayRaw.json.data).toEqual({
+        ...assignment,
+        updatedCount: 2,
+        updatedIds: [rowPudong.id, rowXuhui.id],
+      });
+      expect(await countBatchLogs()).toBe(beforeLogs);
+
+      // 用 trim 后的 operationId 重放：同样命中旧回执、绝不漏查并重复写。
+      const replayTrimmed = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body: {
+          operationId: legacyOpTrimmed,
+          targetType: 'RESERVE_HOUSING',
+          ids: [rowPudong.id, rowXuhui.id],
+          newSalesmanMemberId: targetMemberId,
+        },
+      });
+      expect(replayTrimmed.status).toBe(200);
+      expect(replayTrimmed.json.data).toEqual(replayRaw.json.data);
+      expect(await countBatchLogs()).toBe(beforeLogs);
+
+      // 不同批次共用同一标识必须仍返 409。
+      const conflictRes = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body: {
+          operationId: legacyOpTrimmed,
+          targetType: 'RESERVE_HOUSING',
+          ids: [rowPudong.id],
+          newSalesmanMemberId: targetMemberId,
+        },
+      });
+      expect(conflictRes.status).toBe(409);
+
+      // 切到单店浦东后不得读取含徐汇门店的旧回执。
+      await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+      });
+      const singleStoreReplay = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body: {
+          operationId: legacyOpTrimmed,
+          targetType: 'RESERVE_HOUSING',
+          ids: [rowPudong.id, rowXuhui.id],
+          newSalesmanMemberId: targetMemberId,
+        },
+      });
+      expect(singleStoreReplay.status).toBe(403);
+      expect(JSON.stringify(singleStoreReplay.json)).not.toContain(rowXuhui.id);
+    } finally {
+      await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+      });
+    }
+  });
+
+  it('同名物业按 propertyCommunityId 隔离跨城选项，同城同名阻止按筛选批量移交且拒绝不可执行的 layout', async () => {
+    const sharedCommunityName = `金阳同名物业-${tag}`;
+    const uniqueLayoutAddr = `户型严格校验-${tag}`;
+    const hzStoreId = randomUUID();
+    const commShAId = randomUUID();
+    const commShBId = randomUUID();
+    const commHzId = randomUUID();
+
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.storeFront.create({
+        data: {
+          id: hzStoreId,
+          companyId: DEMO_IDS.companyAlpha,
+          cityId: DEMO_IDS.cityHangzhou,
+          storeCode: `HZ-${tag}`.slice(0, 24),
+          storeName: `测试-勿用 杭州店-${tag}`,
+        },
+      });
+      await tx.propertyCommunity.createMany({
+        data: [
+          {
+            id: commShAId,
+            companyId: DEMO_IDS.companyAlpha,
+            cityId: DEMO_IDS.cityShanghai,
+            communityName: sharedCommunityName,
+            address: `上海一号院-${tag}`,
+          },
+          {
+            id: commShBId,
+            companyId: DEMO_IDS.companyAlpha,
+            cityId: DEMO_IDS.cityShanghai,
+            communityName: sharedCommunityName,
+            address: `上海二号院-${tag}`,
+          },
+          {
+            id: commHzId,
+            companyId: DEMO_IDS.companyAlpha,
+            cityId: DEMO_IDS.cityHangzhou,
+            communityName: sharedCommunityName,
+            address: `杭州一号院-${tag}`,
+          },
+        ],
+      });
+    });
+
+    try {
+      const shRow = await createReserveHousing(adminToken, {
+        storeId: DEMO_IDS.storePudong,
+        propertyAddress: sharedCommunityName,
+      });
+      const hzRow = await createReserveHousing(adminToken, {
+        storeId: hzStoreId,
+        propertyAddress: sharedCommunityName,
+      });
+
+      // 传 Hangzhou 唯一物业 ID：列表与批量移交均只命中杭州物业下的房源，不波及上海同名房源。
+      const hzList = await req(
+        'GET',
+        `/api/v1/crm/reserve-housings?propertyCommunityId=${commHzId}&propertyAddress=${encodeURIComponent(sharedCommunityName)}&pageSize=100`,
+        { token: adminToken },
+      );
+      expect(hzList.status).toBe(200);
+      const hzListIds = (hzList.json.data as Array<{ id: string }>).map((item) => item.id);
+      expect(hzListIds).toEqual([hzRow.id]);
+
+      const transferHz = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: {
+          operationId: randomUUID(),
+          targetType: 'RESERVE_HOUSING',
+          ids: [shRow.id, hzRow.id],
+          newSalesmanMemberId: roleMemberIds['R2财务'],
+          filters: {
+            propertyCommunityId: commHzId,
+            propertyAddress: sharedCommunityName,
+          },
+        },
+      });
+      expect(transferHz.status).toBe(200);
+      expect(transferHz.json.data.updatedIds).toEqual([hzRow.id]);
+
+      // 上海存在两个同名不同地址物业：按该同名选项筛选移交必须被 400 阻止。
+      const blockedShTransfer = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: {
+          operationId: randomUUID(),
+          targetType: 'RESERVE_HOUSING',
+          ids: [shRow.id],
+          newSalesmanMemberId: roleMemberIds['R2财务'],
+          filters: {
+            propertyCommunityId: commShAId,
+            propertyAddress: sharedCommunityName,
+          },
+        },
+      });
+      expect(blockedShTransfer.status).toBe(400);
+
+      const blockedRawNameTransfer = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: {
+          operationId: randomUUID(),
+          targetType: 'RESERVE_HOUSING',
+          ids: [shRow.id],
+          newSalesmanMemberId: roleMemberIds['R2财务'],
+          filters: { propertyAddress: sharedCommunityName },
+        },
+      });
+      expect(blockedRawNameTransfer.status).toBe(400);
+
+      const shAfterBlocked = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.findUniqueOrThrow({ where: { id: shRow.id } }),
+      );
+      expect(shAfterBlocked.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
+
+      // 不按同名筛选，直接按勾选 ID 提交可正常移交。
+      const directById = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: {
+          operationId: randomUUID(),
+          targetType: 'RESERVE_HOUSING',
+          ids: [shRow.id],
+          newSalesmanMemberId: roleMemberIds['R2财务'],
+        },
+      });
+      expect(directById.status).toBe(200);
+      expect(directById.json.data.updatedIds).toEqual([shRow.id]);
+
+      // 第 5 条：不可执行的 layout 条件（如 2室1厅1卫）必须在更新前直接 400 拒绝，绝不静默放行批内其他户型。
+      const row211 = await createReserveHousing(adminToken, {
+        storeId: DEMO_IDS.storePudong,
+        propertyAddress: uniqueLayoutAddr,
+        layoutRooms: 2,
+        layoutHalls: 1,
+        layoutBaths: 1,
+      });
+      const row32 = await createReserveHousing(adminToken, {
+        storeId: DEMO_IDS.storePudong,
+        propertyAddress: uniqueLayoutAddr,
+        layoutRooms: 3,
+        layoutHalls: 2,
+      });
+
+      const invalidLayoutTransfer = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: {
+          operationId: randomUUID(),
+          targetType: 'RESERVE_HOUSING',
+          ids: [row211.id, row32.id],
+          newSalesmanMemberId: roleMemberIds['R2财务'],
+          filters: { propertyAddress: uniqueLayoutAddr, layout: '2室1厅1卫' },
+        },
+      });
+      expect(invalidLayoutTransfer.status).toBe(400);
+
+      const afterInvalidLayout = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.findMany({ where: { id: { in: [row211.id, row32.id] } } }),
+      );
+      expect(afterInvalidLayout.every((row) => row.salesmanMemberId === DEMO_IDS.memberAlphaAdmin)).toBe(true);
+
+      const validLayoutTransfer = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: {
+          operationId: randomUUID(),
+          targetType: 'RESERVE_HOUSING',
+          ids: [row211.id, row32.id],
+          newSalesmanMemberId: roleMemberIds['R2财务'],
+          filters: { propertyAddress: uniqueLayoutAddr, layout: '2室1厅' },
+        },
+      });
+      expect(validLayoutTransfer.status).toBe(200);
+      expect(validLayoutTransfer.json.data.updatedIds).toEqual([row211.id]);
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.reserveHousing.deleteMany({ where: { storeId: hzStoreId } });
+        await tx.propertyCommunity.deleteMany({ where: { id: { in: [commShAId, commShBId, commHzId] } } });
+        await tx.storeFront.deleteMany({ where: { id: hzStoreId } });
+      });
+    }
+  });
+
+  it('转正式房源与发起审批在同一事务内锁定并复核储备行，并发移交/双转正/删除不产生孤儿或超扣配额', async () => {
+    const selfConvertToken = await createRole({
+      label: 'R4并发转房',
+      account: `test.rh.conv.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'SELF',
+      authCodes: ['lease:housing:view', 'lease:housing:write'],
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+
+    const createdHousingIdsLocal: string[] = [];
+    const quotaBefore = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.tenantQuotaLedger.findUnique({
+        where: { companyId_quotaType: { companyId: DEMO_IDS.companyAlpha, quotaType: 'ROOM_COUNT' } },
+      }),
+    );
+    let ledgerUsedRestoreDelta = 0;
+
+    try {
+      // 7a: 锁期间已移交 -> 原录入人转正必须返回 403，且不生成正式房源、不扣配额、不软删。
+      const rowMove = await createReserveHousing(selfConvertToken, {
+        storeId: DEMO_IDS.storePudong,
+        propertyAddress: `测试-勿用 并发移交转正-${tag}`,
+      });
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.update({ where: { id: rowMove.id }, data: { auditStatus: 'APPROVED' } }),
+      );
+
+      let releaseHandoffTx!: () => void;
+      const handoffLocked = new Promise<void>((resolve) => {
+        const blocker = new Promise<void>((res) => {
+          releaseHandoffTx = res;
+        });
+        void prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+          await tx.$queryRaw`SELECT "id" FROM "reserve_housings" WHERE "id" = ${rowMove.id}::uuid FOR UPDATE`;
+          resolve();
+          await blocker;
+          await tx.reserveHousing.update({
+            where: { id: rowMove.id },
+            data: {
+              salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+              followerMemberId: DEMO_IDS.memberAlphaAdmin,
+            },
+          });
+        });
+      });
+      await handoffLocked;
+
+      const concurrentConvertPromise = req('POST', `/api/v1/crm/reserve-housings/${rowMove.id}/convert`, {
+        token: selfConvertToken,
+        body: {
+          communityId: DEMO_IDS.communityAlpha1,
+          doorNumber: `CV-M-${tag}`,
+          roomNumber: '整套',
+          pricingAmount: '3200.00',
+          ownerFloorPrice: '2800.00',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      releaseHandoffTx();
+      const moveConvertRes = await concurrentConvertPromise;
+      expect(moveConvertRes.status).toBe(403);
+
+      const moveRowAfter = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.findUniqueOrThrow({ where: { id: rowMove.id } }),
+      );
+      expect(moveRowAfter.deletedAt).toBeNull();
+      expect(moveRowAfter.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
+
+      // 7b: 并发两次转正同一条已审批储备房源：恰好 1 次成功、1 次失败，配额仅扣减 1 次。
+      const rowDouble = await createReserveHousing(adminToken, {
+        storeId: DEMO_IDS.storePudong,
+        propertyAddress: `测试-勿用 并发双转正-${tag}`,
+      });
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.update({ where: { id: rowDouble.id }, data: { auditStatus: 'APPROVED' } }),
+      );
+
+      const [resA, resB] = await Promise.all([
+        req('POST', `/api/v1/crm/reserve-housings/${rowDouble.id}/convert`, {
+          token: adminToken,
+          body: {
+            communityId: DEMO_IDS.communityAlpha1,
+            doorNumber: `CV-A-${tag}`,
+            roomNumber: '整套',
+            pricingAmount: '3600.00',
+            ownerFloorPrice: '3000.00',
+          },
+        }),
+        req('POST', `/api/v1/crm/reserve-housings/${rowDouble.id}/convert`, {
+          token: adminToken,
+          body: {
+            communityId: DEMO_IDS.communityAlpha1,
+            doorNumber: `CV-B-${tag}`,
+            roomNumber: '整套',
+            pricingAmount: '3600.00',
+            ownerFloorPrice: '3000.00',
+          },
+        }),
+      ]);
+      const successes = [resA, resB].filter((r) => r.status === 200);
+      const failures = [resA, resB].filter((r) => r.status !== 200);
+      expect(successes).toHaveLength(1);
+      expect(failures).toHaveLength(1);
+      expect([404, 409]).toContain(failures[0]!.status);
+      createdHousingIdsLocal.push(successes[0]!.json.data.housingId as string);
+
+      if (quotaBefore) {
+        ledgerUsedRestoreDelta = 1;
+        const quotaAfter = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.tenantQuotaLedger.findUniqueOrThrow({ where: { id: quotaBefore.id } }),
+        );
+        expect(quotaAfter.usedAmount).toBe(quotaBefore.usedAmount + 1);
+      }
+
+      // 7c: 删除事务持锁软删并撤回审批后，并发发起审批不得再插入 PENDING 孤儿审批单。
+      const rowDel = await createReserveHousing(adminToken, {
+        storeId: DEMO_IDS.storePudong,
+        propertyAddress: `测试-勿用 并发删除审批-${tag}`,
+      });
+      let releaseDeleteTx!: () => void;
+      const deleteLocked = new Promise<void>((resolve) => {
+        const blocker = new Promise<void>((res) => {
+          releaseDeleteTx = res;
+        });
+        void prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+          await tx.$queryRaw`SELECT "id" FROM "reserve_housings" WHERE "id" = ${rowDel.id}::uuid FOR UPDATE`;
+          resolve();
+          await blocker;
+          await tx.reserveHousing.update({ where: { id: rowDel.id }, data: { deletedAt: new Date() } });
+          await tx.approvalInstance.updateMany({
+            where: { companyId: DEMO_IDS.companyAlpha, bizEntityType: 'ReserveHousing', bizEntityId: rowDel.id },
+            data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+          });
+        });
+      });
+      await deleteLocked;
+
+      const submitPromise = req('POST', `/api/v1/crm/reserve-housings/${rowDel.id}/submit-approval`, {
+        token: adminToken,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      releaseDeleteTx();
+      const submitAfterDelete = await submitPromise;
+      expect(submitAfterDelete.status).toBe(404);
+
+      const orphanApprovals = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.approvalInstance.findMany({
+          where: { companyId: DEMO_IDS.companyAlpha, bizEntityType: 'ReserveHousing', bizEntityId: rowDel.id },
+        }),
+      );
+      expect(orphanApprovals).toHaveLength(0);
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        if (createdHousingIdsLocal.length > 0) {
+          await tx.tenantQuotaTransaction.deleteMany({
+            where: { bizRefType: 'Housing', bizRefId: { in: createdHousingIdsLocal } },
+          });
+          await tx.room.deleteMany({ where: { housingId: { in: createdHousingIdsLocal } } });
+          await tx.housing.deleteMany({ where: { id: { in: createdHousingIdsLocal } } });
+        }
+        if (quotaBefore && ledgerUsedRestoreDelta > 0) {
+          await tx.tenantQuotaLedger.update({
+            where: { id: quotaBefore.id },
+            data: { usedAmount: { decrement: ledgerUsedRestoreDelta } },
+          });
+        }
+      });
+    }
   });
 });

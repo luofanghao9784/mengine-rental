@@ -76,7 +76,13 @@ function requireScalarQueryString(field: string, value: unknown): string | undef
   return value;
 }
 
-function parseReserveHousingFilters(query: ReserveHousingQuery, groupId?: string, storeId?: string, memberId?: string) {
+function parseReserveHousingFilters(
+  query: ReserveHousingQuery,
+  groupId?: string,
+  storeId?: string,
+  memberId?: string,
+  propertyCommunityId?: string,
+) {
   const q = (value: unknown) => requireScalarQueryString('筛选条件', value)?.trim() || undefined;
   return {
     plateType: q(query.plateType),
@@ -91,6 +97,7 @@ function parseReserveHousingFilters(query: ReserveHousingQuery, groupId?: string
     sourceChannelCode: q(query.sourceChannelCode),
     ownerPhone: q(query.ownerPhone),
     areaName: q(query.areaName),
+    propertyCommunityId,
     propertyAddress: q(query.propertyAddress),
     salesmanMemberId: q(query.salesmanMemberId),
     layout: q(query.layout),
@@ -150,6 +157,7 @@ export class CrmController {
     @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('propertyCommunityId', new ParseOptionalUuidPipe('propertyCommunityId')) propertyCommunityId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -157,7 +165,7 @@ export class CrmController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.crmService.listReserveHousings(
       tenant,
-      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId),
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId, propertyCommunityId),
       page,
       pageSize,
     );
@@ -173,10 +181,11 @@ export class CrmController {
     @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('propertyCommunityId', new ParseOptionalUuidPipe('propertyCommunityId')) propertyCommunityId?: string,
   ) {
     const buffer = await this.crmService.exportReserveHousingsXlsx(
       tenant,
-      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId),
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId, propertyCommunityId),
     );
     sendExcelReply(reply, `储备房源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
   }
@@ -203,10 +212,11 @@ export class CrmController {
     @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('propertyCommunityId', new ParseOptionalUuidPipe('propertyCommunityId')) propertyCommunityId?: string,
   ) {
     return this.crmService.summarizeReserveHousings(
       tenant,
-      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId),
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId, propertyCommunityId),
     );
   }
 

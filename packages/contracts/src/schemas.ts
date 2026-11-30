@@ -1925,11 +1925,13 @@ export const TransferStoreGroupSchema = z
     message: '请选择目标门店或目标分组',
   });
 
+export const RESERVE_HOUSING_LAYOUT_FILTER_PATTERN = /^\d+室\d+厅$/;
+
 export const ReserveHousingBatchTransferFiltersSchema = z
   .object({
-    plateType: z.string().trim().min(1).max(32).optional(),
-    auditStatus: z.string().trim().min(1).max(32).optional(),
-    businessType: z.string().trim().min(1).max(32).optional(),
+    plateType: z.enum(['PRIVATE', 'PUBLIC']).optional(),
+    auditStatus: z.enum(['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED']).optional(),
+    businessType: BusinessTypeSchema.optional(),
     storeId: uuidSchema.optional(),
     groupId: uuidSchema.optional(),
     doorNumber: z.string().trim().min(1).max(64).optional(),
@@ -1938,9 +1940,14 @@ export const ReserveHousingBatchTransferFiltersSchema = z
     sourceChannelCode: z.string().trim().min(1).max(64).optional(),
     ownerPhone: z.string().trim().min(1).max(32).optional(),
     areaName: z.string().trim().min(1).max(120).optional(),
+    propertyCommunityId: uuidSchema.optional(),
     propertyAddress: z.string().trim().min(1).max(255).optional(),
     salesmanMemberId: uuidSchema.optional(),
-    layout: z.string().trim().min(1).max(32).optional(),
+    layout: z
+      .string()
+      .trim()
+      .regex(RESERVE_HOUSING_LAYOUT_FILTER_PATTERN, '户型筛选格式不正确，请使用“N室N厅”（例如 2室1厅）')
+      .optional(),
     createdFrom: z.string().trim().min(1).max(32).optional(),
     createdTo: z.string().trim().min(1).max(32).optional(),
     priceMin: z.string().trim().min(1).max(32).optional(),
@@ -1952,7 +1959,11 @@ export const ReserveHousingBatchTransferFiltersSchema = z
 export type ReserveHousingBatchTransferFilters = z.infer<typeof ReserveHousingBatchTransferFiltersSchema>;
 
 export const BatchTransferReserveHousingSalesmanSchema = z.object({
-  operationId: z.string().trim().min(16).max(128),
+  operationId: z
+    .string()
+    .min(16)
+    .max(128)
+    .refine((value) => value.trim().length > 0, 'operationId 不能为空白'),
   targetType: z.literal('RESERVE_HOUSING'),
   ids: z.array(uuidSchema).min(1).max(200),
   newSalesmanMemberId: uuidSchema,
@@ -1962,7 +1973,12 @@ export const BatchTransferReserveHousingSalesmanSchema = z.object({
 });
 
 export const BatchTransferReserveCustomerSalesmanSchema = z.object({
-  operationId: z.string().trim().min(16).max(128).optional(),
+  operationId: z
+    .string()
+    .min(16)
+    .max(128)
+    .refine((value) => value.trim().length > 0, 'operationId 不能为空白')
+    .optional(),
   targetType: z.literal('RESERVE_CUSTOMER'),
   ids: z.array(uuidSchema).min(1).max(200),
   newSalesmanMemberId: uuidSchema,
