@@ -47,13 +47,16 @@ vi.mock('@tanstack/react-query', () => ({
   useQuery: (opts: { queryKey?: unknown[]; enabled?: boolean; queryFn?: () => Promise<unknown> }) => {
     const key = opts.queryKey?.[0];
     if (key === 'reserve-housings') {
-      return { data: { items: [MASKED_ROW, APPROVED_ROW], total: 2 } };
+      return { data: { items: [MASKED_ROW, APPROVED_ROW, LEGACY_UNASSIGNED_ROW], total: 3 } };
     }
     if (key === 'crm-store-groups') {
       return { data: [] };
     }
     if (key === 'crm-communities') {
       return { data: [{ id: '11111111-0005-4000-8000-000000000001', communityName: '测试-勿用 小区' }] };
+    }
+    if (key === 'reserve-housing-area-options') {
+      return { data: ['测试-勿用 区域当前页', '测试-勿用 区域第二页'] };
     }
     return { data: undefined };
   },
@@ -87,6 +90,21 @@ const APPROVED_ROW: ReserveHousingRow = {
   id: '11111111-bbbb-4111-8111-111111111111',
   auditStatus: 'APPROVED',
   propertyAddress: '测试-勿用 物业地址B',
+};
+
+/** 旧行：业务员为空，其他必填字段齐全，用于真实表单 checkValidity 覆盖「只改备注保持未分配」。 */
+const LEGACY_UNASSIGNED_ROW: ReserveHousingRow = {
+  ...MASKED_ROW,
+  id: '11111111-cccc-4111-8111-111111111111',
+  propertyAddress: '测试-勿用 旧行空业务员C',
+  doorNumber: 'C-101',
+  ownerSurname: '测试-勿用 王五',
+  sourceChannelCode: 'walk_in',
+  renovationState: '精装',
+  expectedPrice: '1800.00',
+  salesmanMemberId: null,
+  detailInfo: null,
+  trusteeshipInfo: null,
 };
 
 const MEMBERS = [
@@ -436,5 +454,81 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     });
     await settle(4);
     expect(document.body.querySelector('[role="dialog"][aria-label="操作日志"]')).toBeNull();
+  });
+
+  it('空业务员旧行用真实表单 checkValidity 即可通过，只改备注保存后仍未分配', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    const row = Array.from(container!.querySelectorAll('tbody tr')).find((tr) =>
+      tr.textContent?.includes('测试-勿用 旧行空业务员C'),
+    );
+    expect(row).toBeTruthy();
+    const more = Array.from(row!.querySelectorAll('button')).find((b) => b.textContent?.trim() === '更多');
+    await act(async () => {
+      more!.click();
+    });
+    await settle(2);
+    await act(async () => {
+      buttonByText(document.body, '编辑资料').click();
+    });
+    await settle(4);
+
+    const form = document.body.querySelector('form[aria-label="编辑储备房源"]') as HTMLFormElement | null;
+    expect(form).toBeTruthy();
+    const salesmanTrigger = form!.querySelector('button[aria-label="业务员"]') as HTMLButtonElement;
+    expect(salesmanTrigger).toBeTruthy();
+    // 业务员在编辑模式下不再是无条件 required：真实表单校验必须通过。
+    expect(form!.checkValidity()).toBe(true);
+    expect(salesmanTrigger.closest('label')?.textContent).not.toContain('*业务员');
+
+    const remark = form!.querySelector('textarea[aria-label="备注"]') as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(remark, '测试-勿用 只改备注保持未分配');
+      remark.dispatchEvent(new Event('input', { bubbles: true }));
+      remark.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle(2);
+
+    await act(async () => {
+      buttonByText(form!, '保存修改').click();
+    });
+    await settle(6);
+
+    const patchCall = apiRequest.mock.calls.find(
+      ([url, opts]) =>
+        typeof url === 'string' &&
+        url.includes(LEGACY_UNASSIGNED_ROW.id) &&
+        opts?.method === 'PATCH',
+    );
+    expect(patchCall).toBeTruthy();
+    const body = patchCall?.[1]?.body as Record<string, unknown>;
+    expect(body.remark).toBe('测试-勿用 只改备注保持未分配');
+    // 未改业务员就不发送该键，库里的「未分配」不会被旧草稿写回。
+    expect(Object.prototype.hasOwnProperty.call(body, 'salesmanMemberId')).toBe(false);
+  });
+
+  it('区域筛选项来自独立候选接口，不依赖当前页 items', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '展开').click();
+    });
+    await settle(2);
+    const areaTrigger = container!.querySelector('button[aria-label="更多筛选区域"]') as HTMLButtonElement;
+    expect(areaTrigger).toBeTruthy();
+    await act(async () => {
+      areaTrigger.click();
+    });
+    await settle(2);
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]')).map((option) =>
+      option.textContent?.trim(),
+    );
+    // 第二页才有的区域也必须出现在候选里，而不是只从当前页两条 items 提取。
+    expect(options).toContain('测试-勿用 区域第二页');
+    expect(options).toContain('测试-勿用 区域当前页');
   });
 });

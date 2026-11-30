@@ -52,20 +52,23 @@ export function ReserveHousingPreferenceModal({
   const sessionRef = useRef(0);
 
   useEffect(() => {
-    const becameOpen = open && !wasOpenRef.current;
+    const changed = open !== wasOpenRef.current;
     wasOpenRef.current = open;
-    if (becameOpen) {
+    if (changed) {
+      // 打开 / 关闭都换代：两个弹窗共用一个开关，关闭房源弹窗后旧成功回调不能再关掉客源草稿。
       sessionRef.current += 1;
-      // 重开时清掉上一次请求遗留的「保存中」；旧请求的 finally 会按会话跳过清理。
-      setSaving(false);
-      setAuditTouched(false);
-      setActiveSection('audit');
-      setAuditEnabled(Boolean(protectRules?.reserveHousingRequireAudit));
-      setPrivateProtectEnabled(false);
-      setShareHideDoorNumber(false);
-      setShareHideBuildingUnit(false);
-      setAttachmentRequired('');
-      setAuditLinkNotice(null);
+      if (open) {
+        // 重开时清掉上一次请求遗留的「保存中」；旧请求的 finally 会按会话跳过清理。
+        setSaving(false);
+        setAuditTouched(false);
+        setActiveSection('audit');
+        setAuditEnabled(Boolean(protectRules?.reserveHousingRequireAudit));
+        setPrivateProtectEnabled(false);
+        setShareHideDoorNumber(false);
+        setShareHideBuildingUnit(false);
+        setAttachmentRequired('');
+        setAuditLinkNotice(null);
+      }
       return;
     }
     // 先开窗、后加载规则：用户还没动过开关时回填真实值，避免拿 false 直接保存把审核关掉。

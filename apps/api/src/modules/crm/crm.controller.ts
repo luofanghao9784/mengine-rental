@@ -191,6 +191,13 @@ export class CrmController {
     return this.crmService.listReserveHousingSalesmen(tenant);
   }
 
+  /** 区域筛选候选：按当前工作范围返回全部区域，独立于列表分页。 */
+  @Get('reserve-housings/area-options')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  listReserveHousingAreaOptions(@CurrentTenant() tenant: TenantContext) {
+    return this.crmService.listReserveHousingAreaOptions(tenant);
+  }
+
   /** 操作日志：只读本模块实体的审计流水。 */
   @Get('reserve-housings/operation-logs')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)

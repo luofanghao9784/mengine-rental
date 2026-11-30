@@ -474,15 +474,57 @@ describe('录入房源请求体：新列与空值', () => {
     };
     const { form } = buildReserveHousingEditFormState(row);
     expect(form.salesmanMemberId).toBe('');
+    expect(form.salesmanMemberIdOriginal).toBe('');
     const body = buildReserveHousingFormBody({
       form: { ...form, remark: '测试-勿用 只改备注' },
       businessType: 'WHOLE',
       plateType: 'PRIVATE',
       mode: 'edit',
     });
-    // 空值折成 null，服务端据此「不改派」，而不是写成当前用户。
-    expect(body.salesmanMemberId).toBeNull();
+    // 未改动业务员时完全省略该键，服务端保持未分配，也不补当前登录人。
+    expect(Object.prototype.hasOwnProperty.call(body, 'salesmanMemberId')).toBe(false);
     expect(body.remark).toBe('测试-勿用 只改备注');
+  });
+
+  it('改派后保存旧备注草稿：未改业务员不发送旧值，别人刚改派的新业务员不被写回', () => {
+    const row: ReserveHousingRow = {
+      id: '11111111-2222-4222-8222-000000000003',
+      storeId: STORES[0].id,
+      storeName: STORES[0].storeName,
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      auditStatus: 'PENDING',
+      propertyAddress: '测试-勿用 小区F2 改派后旧草稿',
+      ownerSurname: '测试-勿用 赵六',
+      ownerPhoneMasked: '138****0000',
+      sourceChannelCode: 'walk_in',
+      renovationState: '精装',
+      expectedPrice: '1800.00',
+      salesmanMemberId: MEMBERS[0].id,
+      followerMemberId: null,
+      creatorMemberId: MEMBERS[0].id,
+      followUpAt: null,
+    };
+    // 打开草稿时业务员是张三；随后别人在后台把房源改派给李四，本草稿的初值仍是张三。
+    const { form } = buildReserveHousingEditFormState(row);
+    const body = buildReserveHousingFormBody({
+      form: { ...form, remark: '测试-勿用 只改备注' },
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
+    expect(Object.prototype.hasOwnProperty.call(body, 'salesmanMemberId')).toBe(false);
+    expect(body.remark).toBe('测试-勿用 只改备注');
+
+    // 用户明确改选业务员时才发送，不能因为「和初值不同」漏掉真正改派。
+    const nextMemberId = '11111111-0004-4000-8000-000000000002';
+    const changed = buildReserveHousingFormBody({
+      form: { ...form, salesmanMemberId: nextMemberId },
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
+    expect(changed.salesmanMemberId).toBe(nextMemberId);
   });
 
   it('缺押金键旧行经接口回显 *** 时，编辑表单锁定押金输入', () => {

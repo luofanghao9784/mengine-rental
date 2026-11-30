@@ -61,6 +61,8 @@ export interface ReserveHousingFormState {
   renovationState: string;
   expectedPrice: string;
   salesmanMemberId: string;
+  /** 编辑回显时的原业务员；存在时只有用户改了业务员才在请求体里发送该键。 */
+  salesmanMemberIdOriginal?: string;
   suitableTypes: ReserveHousingSuitableType[];
   ownerPhone: string;
   buildingArea: string;
@@ -222,12 +224,16 @@ export function buildReserveHousingFormBody(
   if (trusteeshipInfoValue !== undefined) qftFields.trusteeshipInfo = trusteeshipInfoValue;
 
   const skipPrice = mode === 'edit' && options.expectedPriceUnchanged === true;
+  const salesmanChanged =
+    mode !== 'edit' ||
+    form.salesmanMemberIdOriginal === undefined ||
+    form.salesmanMemberId !== form.salesmanMemberIdOriginal;
 
   const shared: Record<string, unknown> = {
     businessType,
     plateType,
-    // 业务员不再固定写当前登录人：表单选了谁就落库给谁，空值由服务端沿用当前登录人。
-    salesmanMemberId: form.salesmanMemberId || null,
+    // 编辑时只有用户明确改过业务员才发送，避免把别人刚改派的新业务员写回旧值。
+    ...(salesmanChanged ? { salesmanMemberId: form.salesmanMemberId || null } : {}),
     propertyAddress: form.propertyAddress.trim(),
     ownerSurname: form.ownerSurname.trim() || null,
     sourceChannelCode: form.sourceChannelCode || null,
@@ -385,6 +391,8 @@ export function ReserveHousingFormModal({
   const priceFieldLocked = mode === 'edit' && expectedPriceHidden;
   const depositFieldLocked = mode === 'edit' && trusteeshipDepositHidden;
   const phoneRequired = mode === 'create';
+  // 新建时业务员必选；编辑旧行可能本来就没有业务员，只改备注应能保存且保持未分配。
+  const salesmanRequired = mode === 'create';
   // 编辑时有权改价的人可以主动清空报价，因此报价只在新建时受 HTML required 约束。
   const priceRequired = mode === 'create';
 
@@ -639,11 +647,11 @@ export function ReserveHousingFormModal({
               />
             </label>
             <label>
-              <FieldLabel required>业务员</FieldLabel>
+              <FieldLabel required={salesmanRequired}>业务员</FieldLabel>
               <MwSelect
                 aria-label="业务员"
                 size="sm"
-                required
+                required={salesmanRequired}
                 value={form.salesmanMemberId}
                 onChange={(e) => patch({ salesmanMemberId: e.target.value })}
                 className="w-full"

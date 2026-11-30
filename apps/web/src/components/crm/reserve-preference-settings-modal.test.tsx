@@ -366,6 +366,49 @@ describe('储备房源偏好设置：四块原文与分享隐私联动', () => {
     expect(container!.textContent).toContain('拿房审核设置');
   });
 
+  it('房源偏好保存中关闭后，旧成功回调不得关掉随后打开的客源草稿（关闭即换代）', async () => {
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    apiRequest.mockReset();
+    apiRequest.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
+
+    const audit = container!.querySelector('input[aria-label="开启拿房审核"]') as HTMLInputElement;
+    await act(async () => {
+      audit.click();
+    });
+    await settle(1);
+    await act(async () => {
+      buttonByText(container!, '保存').click();
+    });
+    await settle(1);
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+
+    // 用户关掉房源偏好；共享开关随后会用于打开客源草稿。
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open={false}
+          protectRules={PROTECT_RULES}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(1);
+
+    // 房源请求现在才成功：关闭已经换代，不得再调用共享开关的 onClose 关掉客源草稿。
+    await act(async () => {
+      resolveFirst?.({ data: { reserveHousingRequireAudit: true } });
+    });
+    await settle(4);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
   it('规则未加载时保存按钮禁用且不发起请求', async () => {
     await act(async () => {
       root!.render(

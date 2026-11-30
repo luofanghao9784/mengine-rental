@@ -159,6 +159,7 @@ export function buildReserveHousingEditFormState(row: ReserveHousingRow): {
       renovationState: formatReserveHousingRenovationState(row.renovationState) ?? '',
       expectedPrice: priceHidden ? '' : row.expectedPrice || '',
       salesmanMemberId: row.salesmanMemberId || '',
+      salesmanMemberIdOriginal: row.salesmanMemberId || '',
       suitableTypes: (row.suitableTypes ?? []) as ReserveHousingFormState['suitableTypes'],
       ownerPhone: '',
       buildingArea: row.buildingArea || '',
@@ -361,6 +362,14 @@ export function ReserveHousingTab({
     queryKey: ['crm-communities', profileCompanyId],
     enabled: Boolean(profileCompanyId),
     queryFn: async () => (await apiRequest<{ id: string; communityName: string }[]>('/api/v1/properties/communities')).data,
+  });
+
+  // 区域候选独立于列表分页：从当前权限范围内的全部房源取，不只看当前页 items。
+  const { data: areaOptions } = useQuery({
+    queryKey: ['reserve-housing-area-options', profileCompanyId],
+    enabled: Boolean(profileCompanyId),
+    queryFn: async () =>
+      (await apiRequest<string[]>('/api/v1/crm/reserve-housings/area-options')).data,
   });
 
   const query = buildReserveHousingListQuery({
@@ -1170,13 +1179,11 @@ export function ReserveHousingTab({
                 className="w-full"
               >
                 <option value="">全部</option>
-                {Array.from(new Set((filteredHousings || []).map((r) => r.areaName).filter((v): v is string => Boolean(v)))).map(
-                  (label) => (
-                    <option key={label} value={label}>
-                      {label}
-                    </option>
-                  ),
-                )}
+                {(areaOptions || []).map((label) => (
+                  <option key={label} value={label}>
+                    {label}
+                  </option>
+                ))}
               </MwSelect>
             </label>
             <label className="flex items-center gap-1">

@@ -279,6 +279,11 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
     expect(pageSource.includes('/api/v1/crm/reserve-housings/salesmen')).toBe(true);
     expect(pageSource.includes('/api/v1/org/members')).toBe(false);
     expect(pageSource.includes('RESERVE_HOUSING_COLUMN_LABELS')).toBe(false);
+    // /salesmen 是唯一例外：page.tsx 不得再出现裸列表 / 详情 PATCH / 导出等路径。
+    const reserveHousingUrls = pageSource.match(/\/api\/v1\/crm\/reserve-housings[^\s'"`]*/g) ?? [];
+    // /salesmen 是唯一例外：page.tsx 只能出现这一个储备房源 URL，裸路径 / 详情 PATCH 都不允许。
+    expect(reserveHousingUrls).toEqual(['/api/v1/crm/reserve-housings/salesmen']);
+    expect(reserveHousingUrls.every((url) => url === '/api/v1/crm/reserve-housings/salesmen')).toBe(true);
   });
 
   it('page.tsx 用抽出的储备房源/客源组件接线', () => {

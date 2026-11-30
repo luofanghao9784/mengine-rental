@@ -105,14 +105,18 @@ function CrmContent() {
   const protectFormInitializedRef = useRef(false);
   const customerProtectSessionRef = useRef(0);
   const customerProtectVisibleRef = useRef(false);
-  const [customerAuditTouched, setCustomerAuditTouched] = useState(false);
+  // 本次草稿打开时拿到的审核初值；保存时与它比较，改回初值就不再写审核键。
+  const customerAuditInitialRef = useRef<boolean | null>(null);
   const customerProtectVisible = tab === 'customers' && protectModalOpen;
   useEffect(() => {
     if (customerProtectVisible !== customerProtectVisibleRef.current) {
       // 每次真正打开 / 关闭客源弹窗都是一个新会话：
-      // 关闭时让在途旧请求失效，打开时重置「用户是否改过审核开关」。
+      // 关闭时让在途旧请求失效，打开时重置本次草稿的审核初值。
       customerProtectSessionRef.current += 1;
-      if (customerProtectVisible) setCustomerAuditTouched(false);
+      if (customerProtectVisible) {
+        protectFormInitializedRef.current = false;
+        customerAuditInitialRef.current = null;
+      }
     }
     customerProtectVisibleRef.current = customerProtectVisible;
     if (!customerProtectVisible) {
@@ -122,6 +126,7 @@ function CrmContent() {
     // 只在本次打开后第一次拿到规则时回填；后台刷新不得重置正在编辑的草稿。
     if (!protectRuleData || protectFormInitializedRef.current) return;
     setCustomerProtectForm({ ...protectRuleData });
+    customerAuditInitialRef.current = Boolean(protectRuleData.reserveHousingRequireAudit);
     protectFormInitializedRef.current = true;
   }, [customerProtectVisible, protectRuleData]);
 
@@ -135,9 +140,11 @@ function CrmContent() {
     }
     const session = customerProtectSessionRef.current;
     try {
-      // 只有用户在本次草稿里真正改过审核开关才写这个键。
+      // 只有用户改回本次草稿初值之外的审核值才写这个键。
       // 不能拿草稿与后台刷新后的值比较：那会把别人刚改的开关误判为本人改动并写回旧值。
-      const auditChanged = customerAuditTouched;
+      const auditChanged =
+        customerAuditInitialRef.current !== null &&
+        Boolean(customerProtectForm.reserveHousingRequireAudit) !== customerAuditInitialRef.current;
       const { reserveHousingRequireAudit, ...customerRules } = customerProtectForm;
       await apiRequest('/api/v1/crm/protect-rules', {
         method: 'PUT',
@@ -334,7 +341,6 @@ function CrmContent() {
                     type="checkbox"
                     checked={customerProtectForm.reserveHousingRequireAudit}
                     onChange={(e) => {
-                      setCustomerAuditTouched(true);
                       setCustomerProtectForm({
                         ...customerProtectForm,
                         reserveHousingRequireAudit: e.target.checked,

@@ -124,6 +124,8 @@ const RESERVE_HOUSING_SOURCE_VARIANTS: Record<string, string[]> = {
   朋友或熟人介绍: ['friend_referral'],
   网上联系: ['online'],
   自己主动上门: ['walk_in'],
+  // 旧系统遗留的来源码 `other` 在列表里显示为「其他渠道」；按展示值筛选也要命中旧行。
+  其他渠道: ['other'],
 };
 const RESERVE_HOUSING_SOURCE_DISPLAY_BY_LEGACY = Object.fromEntries(
   Object.entries(RESERVE_HOUSING_SOURCE_VARIANTS).flatMap(([display, legacies]) =>
@@ -365,6 +367,68 @@ export class CrmService {
       isSalesman: row.salesmanMemberId === tenant.memberId,
       isButler: row.followerMemberId === tenant.memberId,
     });
+  }
+
+  /**
+   * 把「哪些行可以看到业主底价」折成 Prisma 条件，供报价区间筛选使用。
+   * 绝不把行级权限放进筛选后脱敏：否则无权者能靠「命中 / 不命中区间」反推出隐藏报价。
+   * 返回 null 表示当前角色没有任何一行可见报价，价格条件应整体忽略。
+   */
+  private buildReserveHousingPriceVisibilityWhere(
+    tenant: TenantContext,
+    ctx: { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> },
+  ): Prisma.ReserveHousingWhereInput | null {
+    if (tenant.isSuperManager) return {};
+    if (!ctx.enabled) return null;
+    const businessTypes = ['CENTRALIZED', 'WHOLE', 'JOINT'] as const;
+    const visibleClauses: Prisma.ReserveHousingWhereInput[] = [];
+    for (const businessType of businessTypes) {
+      const companySlice = ctx.coreCtx.companyCoreConfig[businessType];
+      const posSlice = ctx.coreCtx.positionCorePerms[businessType];
+      // 公司未把该字段标为受保护，或职位明确授予：该业务类型所有行都可见。
+      if (!companySlice.landlordFields[RESERVE_HOUSING_PRICE_CORE_KEY]) {
+        visibleClauses.push({ businessType });
+        continue;
+      }
+      if (posSlice.landlordFields[RESERVE_HOUSING_PRICE_CORE_KEY] === true) {
+        visibleClauses.push({ businessType });
+        continue;
+      }
+      if (companySlice.salesmanSelfBypass && posSlice.salesmanSelfBypass) {
+        visibleClauses.push({ businessType, salesmanMemberId: tenant.memberId });
+      }
+      if (companySlice.butlerSelfBypass && posSlice.butlerSelfBypass) {
+        visibleClauses.push({ businessType, followerMemberId: tenant.memberId });
+      }
+    }
+    return visibleClauses.length > 0 ? { OR: visibleClauses } : null;
+  }
+
+  /**
+   * 报价区间条件：只对调用者有权看价的行生效；看不到报价的行不参与区间判断，
+   * 仍按其它筛选条件出现在列表 / 总数 / 导出里。这样无权者无法借区间命中与否探测隐藏金额。
+   */
+  private buildReserveHousingPriceFilterCondition(
+    tenant: TenantContext,
+    ctx: { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> },
+    filters: ReserveHousingListFilters,
+  ): Prisma.ReserveHousingWhereInput | null {
+    const priceMin = filters.priceMin?.trim();
+    const priceMax = filters.priceMax?.trim();
+    if (!priceMin && !priceMax) return null;
+    const priceConditions: Prisma.ReserveHousingWhereInput[] = [];
+    if (priceMin) priceConditions.push({ expectedPrice: { gte: new Prisma.Decimal(priceMin) } });
+    if (priceMax) priceConditions.push({ expectedPrice: { lte: new Prisma.Decimal(priceMax) } });
+
+    const visibleWhere = this.buildReserveHousingPriceVisibilityWhere(tenant, ctx);
+    if (visibleWhere === null) return null;
+    if (tenant.isSuperManager) return { AND: priceConditions };
+    return {
+      OR: [
+        { AND: [visibleWhere, ...priceConditions] },
+        { NOT: visibleWhere },
+      ],
+    };
   }
 
   /** 业主底价可见性：房东价格开关 + 核心字段 purchasePrice，超管直接可见。 */
@@ -658,6 +722,7 @@ export class CrmService {
   /** 列表与导出共用的筛选条件；分页前在服务端生效，并叠加当前用户的数据范围。 */
   private buildReserveHousingFilterConditions(
     filters: ReserveHousingListFilters,
+    priceWhere: Prisma.ReserveHousingWhereInput | null = null,
   ): Prisma.ReserveHousingWhereInput[] {
     const conditions: Prisma.ReserveHousingWhereInput[] = [];
     if (filters.plateType) conditions.push({ plateType: filters.plateType });
@@ -713,10 +778,7 @@ export class CrmService {
     if (filters.createdTo) {
       conditions.push({ createdAt: { lte: new Date(`${filters.createdTo}T23:59:59.999Z`) } });
     }
-    const priceMin = filters.priceMin?.trim();
-    const priceMax = filters.priceMax?.trim();
-    if (priceMin) conditions.push({ expectedPrice: { gte: new Prisma.Decimal(priceMin) } });
-    if (priceMax) conditions.push({ expectedPrice: { lte: new Prisma.Decimal(priceMax) } });
+    if (priceWhere) conditions.push(priceWhere);
     if (filters.housingStatus) conditions.push({ housingStatus: filters.housingStatus });
     if (filters.onlyMine) {
       conditions.push({ OR: [{ salesmanMemberId: filters.onlyMineMemberId ?? null }, { followerMemberId: filters.onlyMineMemberId ?? null }] });
@@ -732,8 +794,15 @@ export class CrmService {
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
+      // 权限上下文与行无关，整页只查一次；报价区间筛选也必须先按同一上下文算可见行。
+      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
       const where: Prisma.ReserveHousingWhereInput = {
-        AND: [scopeWhere, ...this.buildReserveHousingFilterConditions(filters), workStoreWhere(tenant, filters.storeId)],
+        AND: [
+          scopeWhere,
+          ...this.buildReserveHousingFilterConditions(filters, priceWhere),
+          workStoreWhere(tenant, filters.storeId),
+        ],
       };
 
       const [items, total] = await Promise.all([
@@ -747,8 +816,7 @@ export class CrmService {
         tx.reserveHousing.count({ where }),
       ]);
 
-      // 权限上下文与行无关，整页只查一次，行级只比较业务员 / 跟进人。
-      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      // 行级只比较业务员 / 跟进人。
       const depositCtx = await this.loadReserveHousingDepositContext(tx, tenant);
       const rows = items.map((r) =>
         this.serializeReserveHousingRow(
@@ -787,8 +855,15 @@ export class CrmService {
   ): Promise<Buffer> {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
+      // 与列表同一口径：先算报价可见行，再拼区间条件；同一 where 也决定导出范围。
+      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
       const where: Prisma.ReserveHousingWhereInput = {
-        AND: [scopeWhere, ...this.buildReserveHousingFilterConditions(filters), workStoreWhere(tenant, filters.storeId)],
+        AND: [
+          scopeWhere,
+          ...this.buildReserveHousingFilterConditions(filters, priceWhere),
+          workStoreWhere(tenant, filters.storeId),
+        ],
       };
 
       const rows = await tx.reserveHousing.findMany({
@@ -810,8 +885,7 @@ export class CrmService {
         : [];
       const memberName = new Map(members.map((m) => [m.id, m.displayName]));
 
-      // 同列表：整份导出的权限上下文只查一次。
-      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+      // 同列表：整份导出的权限上下文只查一次（已在上方加载）。
       const matrix: Array<Array<string | number>> = [];
       for (const r of rows) {
         const priceVisible = this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, r);
@@ -883,7 +957,8 @@ export class CrmService {
       ];
 
       let targetHousingIds: string[] | null = null;
-      if (!isUnrestrictedScope(tenant)) {
+      // 公司级角色切到单店 / 同城后，工作范围仍会收窄；不能只看角色身份就跳过房源范围条件。
+      if (!isUnrestrictedScope(tenant) || workStoreWhere(tenant).storeId !== undefined) {
         targetHousingIds = (
           await tx.reserveHousing.findMany({
             where: this.buildReserveHousingScopeWhere(tenant),
@@ -980,26 +1055,45 @@ export class CrmService {
     if (!member) {
       throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员不存在或已停用');
     }
-    if (isUnrestrictedScope(tenant)) return;
-    const allowedStores = tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant) ?? [];
-    if (allowedStores.length > 0 && !allowedStores.includes(member.storeId)) {
+    // 当前登录人自己不受工作门店限制：默认业务员可能就是主店员工，允许继续登记到当前工作店。
+    if (memberId === tenant.memberId) return;
+    // 公司角色切到单店后也必须与当前工作范围相交，不能因角色身份直接放行他店员工。
+    const allowedStores = resolveAllowedStoreIds(tenant);
+    if (allowedStores !== null && !allowedStores.includes(member.storeId)) {
       throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '所选业务员超出当前数据权限范围');
     }
+  }
+
+  /** 区域筛选候选：来自当前权限范围内的全部房源，独立于列表分页，不能只从当前页提取。 */
+  async listReserveHousingAreaOptions(tenant: TenantContext): Promise<string[]> {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const rows = await tx.reserveHousing.findMany({
+        where: this.buildReserveHousingScopeWhere(tenant),
+        select: { areaName: true },
+        distinct: ['areaName'],
+        orderBy: { areaName: 'asc' },
+      });
+      return rows
+        .map((row) => row.areaName)
+        .filter((name): name is string => Boolean(name && name.trim()));
+    });
   }
 
   /** 业务员下拉：只要员工可见范围内、可读房源的人就能取，不再依赖需 system:org:manage 的员工管理接口。 */
   async listReserveHousingSalesmen(tenant: TenantContext) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const allowedStores = isUnrestrictedScope(tenant)
-        ? null
-        : tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant) ?? [];
-      if (allowedStores && allowedStores.length === 0) return [];
+      // 与当前工作范围相交的门店集合；公司角色切到单店后同样只能列出本店员工。
+      const allowedStores = resolveAllowedStoreIds(tenant);
+      if (allowedStores !== null && allowedStores.length === 0) return [];
       const members = await tx.companyMember.findMany({
         where: {
           companyId: tenant.companyId,
           employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
           isDisabled: false,
-          ...(allowedStores ? { storeId: { in: allowedStores } } : {}),
+          // 自己始终可选：跨店工作时默认业务员仍是登录人，不能因此变成「无业务员可选」。
+          ...(allowedStores
+            ? { OR: [{ storeId: { in: allowedStores } }, { id: tenant.memberId }] }
+            : {}),
         },
         select: { id: true, displayName: true, store: { select: { storeName: true } } },
         orderBy: [{ displayName: 'asc' }],
@@ -2126,7 +2220,7 @@ export class CrmService {
           companyId: tenant.companyId,
           id: { in: memberIdsToCheck },
         },
-        select: { id: true },
+        select: { id: true, storeId: true },
       });
       if (members.length !== memberIdsToCheck.length) {
         throw new DomainHttpException(
@@ -2156,6 +2250,27 @@ export class CrmService {
           ERROR_CODES.NOT_FOUND,
           '部分或全部目标线索不存在或超出数据权限范围',
         );
+      }
+
+      // 目标线索先按范围判 404，再做写入员工的跨店校验；避免他店线索被他店员工探测。
+      // 新业务员与跟进人是本次写入值，必须落在当前工作范围相交的门店集合内（自己除外）。
+      const allowedStores = resolveAllowedStoreIds(tenant);
+      if (allowedStores !== null) {
+        const writeMemberIds = new Set(
+          [input.newSalesmanMemberId, input.newFollowerMemberId].filter(
+            (v): v is string => Boolean(v) && v !== tenant.memberId,
+          ),
+        );
+        const outOfScope = members.some(
+          (member) => writeMemberIds.has(member.id) && !allowedStores.includes(member.storeId),
+        );
+        if (outOfScope) {
+          throw new DomainHttpException(
+            HttpStatus.FORBIDDEN,
+            ERROR_CODES.FORBIDDEN,
+            '所选业务员或跟进人超出当前数据权限范围',
+          );
+        }
       }
 
       const resolvedFollowerId =

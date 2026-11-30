@@ -124,6 +124,41 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
     expect(body.privateProtectDays).toBe(15);
   });
 
+  it('审核开关改回本次草稿初值后保存：省略审核键且不调用专用接口', async () => {
+    await act(async () => {
+      buttonByText(container!, '打开客源偏好').click();
+    });
+    await settle(2);
+    const audit = container!.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(audit.checked).toBe(true);
+
+    // 先改掉，再改回打开时的初值；这不算本次草稿的有效改动。
+    await act(async () => {
+      audit.click();
+    });
+    await settle(1);
+    expect(audit.checked).toBe(false);
+    await act(async () => {
+      audit.click();
+    });
+    await settle(1);
+    expect(audit.checked).toBe(true);
+
+    await act(async () => {
+      buttonByText(container!, '保存规则').click();
+    });
+    await settle(4);
+
+    const auditCalls = apiRequest.mock.calls.filter(([url]) =>
+      String(url).includes('/api/v1/crm/protect-rules/reserve-housing-audit'),
+    );
+    expect(auditCalls).toHaveLength(0);
+    const putCalls = apiRequest.mock.calls.filter(([url]) => String(url) === '/api/v1/crm/protect-rules');
+    expect(putCalls).toHaveLength(1);
+    const body = putCalls[0]![1]?.body as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(body, 'reserveHousingRequireAudit')).toBe(false);
+  });
+
   it('保存期间关闭再打开的新草稿，不被旧请求成功回调关掉', async () => {
     let resolveFirst: ((value: unknown) => void) | undefined;
     apiRequest.mockReset();
