@@ -91,7 +91,7 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
     container = null;
   });
 
-  it('后台刷新规则后未改开关，保存只写私客四项，不调用审核接口也不写回旧值', async () => {
+  it('后台刷新规则后未改开关，保存只写改过的保护天数，不调用审核接口也不写回旧值', async () => {
     await act(async () => {
       buttonByText(container!, '打开客源偏好').click();
     });
@@ -108,6 +108,11 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
     });
     await settle(2);
 
+    const days = container!.querySelector('input[type="number"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(days, '21');
+      days.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await act(async () => {
       buttonByText(container!, '保存规则').click();
     });
@@ -117,11 +122,12 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
       String(url).includes('/api/v1/crm/protect-rules/reserve-housing-audit'),
     );
     expect(auditCalls).toHaveLength(0);
-    const putCalls = apiRequest.mock.calls.filter(([url]) => String(url) === '/api/v1/crm/protect-rules');
-    expect(putCalls).toHaveLength(1);
-    const body = putCalls[0]![1]?.body as Record<string, unknown>;
+    const patchCalls = apiRequest.mock.calls.filter(([url]) => String(url) === '/api/v1/crm/protect-rules');
+    expect(patchCalls).toHaveLength(1);
+    const body = patchCalls[0]![1]?.body as Record<string, unknown>;
     expect(Object.prototype.hasOwnProperty.call(body, 'reserveHousingRequireAudit')).toBe(false);
-    expect(body.privateProtectDays).toBe(15);
+    expect(body.privateProtectDays).toBe(21);
+    expect(patchCalls[0]![1]).toEqual({ method: 'PATCH', body: { privateProtectDays: 21 } });
   });
 
   it('审核开关改回本次草稿初值后保存：省略审核键且不调用专用接口', async () => {
@@ -145,6 +151,9 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
     expect(audit.checked).toBe(true);
 
     await act(async () => {
+      (container!.querySelectorAll('input[type="checkbox"]')[1] as HTMLInputElement).click();
+    });
+    await act(async () => {
       buttonByText(container!, '保存规则').click();
     });
     await settle(4);
@@ -153,9 +162,9 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
       String(url).includes('/api/v1/crm/protect-rules/reserve-housing-audit'),
     );
     expect(auditCalls).toHaveLength(0);
-    const putCalls = apiRequest.mock.calls.filter(([url]) => String(url) === '/api/v1/crm/protect-rules');
-    expect(putCalls).toHaveLength(1);
-    const body = putCalls[0]![1]?.body as Record<string, unknown>;
+    const patchCalls = apiRequest.mock.calls.filter(([url]) => String(url) === '/api/v1/crm/protect-rules');
+    expect(patchCalls).toHaveLength(1);
+    const body = patchCalls[0]![1]?.body as Record<string, unknown>;
     expect(Object.prototype.hasOwnProperty.call(body, 'reserveHousingRequireAudit')).toBe(false);
   });
 
@@ -176,10 +185,16 @@ describe('客源保护规则弹窗：审核开关只在用户真正改动时写�
     });
     await settle(2);
     await act(async () => {
+      (container!.querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+    });
+    await act(async () => {
       buttonByText(container!, '保存规则').click();
     });
     await settle(1);
     expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(apiRequest).toHaveBeenCalledWith('/api/v1/crm/protect-rules', {
+      method: 'PATCH', body: { reserveHousingRequireAudit: false },
+    });
 
     // 关闭后重新打开一份新草稿。
     await act(async () => {

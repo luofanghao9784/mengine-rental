@@ -19,6 +19,8 @@ import { CurrentTenant, RequirePermission, type TenantContext } from '../../comm
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { CrmService } from './crm.service';
 
+const PatchCrmProtectRuleSchema = UpsertCrmProtectRuleSchema.partial();
+
 const BatchCrmSalesmanBodySchema = BatchTransferCrmSalesmanSchema.extend({
   oldSalesmanMemberId: uuidSchema.optional(),
 });
@@ -256,13 +258,7 @@ export class CrmController {
         'targetType 必须为 RESERVE_HOUSING',
       );
     }
-    return this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', {
-      targetType: body.targetType,
-      ids: body.ids,
-      newSalesmanMemberId: body.newSalesmanMemberId,
-      newFollowerMemberId: body.newFollowerMemberId,
-      oldSalesmanMemberId: body.oldSalesmanMemberId,
-    });
+    return this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', body);
   }
 
   @Post('reserve-housings')
@@ -373,6 +369,15 @@ export class CrmController {
     return this.crmService.updateReserveHousingAuditRule(tenant, body);
   }
 
+  @Patch('protect-rules')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  patchProtectRules(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(PatchCrmProtectRuleSchema)) body: ReturnType<typeof PatchCrmProtectRuleSchema.parse>,
+  ) {
+    return this.crmService.upsertProtectRuleConfig(tenant, body);
+  }
+
   @Put('protect-rules')
   @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
   upsertProtectRules(
@@ -398,13 +403,7 @@ export class CrmController {
         'targetType 必须为 RESERVE_CUSTOMER',
       );
     }
-    return this.crmService.batchTransferReserveSalesman(tenant, 'CUSTOMER', {
-      targetType: body.targetType,
-      ids: body.ids,
-      newSalesmanMemberId: body.newSalesmanMemberId,
-      newFollowerMemberId: body.newFollowerMemberId,
-      oldSalesmanMemberId: body.oldSalesmanMemberId,
-    });
+    return this.crmService.batchTransferReserveSalesman(tenant, 'CUSTOMER', body);
   }
 
   @Post('reserve-customers')

@@ -328,9 +328,11 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
     const start = pageSource.indexOf('const handleSaveCustomerProtectRules');
     const end = pageSource.indexOf('const refreshCrm');
     const saveBlock = pageSource.slice(start, end);
-    expect(saveBlock.includes('if (!protectRuleData)')).toBe(true);
-    expect(saveBlock.includes('reserveHousingRequireAudit, ...customerRules')).toBe(true);
-    expect(saveBlock.includes('/api/v1/crm/protect-rules/reserve-housing-audit')).toBe(true);
+    expect(saveBlock.includes('if (!protectRuleData || !initial)')).toBe(true);
+    expect(saveBlock.includes('value !== initial[key as keyof typeof initial]')).toBe(true);
+    expect(saveBlock.match(/await apiRequest\(/g)).toEqual(['await apiRequest(']);
+    expect(saveBlock.includes("'/api/v1/crm/protect-rules', { method: 'PATCH', body: changes }")).toBe(true);
+    expect(saveBlock.includes('/api/v1/crm/protect-rules/reserve-housing-audit')).toBe(false);
     // 不能把整包 customerProtectForm（含拿房审核）直接 PUT 回去。
     expect(saveBlock.includes('...customerProtectForm')).toBe(false);
     expect(saveBlock.includes('disabled={!protectRuleData}')).toBe(false);

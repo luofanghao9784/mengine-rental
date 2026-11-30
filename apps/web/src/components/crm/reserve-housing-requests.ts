@@ -28,9 +28,13 @@ export interface ReserveHousingListQueryInput {
  * 报价筛选只把已经构成金额的输入写进请求串。逐字输入过程中的 `.`、`12.`、
  * `1..2` 等中间态先不提交，避免服务端报 400；服务端仍会独立校验。
  */
+export function validReserveHousingPrice(raw: string): boolean {
+  return !raw.trim() || /^\d+(\.\d{1,2})?$/.test(raw.trim());
+}
+
 function setReserveHousingPriceQuery(p: URLSearchParams, key: 'priceMin' | 'priceMax', raw?: string): void {
   const value = raw?.trim();
-  if (!value || !/^\d+(\.\d{1,2})?$/.test(value)) return;
+  if (!value || !validReserveHousingPrice(value)) return;
   p.set(key, value);
 }
 

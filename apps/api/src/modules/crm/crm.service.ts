@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
   ERROR_CODES,
@@ -18,6 +18,7 @@ import {
 } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
+  decryptPii,
   encryptPii,
   evaluateFieldPermissions,
   hmacBlindIndex,
@@ -80,6 +81,8 @@ const RESERVE_HOUSING_PRICE_CORE_KEY = 'purchasePrice';
 /** 托管信息里的押金属于房东押金，复用房源登记的「房东押金」开关与核心字段 houseDeposit。 */
 const RESERVE_HOUSING_DEPOSIT_FLAG = 'viewHouseDepositMoney';
 const RESERVE_HOUSING_DEPOSIT_CORE_KEY = 'houseDeposit';
+
+const HOUSING_BATCH_ACTION = 'CRM_RESERVE_HOUSING_BATCH_SALESMAN';
 
 const RESERVE_HOUSING_DETAIL_KEYS = [
   'layoutComment',
@@ -283,7 +286,7 @@ export class CrmService {
       { followerMemberId: tenant.memberId },
     ];
     if (tenant.dataRange === 'SELF') {
-      return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
+      return { deletedAt: null, AND: [storeScope, { OR: [...selfOr, { creatorMemberId: tenant.memberId }] }] };
     }
     if (tenant.dataRange === 'GROUP') {
       const allowedGroups = resolveAllowedGroupIds(tenant);
@@ -293,7 +296,7 @@ export class CrmService {
       };
     }
     if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
-      return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
+      return { deletedAt: null, AND: [storeScope, { OR: [...selfOr, { creatorMemberId: tenant.memberId }] }] };
     }
     return { deletedAt: null, ...storeScope };
   }
@@ -418,13 +421,12 @@ export class CrmService {
   }
 
   /**
-   * 把「哪些行可以看到业主底价」折成 Prisma 条件，供报价区间筛选使用。
-   * 绝不把行级权限放进筛选后脱敏：否则无权者能靠「命中 / 不命中区间」反推出隐藏报价。
-   * 返回 null 表示当前角色没有任何一行可见报价，价格条件应整体忽略。
+   * 将房东字段权限转成可参与筛选的行范围。null 表示没有任何行授予该字段权限。
    */
-  private buildReserveHousingPriceVisibilityWhere(
+  private buildReserveHousingFieldVisibilityWhere(
     tenant: TenantContext,
     ctx: { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> },
+    field: 'purchasePrice' | 'landlordPhone',
   ): Prisma.ReserveHousingWhereInput | null {
     if (tenant.isSuperManager) return {};
     if (!ctx.enabled) return null;
@@ -434,13 +436,16 @@ export class CrmService {
       const companySlice = ctx.coreCtx.companyCoreConfig[businessType];
       const posSlice = ctx.coreCtx.positionCorePerms[businessType];
       // 公司未把该字段标为受保护，或职位明确授予：该业务类型所有行都可见。
-      if (!companySlice.landlordFields[RESERVE_HOUSING_PRICE_CORE_KEY]) {
+      if (!companySlice.landlordFields[field]) {
         visibleClauses.push({ businessType });
         continue;
       }
-      if (posSlice.landlordFields[RESERVE_HOUSING_PRICE_CORE_KEY] === true) {
+      if (posSlice.landlordFields[field] === true) {
         visibleClauses.push({ businessType });
         continue;
+      }
+      if (field === 'landlordPhone' && companySlice.creatorSelfBypass && posSlice.creatorSelfBypass) {
+        visibleClauses.push({ businessType, creatorMemberId: tenant.memberId });
       }
       if (companySlice.salesmanSelfBypass && posSlice.salesmanSelfBypass) {
         // 显式要求非空：`NOT (… AND salesman_member_id = ?)` 在业务员为空时是 UNKNOWN，
@@ -477,7 +482,7 @@ export class CrmService {
     if (priceMin) priceConditions.push({ expectedPrice: { gte: priceMin } });
     if (priceMax) priceConditions.push({ expectedPrice: { lte: priceMax } });
 
-    const visibleWhere = this.buildReserveHousingPriceVisibilityWhere(tenant, ctx);
+    const visibleWhere = this.buildReserveHousingFieldVisibilityWhere(tenant, ctx, RESERVE_HOUSING_PRICE_CORE_KEY);
     if (visibleWhere === null) return null;
     if (tenant.isSuperManager) return { AND: priceConditions };
     return {
@@ -709,8 +714,12 @@ export class CrmService {
     } else {
       for (const [key, value] of Object.entries(incoming)) {
         if (value === undefined) continue;
-        if (value === null) delete existing[key];
-        else existing[key] = value;
+        if (value === null) {
+          delete existing[key];
+          if (key === 'layoutComment') delete existing.squareness;
+        } else {
+          existing[key] = value;
+        }
       }
     }
     return Object.keys(existing).length > 0 ? (existing as Prisma.InputJsonValue) : Prisma.DbNull;
@@ -809,12 +818,6 @@ export class CrmService {
         sourceChannelCode: variants.length === 1 ? variants[0] : { in: variants },
       });
     }
-    if (filters.ownerPhone) {
-      // 不再拿完整号码去对掩码做子串匹配：先用同一套 maskPhone 折成掩码，再等值比较。
-      const normalized = filters.ownerPhone.replace(/\s+/g, '');
-      const masked = normalized.includes('*') ? normalized : maskPhone(normalized);
-      conditions.push({ ownerPhoneMasked: { equals: masked, mode: Prisma.QueryMode.insensitive } });
-    }
     if (filters.areaName) conditions.push({ areaName: filters.areaName });
     if (filters.propertyAddress) {
       conditions.push({
@@ -846,6 +849,44 @@ export class CrmService {
     return conditions;
   }
 
+  private async reserveHousingQuery(
+    tx: Prisma.TransactionClient, tenant: TenantContext, filters: ReserveHousingListFilters,
+  ) {
+    const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
+    const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
+    const conditions = [
+      this.buildReserveHousingScopeWhere(tenant),
+      workStoreWhere(tenant, filters.storeId),
+      ...this.buildReserveHousingFilterConditions(filters, priceWhere),
+    ];
+    const phone = filters.ownerPhone?.replace(/\s+/g, '');
+    if (phone) {
+      const masked = phone.includes('*');
+      conditions.push({ ownerPhoneMasked: masked ? phone : maskPhone(phone) });
+      if (!masked) {
+        const canSearch = tenant.isSuperManager || evaluateFieldPermissions(tenant).viewHousePhone;
+        const phoneCtx = canSearch && !tenant.isSuperManager
+          ? await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId) : null;
+        const visibility = this.buildReserveHousingFieldVisibilityWhere(tenant, {
+          enabled: Boolean(canSearch), coreCtx: phoneCtx ?? priceCtx.coreCtx,
+        }, 'landlordPhone');
+        conditions.push(visibility ?? { id: { in: [] } });
+        // 存量房源只有随机加密的电话。先按可见范围与掩码缩小候选，再核对密文中的完整号码。
+        const candidates = await tx.reserveHousing.findMany({
+          where: { AND: conditions }, select: { ownerPhoneEncrypted: true },
+        });
+        const matches: string[] = [];
+        for (const { ownerPhoneEncrypted } of candidates) {
+          if (ownerPhoneEncrypted && decryptPii(ownerPhoneEncrypted).replace(/\s+/g, '') === phone) {
+            matches.push(ownerPhoneEncrypted);
+          }
+        }
+        conditions.push({ ownerPhoneEncrypted: { in: matches } });
+      }
+    }
+    return { where: { AND: conditions }, priceCtx };
+  }
+
   async listReserveHousings(
     tenant: TenantContext,
     filters: ReserveHousingListFilters & { onlyMineMemberId?: string },
@@ -854,17 +895,7 @@ export class CrmService {
   ) {
     assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
-      // 权限上下文与行无关，整页只查一次；报价区间筛选也必须先按同一上下文算可见行。
-      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
-      const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
-      const where: Prisma.ReserveHousingWhereInput = {
-        AND: [
-          scopeWhere,
-          ...this.buildReserveHousingFilterConditions(filters, priceWhere),
-          workStoreWhere(tenant, filters.storeId),
-        ],
-      };
+      const { where, priceCtx } = await this.reserveHousingQuery(tx, tenant, filters);
 
       const [items, total] = await Promise.all([
         tx.reserveHousing.findMany({
@@ -901,19 +932,10 @@ export class CrmService {
   ) {
     assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
-      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
-      const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
-      const where: Prisma.ReserveHousingWhereInput = {
-        AND: [
-          scopeWhere,
-          ...this.buildReserveHousingFilterConditions(filters, priceWhere),
-          workStoreWhere(tenant, filters.storeId),
-        ],
-      };
+      const { where, priceCtx } = await this.reserveHousingQuery(tx, tenant, filters);
       const rows = await tx.reserveHousing.findMany({
         where,
-        select: { id: true, salesmanMemberId: true, plateType: true, auditStatus: true },
+        select: { id: true, salesmanMemberId: true, followerMemberId: true, businessType: true, plateType: true, auditStatus: true },
         orderBy: { createdAt: 'desc' },
       });
       const plateTypeCounts = { PRIVATE: 0, PUBLIC: 0 };
@@ -939,6 +961,9 @@ export class CrmService {
           salesmanMemberId: row.salesmanMemberId ?? null,
           salesmanName: row.salesmanMemberId ? salesmanName.get(row.salesmanMemberId) ?? null : null,
           plateType: row.plateType,
+          ...(filters.priceMin || filters.priceMax ? {
+            matchesVisiblePrice: this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, row),
+          } : {}),
         })),
         total: rows.length,
         plateTypeCounts,
@@ -972,17 +997,7 @@ export class CrmService {
   ): Promise<Buffer> {
     assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
-      // 与列表同一口径：先算报价可见行，再拼区间条件；同一 where 也决定导出范围。
-      const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
-      const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
-      const where: Prisma.ReserveHousingWhereInput = {
-        AND: [
-          scopeWhere,
-          ...this.buildReserveHousingFilterConditions(filters, priceWhere),
-          workStoreWhere(tenant, filters.storeId),
-        ],
-      };
+      const { where, priceCtx } = await this.reserveHousingQuery(tx, tenant, filters);
 
       const rows = await tx.reserveHousing.findMany({
         where,
@@ -1041,12 +1056,11 @@ export class CrmService {
     housingIds: string[],
   ): Promise<string[]> {
     if (housingIds.length === 0) return [];
-    const idList = Prisma.join(housingIds.map((id) => Prisma.sql`${id}::uuid`));
     const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
       SELECT l."id"::text AS "id"
       FROM "financial_audit_logs" AS l
       WHERE l."entity_type" = 'ReserveHousing'
-        AND l."action_code" LIKE 'CRM_RESERVE_HOUSING%'
+        AND l."action_code" = ${HOUSING_BATCH_ACTION}
         AND jsonb_typeof(l."after_state"->'ids') = 'array'
         -- 只有 updatedCount 与 ids 长度完全一致时，才能证明 ids 就是实际更新成功的集合；
         -- 历史日志的 ids 可能是提交的全部 ID，含未命中的他店 ID，不能按交集放行。
@@ -1063,7 +1077,7 @@ export class CrmService {
               ELSE '[]'::jsonb
             END
           ) AS housing_id
-          WHERE housing_id::uuid IN (${idList})
+          WHERE housing_id = ANY(${housingIds}::text[])
         )
     `);
     return rows.map((r) => r.id);
@@ -1132,7 +1146,11 @@ export class CrmService {
           const batchLogIds = await this.findReserveHousingBatchLogIds(tx, targetHousingIds);
           and.push({
             OR: [
-              { entityType: 'ReserveHousing', entityId: { in: targetHousingIds } },
+              {
+                entityType: 'ReserveHousing',
+                NOT: { actionCode: { startsWith: 'CRM_RESERVE_HOUSING_BATCH_' } },
+                entityId: { in: targetHousingIds },
+              },
               { id: { in: batchLogIds } },
             ],
           });
@@ -1169,34 +1187,28 @@ export class CrmService {
     });
   }
 
-  /** 业务员必须属于本公司且在当前数据范围内，避免把房源指派给范围外员工。 */
-  private async assertReserveHousingSalesmanAssignable(
+  /** 只锁定工作范围内的员工。共享锁与人事调店、停用的 UPDATE 互斥，直到改派提交。 */
+  private async lockAssignableMembers(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    memberId: string,
+    memberIds: string[],
   ): Promise<void> {
-    // 先按公司取出员工（含停用 / 离职），先判断工作门店范围，再判断是否在职。
-    // 这样他店人员的在职 / 停用状态不会通过 403 与 400 的差异暴露出来。
-    const member = await tx.companyMember.findFirst({
-      where: {
-        id: memberId,
-        companyId: tenant.companyId,
-      },
-      select: { id: true, storeId: true, employmentStatus: true, isDisabled: true },
-    });
-    if (!member) {
-      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员不存在或已停用');
+    const ids = [...new Set(memberIds)];
+    const allowedStores = resolveAllowedStoreIds(tenant);
+    const storeScope = allowedStores === null ? Prisma.empty : Prisma.sql`
+      AND ("store_id" = ANY(${allowedStores}::uuid[]) OR "id" = ${tenant.memberId}::uuid)`;
+    const members = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT "id"
+      FROM "company_members"
+      WHERE "company_id" = ${tenant.companyId}::uuid AND "id" = ANY(${ids}::uuid[]) ${storeScope}
+        AND "employment_status" IN ('ACTIVE', 'PROBATION') AND NOT "is_disabled"
+      ORDER BY "id" FOR SHARE
+    `;
+    if (members.length !== ids.length && allowedStores !== null) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '所选业务员或跟进人超出当前数据权限范围');
     }
-    // 当前登录人自己不受工作门店限制：默认业务员可能就是主店员工，允许继续登记到当前工作店。
-    if (memberId !== tenant.memberId) {
-      // 公司角色切到单店后也必须与当前工作范围相交，不能因角色身份直接放行他店员工。
-      const allowedStores = resolveAllowedStoreIds(tenant);
-      if (allowedStores !== null && !allowedStores.includes(member.storeId)) {
-        throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '所选业务员超出当前数据权限范围');
-      }
-    }
-    if (!['ACTIVE', 'PROBATION'].includes(member.employmentStatus) || member.isDisabled) {
-      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员不存在或已停用');
+    if (members.length !== ids.length) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员或跟进人不可用');
     }
   }
 
@@ -1268,7 +1280,7 @@ export class CrmService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联分组不存在');
       }
       const salesmanMemberId = input.salesmanMemberId ?? tenant.memberId;
-      await this.assertReserveHousingSalesmanAssignable(tx, tenant, salesmanMemberId);
+      await this.lockAssignableMembers(tx, tenant, [salesmanMemberId]);
       const qftData = this.buildReserveHousingQftData(input);
       const created = await tx.reserveHousing.create({
         data: {
@@ -1319,15 +1331,35 @@ export class CrmService {
    */
   private async lockReserveHousingRowForUpdate(
     tx: Prisma.TransactionClient,
+    tenant: TenantContext,
     id: string,
-  ): Promise<Prisma.ReserveHousingGetPayload<{ include: { store: { select: { storeName: true } } } }> | null> {
-    await tx.$queryRaw`
+    salesmanMemberId?: string | null,
+  ) {
+    const where = { AND: [this.buildReserveHousingScopeWhere(tenant), { id }] };
+    // 用同一套行权限挑出可写行，再把这一授权所依赖的字段绑定到锁语句。
+    const visible = await tx.reserveHousing.findFirst({
+      where,
+      select: { storeId: true, groupId: true, plateType: true, salesmanMemberId: true, followerMemberId: true, creatorMemberId: true },
+    });
+    if (!visible) return null;
+    if (salesmanMemberId) await this.lockAssignableMembers(tx, tenant, [salesmanMemberId]);
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT "id" FROM "reserve_housings"
-      WHERE "id" = ${id}::uuid AND "deleted_at" IS NULL
+      WHERE "id" = ${id}::uuid AND "company_id" = ${tenant.companyId}::uuid AND "deleted_at" IS NULL
+        AND "store_id" = ${visible.storeId}::uuid
+        AND "group_id" IS NOT DISTINCT FROM ${visible.groupId}::uuid
+        AND "plate_type" = ${visible.plateType}
+        AND "salesman_member_id" IS NOT DISTINCT FROM ${visible.salesmanMemberId}::uuid
+        AND "follower_member_id" IS NOT DISTINCT FROM ${visible.followerMemberId}::uuid
+        AND "creator_member_id" IS NOT DISTINCT FROM ${visible.creatorMemberId}::uuid
       FOR UPDATE
     `;
+    if (!locked.length) {
+      if (!(await tx.reserveHousing.findFirst({ where, select: { id: true } }))) return null;
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, '房源归属已变更，请刷新后再编辑');
+    }
     return tx.reserveHousing.findFirst({
-      where: { id, deletedAt: null },
+      where,
       include: { store: { select: { storeName: true } } },
     });
   }
@@ -1351,11 +1383,10 @@ export class CrmService {
   ) {
     this.assertNoMaskedWriteBack(input);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const existing = await this.lockReserveHousingRowForUpdate(tx, id);
+      const existing = await this.lockReserveHousingRowForUpdate(tx, tenant, id, input.salesmanMemberId);
       if (!existing) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve housing not found');
       }
-      await this.assertReserveHousingInScope(tx, tenant, existing.id);
       this.assertCanWriteReserveHousingPrice(
         tenant,
         await this.resolveReserveHousingPriceVisible(tx, tenant, existing),
@@ -1366,9 +1397,6 @@ export class CrmService {
         await this.resolveReserveHousingDepositVisible(tx, tenant, existing),
         input,
       );
-      if (input.salesmanMemberId !== undefined && input.salesmanMemberId !== null) {
-        await this.assertReserveHousingSalesmanAssignable(tx, tenant, input.salesmanMemberId);
-      }
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
       const qftData = this.buildReserveHousingQftData(input, existing);
 
@@ -2214,12 +2242,11 @@ export class CrmService {
   async upsertProtectRuleConfig(
     tenant: TenantContext,
     input: {
-      privateProtectDays: number;
-      autoReleasePublicDays: number;
-      maxPrivateCustomersPerStaff: number;
-      /** 省略时保留库里原值：客源入口保存其余四项不得回滚拿房审核。 */
+      privateProtectDays?: number;
+      autoReleasePublicDays?: number;
+      maxPrivateCustomersPerStaff?: number;
       reserveHousingRequireAudit?: boolean;
-      preventDuplicatePhone: boolean;
+      preventDuplicatePhone?: boolean;
     },
   ) {
     if (!isUnrestrictedScope(tenant)) {
@@ -2233,17 +2260,6 @@ export class CrmService {
       // 只把本次提交的键拼成 patch，在数据库端与当前行 `||` 合并。
       // 先读整包再 upsert 会在并发时用过期快照把另一位管理员刚改的键覆盖回去；
       // 省略 reserveHousingRequireAudit 时也绝不能补默认值或覆盖原值。
-      const auditFragment =
-        input.reserveHousingRequireAudit !== undefined
-          ? Prisma.sql`, 'reserveHousingRequireAudit', ${input.reserveHousingRequireAudit}::boolean`
-          : Prisma.empty;
-      const patch = Prisma.sql`jsonb_build_object(
-        'privateProtectDays', ${input.privateProtectDays}::int,
-        'autoReleasePublicDays', ${input.autoReleasePublicDays}::int,
-        'maxPrivateCustomersPerStaff', ${input.maxPrivateCustomersPerStaff}::int,
-        'preventDuplicatePhone', ${input.preventDuplicatePhone}::boolean
-        ${auditFragment}
-      )`;
       const rows = await tx.$queryRaw<Array<{ rulePayload: Prisma.JsonValue }>>`
         INSERT INTO "business_rule_configs"
           ("id", "company_id", "scope_type", "scope_id", "rule_domain", "rule_key", "rule_payload", "updated_by_id", "updated_at")
@@ -2254,7 +2270,7 @@ export class CrmService {
           ${tenant.companyId}::uuid,
           'CRM_PROTECT'::"RuleDomain",
           'reserve_protect_policy',
-          ${patch},
+          ${JSON.stringify(input)}::jsonb,
           ${tenant.memberId}::uuid,
           now()
         )
@@ -2271,55 +2287,19 @@ export class CrmService {
 
   /**
    * 储备房源偏好设置只原子更新 `reserveHousingRequireAudit` 一个键。
-   * 用 jsonb_set 在数据库端合并，避免前端过期快照把另一位管理员刚改的
-   * 防撞单开关、私客上限、保护天数整包回滚。
    */
   async updateReserveHousingAuditRule(
     tenant: TenantContext,
     input: { reserveHousingRequireAudit: boolean },
   ) {
-    if (!isUnrestrictedScope(tenant)) {
-      throw new DomainHttpException(
-        HttpStatus.FORBIDDEN,
-        ERROR_CODES.FORBIDDEN,
-        '仅企业级管理员可修改全公司 CRM 防撞单与私客保护规则',
-      );
-    }
-    return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const rows = await tx.$queryRaw<Array<{ rulePayload: Prisma.JsonValue }>>`
-        INSERT INTO "business_rule_configs"
-          ("id", "company_id", "scope_type", "scope_id", "rule_domain", "rule_key", "rule_payload", "updated_by_id", "updated_at")
-        VALUES (
-          gen_random_uuid(),
-          ${tenant.companyId}::uuid,
-          'COMPANY'::"ConfigScopeType",
-          ${tenant.companyId}::uuid,
-          'CRM_PROTECT'::"RuleDomain",
-          'reserve_protect_policy',
-          jsonb_build_object('reserveHousingRequireAudit', ${input.reserveHousingRequireAudit}::boolean),
-          ${tenant.memberId}::uuid,
-          now()
-        )
-        ON CONFLICT ("company_id", "scope_type", "scope_id", "rule_domain", "rule_key")
-        DO UPDATE SET
-          "rule_payload" = jsonb_set(
-            "business_rule_configs"."rule_payload",
-            '{reserveHousingRequireAudit}',
-            to_jsonb(${input.reserveHousingRequireAudit}::boolean),
-            true
-          ),
-          "updated_by_id" = ${tenant.memberId}::uuid,
-          "updated_at" = now()
-        RETURNING "rule_payload" AS "rulePayload"
-      `;
-      return rows[0]?.rulePayload ?? null;
-    });
+    return this.upsertProtectRuleConfig(tenant, input);
   }
 
   async batchTransferReserveSalesman(
     tenant: TenantContext,
     target: 'HOUSING' | 'CUSTOMER',
     input: {
+      operationId?: string;
       targetType?: 'RESERVE_CUSTOMER' | 'RESERVE_HOUSING';
       ids: string[];
       newSalesmanMemberId: string;
@@ -2327,14 +2307,6 @@ export class CrmService {
       oldSalesmanMemberId?: string;
     },
   ) {
-    if (input.oldSalesmanMemberId && input.oldSalesmanMemberId === input.newSalesmanMemberId) {
-      throw new DomainHttpException(
-        HttpStatus.BAD_REQUEST,
-        ERROR_CODES.VALIDATION_ERROR,
-        '原业务员与新业务员不能为同一人',
-      );
-    }
-
     const uniqueIds = Array.from(new Set(input.ids));
     if (uniqueIds.length === 0) {
       throw new DomainHttpException(
@@ -2345,30 +2317,35 @@ export class CrmService {
     }
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const writeMemberIds = Array.from(
-        new Set(
-          [input.newSalesmanMemberId, ...(input.newFollowerMemberId ? [input.newFollowerMemberId] : [])]
-            .filter((v): v is string => Boolean(v)),
-        ),
-      );
-      const memberIdsToCheck = Array.from(
-        new Set([...writeMemberIds, ...(input.oldSalesmanMemberId ? [input.oldSalesmanMemberId] : [])]),
-      );
-      const members = await tx.companyMember.findMany({
-        where: {
-          companyId: tenant.companyId,
-          id: { in: memberIdsToCheck },
-        },
-        select: { id: true, storeId: true, employmentStatus: true, isDisabled: true },
-      });
-      const memberById = new Map(members.map((member) => [member.id, member]));
-      // 原业务员只用于按历史归属筛选 / 移交，允许其已离职或停用，但仍须属于当前企业。
-      if (input.oldSalesmanMemberId && !memberById.has(input.oldSalesmanMemberId)) {
-        throw new DomainHttpException(
-          HttpStatus.NOT_FOUND,
-          ERROR_CODES.NOT_FOUND,
-          '指定业务员或跟进人不存在或不属于当前企业',
-        );
+      const targetType = input.targetType ?? (target === 'HOUSING' ? 'RESERVE_HOUSING' : 'RESERVE_CUSTOMER');
+      const entityType = target === 'HOUSING' ? 'ReserveHousing' : 'ReserveCustomer';
+      const actionCode = target === 'HOUSING' ? HOUSING_BATCH_ACTION : 'CRM_RESERVE_CUSTOMER_BATCH_SALESMAN';
+      const resolvedFollowerId = input.newFollowerMemberId === undefined ? input.newSalesmanMemberId : input.newFollowerMemberId;
+      const assignment = {
+        target, targetType,
+        oldSalesmanMemberId: input.oldSalesmanMemberId ?? null,
+        newSalesmanMemberId: input.newSalesmanMemberId,
+        newFollowerMemberId: resolvedFollowerId,
+      };
+      let requestHash: string | undefined;
+      if (input.operationId) {
+        requestHash = createHash('sha256').update(JSON.stringify([assignment, [...uniqueIds].sort()])).digest('hex');
+        const key = [tenant.companyId, tenant.memberId, actionCode, input.operationId].join('/');
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+        const receipt = await tx.financialAuditLog.findFirst({
+          where: {
+            companyId: tenant.companyId, actorMemberId: tenant.memberId, entityType, actionCode,
+            afterState: { path: ['operationId'], equals: input.operationId },
+          },
+          select: { afterState: true },
+        });
+        if (receipt) {
+          const previous = receipt.afterState as { requestHash: string; ids: string[]; updatedCount: number };
+          if (previous.requestHash !== requestHash) {
+            throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.IDEMPOTENCY_CONFLICT, '同一操作标识不能用于不同批次');
+          }
+          return { ...assignment, updatedCount: previous.updatedCount, updatedIds: previous.ids };
+        }
       }
 
       const housingScope = this.buildReserveHousingScopeWhere(tenant);
@@ -2393,40 +2370,26 @@ export class CrmService {
         );
       }
 
-      // 目标线索先按范围判 404，再做写入员工的跨店校验；避免他店线索被他店员工探测。
-      // 新业务员与跟进人是本次写入值，必须落在当前工作范围相交的门店集合内（自己除外）。
-      // 门店范围先于在职状态判断：他店员工无论在职、停用还是离职，都统一返回 403，
-      // 不能通过 403 / 400 的差异暴露候选名单之外的人员资格。
-      const allowedStores = resolveAllowedStoreIds(tenant);
-      if (allowedStores !== null) {
-        const storeCheckedIds = new Set(writeMemberIds.filter((id) => id !== tenant.memberId));
-        const outOfScope = members.some(
-          (member) => storeCheckedIds.has(member.id) && !allowedStores.includes(member.storeId),
-        );
-        if (outOfScope) {
-          throw new DomainHttpException(
-            HttpStatus.FORBIDDEN,
-            ERROR_CODES.FORBIDDEN,
-            '所选业务员或跟进人超出当前数据权限范围',
-          );
-        }
-      }
-
-      // 新业务员 / 新跟进人必须与单条改派、候选使用同一份资格：在职或试用、未停用。
-      const unqualifiedWriteTarget = writeMemberIds.some((id) => {
-        const member = memberById.get(id);
-        return !member || !['ACTIVE', 'PROBATION'].includes(member.employmentStatus) || member.isDisabled;
-      });
-      if (unqualifiedWriteTarget) {
+      if (input.oldSalesmanMemberId && input.oldSalesmanMemberId === input.newSalesmanMemberId) {
         throw new DomainHttpException(
           HttpStatus.BAD_REQUEST,
           ERROR_CODES.VALIDATION_ERROR,
-          '所选业务员或跟进人不存在或已停用',
+          '原业务员与新业务员不能为同一人',
         );
       }
-
-      const resolvedFollowerId =
-        input.newFollowerMemberId !== undefined ? input.newFollowerMemberId : input.newSalesmanMemberId;
+      if (input.oldSalesmanMemberId) {
+        const historicalOwner = { salesmanMemberId: input.oldSalesmanMemberId };
+        const visibleAssignment = target === 'HOUSING'
+          ? await tx.reserveHousing.findFirst({ where: { AND: [housingScope, historicalOwner] }, select: { id: true } })
+          : await tx.reserveCustomer.findFirst({ where: { AND: [customerScope, historicalOwner] }, select: { id: true } });
+        if (!visibleAssignment) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '可见线索中没有该原业务员');
+        }
+      }
+      await this.lockAssignableMembers(tx, tenant, [
+        input.newSalesmanMemberId,
+        ...(resolvedFollowerId ? [resolvedFollowerId] : []),
+      ]);
 
       let updatedCount = 0;
       let updatedIds: string[] = [];
@@ -2476,17 +2439,14 @@ export class CrmService {
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
-        entityType: target === 'HOUSING' ? 'ReserveHousing' : 'ReserveCustomer',
+        entityType,
         entityId: input.newSalesmanMemberId,
-        actionCode: target === 'HOUSING' ? 'CRM_RESERVE_HOUSING_BATCH_SALESMAN' : 'CRM_RESERVE_CUSTOMER_BATCH_SALESMAN',
+        actionCode,
         actorMemberId: tenant.memberId,
         requestId: tenant.requestId,
         afterState: {
-          target,
-          targetType: input.targetType ?? (target === 'HOUSING' ? 'RESERVE_HOUSING' : 'RESERVE_CUSTOMER'),
-          oldSalesmanMemberId: input.oldSalesmanMemberId ?? null,
-          newSalesmanMemberId: input.newSalesmanMemberId,
-          newFollowerMemberId: resolvedFollowerId ?? null,
+          ...assignment,
+          ...(input.operationId ? { operationId: input.operationId, requestHash } : {}),
           // 只记录真正命中原业务员并更新成功的房源；未命中的提交 ID 不得进入日志范围。
           ids: updatedIds,
           updatedCount,
@@ -2508,16 +2468,7 @@ export class CrmService {
         },
       );
 
-      return {
-        target,
-        targetType: input.targetType ?? (target === 'HOUSING' ? 'RESERVE_HOUSING' : 'RESERVE_CUSTOMER'),
-        updatedCount,
-        // 返回实际更新成功的 ID，前端部分批次失败时据此只重试剩余项，避免重复写入。
-        updatedIds,
-        oldSalesmanMemberId: input.oldSalesmanMemberId ?? null,
-        newSalesmanMemberId: input.newSalesmanMemberId,
-        newFollowerMemberId: resolvedFollowerId ?? null,
-      };
+      return { ...assignment, updatedCount, updatedIds };
     });
   }
 }

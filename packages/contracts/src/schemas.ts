@@ -1926,6 +1926,7 @@ export const TransferStoreGroupSchema = z
   });
 
 export const BatchTransferCrmSalesmanSchema = z.object({
+  operationId: z.string().min(16).max(128).optional(),
   targetType: z.enum(['RESERVE_CUSTOMER', 'RESERVE_HOUSING']),
   ids: z.array(uuidSchema).min(1).max(200),
   newSalesmanMemberId: uuidSchema,

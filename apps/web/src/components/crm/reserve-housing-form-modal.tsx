@@ -714,7 +714,7 @@ export function ReserveHousingFormModal({
           </div>
 
           <div>
-            <FieldLabel required>适合业态</FieldLabel>
+            <FieldLabel required={mode === 'create'}>适合业态</FieldLabel>
             <div className="flex flex-wrap items-center gap-3" role="radiogroup" aria-label="适合业态">
               {RESERVE_HOUSING_SUITABLE_TYPES.map((o) => (
                 <label key={o.value} className="inline-flex items-center gap-1.5 text-[12px] text-[#4f5368]">
@@ -722,7 +722,7 @@ export function ReserveHousingFormModal({
                     type="radio"
                     name="reserve-housing-suitable-type"
                     aria-label={`适合业态 ${o.label}`}
-                    required={form.suitableTypes.length === 0}
+                    required={mode === 'create' && form.suitableTypes.length === 0}
                     checked={form.suitableTypes.includes(o.value)}
                     onChange={() => setSuitable(o.value)}
                   />

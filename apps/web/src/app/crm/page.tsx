@@ -102,11 +102,9 @@ function CrmContent() {
     return m;
   }, [members]);
 
-  const protectFormInitializedRef = useRef(false);
+  const initialCustomerRules = useRef<typeof customerProtectForm | null>(null);
   const customerProtectSessionRef = useRef(0);
   const customerProtectVisibleRef = useRef(false);
-  // 本次草稿打开时拿到的审核初值；保存时与它比较，改回初值就不再写审核键。
-  const customerAuditInitialRef = useRef<boolean | null>(null);
   const customerProtectVisible = tab === 'customers' && protectModalOpen;
   useEffect(() => {
     if (customerProtectVisible !== customerProtectVisibleRef.current) {
@@ -114,56 +112,38 @@ function CrmContent() {
       // 关闭时让在途旧请求失效，打开时重置本次草稿的审核初值。
       customerProtectSessionRef.current += 1;
       if (customerProtectVisible) {
-        protectFormInitializedRef.current = false;
-        customerAuditInitialRef.current = null;
+        initialCustomerRules.current = null;
       }
     }
     customerProtectVisibleRef.current = customerProtectVisible;
     if (!customerProtectVisible) {
-      protectFormInitializedRef.current = false;
+      initialCustomerRules.current = null;
       return;
     }
     // 只在本次打开后第一次拿到规则时回填；后台刷新不得重置正在编辑的草稿。
-    if (!protectRuleData || protectFormInitializedRef.current) return;
+    if (!protectRuleData || initialCustomerRules.current) return;
     setCustomerProtectForm({ ...protectRuleData });
-    customerAuditInitialRef.current = Boolean(protectRuleData.reserveHousingRequireAudit);
-    protectFormInitializedRef.current = true;
+    initialCustomerRules.current = { ...protectRuleData };
   }, [customerProtectVisible, protectRuleData]);
 
   const handleSaveCustomerProtectRules = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    if (!protectRuleData) {
+    const initial = initialCustomerRules.current;
+    if (!protectRuleData || !initial) {
       // 规则没加载时表单还是默认值，禁止整包保存覆盖别人刚改的规则。
       setErrorMsg('企业保护规则尚未加载，暂不能保存');
       return;
     }
     const session = customerProtectSessionRef.current;
     try {
-      // 只有用户改回本次草稿初值之外的审核值才写这个键。
-      // 不能拿草稿与后台刷新后的值比较：那会把别人刚改的开关误判为本人改动并写回旧值。
-      const auditChanged =
-        customerAuditInitialRef.current !== null &&
-        Boolean(customerProtectForm.reserveHousingRequireAudit) !== customerAuditInitialRef.current;
-      const { reserveHousingRequireAudit, ...customerRules } = customerProtectForm;
-      await apiRequest('/api/v1/crm/protect-rules', {
-        method: 'PUT',
-        // 只提交私客 / 私盘四项；拿房审核省略后由服务端按键合并保留原值。
-        body: {
-          ...customerRules,
-          privateProtectDays: Number(customerProtectForm.privateProtectDays),
-          autoReleasePublicDays: Number(customerProtectForm.autoReleasePublicDays),
-          maxPrivateCustomersPerStaff: Number(customerProtectForm.maxPrivateCustomersPerStaff),
-        },
-      });
-      if (auditChanged) {
-        // 用户明确改了拿房审核才单独原子写这一个键，避免整包回写。
-        await apiRequest('/api/v1/crm/protect-rules/reserve-housing-audit', {
-          method: 'PUT',
-          body: { reserveHousingRequireAudit },
-        });
+      const changes = Object.fromEntries(
+        Object.entries(customerProtectForm).filter(([key, value]) => value !== initial[key as keyof typeof initial]),
+      );
+      if (Object.keys(changes).length > 0) {
+        await apiRequest('/api/v1/crm/protect-rules', { method: 'PATCH', body: changes });
+        await queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
       }
-      await queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
       // 保存期间关闭再打开的是新草稿，旧请求成功不得把它关掉。
       if (customerProtectSessionRef.current !== session) return;
       setProtectModalOpen(false);

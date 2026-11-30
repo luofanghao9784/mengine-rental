@@ -28,7 +28,7 @@ import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
-import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { apiDownloadFile, apiRequest, generateIdempotencyKey } from '@/lib/api';
 import { useWorkStores } from '@/lib/work-stores';
 import {
   AUDIT_GATE_LABELS,
@@ -70,7 +70,13 @@ import {
   buildReserveHousingConvertBody,
   buildReserveHousingListQuery,
   chunkBatchSalesmanIds,
+  validReserveHousingPrice,
 } from './reserve-housing-requests';
+
+interface HousingTransferPlan {
+  assignment: { oldSalesmanMemberId: string; newSalesmanMemberId: string; newFollowerMemberId: string };
+  batches: Array<{ operationId: string; ids: string[] }>;
+}
 
 export interface CrmRankingsData {
   summary: {
@@ -297,6 +303,9 @@ export function ReserveHousingTab({
     newSalesmanMemberId: '',
     newFollowerMemberId: '',
   });
+  const transferStorageKey = `crm.housing-transfer/${profileCompanyId}/${profileMemberId}`;
+  const [pendingTransfer, setPendingTransfer] = useState<HousingTransferPlan | null>(null);
+  const transferInFlight = React.useRef(false);
   /** 编辑回显时底价是脱敏占位，用户没改就不该把空值写回库（B1）。 */
   const [expectedPriceUnchanged, setExpectedPriceUnchanged] = useState(false);
   /** 托管押金同理：无权限时不回填真值，也不在整包 trusteeshipInfo 里回写。 */
@@ -373,6 +382,10 @@ export function ReserveHousingTab({
       (await apiRequest<string[]>('/api/v1/crm/reserve-housings/area-options')).data,
   });
 
+  const filterError = !validReserveHousingPrice(filters.priceMin) || !validReserveHousingPrice(filters.priceMax)
+    ? '报价格式有误，请输入不带千位分隔符、最多两位小数的金额。'
+    : filters.priceMin.trim() && filters.priceMax.trim() && Number(filters.priceMin) > Number(filters.priceMax)
+      ? '报价下限不能高于上限。' : '';
   const query = buildReserveHousingListQuery({
     ...filters,
     onlyMine: scopeTab === 'MINE',
@@ -384,7 +397,7 @@ export function ReserveHousingTab({
 
   const { data: housingPage } = useQuery({
     queryKey: ['reserve-housings', profileCompanyId, query],
-    enabled: Boolean(profileCompanyId),
+    enabled: Boolean(profileCompanyId) && !filterError,
     queryFn: async () => {
       const res = await apiRequest<ReserveHousingRow[]>(`/api/v1/crm/reserve-housings?${query}`);
       return {
@@ -396,17 +409,17 @@ export function ReserveHousingTab({
 
   // 筛选与分页都已在服务端完成（含权限范围），前端不再对前 100 条二次过滤。
   // 放进 useMemo 保持引用稳定：housingPage.items 未变时下游 useMemo 不重算。
-  const filteredHousings = useMemo(() => housingPage?.items ?? [], [housingPage?.items]);
-  const totalHousings = housingPage?.total ?? 0;
+  const filteredHousings = useMemo(() => filterError ? [] : housingPage?.items ?? [], [housingPage?.items, filterError]);
+  const totalHousings = filterError ? 0 : housingPage?.total ?? 0;
   const pagedHousings = filteredHousings;
 
   // 批量改派与页脚分项必须看全量筛选结果，不能用当前页 items 代替。
-  const { data: filterSummary } = useQuery({
+  const { data: summaryData } = useQuery({
     queryKey: ['reserve-housing-filter-summary', profileCompanyId, exportQuery],
-    enabled: Boolean(profileCompanyId),
+    enabled: Boolean(profileCompanyId) && !filterError,
     queryFn: async () => {
       const res = await apiRequest<{
-        items: Array<{ id: string; salesmanMemberId: string | null; salesmanName?: string | null; plateType: string }>;
+        items: Array<{ id: string; salesmanMemberId: string | null; salesmanName?: string | null; plateType: string; matchesVisiblePrice?: boolean }>;
         total: number;
         plateTypeCounts: { PRIVATE: number; PUBLIC: number };
         auditStatusCounts?: { PENDING: number; APPROVED: number };
@@ -421,7 +434,11 @@ export function ReserveHousingTab({
       );
     },
   });
+  const filterSummary = filterError ? undefined : summaryData;
   const batchSalesmanCandidates = filterSummary?.items;
+  const matchingTransferIds = batchSalesmanCandidates
+    ?.filter((row) => row.salesmanMemberId === batchSalesmanForm.oldSalesmanMemberId && row.matchesVisiblePrice !== false)
+    .map((row) => row.id);
 
   /**
    * 「原业务员」候选来自当前可见房源的历史归属，不能复用只含在职 / 试用人员的受限名单；
@@ -665,6 +682,16 @@ export function ReserveHousingTab({
   /** 房源页签自己的批量弹窗：只算房源自己的勾选与列表，不看当前是哪个页签。 */
   const openBatchSalesmanModal = () => {
     setModalError(null);
+    const saved = sessionStorage.getItem(transferStorageKey);
+    if (saved) {
+      const plan: HousingTransferPlan = JSON.parse(saved);
+      setPendingTransfer(plan);
+      setBatchSalesmanForm(plan.assignment);
+      setSelectedIds(plan.batches.flatMap((batch) => batch.ids));
+      setBatchSalesmanOpen(true);
+      return;
+    }
+    setPendingTransfer(null);
     // 已选 ID 可跨页保留，默认原业务员必须从全部已选记录推断；拿不到全量归属时留空，
     // 不能把「当前页推断值」连同所有已选 ID 一起提交，导致未命中原业务员的记录漏改。
     const selectedRows =
@@ -696,87 +723,77 @@ export function ReserveHousingTab({
    * 储备房源的批量修改业务员：提交固定打房源接口、固定 `RESERVE_HOUSING`，
    * 只带房源自己的勾选 id。搬家时这里曾被接成客源接口，B2 就是这条回归的修复。
    */
-  const submitBatchSalesmanForHousings = async (form: {
-    oldSalesmanMemberId: string;
-    newSalesmanMemberId: string;
-    newFollowerMemberId: string;
-    selectedIds: string[];
-    candidates?: Array<{ id: string; salesmanMemberId?: string | null }>;
-  }) => {
+  const submitBatchSalesmanForHousings = async () => {
+    if (transferInFlight.current) return;
     setModalError(null);
-    if (!form.newSalesmanMemberId) {
-      setModalError('请选择目标新业务员');
-      return;
-    }
-    if (form.selectedIds.length === 0 && !form.oldSalesmanMemberId) {
-      setModalError('请至少勾选一条记录或指定原业务员');
-      return;
-    }
-    if (form.oldSalesmanMemberId && form.oldSalesmanMemberId === form.newSalesmanMemberId) {
-      setModalError('新业务员不可与原业务员相同');
-      return;
-    }
-    if (form.selectedIds.length === 0 && !form.candidates) {
-      setModalError('当前筛选结果尚未加载完成，请稍后重试');
-      return;
-    }
-    const ids =
-      form.selectedIds.length > 0
-        ? form.selectedIds
-        : (form.candidates ?? [])
-            .filter((row) => row.salesmanMemberId === form.oldSalesmanMemberId)
-            .map((row) => row.id);
-    if (ids.length === 0) {
-      setModalError('当前列表下未找到该原业务员的可转移线索，请先勾选目标记录或切换筛选条件');
-      return;
-    }
+    if (filterError) return setModalError(filterError);
+    const { oldSalesmanMemberId, newSalesmanMemberId, newFollowerMemberId } = batchSalesmanForm;
+    if (!newSalesmanMemberId) return setModalError('请选择目标新业务员');
+    if (oldSalesmanMemberId === newSalesmanMemberId) return setModalError('新业务员不可与原业务员相同');
+    if (!selectedIds.length && !oldSalesmanMemberId) return setModalError('请至少勾选一条记录或指定原业务员');
+    const ids = selectedIds.length ? selectedIds : matchingTransferIds;
+    if (!ids) return setModalError('当前筛选结果尚未加载完成，请稍后重试');
+    if (!ids.length) return setModalError('当前筛选条件下该原业务员没有可转移线索');
+
+    transferInFlight.current = true;
     setBatchSalesmanSaving(true);
     let updatedCount = 0;
-    const confirmedUpdatedIds: string[] = [];
+    let plan = pendingTransfer;
     try {
-      // 契约上限 200：超过时按 200 拆批，逐批汇总成功数量，避免整批在进入服务前被 400 拒绝。
-      for (const chunkIds of chunkBatchSalesmanIds(ids)) {
-        const res = await apiRequest<{ updatedCount: number; updatedIds?: string[] }>(
+      // 首次发送前冻结每批的 ID、归属与操作标识，刷新页面或摘要也沿用同一请求。
+      plan ??= {
+        assignment: batchSalesmanForm,
+        batches: chunkBatchSalesmanIds(ids).map((chunk) => ({ ids: chunk, operationId: generateIdempotencyKey() })),
+      };
+      sessionStorage.setItem(transferStorageKey, JSON.stringify(plan));
+      setPendingTransfer(plan);
+      for (const batch of plan.batches) {
+        const res = await apiRequest<{ updatedCount: number; updatedIds: string[] }>(
           '/api/v1/crm/reserve-housings/batch-salesman',
           {
             method: 'POST',
-            body: buildBatchSalesmanBody({
-              targetType: 'RESERVE_HOUSING',
-              ids: chunkIds,
-              newSalesmanMemberId: form.newSalesmanMemberId,
-              newFollowerMemberId: form.newFollowerMemberId || undefined,
-              oldSalesmanMemberId: form.oldSalesmanMemberId || undefined,
-            }),
+            body: {
+              ...buildBatchSalesmanBody({
+                targetType: 'RESERVE_HOUSING', ids: batch.ids, newSalesmanMemberId,
+                newFollowerMemberId: newFollowerMemberId || undefined,
+                oldSalesmanMemberId: oldSalesmanMemberId || undefined,
+              }),
+              operationId: batch.operationId,
+            },
           },
         );
         updatedCount += res.data.updatedCount;
-        confirmedUpdatedIds.push(...(res.data.updatedIds ?? chunkIds));
+        plan = { ...plan, batches: plan.batches.slice(1) };
+        if (plan.batches.length) sessionStorage.setItem(transferStorageKey, JSON.stringify(plan));
+        else sessionStorage.removeItem(transferStorageKey);
       }
+      setPendingTransfer(null);
       setBatchSalesmanOpen(false);
       setSelectedIds([]);
       onNotice(`批量修改业务员成功：已转移 ${updatedCount} 条储备房源`);
+    } catch (err) {
+      if (plan) {
+        setPendingTransfer(plan);
+        const remainingIds = plan.batches.flatMap((batch) => batch.ids);
+        setSelectedIds(remainingIds);
+        setModalError(`${(err as Error).message}；已成功转移 ${updatedCount} 条，剩余 ${remainingIds.length} 条未完成确认`);
+      } else {
+        setModalError((err as Error).message);
+      }
+    } finally {
+      transferInFlight.current = false;
+      setBatchSalesmanSaving(false);
+    }
+    try {
       await onRefresh();
     } catch (err) {
-      // 部分批次已成功：保留未确认成功的项，刷新实际状态后只让用户重试剩余项。
-      const confirmed = new Set(confirmedUpdatedIds);
-      const remainingIds = ids.filter((id) => !confirmed.has(id));
-      setSelectedIds(remainingIds);
-      await onRefresh();
-      setModalError(
-        `${(err as Error).message}；已成功转移 ${confirmed.size} 条，剩余 ${remainingIds.length} 条未完成，请仅重试剩余项`,
-      );
-    } finally {
-      setBatchSalesmanSaving(false);
+      onError((err as Error).message);
     }
   };
 
   const handleSubmitBatchSalesman = async (e: React.FormEvent) => {
     e.preventDefault();
-    await submitBatchSalesmanForHousings({
-      ...batchSalesmanForm,
-      selectedIds,
-      candidates: batchSalesmanCandidates,
-    });
+    await submitBatchSalesmanForHousings();
   };
 
   const activeRowForMenu = openRowMenu ? filteredHousings.find((r) => r.id === openRowMenu.id) || null : null;
@@ -989,12 +1006,14 @@ export function ReserveHousingTab({
 
   return (
     <>
+      {filterError && <p role="alert" className="px-4 py-2 text-sm text-red-700">{filterError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e5eaf2] bg-white px-4">
         {tabButtons}
         <div className="flex flex-wrap items-center gap-2 py-1.5">
           {canBatchSalesman && (
             <button
               type="button"
+              disabled={Boolean(filterError)}
               onClick={openBatchSalesmanModal}
               className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
             >
@@ -1051,6 +1070,7 @@ export function ReserveHousingTab({
           </button>
           <button
             type="button"
+            disabled={Boolean(filterError)}
             onClick={() => void handleExport()}
             className="mw-btn-secondary inline-flex h-[32px] items-center gap-1 px-2.5 text-[12px]"
           >
@@ -1786,6 +1806,7 @@ export function ReserveHousingTab({
               <button
                 type="button"
                 aria-label="关闭批量修改业务员"
+                disabled={batchSalesmanSaving}
                 onClick={() => setBatchSalesmanOpen(false)}
                 className="rounded p-1 text-[#8b8fa3]"
               >
@@ -1798,13 +1819,17 @@ export function ReserveHousingTab({
             )}
 
             <div className="rounded-[10px] border border-[#bfd6ff] bg-[#e4eeff]/50 px-3 py-2 text-[12px] text-[#185bb1] tabular-nums">
-              当前已勾选 <strong>{selectedIds.length}</strong> 条储备房源；若未勾选则自动选中当前列表中所选「原业务员」的全部房源。
+              {selectedIds.length ? <>当前已勾选 <strong>{selectedIds.length}</strong> 条储备房源。</>
+                : <>当前筛选范围内，该原业务员匹配 <strong>{matchingTransferIds?.length ?? '—'}</strong> 条储备房源（含其他页）。
+                  {(filters.priceMin || filters.priceMax) && '仅移交可核实报价符合区间的房源。'}</>}
+              {pendingTransfer && '继续提交将确认上次操作的剩余批次。'}
             </div>
 
             <label className="block space-y-1">
               <span className="text-[11.5px] text-[#526077]">原业务员（选填，未勾选时按当前列表该业务员房源转移）</span>
               <MwSelect
                 aria-label="原业务员"
+                disabled={Boolean(pendingTransfer) || batchSalesmanSaving}
                 size="sm"
                 value={batchSalesmanForm.oldSalesmanMemberId}
                 onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, oldSalesmanMemberId: e.target.value })}
@@ -1823,6 +1848,7 @@ export function ReserveHousingTab({
               <span className="text-[11.5px] text-[#526077]">目标新业务员 *</span>
               <MwSelect
                 aria-label="目标新业务员"
+                disabled={Boolean(pendingTransfer) || batchSalesmanSaving}
                 size="sm"
                 value={batchSalesmanForm.newSalesmanMemberId}
                 onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, newSalesmanMemberId: e.target.value })}
@@ -1841,6 +1867,7 @@ export function ReserveHousingTab({
               <span className="text-[11.5px] text-[#526077]">目标跟进人（选填，留空跟随新业务员）</span>
               <MwSelect
                 aria-label="目标跟进人"
+                disabled={Boolean(pendingTransfer) || batchSalesmanSaving}
                 size="sm"
                 value={batchSalesmanForm.newFollowerMemberId}
                 onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, newFollowerMemberId: e.target.value })}
@@ -1856,10 +1883,18 @@ export function ReserveHousingTab({
             </label>
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setBatchSalesmanOpen(false)} className="mw-btn mw-btn-outline">
+              {pendingTransfer && !batchSalesmanSaving && (
+                <button type="button" className="mw-btn mw-btn-outline" onClick={() => {
+                  sessionStorage.removeItem(transferStorageKey);
+                  setPendingTransfer(null);
+                  setSelectedIds([]);
+                  setBatchSalesmanOpen(false);
+                }}>结束本次移交</button>
+              )}
+              <button type="button" disabled={batchSalesmanSaving} onClick={() => setBatchSalesmanOpen(false)} className="mw-btn mw-btn-outline">
                 取消
               </button>
-              <button type="submit" disabled={batchSalesmanSaving} className="mw-btn mw-btn-primary">
+              <button type="submit" disabled={batchSalesmanSaving || Boolean(filterError)} className="mw-btn mw-btn-primary">
                 {batchSalesmanSaving ? '转移中...' : '确认批量修改'}
               </button>
             </div>

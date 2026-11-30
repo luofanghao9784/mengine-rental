@@ -34,7 +34,8 @@ interface FilterSummaryMock {
 let housingPageMock: HousingPageMock;
 let filterSummaryMock: FilterSummaryMock;
 
-vi.mock('@/lib/api', () => ({
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
   apiRequest,
   apiDownloadFile: vi.fn(),
 }));
@@ -117,6 +118,7 @@ const APPROVED_ROW: ReserveHousingRow = {
 const LEGACY_UNASSIGNED_ROW: ReserveHousingRow = {
   ...MASKED_ROW,
   id: '11111111-cccc-4111-8111-111111111111',
+  suitableTypes: null,
   propertyAddress: '测试-勿用 旧行空业务员C',
   doorNumber: 'C-101',
   ownerSurname: '测试-勿用 王五',
@@ -636,6 +638,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(body.remark).toBe('测试-勿用 只改备注保持未分配');
     // 未改业务员就不发送该键，库里的「未分配」不会被旧草稿写回。
     expect(Object.prototype.hasOwnProperty.call(body, 'salesmanMemberId')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(body, 'suitableTypes')).toBe(false);
   });
 
   it('区域筛选项来自独立候选接口，不依赖当前页 items', async () => {
@@ -932,15 +935,24 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       );
     expect(batchCallsAfterFailure()).toHaveLength(2);
 
-    // 重试只提交第二批剩余的那 1 条，不再把已成功的 200 条重复写入。
+    // 刷新页面后重新打开同一操作，仍应使用第二批最初的标识和归属。
+    act(() => root!.unmount());
+    container!.remove();
+    ({ container, root } = renderTab({ onNotice, onRefresh }));
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    const restoredForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(restoredForm.textContent).toMatch(/确认上次操作的剩余批次/);
     await act(async () => {
-      buttonByText(batchForm, '确认批量修改').click();
+      buttonByText(restoredForm, '确认批量修改').click();
     });
     await settle(10);
     const retryCalls = batchCallsAfterFailure();
     expect(retryCalls).toHaveLength(3);
     const retryBody = retryCalls[2]?.[1]?.body as { ids: string[] };
     expect(retryBody.ids).toEqual([ids[200]]);
+    expect(retryCalls[1]![1].body.operationId).toMatch(/^[\da-f-]{36}$/);
+    expect(retryCalls[1]![1].body.operationId).not.toBe(retryCalls[0]![1].body.operationId);
+    expect(retryCalls[2]![1].body).toEqual(retryCalls[1]![1].body);
     expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 1 条储备房源');
   });
 
@@ -1031,6 +1043,14 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     });
     await settle(3);
     expect(lastHousingQuery()).toContain('page=2');
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(priceMin, '1,500');
+      priceMin.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect((buttonByText(container!, '批量修改业务员') as HTMLButtonElement).disabled).toBe(true);
+    expect((buttonByText(container!, '导出房源') as HTMLButtonElement).disabled).toBe(true);
+    expect(container!.querySelector('[role="alert"]')?.textContent).toMatch(/报价格式有误/);
 
     const createdFrom = container!.querySelector('input[aria-label="更多筛选录入时间起"]') as HTMLInputElement;
     await act(async () => {
