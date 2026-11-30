@@ -124,6 +124,7 @@ export class GovernanceService {
     const snapshot = { ...(payloadSnapshot as Record<string, unknown>) };
     if ('collectCost' in snapshot) snapshot.collectCost = REDACTED_MONEY;
     if ('partsCost' in snapshot) snapshot.partsCost = REDACTED_MONEY;
+    if ('billAmount' in snapshot) snapshot.billAmount = REDACTED_MONEY;
     return snapshot as Prisma.JsonObject;
   }
 
@@ -566,6 +567,28 @@ export class GovernanceService {
           }
         }
       } else if (a.bizScene === 'REPAIR_PRE_AUDIT' && a.bizEntityType === 'RepairWorkOrder') {
+        // 前审快照保存登记时的类型和描述；审批前按当前工单复核，防止按旧内容放行已改写的工单。
+        const currentOrder = await tx.repairWorkOrder.findFirst({
+          where: { id: a.bizEntityId, deletedAt: null },
+          select: { kind: true, description: true },
+        });
+        if (!currentOrder) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
+        }
+        if (nextStatus === 'APPROVED' || nextStatus === 'REJECTED') {
+          const snapshotKind = snap.kind !== undefined && snap.kind !== null ? String(snap.kind) : null;
+          const snapshotDescription = snap.description !== undefined && snap.description !== null ? String(snap.description) : null;
+          if (
+            (snapshotKind !== null && snapshotKind !== currentOrder.kind) ||
+            (snapshotDescription !== null && snapshotDescription !== currentOrder.description.slice(0, 120))
+          ) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '工单类型或描述已修改，原前审决定已失效，请重新发起前审',
+            );
+          }
+        }
         // 只回写仍处于待前审、且没有账单的工单；已入账的工单不得被审批倒退状态。
         if ((nextStatus === 'APPROVED' || nextStatus === 'REJECTED') && !a.storeId) {
           throw new DomainHttpException(
@@ -725,9 +748,15 @@ export class GovernanceService {
           }
           const billAmount = snapshotBillAmount ?? currentBillAmount;
           const direction = currentDirection;
-          const subj =
-            (await tx.feeSubject.findFirst({ where: { groupCode: direction === 'RECEIVABLE' ? '121' : '102', subjectCode: { contains: 'repair' } } })) ??
-            (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
+          const snapshotFeeSubjectId = snap.feeSubjectId ? String(snap.feeSubjectId) : null;
+          const snapshotTradeDate = snap.tradeDate ? String(snap.tradeDate) : null;
+          // 按申请快照出账：科目和交易日期都用申请人当时指定的值，
+          // 旧快照没有这两个键时才回退到默认科目与批准当天。
+          const tradeDate = new Date(`${snapshotTradeDate || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+          const subj = snapshotFeeSubjectId
+            ? await tx.feeSubject.findUnique({ where: { id: snapshotFeeSubjectId } })
+            : (await tx.feeSubject.findFirst({ where: { groupCode: direction === 'RECEIVABLE' ? '121' : '102', subjectCode: { contains: 'repair' } } })) ??
+              (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
           if (!subj || !toDecimal(billAmount).greaterThan(0)) {
             throw new DomainHttpException(
               HttpStatus.BAD_REQUEST,
@@ -749,7 +778,7 @@ export class GovernanceService {
               propertyAddressSnapshot: snapshotAddress || currentAddress,
               houseCodeSnapshot: order.room.houseCode,
               billTerm: `工单审结入账 ${order.orderNo}`,
-              tradeDate: new Date(),
+              tradeDate,
               receivableAmount: billAmount,
               realAmount: '0.00',
               debtAmount: billAmount,
@@ -766,7 +795,7 @@ export class GovernanceService {
               level1Code: subj.groupCode,
               level2Code: subj.subjectCode,
               tradeDirection: direction,
-              itemTradeDate: new Date(),
+              itemTradeDate: tradeDate,
               amount: billAmount,
               costBearingParty: order.responsibility === 'THIRD_PARTY' ? 'SHARED' : order.responsibility,
               remark: `${order.orderNo}：${order.description.slice(0, 120)}`,

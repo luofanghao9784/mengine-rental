@@ -59,6 +59,7 @@ interface WorkOrderRow {
   butlerName?: string | null;
   preAuditApprovalId?: string | null;
   preAuditApprovalVersion?: number | null;
+  preAuditReissueRequired?: boolean;
   responsibility: string;
   collectCost: string;
   partsCost: string;
@@ -345,6 +346,22 @@ function WorkOrdersContent() {
       });
       setDetailOrder(null);
       setStatusNotice(`工单 ${wo.orderNo} 已审核通过`);
+      await refreshOrders();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleReissuePreAudit = async (wo: WorkOrderRow) => {
+    setErrorMsg(null);
+    try {
+      // 房源转店后旧店实例不能在新店决定；新店在原工单上重新发起前审。
+      const res = await apiRequest<{ approvalNo: string }>(
+        `/api/v1/work-orders/${wo.id}/reissue-pre-audit`,
+        { method: 'POST' },
+      );
+      setDetailOrder(null);
+      setStatusNotice(`工单 ${wo.orderNo} 已重新发起前审（${res.data.approvalNo}）`);
       await refreshOrders();
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -848,6 +865,20 @@ function WorkOrdersContent() {
                     审核通过
                   </button>
                 )}
+                {detailOrder.orderStatus === 'PRE_AUDIT_PENDING' &&
+                  detailOrder.preAuditReissueRequired &&
+                  canManage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wo = detailOrder;
+                        void handleReissuePreAudit(wo);
+                      }}
+                      className="mw-btn mw-btn-primary"
+                    >
+                      重新发起前审
+                    </button>
+                  )}
                 {detailOrder.orderStatus === 'SUBMITTED' && (
                   <button
                     type="button"

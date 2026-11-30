@@ -11,6 +11,7 @@ import {
   assertWorkOrderMemberEligible,
   buildPrimaryRoomOperationalScopeWhere,
   isUnrestrictedScope,
+  lockRoomForUpdate,
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { buildQftExcelBuffer } from '../../common/excel.util';
@@ -1365,16 +1366,55 @@ export class QftLeaseExtensionsService {
       const task = await tx.patrolTask.findFirst({ where: { id } });
       if (!task) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务不存在');
       await this.assertPatrolTaskInScope(tx, tenant, task);
-      if (task.convertedWorkOrderId) {
+
+      // 先条件占用转单标记：两个并发转换只有一个能命中，另一个整笔回滚，
+      // 避免两张维修单同时保存、任务只保留最后一个 ID。
+      const workOrderId = randomUUID();
+      const claimed = await tx.patrolTask.updateMany({
+        where: { id: task.id, convertedWorkOrderId: null },
+        data: { convertedWorkOrderId: workOrderId },
+      });
+      if (claimed.count === 0) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '该巡房隐患已转为维修工单，请勿重复转单');
       }
-      const targetRoom =
-        (task.roomId ? await tx.room.findFirst({ where: { id: task.roomId, deletedAt: null } }) : null) ??
-        (await tx.room.findFirst({
-          where: {
-            AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { deletedAt: null }],
-          },
-        }));
+
+      // 选房必须限定任务房源：原房间还在时只能用它；原房间已删除时，
+      // 只允许在同一任务房源内回退，不能取操作者范围内的任意房间。
+      let targetRoomId: string | null = null;
+      if (task.roomId) {
+        const recordedRoom = await tx.room.findFirst({
+          where: { id: task.roomId, deletedAt: null },
+          select: { id: true },
+        });
+        if (recordedRoom) {
+          const scopedRoom = await tx.room.findFirst({
+            where: { AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { id: recordedRoom.id }] },
+            select: { id: true },
+          });
+          if (!scopedRoom) {
+            throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务关联房间超出数据权限范围');
+          }
+          targetRoomId = scopedRoom.id;
+        }
+      }
+      if (!targetRoomId && task.housingId) {
+        const fallbackRoom = await tx.room.findFirst({
+          where: { AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { housingId: task.housingId, deletedAt: null }] },
+          orderBy: [{ roomNumber: 'asc' }],
+          select: { id: true },
+        });
+        targetRoomId = fallbackRoom?.id ?? null;
+      }
+      if (!targetRoomId) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '巡房任务未关联有效房源房间，无法转为维修工单',
+        );
+      }
+      // 与新建/换房同一把房间锁：转店并发时等待转店落库后再取门店。
+      await lockRoomForUpdate(tx, targetRoomId);
+      const targetRoom = await tx.room.findFirst({ where: { id: targetRoomId } });
       if (!targetRoom) {
         throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '未找到可关联的有效房间');
       }
@@ -1392,6 +1432,7 @@ export class QftLeaseExtensionsService {
       );
       const workOrder = await tx.repairWorkOrder.create({
         data: {
+          id: workOrderId,
           companyId: tenant.companyId,
           orderNo,
           storeId: targetRoom.storeId,
@@ -1408,11 +1449,6 @@ export class QftLeaseExtensionsService {
           dispatcherMemberId: tenant.memberId,
           butlerMemberId: resolvedButlerId,
         },
-      });
-
-      await tx.patrolTask.update({
-        where: { id: task.id },
-        data: { convertedWorkOrderId: workOrder.id },
       });
 
       await appendAuditLog(tx, {

@@ -35,6 +35,7 @@ import {
   buildPrimaryRoomOperationalScopeWhere,
   isStoreIdInTenantScope,
   isUnrestrictedScope,
+  lockRoomForUpdate,
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
@@ -160,21 +161,46 @@ function normalizeWorkOrderMoney(value: string | undefined, label: string): stri
 /**
  * 待入账审批期间财务口径锁定：PATCH 编辑与完工流转必须共用同一套判断，
  * 否则可以从完工表单改费用，却仍绑定旧申请快照，导致批准/驳回全部回滚。
+ *
+ * 无金额查看权的角色不得用「提交值与真实费用是否相同」的冲突差异确认被遮蔽金额；
+ * 只要待批请求携带金额字段，一律返回同一个冲突，结果与真实金额无关。
  */
 function assertPendingFinanceFieldsUnchanged(
   existing: { creditPostStatus: string },
   pendingCreditPostApprovals: number,
+  moneyVisible: boolean,
+  moneyFieldsSubmitted: boolean,
   changed: boolean,
 ): void {
   const hasPendingCreditPost =
     existing.creditPostStatus === 'PENDING_POST' || pendingCreditPostApprovals > 0;
-  if (hasPendingCreditPost && changed) {
-    throw new DomainHttpException(
-      HttpStatus.CONFLICT,
-      ERROR_CODES.STATE_TRANSITION_INVALID,
-      '待入账审批期间不可修改责任方、费用或房间，请先完成或撤回申请',
-    );
-  }
+  if (!hasPendingCreditPost) return;
+  if (!moneyVisible && moneyFieldsSubmitted) throwPendingFinanceLocked();
+  if (changed) throwPendingFinanceLocked();
+}
+
+function throwPendingFinanceLocked(): never {
+  throw new DomainHttpException(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.STATE_TRANSITION_INVALID,
+    '待入账审批期间不可修改责任方、费用或房间，请先完成或撤回申请',
+  );
+}
+
+/**
+ * 入账锁定必须同时认入账标志和关联账单，不能只看业务状态；
+ * 兼容历史上已生成账单但业务状态尚未推进到 POSTED_TO_FINANCE 的工单。
+ */
+function workOrderFinanceLocked(order: {
+  creditPostStatus: string;
+  financeBillId: string | null;
+  orderStatus: string;
+}): boolean {
+  return (
+    order.creditPostStatus === 'POSTED' ||
+    Boolean(order.financeBillId) ||
+    order.orderStatus === 'POSTED_TO_FINANCE'
+  );
 }
 
 function statMonthRange(statMonth: string): { gte: Date; lt: Date } {
@@ -332,6 +358,113 @@ export class OperationsService {
     };
   }
 
+  /**
+   * 审核门规则按工单房间生效：先取企业、小区、门店、房间四级配置，
+   * 再按房间业务类型过滤，最后从宽到窄合并。保存时写入的 businessType
+   * 必须在这里真正参与过滤，否则限定整租的规则会误用到合租/集中房源。
+   */
+  private async resolveAuditGatePayload(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    room: { id: string; storeId: string; businessType: string; communityId: string },
+  ): Promise<Record<string, unknown>> {
+    const rows = await tx.businessRuleConfig.findMany({
+      where: {
+        companyId: tenant.companyId,
+        ruleDomain: 'AUDIT_GATE',
+        ruleKey: 'contract_gates',
+        OR: [
+          { scopeType: 'COMPANY', scopeId: tenant.companyId },
+          { scopeType: 'COMMUNITY', scopeId: room.communityId },
+          { scopeType: 'STORE', scopeId: room.storeId },
+          { scopeType: 'ROOM', scopeId: room.id },
+        ],
+      },
+      select: { scopeType: true, scopeId: true, businessType: true, rulePayload: true },
+    });
+    const rank: Record<string, number> = { COMPANY: 0, COMMUNITY: 1, STORE: 2, ROOM: 3 };
+    const applicable = rows
+      .filter((row) => !row.businessType || row.businessType === room.businessType)
+      .sort((a, b) => (rank[a.scopeType] ?? 9) - (rank[b.scopeType] ?? 9));
+    const merged: Record<string, unknown> = {};
+    for (const row of applicable) {
+      if (row.rulePayload && typeof row.rulePayload === 'object' && !Array.isArray(row.rulePayload)) {
+        Object.assign(merged, row.rulePayload as Record<string, unknown>);
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * 兜底收结因房源资料变化而永远无法回写的待批入账实例。
+   * 正常门牌号修改会在房源更新事务里收结；这里覆盖其它改地址路径或旧数据，
+   * 让员工可以按当前资料重新申请，而不是被旧实例永久卡住。
+   */
+  private async cancelStaleCreditPostApprovals(
+    tx: Prisma.TransactionClient,
+    order: {
+      id: string;
+      storeId: string;
+      roomId: string;
+      responsibility: string;
+      collectCost: Prisma.Decimal | string;
+      partsCost: Prisma.Decimal | string;
+      room: { roomNumber: string; houseCode: string; housing: { doorNumber: string | null; community: { communityName: string } } };
+    },
+  ): Promise<void> {
+    const pending = await tx.approvalInstance.findMany({
+      where: {
+        bizScene: 'REPAIR_CREDIT_POST',
+        bizEntityType: 'RepairWorkOrder',
+        bizEntityId: order.id,
+        auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+      },
+      select: { id: true, payloadSnapshot: true },
+    });
+    if (pending.length === 0) return;
+    const currentAddress = `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`;
+    const currentBillAmount = workOrderBillAmount({
+      responsibility: order.responsibility as 'COMPANY' | 'TENANT' | 'LANDLORD' | 'THIRD_PARTY',
+      collectCost: order.collectCost,
+      partsCost: order.partsCost,
+    });
+    const currentDirection = workOrderBillDirection(
+      order.responsibility as 'COMPANY' | 'TENANT' | 'LANDLORD' | 'THIRD_PARTY',
+    );
+    const staleIds = pending
+      .filter((approval) => {
+        const snap =
+          approval.payloadSnapshot && typeof approval.payloadSnapshot === 'object' && !Array.isArray(approval.payloadSnapshot)
+            ? (approval.payloadSnapshot as Record<string, unknown>)
+            : {};
+        return (
+          (snap.address !== undefined && String(snap.address) !== currentAddress) ||
+          (snap.storeId !== undefined && String(snap.storeId) !== order.storeId) ||
+          (snap.roomId !== undefined && String(snap.roomId) !== order.roomId) ||
+          (snap.direction !== undefined && String(snap.direction) !== currentDirection) ||
+          (snap.responsibility !== undefined && String(snap.responsibility) !== order.responsibility) ||
+          (snap.billAmount !== undefined && toMoneyStr(String(snap.billAmount)) !== currentBillAmount) ||
+          (snap.collectCost !== undefined && toMoneyStr(String(snap.collectCost)) !== toMoneyStr(order.collectCost)) ||
+          (snap.partsCost !== undefined && toMoneyStr(String(snap.partsCost)) !== toMoneyStr(order.partsCost))
+        );
+      })
+      .map((approval) => approval.id);
+    if (staleIds.length === 0) return;
+    await tx.approvalInstance.updateMany({
+      where: { id: { in: staleIds }, auditStatus: { in: ['PENDING', 'IN_REVIEW'] } },
+      data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+    });
+    // 同一事务内收结当前待批记录，不推进版本，保证调用方可以用申请时拿到的版本重新申请。
+    await tx.repairWorkOrder.updateMany({
+      where: {
+        id: order.id,
+        creditPostStatus: 'PENDING_POST',
+        OR: [{ creditPostApprovalId: { in: staleIds } }, { creditPostApprovalId: null }],
+      },
+      data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null },
+    });
+  }
+
   async getWorkOrderSummary(tenant: TenantContext, filters: WorkOrderListFilters = {}) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const orders = await tx.repairWorkOrder.findMany({
@@ -341,6 +474,7 @@ export class OperationsService {
           source: true,
           kind: true,
           orderStatus: true,
+          storeId: true,
           preAuditStatus: true,
           creditPostStatus: true,
           collectCost: true,
@@ -357,14 +491,19 @@ export class OperationsService {
               bizScene: { in: ['REPAIR_CREDIT_POST', 'REPAIR_PRE_AUDIT'] },
               auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
             },
-            select: { bizEntityId: true, bizScene: true },
+            select: { bizEntityId: true, bizScene: true, storeId: true },
           })
         : [];
+      const orderStoreById = new Map(orders.map((order) => [order.id, order.storeId]));
+      // 房源转店后旧店审批实例仍在原店，不能计入新店待批，也不能被新店列表当作可决定实例。
+      const actionablePendingApprovals = pendingApprovals.filter(
+        (approval) => approval.storeId === orderStoreById.get(approval.bizEntityId),
+      );
       const pendingCreditOrderIds = new Set(
-        pendingApprovals.filter((approval) => approval.bizScene === 'REPAIR_CREDIT_POST').map((approval) => approval.bizEntityId),
+        actionablePendingApprovals.filter((approval) => approval.bizScene === 'REPAIR_CREDIT_POST').map((approval) => approval.bizEntityId),
       );
       const pendingPreAuditOrderIds = new Set(
-        pendingApprovals.filter((approval) => approval.bizScene === 'REPAIR_PRE_AUDIT').map((approval) => approval.bizEntityId),
+        actionablePendingApprovals.filter((approval) => approval.bizScene === 'REPAIR_PRE_AUDIT').map((approval) => approval.bizEntityId),
       );
       const moneyVisible = workOrderMoneyVisible(tenant);
       const collectTotal = redactAggregate(orders.map((o) => ({ amount: o.collectCost, visible: moneyVisible })));
@@ -512,10 +651,13 @@ export class OperationsService {
                 auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
               },
               orderBy: { submittedAt: 'desc' },
-              select: { id: true, bizEntityId: true, version: true },
+              select: { id: true, bizEntityId: true, version: true, storeId: true },
             });
+      const orderStoreIdById = new Map(items.map((order) => [order.id, order.storeId]));
       const pendingApprovalByOrder = new Map<string, { id: string; version: number }>();
       for (const approval of pendingPreAuditApprovals) {
+        // 转店后旧店实例仍挂在原店；新店列表不能返回旧实例 ID/版本，否则会引导审批人回滚。
+        if (approval.storeId !== orderStoreIdById.get(approval.bizEntityId)) continue;
         if (!pendingApprovalByOrder.has(approval.bizEntityId)) {
           pendingApprovalByOrder.set(approval.bizEntityId, {
             id: approval.id,
@@ -613,6 +755,10 @@ export class OperationsService {
             preAuditStatus: o.preAuditStatus,
             preAuditApprovalId: pendingApprovalByOrder.get(o.id)?.id ?? null,
             preAuditApprovalVersion: pendingApprovalByOrder.get(o.id)?.version ?? null,
+            preAuditReissueRequired:
+              o.orderStatus === 'PRE_AUDIT_PENDING' &&
+              o.preAuditStatus === 'PENDING' &&
+              !pendingApprovalByOrder.has(o.id),
             orderStatus: o.orderStatus,
             progressLabel: WORK_ORDER_STATUS_TEXT[o.orderStatus] ?? o.orderStatus,
             dispatcherName: o.dispatcher?.displayName ?? null,
@@ -676,9 +822,12 @@ export class OperationsService {
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      // 先锁房间行：房源转店会更新同一行；锁后再读门店并写入工单，
+      // 保证最终落库门店与写入当时的房间门店一致，不会把新店房间挂到旧店。
+      await lockRoomForUpdate(tx, input.roomId);
       const room = await tx.room.findFirst({
         where: { id: input.roomId, deletedAt: null },
-        include: { housing: { select: { butlerMemberId: true } } },
+        include: { housing: { select: { butlerMemberId: true, communityId: true } } },
       });
       if (!room) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
@@ -715,18 +864,12 @@ export class OperationsService {
         await assertWorkOrderMemberEligible(tx, tenant.companyId, store.id, member.id, member.label);
       }
 
-      const gateConfig = await tx.businessRuleConfig.findUnique({
-        where: {
-          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
-            companyId: tenant.companyId,
-            scopeType: 'COMPANY',
-            scopeId: tenant.companyId,
-            ruleDomain: 'AUDIT_GATE',
-            ruleKey: 'contract_gates',
-          },
-        },
+      const gatePayload = await this.resolveAuditGatePayload(tx, tenant, {
+        id: room.id,
+        storeId: store.id,
+        businessType: room.businessType,
+        communityId: room.housing.communityId,
       });
-      const gatePayload = (gateConfig?.rulePayload || {}) as { repairPreAudit?: boolean };
       const prefix = input.kind === 'CLEANING' ? 'GD-BJ' : input.kind === 'PATROL' ? 'GD-XF' : 'GD-WX';
       const orderNo = `${prefix}-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
       // 通用创建入口只代表员工登记：来源由服务端按入口决定，不能由客户端声明 SYSTEM_AUTO
@@ -831,8 +974,12 @@ export class OperationsService {
       if (existing.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Work order version mismatch');
       }
-      if (existing.creditPostStatus === 'POSTED') {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '已入账的工单不可修改内容与费用');
+      if (workOrderFinanceLocked(existing)) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.CONFLICT,
+          '已入账或已生成关联账单的工单不可修改内容与费用',
+        );
       }
       if (existing.orderStatus === 'CLOSED_ARCHIVED' || existing.orderStatus === 'CANCELLED') {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '已归档或已取消工单不可修改');
@@ -852,6 +999,9 @@ export class OperationsService {
 
       let nextStoreId: string | undefined;
       if (input.roomId && input.roomId !== existing.roomId) {
+        // 换房也要先锁目标房间：目标房间若正在转店，锁会等待转店提交，
+        // 再按锁后的房间门店写入，避免新店房间被换到旧店工单上。
+        await lockRoomForUpdate(tx, input.roomId);
         const room = await tx.room.findFirst({ where: { id: input.roomId, deletedAt: null } });
         if (!room) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Target room not found');
@@ -901,7 +1051,14 @@ export class OperationsService {
         (nextCollectCost !== undefined && nextCollectCost !== toMoneyStr(existing.collectCost)) ||
         (nextPartsCost !== undefined && nextPartsCost !== toMoneyStr(existing.partsCost)) ||
         (input.roomId !== undefined && input.roomId !== existing.roomId);
-      assertPendingFinanceFieldsUnchanged(existing, pendingCreditPostApprovals, financeFieldsChanged);
+      const moneyFieldsSubmitted = input.collectCost !== undefined || input.partsCost !== undefined;
+      assertPendingFinanceFieldsUnchanged(
+        existing,
+        pendingCreditPostApprovals,
+        workOrderMoneyVisible(tenant),
+        moneyFieldsSubmitted,
+        financeFieldsChanged,
+      );
 
       // 人员校验必须在解析出最终人员之后、按最终门店执行，覆盖继承的管家/执行人。
       const finalStoreId = nextStoreId ?? existing.storeId;
@@ -976,6 +1133,23 @@ export class OperationsService {
       }
       const updated = await tx.repairWorkOrder.findUniqueOrThrow({ where: { id: orderId } });
 
+      // 前审快照保存的是登记时的类型与描述；编辑改变这两项后，旧审批决定不再代表当前内容。
+      // 收结旧待批实例，工单仍留在待前审，由本店重新发起前审。
+      const preAuditContentChanged =
+        (input.kind !== undefined && input.kind !== existing.kind) ||
+        (input.description !== undefined && input.description !== existing.description);
+      if (preAuditContentChanged) {
+        await tx.approvalInstance.updateMany({
+          where: {
+            bizScene: 'REPAIR_PRE_AUDIT',
+            bizEntityType: 'RepairWorkOrder',
+            bizEntityId: orderId,
+            auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+          },
+          data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+        });
+      }
+
       const moneyVisible = workOrderMoneyVisible(tenant);
       return {
         id: updated.id,
@@ -999,7 +1173,7 @@ export class OperationsService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
       }
       await this.assertWorkOrderInScope(tx, tenant, existing.id);
-      if (existing.creditPostStatus === 'POSTED') {
+      if (workOrderFinanceLocked(existing)) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.CONFLICT,
@@ -1221,8 +1395,9 @@ export class OperationsService {
           );
         }
         // 已入账工单归档只改状态，禁止借归档改写账单金额或承担方。
+        // 是否已入账不能只看业务状态：已有账单或 creditPostStatus=POSTED 的历史行同样锁定。
         if (
-          existing.orderStatus === 'POSTED_TO_FINANCE' &&
+          workOrderFinanceLocked(existing) &&
           (input.responsibility !== undefined || input.collectCost !== undefined || input.partsCost !== undefined)
         ) {
           throw new DomainHttpException(
@@ -1231,6 +1406,20 @@ export class OperationsService {
             '已入账工单归档不可修改责任方、收租客费或配件花费',
           );
         }
+      }
+
+      const financeLocked = workOrderFinanceLocked(existing);
+      // 非归档流转也不得改写已出账费用或承担方，避免账单与工单口径分离。
+      if (
+        input.nextStatus !== 'CLOSED_ARCHIVED' &&
+        financeLocked &&
+        (input.responsibility !== undefined || input.collectCost !== undefined || input.partsCost !== undefined)
+      ) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '已入账或已生成关联账单的工单不可修改责任方、收租客费或配件花费',
+        );
       }
 
       // 与 PATCH 共用同一套待批财务字段校验；完工交差不能借流转改写申请快照。
@@ -1248,7 +1437,14 @@ export class OperationsService {
         (input.responsibility !== undefined && input.responsibility !== existing.responsibility) ||
         (nextCollectCost !== undefined && nextCollectCost !== toMoneyStr(existing.collectCost)) ||
         (nextPartsCost !== undefined && nextPartsCost !== toMoneyStr(existing.partsCost));
-      assertPendingFinanceFieldsUnchanged(existing, pendingCreditPostApprovals, financeFieldsChanged);
+      const moneyFieldsSubmitted = input.collectCost !== undefined || input.partsCost !== undefined;
+      assertPendingFinanceFieldsUnchanged(
+        existing,
+        pendingCreditPostApprovals,
+        workOrderMoneyVisible(tenant),
+        moneyFieldsSubmitted,
+        financeFieldsChanged,
+      );
 
       // 派单 / 指派时先解析最终执行人，再按工单门店统一校验：
       // 无原执行人且未指定新人时默认当前操作者，同样不得跨店。
@@ -1359,13 +1555,81 @@ export class OperationsService {
     });
   }
 
+  /**
+   * 房源转店后旧店前审实例在新店不可决定；新店需在原工单上重新发起前审。
+   * 同一事务收结旧店待批实例，保留工单本身不变。
+   */
+  async reissuePreAudit(tenant: TenantContext, orderId: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const order = await tx.repairWorkOrder.findFirst({ where: { id: orderId, deletedAt: null } });
+      if (!order) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
+      }
+      await this.assertWorkOrderInScope(tx, tenant, order.id);
+      if (order.orderStatus !== 'PRE_AUDIT_PENDING' || order.preAuditStatus !== 'PENDING') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '仅待前审工单可以重新发起前审',
+        );
+      }
+      const sameStorePending = await tx.approvalInstance.findFirst({
+        where: {
+          bizScene: 'REPAIR_PRE_AUDIT',
+          bizEntityType: 'RepairWorkOrder',
+          bizEntityId: order.id,
+          storeId: order.storeId,
+          auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+        },
+        select: { id: true },
+      });
+      if (sameStorePending) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '本店已有待前审实例，请刷新后处理',
+        );
+      }
+      // 收结旧店或其他门店的失效前审实例，避免残留实例继续出现在原店队列。
+      await tx.approvalInstance.updateMany({
+        where: {
+          bizScene: 'REPAIR_PRE_AUDIT',
+          bizEntityType: 'RepairWorkOrder',
+          bizEntityId: order.id,
+          auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+          storeId: { not: order.storeId },
+        },
+        data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+      });
+      const approval = await tx.approvalInstance.create({
+        data: {
+          companyId: tenant.companyId,
+          approvalNo: `SP-WXQ-${Date.now().toString().slice(-5)}-${randomUUID().slice(0, 3).toUpperCase()}`,
+          bizScene: 'REPAIR_PRE_AUDIT',
+          bizEntityType: 'RepairWorkOrder',
+          bizEntityId: order.id,
+          requiredAuthCode: 'approval:business:decide',
+          storeId: order.storeId,
+          applicantMemberId: tenant.memberId,
+          auditStatus: 'PENDING',
+          payloadSnapshot: {
+            orderNo: order.orderNo,
+            kind: order.kind,
+            description: order.description.slice(0, 120),
+          },
+        },
+      });
+      return { approvalId: approval.id, approvalNo: approval.approvalNo, version: approval.version };
+    });
+  }
+
   async postWorkOrderToFinance(
     tenant: TenantContext,
     orderId: string,
     input: { feeSubjectId?: string; tradeDate?: string; version: number },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const order = await tx.repairWorkOrder.findFirst({
+      let order = await tx.repairWorkOrder.findFirst({
         where: { id: orderId, deletedAt: null },
         include: {
           room: { include: { housing: { include: { community: true } } } },
@@ -1375,6 +1639,18 @@ export class OperationsService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
       }
       await this.assertWorkOrderInScope(tx, tenant, order.id);
+      // 房源地址/门店/房间或费用在申请后变化时，旧快照已无法回写。
+      // 先收结这些失效实例，允许员工按当前资料重新申请，而不是永久卡在待批状态。
+      await this.cancelStaleCreditPostApprovals(tx, order);
+      order = await tx.repairWorkOrder.findFirst({
+        where: { id: orderId, deletedAt: null },
+        include: {
+          room: { include: { housing: { include: { community: true } } } },
+        },
+      });
+      if (!order) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
+      }
       if (order.orderStatus === 'CANCELLED') {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
@@ -1444,18 +1720,14 @@ export class OperationsService {
       }
 
       const addrSnapshot = `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`;
-      const gateConfig = await tx.businessRuleConfig.findUnique({
-        where: {
-          companyId_scopeType_scopeId_ruleDomain_ruleKey: {
-            companyId: tenant.companyId,
-            scopeType: 'COMPANY',
-            scopeId: tenant.companyId,
-            ruleDomain: 'AUDIT_GATE',
-            ruleKey: 'contract_gates',
-          },
-        },
+      // 入账审核门按工单房间的业务类型与门店解析，不能只读公司布尔值。
+      const gatePayload = await this.resolveAuditGatePayload(tx, tenant, {
+        id: order.room.id,
+        storeId: order.room.storeId,
+        businessType: order.room.businessType,
+        communityId: order.room.housing.communityId,
       });
-      const gatePayload = (gateConfig?.rulePayload || {}) as { repairCreditPost?: boolean };
+      const tDateStr = input.tradeDate || new Date().toISOString().slice(0, 10);
       if (gatePayload.repairCreditPost) {
         const approvalId = randomUUID();
         const appliedPending = await tx.repairWorkOrder.updateMany({
@@ -1499,15 +1771,23 @@ export class OperationsService {
               storeId: order.storeId,
               collectCost: toMoneyStr(order.collectCost),
               partsCost: toMoneyStr(order.partsCost),
+              // 申请人指定的交易日期与费用科目随快照保存，批准时按申请口径出账，
+              // 不能用批准当天重新选默认科目，否则跨月批准会落错账期。
+              tradeDate: tDateStr,
+              feeSubjectId: subj.id,
               // 只有本次待批实例可以回写工单；旧实例/残留实例审批时会被拒绝并整体回滚。
               creditPostApprovalId: approvalId,
             },
           },
         });
-        return { pendingApproval: true, approvalId: approval.id, approvalNo: approval.approvalNo, billAmount };
+        return {
+          pendingApproval: true,
+          approvalId: approval.id,
+          approvalNo: approval.approvalNo,
+          billAmount: redactMoney(billAmount, workOrderMoneyVisible(tenant)),
+        };
       }
 
-      const tDateStr = input.tradeDate || new Date().toISOString().slice(0, 10);
       const tDate = new Date(`${tDateStr}T00:00:00Z`);
       const billCode = `ZD-GD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
 
@@ -1602,7 +1882,7 @@ export class OperationsService {
         creditPostStatus: updatedOrder.creditPostStatus,
         financeBillId: bill.id,
         billCode: bill.billCode,
-        billAmount,
+        billAmount: redactMoney(billAmount, workOrderMoneyVisible(tenant)),
         version: updatedOrder.version,
       };
     });

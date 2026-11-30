@@ -4332,6 +4332,36 @@ export class PropertyRegistrationService {
         data: updateData,
       });
 
+      // 门牌号变化会让待入账快照中的地址失效。审批回写会因地址不一致整笔回滚，
+      // 而入账接口原本又拒绝重发。这里在同一事务收结失效申请并把工单退回可重新申请，
+      // 既保留原工单，也允许按当前资料重新提交。
+      const doorNumberChanged =
+        rawInput.doorNumber !== undefined && String(rawInput.doorNumber).trim() !== (existing.doorNumber ?? '');
+      if (doorNumberChanged && existing.rooms.length > 0) {
+        const roomIdsInHousing = existing.rooms.map((room) => room.id);
+        const affectedOrderIds = (
+          await tx.repairWorkOrder.findMany({
+            where: { roomId: { in: roomIdsInHousing }, deletedAt: null },
+            select: { id: true },
+          })
+        ).map((order) => order.id);
+        if (affectedOrderIds.length > 0) {
+          await tx.approvalInstance.updateMany({
+            where: {
+              bizScene: 'REPAIR_CREDIT_POST',
+              bizEntityType: 'RepairWorkOrder',
+              bizEntityId: { in: affectedOrderIds },
+              auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+            },
+            data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+          });
+          await tx.repairWorkOrder.updateMany({
+            where: { id: { in: affectedOrderIds }, creditPostStatus: 'PENDING_POST' },
+            data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null, version: { increment: 1 } },
+          });
+        }
+      }
+
       if (rawInput.butlerMemberId !== undefined) {
         const nextButlerId = (rawInput.butlerMemberId as string | null) ?? null;
         if (nextButlerId !== existing.butlerMemberId) {

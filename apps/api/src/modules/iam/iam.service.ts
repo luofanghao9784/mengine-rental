@@ -677,6 +677,14 @@ export class IamService {
     }
 
     const result = await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      // 与工单创建/派单的人员校验共用同一行锁：先锁离职人员，再扫描并移交存量工单。
+      // 校验方若先拿到锁会先写入新单，本事务随后扫描即可带走；本事务先拿到锁时，
+      // 校验方等待后会读到 RESIGNED 并拒绝，不会把新单留给已离职人员。
+      await tx.$queryRaw`
+        SELECT "id" FROM "company_members"
+        WHERE "id" = ${memberId}::uuid AND "company_id" = ${tenant.companyId}::uuid
+        FOR UPDATE
+      `;
       const target = await tx.companyMember.findUnique({ where: { id: memberId } });
       const successor = await tx.companyMember.findUnique({ where: { id: input.successorMemberId } });
       if (!target || !successor) {

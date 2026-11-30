@@ -402,6 +402,16 @@ export class OperationsController {
     await this.operationsService.deleteWorkOrder(tenant, orderId);
   }
 
+  @Post('work-orders/:orderId/reissue-pre-audit')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
+  reissuePreAudit(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('orderId', ParseUUIDPipe) orderId: string,
+  ) {
+    return this.operationsService.reissuePreAudit(tenant, orderId);
+  }
+
   @Post('work-orders/:orderId/transition')
   @HttpCode(HttpStatus.OK)
   @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)

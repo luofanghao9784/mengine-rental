@@ -32,6 +32,9 @@ export function assertStoreIdInTenantScope(
 /**
  * 工单人员最终写入前的统一校验：必须属于最终工单门店、在职或试用、未停用。
  * 创建、编辑管家、派单执行人、巡房转单都必须走这一组条件。
+ *
+ * 校验与写入必须在同一事务内锁住人员行：离职交接也会先锁同一行再扫描存量工单，
+ * 两种情况因此串行化，不会出现「校验时在职、交接扫描后又把新单留给已离职人员」。
  */
 export async function assertWorkOrderMemberEligible(
   tx: Prisma.TransactionClient,
@@ -41,23 +44,30 @@ export async function assertWorkOrderMemberEligible(
   label: string,
 ): Promise<void> {
   if (!memberId) return;
-  const found = await tx.companyMember.findFirst({
-    where: {
-      id: memberId,
-      companyId,
-      storeId,
-      employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
-      isDisabled: false,
-    },
-    select: { id: true },
-  });
-  if (!found) {
+  const found = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "company_members"
+    WHERE "id" = ${memberId}::uuid
+      AND "company_id" = ${companyId}::uuid
+      AND "store_id" = ${storeId}::uuid
+      AND "employment_status" IN ('ACTIVE', 'PROBATION')
+      AND "is_disabled" = false
+    FOR UPDATE
+  `;
+  if (found.length === 0) {
     throw new DomainHttpException(
       HttpStatus.NOT_FOUND,
       ERROR_CODES.NOT_FOUND,
       `${label}不存在、已调店或已停用`,
     );
   }
+}
+
+/**
+ * 房间行锁：创建/换房先锁目标房间并读取门店，房源转店更新同一行时会被阻塞，
+ * 最终工单门店因此始终等于写入当时的房间门店。
+ */
+export async function lockRoomForUpdate(tx: Prisma.TransactionClient, roomId: string): Promise<void> {
+  await tx.$queryRaw`SELECT "id" FROM "rooms" WHERE "id" = ${roomId}::uuid FOR UPDATE`;
 }
 
 export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Prisma.RoomWhereInput {
