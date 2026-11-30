@@ -50,6 +50,7 @@ export interface ReserveHousingFormState {
   ownerSurname: string;
   ownerSalutation: string;
   propertyAddress: string;
+  propertyCommunityId?: string;
   buildingNo: string;
   floorNo: string;
   unitNo: string;
@@ -246,6 +247,7 @@ export function buildReserveHousingFormBody(
     // 编辑时只有用户明确改过业务员才发送，避免把别人刚改派的新业务员写回旧值。
     ...(salesmanChanged ? { salesmanMemberId: form.salesmanMemberId || null } : {}),
     propertyAddress: form.propertyAddress.trim(),
+    ...(form.propertyCommunityId ? { propertyCommunityId: form.propertyCommunityId } : {}),
     ownerSurname: form.ownerSurname.trim() || null,
     sourceChannelCode: form.sourceChannelCode || null,
     renovationState: form.renovationState.trim() || null,
@@ -303,10 +305,10 @@ export interface ReserveHousingFormModalProps {
   onBusinessTypeChange: (next: 'CENTRALIZED' | 'WHOLE' | 'JOINT') => void;
   plateType: 'PRIVATE' | 'PUBLIC';
   onPlateTypeChange: (next: 'PRIVATE' | 'PUBLIC') => void;
-  stores: Array<{ id: string; storeName: string }>;
+  stores: Array<{ id: string; storeName: string; cityId?: string }>;
   members: Array<{ id: string; displayName: string }>;
   /** 物业地址候选来自本系统小区数据；不写死采集账号小区名。 */
-  propertyOptions?: string[];
+  propertyOptions?: Array<{ id: string; cityId?: string; communityName: string; address?: string }>;
   saving?: boolean;
   error?: string | null;
   /** 「保存并结束」；编辑模式下是保存修改。 */
@@ -431,10 +433,12 @@ export function ReserveHousingFormModal({
     onFormChange({ ...form, trusteeshipInfo: { ...form.trusteeshipInfo, [key]: value } });
   const setSuitable = (value: ReserveHousingSuitableType) => patch({ suitableTypes: [value] });
 
-  const propertySelectOptions =
-    form.propertyAddress && !propertyOptions.includes(form.propertyAddress)
-      ? [form.propertyAddress, ...propertyOptions]
-      : propertyOptions;
+  const storeCityId = stores.find((store) => store.id === form.storeId)?.cityId;
+  const propertySelectOptions = storeCityId
+    ? propertyOptions.filter((option) => option.cityId === storeCityId)
+    : [];
+  const propertyValue = form.propertyCommunityId || form.propertyAddress;
+  const showSavedProperty = propertyValue && !propertySelectOptions.some((option) => option.id === propertyValue);
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#191b2e]/35 p-4">
@@ -463,7 +467,7 @@ export function ReserveHousingFormModal({
                 size="sm"
                 required
                 value={form.storeId}
-                onChange={(e) => patch({ storeId: e.target.value })}
+                onChange={(e) => patch({ storeId: e.target.value, propertyAddress: '', propertyCommunityId: undefined })}
                 className="w-full"
               >
                 <option value="">请选择店面</option>
@@ -550,15 +554,21 @@ export function ReserveHousingFormModal({
                 aria-label="物业地址"
                 size="sm"
                 required
-                value={form.propertyAddress}
+                value={propertyValue}
                 placeholder="请选择物业地址"
-                onChange={(e) => patch({ propertyAddress: e.target.value })}
+                onChange={(e) => {
+                  const property = propertySelectOptions.find((option) => option.id === e.target.value);
+                  patch({ propertyCommunityId: property?.id, propertyAddress: property?.communityName ?? '' });
+                }}
                 className="w-full"
               >
                 <option value="">请选择物业地址</option>
+                {showSavedProperty && <option value={propertyValue}>{form.propertyAddress}</option>}
                 {propertySelectOptions.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
+                  <option key={option.id} value={option.id}>
+                    {propertySelectOptions.some((other) => other.id !== option.id && other.communityName === option.communityName)
+                      ? `${option.communityName}（${option.address}）`
+                      : option.communityName}
                   </option>
                 ))}
               </MwSelect>

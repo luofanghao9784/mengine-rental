@@ -17,6 +17,7 @@ export interface ReserveHousingRow {
   plateType: 'PRIVATE' | 'PUBLIC';
   auditStatus: string;
   propertyAddress: string;
+  propertyCommunityId?: string | null;
   areaName?: string | null;
   businessAreaName?: string | null;
   doorNumber?: string | null;

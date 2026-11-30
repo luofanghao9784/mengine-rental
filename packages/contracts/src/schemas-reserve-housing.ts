@@ -152,6 +152,7 @@ const reserveHousingQftFieldsShape = {
 export const ReserveHousingQftFieldsSchema = z.object(reserveHousingQftFieldsShape);
 
 export const CreateReserveHousingRequestSchema = z.object({
+  propertyCommunityId: uuidSchema.optional(),
   storeId: uuidSchema.optional(),
   groupId: uuidSchema.nullable().optional(),
   businessType: BusinessTypeSchema,
@@ -168,6 +169,7 @@ export const CreateReserveHousingRequestSchema = z.object({
 });
 
 export const UpdateReserveHousingRequestSchema = z.object({
+  propertyCommunityId: uuidSchema.nullable().optional(),
   businessType: BusinessTypeSchema.optional(),
   propertyAddress: z.string().min(2).max(255).optional(),
   ownerSurname: z.string().max(64).nullable().optional(),

@@ -1925,7 +1925,7 @@ export const TransferStoreGroupSchema = z
     message: '请选择目标门店或目标分组',
   });
 
-export const RESERVE_HOUSING_LAYOUT_FILTER_PATTERN = /^\d+室\d+厅$/;
+export const RESERVE_HOUSING_LAYOUT_FILTER_PATTERN = /^(0*(?:20|1[0-9]|[0-9]))室(0*(?:20|1[0-9]|[0-9]))厅$/;
 
 export const ReserveHousingBatchTransferFiltersSchema = z
   .object({
@@ -1946,7 +1946,7 @@ export const ReserveHousingBatchTransferFiltersSchema = z
     layout: z
       .string()
       .trim()
-      .regex(RESERVE_HOUSING_LAYOUT_FILTER_PATTERN, '户型筛选格式不正确，请使用“N室N厅”（例如 2室1厅）')
+      .regex(RESERVE_HOUSING_LAYOUT_FILTER_PATTERN, '户型筛选请使用“N室N厅”（例如 2室1厅），室数和厅数须在 0–20 之间')
       .optional(),
     createdFrom: z.string().trim().min(1).max(32).optional(),
     createdTo: z.string().trim().min(1).max(32).optional(),

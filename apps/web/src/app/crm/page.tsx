@@ -234,6 +234,9 @@ function CrmContent() {
                       groupId: profile.groupId,
                       storeId: profile.storeId,
                       isSuperManager: profile.isSuperManager,
+                      positionId: profile.positionId,
+                      authCodes: profile.authCodes,
+                      fieldMaskingConfig: profile.fieldMaskingConfig,
                       visibleRangePolicy: profile.visibleRangePolicy,
                     }
                   : null

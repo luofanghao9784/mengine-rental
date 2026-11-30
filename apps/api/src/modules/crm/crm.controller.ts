@@ -1,8 +1,9 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 import {
   AUTH_CODES,
   BatchTransferCrmSalesmanSchema,
+  BatchTransferReserveHousingSalesmanSchema,
   ConvertReserveHousingRequestSchema,
   CreateReserveCustomerRequestSchema,
   CreateReserveHousingRequestSchema,
@@ -151,6 +152,7 @@ export class CrmController {
   constructor(private readonly crmService: CrmService) {}
 
   @Get('reserve-housings')
+  @Header('Cache-Control', 'no-store')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   async listReserveHousings(
     @CurrentTenant() tenant: TenantContext,
@@ -206,6 +208,7 @@ export class CrmController {
 
   /** 批量改派候选 / 页脚分项：与列表同筛选，但不受分页限制。 */
   @Get('reserve-housings/filter-summary')
+  @Header('Cache-Control', 'no-store')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   summarizeReserveHousings(
     @CurrentTenant() tenant: TenantContext,
@@ -264,6 +267,18 @@ export class CrmController {
       );
     }
     return this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', body);
+  }
+
+  @Post('reserve-housings/batch-salesman/receipt')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  async verifyReserveHousingTransferReceipt(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(BatchTransferReserveHousingSalesmanSchema))
+    body: ReturnType<typeof BatchTransferReserveHousingSalesmanSchema.parse>,
+  ) {
+    const receipt = await this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', body, true);
+    return { confirmed: receipt !== null };
   }
 
   @Post('reserve-housings')

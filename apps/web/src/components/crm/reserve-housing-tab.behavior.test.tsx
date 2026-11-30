@@ -980,6 +980,9 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     const onRefresh = vi.fn(async () => undefined);
     let failedOnce = false;
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (url === '/api/v1/crm/reserve-housings/filter-summary') {
+        return { data: filterSummaryMock };
+      }
       if (opts?.method === 'POST' && url.includes('batch-salesman')) {
         const body = opts.body as { ids: string[] };
         if (body.ids.length === 1 && !failedOnce) {
@@ -1471,6 +1474,62 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(legacyCall?.[1]?.body?.ids).toEqual([HOUSING_ID]);
   });
 
+  it('恢复时用服务端和回执核验已移出的第一批，核验失败时保留原标识及后续批次', async () => {
+    const firstOperationId = '11111111-1111-4111-8111-111111111120';
+    const laterOperationId = '11111111-1111-4111-8111-111111111121';
+    const storageKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}/default/default`;
+    const plan = JSON.stringify({
+      assignment: { oldSalesmanMemberId: '', newSalesmanMemberId: MEMBER_B_ID, newFollowerMemberId: '' },
+      batches: [
+        { operationId: firstOperationId, ids: [HOUSING_ID] },
+        { operationId: laterOperationId, ids: [CROSS_PAGE_ID] },
+      ],
+      transferredIds: [],
+      skippedIds: [],
+    });
+    sessionStorage.setItem(storageKey, plan);
+    filterSummaryMock.items = [HOUSING_ID, CROSS_PAGE_ID].map((id) => ({
+      id, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE',
+    }));
+    const path = '/api/v1/crm/reserve-housings/batch-salesman';
+    let verifyFailed = false;
+    apiRequest.mockImplementation(async (url: string, opts?: { body?: { ids: string[] } }) => {
+      if (url.endsWith('/filter-summary')) return { data: { items: [{ id: CROSS_PAGE_ID }] } };
+      if (url === `${path}/receipt`) {
+        if (!verifyFailed) {
+          verifyFailed = true;
+          throw new Error('回执查询网络错误');
+        }
+        return { data: { confirmed: true } };
+      }
+      const ids = opts?.body?.ids ?? [];
+      return { data: { updatedCount: ids.length, updatedIds: ids } };
+    });
+
+    ({ container, root } = renderTab());
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const form = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(form.textContent).toContain('已保留原批次');
+    expect((buttonByText(form, '确认批量修改') as HTMLButtonElement).disabled).toBe(true);
+    expect(sessionStorage.getItem(storageKey)).toBe(plan);
+    expect(apiRequest).toHaveBeenCalledWith('/api/v1/crm/reserve-housings/filter-summary');
+    expect(apiRequest.mock.calls.filter(([url]) => url === path)).toHaveLength(0);
+
+    await act(async () => buttonByText(form, '重新核验').click());
+    await settle(4);
+    expect(form.textContent).toContain('确认上次操作的剩余批次');
+    await act(async () => buttonByText(form, '确认批量修改').click());
+    await settle(6);
+    const writes = apiRequest.mock.calls.filter(([url]) => url === path).map(([, opts]) => opts?.body);
+    expect(writes.map((body) => [body?.operationId, body?.ids])).toEqual([
+      [firstOperationId, [HOUSING_ID]],
+      [laterOperationId, [CROSS_PAGE_ID]],
+    ]);
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+  });
+
   it('切换企业后，旧企业未结束的批量改派成功或失败回调均不得把旧勾选与提示写回新页面', async () => {
     const COMPANY_B_ID = '22222222-2222-4222-8222-222222222222';
     const ids = Array.from({ length: 201 }, (_, index) => `66667777-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);
@@ -1567,6 +1626,9 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await pickSelectOption(formB, '目标新业务员', MEMBER_B_ID);
     await act(async () => buttonByText(formB, '确认批量修改').click());
     await settle(2);
+    const companyBKey = `crm.housing-transfer/${COMPANY_B_ID}/${MEMBER_ID}/default/default`;
+    const companyBPlan = sessionStorage.getItem(companyBKey);
+    expect(companyBPlan).not.toBeNull();
 
     act(() => {
       localRoot.render(<ReserveHousingTab {...propsBase} profileCompanyId={COMPANY_ID} />);
@@ -1581,6 +1643,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(onNotice).not.toHaveBeenCalled();
     expect(onRefresh).not.toHaveBeenCalled();
     expect(host.textContent?.includes('批量修改业务员 (')).toBe(false);
+    expect(sessionStorage.getItem(companyBKey)).toBe(companyBPlan);
   });
 
   it('同城同名物业下拉可按地址区分，未勾选时阻断按该同名选项批量移交，勾选具体房源仍可移交', async () => {

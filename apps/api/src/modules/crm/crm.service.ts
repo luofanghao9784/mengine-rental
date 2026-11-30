@@ -293,9 +293,25 @@ interface BatchTransferScopeRecord {
   publicOrPrivate?: number;
   salesmanMemberId: string | null;
   followerMemberId: string | null;
+  businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
+  creatorMemberId?: string | null;
 }
 
-const RESERVE_HOUSING_LAYOUT_CAPTURE_PATTERN = /^(\d+)室(\d+)厅$/;
+type ReserveHousingFilterField = 'purchasePrice' | 'landlordPhone';
+type ReserveHousingFieldContext = { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> };
+type ReserveHousingFilterScopes = Partial<Record<ReserveHousingFilterField, BatchTransferScopeRecord[]>>;
+
+interface BatchTransferReceipt {
+  requestHash: string;
+  ids: string[];
+  updatedCount: number;
+  oldSalesmanMemberId?: string | null;
+  newSalesmanMemberId?: string;
+  newFollowerMemberId?: string | null;
+  workScope?: BatchTransferWorkScopeSnapshot;
+  scopeRecords?: BatchTransferScopeRecord[];
+  filterScopeRecords?: ReserveHousingFilterScopes;
+}
 
 function parseReserveHousingLayoutFilter(
   layout: string | undefined,
@@ -303,17 +319,19 @@ function parseReserveHousingLayoutFilter(
 ): { layoutRooms: number; layoutHalls: number } | null {
   const trimmed = layout?.trim();
   if (!trimmed) return null;
-  if (RESERVE_HOUSING_LAYOUT_FILTER_PATTERN.test(trimmed)) {
-    const match = RESERVE_HOUSING_LAYOUT_CAPTURE_PATTERN.exec(trimmed);
-    if (match) {
-      return { layoutRooms: Number(match[1]), layoutHalls: Number(match[2]) };
+  const match = RESERVE_HOUSING_LAYOUT_FILTER_PATTERN.exec(trimmed);
+  if (match) {
+    const layoutRooms = Number(match[1]);
+    const layoutHalls = Number(match[2]);
+    if ([layoutRooms, layoutHalls].every((count) => Number.isInteger(count) && count >= 0 && count <= 20)) {
+      return { layoutRooms, layoutHalls };
     }
   }
   if (strict) {
     throw new DomainHttpException(
       HttpStatus.BAD_REQUEST,
       ERROR_CODES.VALIDATION_ERROR,
-      '户型筛选格式不正确，批量移交仅支持“N室N厅”（例如 2室1厅）',
+      '户型筛选请使用“N室N厅”（例如 2室1厅），室数和厅数须在 0–20 之间',
     );
   }
   return null;
@@ -347,6 +365,14 @@ function buildBatchWorkScope(tenant: TenantContext): BatchTransferWorkScopeSnaps
     allowedGroupIds: allowedGroups,
     workStoreIds,
   };
+}
+
+function isSameReceiptWorkScope(tenant: TenantContext, previous: BatchTransferWorkScopeSnapshot | undefined): boolean {
+  if (!previous?.dataRange) return false;
+  const current = buildBatchWorkScope(tenant);
+  return (Object.keys(previous) as Array<keyof BatchTransferWorkScopeSnapshot>).every(
+    (key) => JSON.stringify(previous[key]) === JSON.stringify(current[key]),
+  );
 }
 
 function isBatchTargetAuthorizedByTenant(
@@ -406,6 +432,7 @@ function collapseBatchTransferScopeRecords(
         : { publicOrPrivate: row.publicOrPrivate }),
       salesmanMemberId: row.salesmanMemberId ?? null,
       followerMemberId: row.followerMemberId ?? null,
+      ...(row.businessType ? { businessType: row.businessType, creatorMemberId: row.creatorMemberId } : {}),
     };
     const signature = [
       record.storeId,
@@ -414,6 +441,8 @@ function collapseBatchTransferScopeRecords(
       record.publicOrPrivate ?? '',
       record.salesmanMemberId ?? '',
       record.followerMemberId ?? '',
+      record.businessType ?? '',
+      record.creatorMemberId ?? '',
     ].join('|');
     if (seen.has(signature)) continue;
     seen.add(signature);
@@ -853,6 +882,7 @@ export class CrmService {
       auditStatus: r.auditStatus,
       groupId: r.groupId ?? null,
       propertyAddress: r.propertyAddress,
+      propertyCommunityId: r.propertyCommunityId,
       areaName: r.areaName ?? null,
       businessAreaName: r.businessAreaName ?? null,
       doorNumber: r.doorNumber ?? null,
@@ -893,8 +923,8 @@ export class CrmService {
   private buildReserveHousingQftData(
     input: ReserveHousingQftFields,
     existing?: { detailInfo: Prisma.JsonValue | null; trusteeshipInfo: Prisma.JsonValue | null },
-  ): Prisma.ReserveHousingUpdateInput {
-    const data: Prisma.ReserveHousingUpdateInput = {};
+  ): Prisma.ReserveHousingUncheckedUpdateInput {
+    const data: Prisma.ReserveHousingUncheckedUpdateInput = {};
     if (input.areaName !== undefined) data.areaName = input.areaName;
     if (input.businessAreaName !== undefined) data.businessAreaName = input.businessAreaName;
     if (input.doorNumber !== undefined) data.doorNumber = input.doorNumber;
@@ -1076,83 +1106,62 @@ export class CrmService {
     return conditions;
   }
 
-  /**
-   * 物业筛选项标识与同名物业歧义校验：
-   * 传 propertyCommunityId 时校验选项归属并按所属城市精确隔离同名物业；
-   * 批量移交时若当前范围仍存在同名物业（储备房源只存地址文本无法区分），拒绝按筛选移交。
-   */
   private async resolveReserveHousingPropertyFilter(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    filters: Pick<ReserveHousingListFilters, 'propertyCommunityId' | 'propertyAddress' | 'storeId'>,
-    options: { strictForTransfer: boolean },
+    filters: Pick<ReserveHousingListFilters, 'propertyCommunityId' | 'propertyAddress'>,
+    transferScope?: Prisma.ReserveHousingWhereInput,
   ): Promise<Prisma.ReserveHousingWhereInput[]> {
-    const propertyCommunityId = filters.propertyCommunityId?.trim();
+    let propertyCommunityId = filters.propertyCommunityId?.trim();
     const propertyAddress = filters.propertyAddress?.trim();
-    if (propertyCommunityId) {
-      const selected = await tx.propertyCommunity.findFirst({
-        where: { id: propertyCommunityId, companyId: tenant.companyId, deletedAt: null },
-        select: { id: true, cityId: true, communityName: true },
+    if (!propertyCommunityId && propertyAddress && transferScope) {
+      const matchingCommunities = await tx.propertyCommunity.findMany({
+        where: { companyId: tenant.companyId, communityName: propertyAddress },
+        select: { id: true },
+        take: 2,
       });
-      if (!selected) {
-        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选物业不存在');
-      }
-      if (propertyAddress && propertyAddress !== selected.communityName) {
+      if (matchingCommunities.length > 1) {
         throw new DomainHttpException(
           HttpStatus.BAD_REQUEST,
           ERROR_CODES.VALIDATION_ERROR,
-          '物业选项与物业名称不一致',
+          '存在多个同名物业，请指定物业或勾选具体房源后再批量移交',
         );
       }
-      if (options.strictForTransfer) {
-        const sameCityCount = await tx.propertyCommunity.count({
-          where: {
-            companyId: tenant.companyId,
-            cityId: selected.cityId,
-            communityName: selected.communityName,
-            deletedAt: null,
-          },
-        });
-        if (sameCityCount > 1) {
-          throw new DomainHttpException(
-            HttpStatus.BAD_REQUEST,
-            ERROR_CODES.VALIDATION_ERROR,
-            '当前城市存在多个同名物业，储备房源仅保存物业文本无法区分，请勾选具体房源后再批量移交',
-          );
-        }
-      }
-      return [{ propertyAddress: selected.communityName }, { store: { cityId: selected.cityId } }];
+      propertyCommunityId = matchingCommunities[0]?.id;
     }
+    if (!propertyCommunityId) return propertyAddress ? [{ propertyAddress }] : [];
 
-    if (!propertyAddress) return [];
-
-    if (options.strictForTransfer) {
-      const matchingCommunities = await tx.propertyCommunity.findMany({
-        where: { companyId: tenant.companyId, communityName: propertyAddress, deletedAt: null },
-        select: { id: true, cityId: true },
+    const selected = transferScope
+      ? await this.lockActivePropertyCommunity(tx, tenant.companyId, propertyCommunityId)
+      : await tx.propertyCommunity.findFirst({
+          where: { id: propertyCommunityId, companyId: tenant.companyId, deletedAt: null },
+          select: { cityId: true, communityName: true },
+        });
+    if (!selected) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选物业不存在');
+    }
+    if (propertyAddress && propertyAddress !== selected.communityName) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '物业选项与物业名称不一致');
+    }
+    const legacyAddress = { propertyCommunityId: null, propertyAddress: selected.communityName };
+    if (transferScope) {
+      const unlinkedHousing = await tx.reserveHousing.findFirst({
+        where: { AND: [transferScope, legacyAddress] },
+        select: { id: true },
       });
-      if (matchingCommunities.length > 1) {
-        const activeStores = await tx.storeFront.findMany({
-          where: {
-            companyId: tenant.companyId,
-            deletedAt: null,
-            ...workStoreWhere(tenant, filters.storeId),
-          },
-          select: { cityId: true },
-        });
-        const activeCityIds = new Set(activeStores.map((store) => store.cityId));
-        const inScopeCommunities = matchingCommunities.filter((item) => activeCityIds.has(item.cityId));
-        if (inScopeCommunities.length > 1) {
-          throw new DomainHttpException(
-            HttpStatus.BAD_REQUEST,
-            ERROR_CODES.VALIDATION_ERROR,
-            '当前工作范围存在多个同名物业，无法仅凭物业名称区分，请指定唯一物业或勾选具体房源后再批量移交',
-          );
-        }
+      if (unlinkedHousing) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '存在同名地址未绑定物业，请勾选具体房源后再批量移交',
+        );
       }
+      return [{ propertyCommunityId }];
     }
-
-    return [{ propertyAddress }];
+    return [{ OR: [
+      { propertyCommunityId },
+      { ...legacyAddress, store: { cityId: selected.cityId } },
+    ] }];
   }
 
   private async reserveHousingQuery(
@@ -1160,9 +1169,7 @@ export class CrmService {
   ) {
     const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
     const priceWhere = this.buildReserveHousingPriceFilterCondition(tenant, priceCtx, filters);
-    const propertyConditions = await this.resolveReserveHousingPropertyFilter(tx, tenant, filters, {
-      strictForTransfer: false,
-    });
+    const propertyConditions = await this.resolveReserveHousingPropertyFilter(tx, tenant, filters);
     const conditions = [
       this.buildReserveHousingScopeWhere(tenant),
       workStoreWhere(tenant, filters.storeId),
@@ -1202,34 +1209,29 @@ export class CrmService {
     tenant: TenantContext,
     filters: ReserveHousingBatchTransferFilters,
     writeScope: Prisma.ReserveHousingWhereInput,
+    fieldContexts: Partial<Record<ReserveHousingFilterField, ReserveHousingFieldContext>>,
   ): Promise<Prisma.ReserveHousingWhereInput> {
     assertReserveHousingDateFilters(filters);
-    const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
-    const strictPriceWhere = this.buildReserveHousingStrictPriceFilterCondition(tenant, priceCtx, filters);
-    const propertyConditions = await this.resolveReserveHousingPropertyFilter(tx, tenant, filters, {
-      strictForTransfer: true,
-    });
+    const priceCtx = fieldContexts.purchasePrice;
+    const strictPriceWhere = priceCtx ? this.buildReserveHousingStrictPriceFilterCondition(tenant, priceCtx, filters) : null;
     const conditions: Prisma.ReserveHousingWhereInput[] = [
       writeScope,
       workStoreWhere(tenant, filters.storeId),
-      ...propertyConditions,
       ...this.buildReserveHousingFilterConditions(
         { ...filters, onlyMineMemberId: tenant.memberId },
         strictPriceWhere,
         true,
       ),
     ];
+    const propertyConditions = await this.resolveReserveHousingPropertyFilter(tx, tenant, filters, { AND: conditions });
+    conditions.push(...propertyConditions);
     const phone = filters.ownerPhone?.replace(/\s+/g, '');
     if (phone) {
       const masked = phone.includes('*');
       conditions.push({ ownerPhoneMasked: masked ? phone : maskPhone(phone) });
       if (!masked) {
-        const canSearch = tenant.isSuperManager || evaluateFieldPermissions(tenant).viewHousePhone;
-        const phoneCtx = canSearch && !tenant.isSuperManager
-          ? await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId) : null;
-        const visibility = this.buildReserveHousingFieldVisibilityWhere(tenant, {
-          enabled: Boolean(canSearch), coreCtx: phoneCtx ?? priceCtx.coreCtx,
-        }, 'landlordPhone');
+        const phoneCtx = fieldContexts.landlordPhone;
+        const visibility = phoneCtx && this.buildReserveHousingFieldVisibilityWhere(tenant, phoneCtx, 'landlordPhone');
         conditions.push(visibility ?? { id: { in: [] } });
         const candidates = await tx.reserveHousing.findMany({
           where: { AND: conditions }, select: { ownerPhoneEncrypted: true },
@@ -1244,6 +1246,46 @@ export class CrmService {
       }
     }
     return { AND: conditions };
+  }
+
+  private async loadBatchFilterFieldContexts(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    filters: ReserveHousingBatchTransferFilters | undefined,
+  ): Promise<Partial<Record<ReserveHousingFilterField, ReserveHousingFieldContext>>> {
+    const contexts: Partial<Record<ReserveHousingFilterField, ReserveHousingFieldContext>> = {};
+    if (filters?.priceMin || filters?.priceMax) {
+      contexts.purchasePrice = await this.loadReserveHousingPriceContext(tx, tenant);
+    }
+    const phone = filters?.ownerPhone?.replace(/\s+/g, '');
+    if (phone && !phone.includes('*')) {
+      const enabled = tenant.isSuperManager || evaluateFieldPermissions(tenant).viewHousePhone === true;
+      contexts.landlordPhone = {
+        enabled,
+        coreCtx: enabled
+          ? await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId)
+          : { companyCoreConfig: {} as never, positionCorePerms: {} as never },
+      };
+    }
+    return contexts;
+  }
+
+  private canUseBatchFilterField(
+    tenant: TenantContext,
+    ctx: ReserveHousingFieldContext,
+    field: ReserveHousingFilterField,
+    row?: BatchTransferScopeRecord,
+  ): boolean {
+    if (tenant.isSuperManager) return true;
+    if (!ctx.enabled) return false;
+    const businessTypes = row?.businessType ? [row.businessType] : (['CENTRALIZED', 'WHOLE', 'JOINT'] as const);
+    return businessTypes.every((businessType) =>
+      canAccessCoreField(tenant, ctx.coreCtx, businessType, 'LANDLORD', field, {
+        isCreator: field === 'landlordPhone' && row?.creatorMemberId === tenant.memberId,
+        isSalesman: row?.salesmanMemberId === tenant.memberId,
+        isButler: row?.followerMemberId === tenant.memberId,
+      }),
+    );
   }
 
   async listReserveHousings(
@@ -1294,7 +1336,7 @@ export class CrmService {
       const { where, priceCtx } = await this.reserveHousingQuery(tx, tenant, filters);
       const rows = await tx.reserveHousing.findMany({
         where,
-        select: { id: true, salesmanMemberId: true, followerMemberId: true, businessType: true, plateType: true, auditStatus: true },
+        select: { id: true, salesmanMemberId: true, followerMemberId: true, businessType: true, plateType: true, auditStatus: true, propertyCommunityId: true },
         orderBy: { createdAt: 'desc' },
       });
       const plateTypeCounts = { PRIVATE: 0, PUBLIC: 0 };
@@ -1320,6 +1362,7 @@ export class CrmService {
           salesmanMemberId: row.salesmanMemberId ?? null,
           salesmanName: row.salesmanMemberId ? salesmanName.get(row.salesmanMemberId) ?? null : null,
           plateType: row.plateType,
+          propertyCommunityId: row.propertyCommunityId,
           ...(filters.priceMin || filters.priceMax ? {
             matchesVisiblePrice: this.isReserveHousingPriceVisibleForRow(tenant, priceCtx, row),
           } : {}),
@@ -1614,6 +1657,35 @@ export class CrmService {
     });
   }
 
+  private async lockActivePropertyCommunity(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    communityId: string,
+    storeId?: string,
+  ) {
+    const [community] = await tx.$queryRaw<Array<{ cityId: string; communityName: string }>>`
+      SELECT "city_id" AS "cityId", "community_name" AS "communityName"
+      FROM "property_communities"
+      WHERE "id" = ${communityId}::uuid AND "company_id" = ${companyId}::uuid AND "deleted_at" IS NULL
+      FOR SHARE
+    `;
+    if (!community) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选物业不存在');
+    }
+    if (storeId) {
+      const [store] = await tx.$queryRaw<Array<{ cityId: string }>>`
+        SELECT "city_id" AS "cityId"
+        FROM "store_fronts"
+        WHERE "id" = ${storeId}::uuid AND "company_id" = ${companyId}::uuid AND "deleted_at" IS NULL
+        FOR SHARE
+      `;
+      if (store?.cityId !== community.cityId) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选物业与所属门店的城市不一致');
+      }
+    }
+    return community;
+  }
+
   async createReserveHousing(
     tenant: TenantContext,
     input: {
@@ -1622,6 +1694,7 @@ export class CrmService {
       businessType: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
       plateType: 'PRIVATE' | 'PUBLIC';
       propertyAddress: string;
+      propertyCommunityId?: string;
       ownerSurname?: string | null;
       ownerPhone?: string | null;
       sourceChannelCode?: string | null;
@@ -1645,6 +1718,9 @@ export class CrmService {
       }
       const salesmanMemberId = input.salesmanMemberId ?? tenant.memberId;
       await this.lockAssignableMembers(tx, tenant, [salesmanMemberId]);
+      const community = input.propertyCommunityId
+        ? await this.lockActivePropertyCommunity(tx, tenant.companyId, input.propertyCommunityId, storeId)
+        : null;
       const qftData = this.buildReserveHousingQftData(input);
       const created = await tx.reserveHousing.create({
         data: {
@@ -1654,7 +1730,8 @@ export class CrmService {
           businessType: input.businessType,
           plateType: input.plateType,
           auditStatus: 'PENDING',
-          propertyAddress: input.propertyAddress,
+          propertyAddress: community?.communityName ?? input.propertyAddress,
+          propertyCommunityId: input.propertyCommunityId,
           ownerSurname: input.ownerSurname ?? null,
           ownerPhoneEncrypted: input.ownerPhone ? encryptPii(input.ownerPhone) : null,
           ownerPhoneMasked: input.ownerPhone ? maskPhone(input.ownerPhone) : null,
@@ -1678,6 +1755,7 @@ export class CrmService {
         plateType: created.plateType,
         auditStatus: created.auditStatus,
         propertyAddress: created.propertyAddress,
+        propertyCommunityId: created.propertyCommunityId,
         ownerSurname: created.ownerSurname,
         ownerPhoneMasked: created.ownerPhoneMasked,
         expectedPrice: this.redactReserveHousingPrice(
@@ -1746,6 +1824,7 @@ export class CrmService {
     input: {
       businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT';
       propertyAddress?: string;
+      propertyCommunityId?: string | null;
       ownerSurname?: string | null;
       ownerPhone?: string | null;
       sourceChannelCode?: string | null;
@@ -1777,12 +1856,20 @@ export class CrmService {
       );
       const nextLogs = this.prependFollowUpLog(existing.followUpLogs, input.followUpNote, tenant.displayName);
       const qftData = this.buildReserveHousingQftData(input, existing);
+      const community = input.propertyCommunityId
+        ? await this.lockActivePropertyCommunity(tx, tenant.companyId, input.propertyCommunityId, existing.storeId)
+        : null;
+      const propertyAddress = community?.communityName ?? input.propertyAddress;
+      const propertyCommunityId = input.propertyCommunityId !== undefined
+        ? input.propertyCommunityId
+        : propertyAddress !== undefined && propertyAddress !== existing.propertyAddress ? null : undefined;
 
       const updated = await tx.reserveHousing.update({
         where: { id },
         data: {
           ...(input.businessType !== undefined ? { businessType: input.businessType } : {}),
-          ...(input.propertyAddress !== undefined ? { propertyAddress: input.propertyAddress } : {}),
+          ...(propertyAddress !== undefined ? { propertyAddress } : {}),
+          ...(propertyCommunityId !== undefined ? { propertyCommunityId } : {}),
           ...(input.plateType !== undefined ? { plateType: input.plateType } : {}),
           ...(input.ownerSurname !== undefined ? { ownerSurname: input.ownerSurname } : {}),
           ...(input.salesmanMemberId !== undefined ? { salesmanMemberId: input.salesmanMemberId } : {}),
@@ -1918,6 +2005,7 @@ export class CrmService {
         assertFocusAddHousingPermission(tenant);
       }
 
+      await this.lockActivePropertyCommunity(tx, tenant.companyId, input.communityId);
       const ledgers = await tx.$queryRaw<
         Array<{ id: string; totalPurchased: number; usedAmount: number; reservedAmount: number }>
       >`
@@ -2707,16 +2795,16 @@ export class CrmService {
     tenant: TenantContext,
     target: 'HOUSING' | 'CUSTOMER',
     uniqueIds: string[],
-    previous: {
-      ids?: string[];
-      oldSalesmanMemberId?: string | null;
-      scopeRecords?: BatchTransferScopeRecord[];
-    },
+    previous: BatchTransferReceipt,
+    receivedAt: Date,
   ): Promise<boolean> {
-    if (Array.isArray(previous.scopeRecords) && previous.scopeRecords.length > 0) {
-      return previous.scopeRecords.every((record) =>
-        isBatchTargetAuthorizedByTenant(tenant, target, record),
-      );
+    const sameWorkScope = isSameReceiptWorkScope(tenant, previous.workScope);
+    if (Array.isArray(previous.scopeRecords) && (previous.scopeRecords.length > 0 || previous.filterScopeRecords)) {
+      if (!previous.scopeRecords.every((record) => isBatchTargetAuthorizedByTenant(tenant, target, record))) {
+        return false;
+      }
+      // 旧版房源快照在锁行前读取，权限发生变化时还要核对当前记录。
+      if (target !== 'HOUSING' || previous.filterScopeRecords || sameWorkScope) return true;
     }
     const checkIds = Array.from(
       new Set([...uniqueIds, ...(Array.isArray(previous.ids) ? previous.ids : [])]),
@@ -2748,19 +2836,50 @@ export class CrmService {
           });
     if (rows.length !== checkIds.length) return false;
     const updatedSet = new Set(Array.isArray(previous.ids) ? previous.ids : []);
-    return rows.every((row) =>
-      isBatchTargetAuthorizedByTenant(tenant, target, {
-        storeId: row.storeId,
-        groupId: row.groupId ?? null,
-        plateType: row.plateType,
-        publicOrPrivate: row.publicOrPrivate,
-        salesmanMemberId:
-          updatedSet.has(row.id) && previous.oldSalesmanMemberId
-            ? previous.oldSalesmanMemberId
-            : row.salesmanMemberId,
-        followerMemberId: row.followerMemberId,
-      }),
-    );
+    if (target === 'CUSTOMER') {
+      return rows.every((row) => isBatchTargetAuthorizedByTenant(tenant, target, {
+        ...row,
+        salesmanMemberId: updatedSet.has(row.id) && previous.oldSalesmanMemberId
+          ? previous.oldSalesmanMemberId
+          : row.salesmanMemberId,
+      }));
+    }
+    let sameSelfScope = sameWorkScope && previous.workScope?.dataRange === 'SELF';
+    if (!previous.workScope && tenant.dataRange === 'SELF') {
+      // 最早的回执不记录工作范围。只有任职和权限配置自该次移交起均未变动时，才能沿用 SELF 写权限证明。
+      const unchangedMembership = await tx.companyMember.findFirst({
+        where: {
+          id: tenant.memberId,
+          updatedAt: { lt: receivedAt },
+          position: {
+            dataRange: 'SELF',
+            isSuperManager: false,
+            updatedAt: { lt: receivedAt },
+            OR: [
+              { visibleRangePolicy: null },
+              { visibleRangePolicy: { updatedAt: { lt: receivedAt } } },
+            ],
+          },
+        },
+        select: { id: true },
+      });
+      sameSelfScope = Boolean(unchangedMembership);
+    }
+    return rows.every((row) => {
+      if (isBatchTargetAuthorizedByTenant(tenant, target, row)) return true;
+      if (!updatedSet.has(row.id)) return false;
+      // 发生过后续改派时，当前归属不足以证明这张旧回执适用。
+      if (row.salesmanMemberId !== previous.newSalesmanMemberId || row.followerMemberId !== previous.newFollowerMemberId) {
+        return false;
+      }
+      // 有原 SELF 范围的旧回执，证明这笔已提交的移交当时通过了 SELF 写权限。
+      // 只在原范围未变化时沿用这项证明，且仍按当前门店和分组校验。
+      return isBatchTargetAuthorizedByTenant(tenant, target, {
+        ...row,
+        salesmanMemberId: previous.oldSalesmanMemberId ?? row.salesmanMemberId,
+        followerMemberId: sameSelfScope ? tenant.memberId : row.followerMemberId,
+      });
+    });
   }
 
   async batchTransferReserveSalesman(
@@ -2775,6 +2894,7 @@ export class CrmService {
       oldSalesmanMemberId?: string;
       filters?: ReserveHousingBatchTransferFilters;
     },
+    receiptOnly = false,
   ) {
     const uniqueIds = Array.from(new Set(input.ids));
     if (uniqueIds.length === 0) {
@@ -2835,9 +2955,10 @@ export class CrmService {
         }
         const key = [tenant.companyId, tenant.memberId, actionCode, trimmedOperationId].join('/');
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-        const whitespaceChars = ' \t\r\n\v\f';
-        const receipts = await tx.$queryRaw<Array<{ afterState: Prisma.JsonValue | null }>>`
-          SELECT "after_state" AS "afterState"
+        // ECMAScript trim() 的空白和换行集合，包括全角空格与 BOM。
+        const whitespaceChars = ' \t\r\n\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+        const receipts = await tx.$queryRaw<Array<{ afterState: Prisma.JsonValue | null; createdAt: Date }>>`
+          SELECT "after_state" AS "afterState", "created_at" AS "createdAt"
           FROM "financial_audit_logs"
           WHERE "company_id" = ${tenant.companyId}::uuid
             AND "actor_member_id" = ${tenant.memberId}::uuid
@@ -2853,16 +2974,8 @@ export class CrmService {
         `;
         const receipt = receipts[0];
         if (receipt?.afterState) {
-          const previous = receipt.afterState as unknown as {
-            requestHash: string;
-            ids: string[];
-            updatedCount: number;
-            oldSalesmanMemberId?: string | null;
-            workScope?: BatchTransferWorkScopeSnapshot;
-            storeIds?: string[];
-            scopeRecords?: BatchTransferScopeRecord[];
-          };
-          const authorized = await this.isBatchReceiptAuthorized(tx, tenant, target, uniqueIds, previous);
+          const previous = receipt.afterState as unknown as BatchTransferReceipt;
+          const authorized = await this.isBatchReceiptAuthorized(tx, tenant, target, uniqueIds, previous, receipt.createdAt);
           if (!authorized) {
             throw new DomainHttpException(
               HttpStatus.FORBIDDEN,
@@ -2873,8 +2986,24 @@ export class CrmService {
           if (!compatibleHashes.has(previous.requestHash)) {
             throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.IDEMPOTENCY_CONFLICT, '同一操作标识不能用于不同批次');
           }
+          const fieldContexts = await this.loadBatchFilterFieldContexts(tx, tenant, transferFilters);
+          for (const field of Object.keys(fieldContexts) as ReserveHousingFilterField[]) {
+            const ctx = fieldContexts[field]!;
+            const records = previous.filterScopeRecords?.[field];
+            const canReplay = records
+              ? records.every((record) => this.canUseBatchFilterField(tenant, ctx, field, record))
+              : this.canUseBatchFilterField(tenant, ctx, field);
+            if (!canReplay) {
+              throw new DomainHttpException(
+                HttpStatus.FORBIDDEN,
+                ERROR_CODES.FORBIDDEN,
+                '当前无权核验该批次使用的房源筛选条件',
+              );
+            }
+          }
           return { ...assignment, updatedCount: previous.updatedCount, updatedIds: previous.ids };
         }
+        if (receiptOnly) return null;
         if (trimmedOperationId.length < 16) {
           throw new DomainHttpException(
             HttpStatus.BAD_REQUEST,
@@ -2936,9 +3065,6 @@ export class CrmService {
           '部分或全部目标线索不存在或超出数据权限范围',
         );
       }
-      const requestedStoreIds = Array.from(new Set(foundRows.map((row) => row.storeId))).sort();
-      const scopeRecords = collapseBatchTransferScopeRecords(target, foundRows);
-
       if (input.oldSalesmanMemberId && input.oldSalesmanMemberId === input.newSalesmanMemberId) {
         throw new DomainHttpException(
           HttpStatus.BAD_REQUEST,
@@ -2955,10 +3081,6 @@ export class CrmService {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '可见线索中没有该原业务员');
         }
       }
-      const transferFilterWhere =
-        target === 'HOUSING' && transferFilters
-          ? await this.buildReserveHousingTransferFilterWhere(tx, tenant, transferFilters, housingWriteScope)
-          : null;
       await this.lockAssignableMembers(tx, tenant, [
         input.newSalesmanMemberId,
         ...(resolvedFollowerId ? [resolvedFollowerId] : []),
@@ -2966,7 +3088,32 @@ export class CrmService {
 
       let updatedCount = 0;
       let updatedIds: string[] = [];
+      let scopeRows = foundRows;
+      const filterScopeRecords: ReserveHousingFilterScopes = {};
       if (target === 'HOUSING') {
+        // 等待本批写入所需的行锁后重新读取，回执与 UPDATE 使用同一份锁定的原归属。
+        await tx.$queryRaw`
+          SELECT "id" FROM "reserve_housings"
+          WHERE "company_id" = ${tenant.companyId}::uuid AND "id" = ANY(${uniqueIds}::uuid[])
+          ORDER BY "id" FOR UPDATE OF "reserve_housings"
+        `;
+        scopeRows = await tx.reserveHousing.findMany({
+          where: { companyId: tenant.companyId, id: { in: uniqueIds } },
+          select: {
+            id: true, storeId: true, groupId: true, plateType: true, salesmanMemberId: true,
+            followerMemberId: true, businessType: true, creatorMemberId: true,
+          },
+        });
+        const fieldContexts = await this.loadBatchFilterFieldContexts(tx, tenant, transferFilters);
+        const transferFilterWhere = transferFilters
+          ? await this.buildReserveHousingTransferFilterWhere(tx, tenant, transferFilters, housingWriteScope, fieldContexts)
+          : null;
+        for (const field of Object.keys(fieldContexts) as ReserveHousingFilterField[]) {
+          filterScopeRecords[field] = collapseBatchTransferScopeRecords(target, scopeRows.filter((row) =>
+            isBatchTargetAuthorizedByTenant(tenant, target, row)
+            && this.canUseBatchFilterField(tenant, fieldContexts[field]!, field, row),
+          ));
+        }
         const rows = await tx.reserveHousing.updateManyAndReturn({
           where: {
             AND: [
@@ -3025,8 +3172,9 @@ export class CrmService {
                 operationId: trimmedOperationId,
                 requestHash,
                 workScope: currentWorkScope,
-                storeIds: requestedStoreIds,
-                scopeRecords,
+                storeIds: Array.from(new Set(scopeRows.map((row) => row.storeId))).sort(),
+                scopeRecords: collapseBatchTransferScopeRecords(target, scopeRows),
+                ...(target === 'HOUSING' ? { filterScopeRecords } : {}),
               }
             : {}),
           // 只记录真正命中原业务员并更新成功的房源；未命中的提交 ID 不得进入日志范围。

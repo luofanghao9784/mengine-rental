@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
 import type { WorkContextDto } from '@mengine/contracts';
@@ -195,6 +195,7 @@ export function buildReserveHousingEditFormState(row: ReserveHousingRow): {
       ownerSurname: row.ownerSurname || '',
       ownerSalutation: row.ownerSalutation || '',
       propertyAddress: row.propertyAddress,
+      propertyCommunityId: row.propertyCommunityId ?? undefined,
       buildingNo: row.buildingNo || '',
       floorNo: row.floorNo || '',
       unitNo: row.unitNo || '',
@@ -229,6 +230,9 @@ export interface ReserveHousingPermissionScope {
   groupId?: string | null;
   storeId?: string | null;
   isSuperManager?: boolean;
+  positionId?: string;
+  authCodes?: string[];
+  fieldMaskingConfig?: Record<string, boolean>;
   visibleRangePolicy?: {
     primaryScopeMode?: 'ALL' | 'SELF_RELATED';
     canSeeCityIds?: string[];
@@ -397,13 +401,18 @@ export function ReserveHousingTab({
   const transferStorageKey = `crm.housing-transfer/${profileCompanyId ?? ''}/${profileMemberId ?? ''}/${workScopeKey}/${permissionScopeKey}`;
   const legacyWorkScopeStorageKey = `crm.housing-transfer/${profileCompanyId ?? ''}/${profileMemberId ?? ''}/${workScopeKey}`;
   const legacyBaseStorageKey = `crm.housing-transfer/${profileCompanyId ?? ''}/${profileMemberId ?? ''}`;
+  const housingQueryScope = [
+    profileMemberId, workScopeKey, permissionScopeKey,
+    profilePermissionScope?.positionId, profilePermissionScope?.authCodes, profilePermissionScope?.fieldMaskingConfig,
+  ];
+  const [restoreBlocked, setRestoreBlocked] = useState(false);
   const [pendingTransfer, setPendingTransfer] = useState<HousingTransferPlan | null>(null);
   const transferInFlight = React.useRef(false);
   const isMountedRef = useRef(true);
   const scopeEpochRef = useRef(0);
   const activeTransferRunRef = useRef(0);
   const restoreVerifySeqRef = useRef(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
@@ -412,7 +421,7 @@ export function ReserveHousingTab({
     };
   }, []);
   const lastTransferStorageKeyRef = useRef(transferStorageKey);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (lastTransferStorageKeyRef.current === transferStorageKey) return;
     lastTransferStorageKeyRef.current = transferStorageKey;
     scopeEpochRef.current += 1;
@@ -420,6 +429,7 @@ export function ReserveHousingTab({
     transferInFlight.current = false;
     setBatchSalesmanSaving(false);
     setVerifyingRestore(false);
+    setRestoreBlocked(false);
     setPendingTransfer(null);
     setBatchSalesmanOpen(false);
     setModalError(null);
@@ -506,28 +516,6 @@ export function ReserveHousingTab({
     [communities, filters.propertyCommunityId],
   );
 
-  const ambiguousPropertyTransferError = useMemo(() => {
-    if (selectedCommunity) {
-      const sameCitySameNameCount = (communities ?? []).filter(
-        (c) =>
-          c.communityName === selectedCommunity.communityName &&
-          (!selectedCommunity.cityId || !c.cityId || c.cityId === selectedCommunity.cityId),
-      ).length;
-      if (sameCitySameNameCount > 1) {
-        return `当前存在多个同名物业「${selectedCommunity.communityName}」，储备房源仅保存地址文本无法准确区分，请先勾选具体房源后再批量移交。`;
-      }
-      return '';
-    }
-    const targetName = filters.propertyAddress.trim();
-    if (targetName) {
-      const matches = (communities ?? []).filter((c) => c.communityName === targetName);
-      if (matches.length > 1) {
-        return `当前存在多个同名物业「${targetName}」，储备房源仅保存地址文本无法准确区分，请先勾选具体房源后再批量移交。`;
-      }
-    }
-    return '';
-  }, [communities, selectedCommunity, filters.propertyAddress]);
-
   // 区域候选独立于列表分页：从当前权限范围内的全部房源取，不只看当前页 items。
   const { data: areaOptions } = useQuery({
     queryKey: ['reserve-housing-area-options', profileCompanyId],
@@ -550,7 +538,7 @@ export function ReserveHousingTab({
   const exportQuery = buildReserveHousingListQuery({ ...filters, onlyMine: scopeTab === 'MINE' });
 
   const { data: housingPage } = useQuery({
-    queryKey: ['reserve-housings', profileCompanyId, query],
+    queryKey: ['reserve-housings', profileCompanyId, query, ...housingQueryScope],
     enabled: Boolean(profileCompanyId) && !filterError,
     queryFn: async () => {
       const res = await apiRequest<ReserveHousingRow[]>(`/api/v1/crm/reserve-housings?${query}`);
@@ -569,11 +557,11 @@ export function ReserveHousingTab({
 
   // 批量改派与页脚分项必须看全量筛选结果，不能用当前页 items 代替。
   const { data: summaryData } = useQuery({
-    queryKey: ['reserve-housing-filter-summary', profileCompanyId, exportQuery],
+    queryKey: ['reserve-housing-filter-summary', profileCompanyId, exportQuery, ...housingQueryScope],
     enabled: Boolean(profileCompanyId) && !filterError,
     queryFn: async () => {
       const res = await apiRequest<{
-        items: Array<{ id: string; salesmanMemberId: string | null; salesmanName?: string | null; plateType: string; matchesVisiblePrice?: boolean }>;
+        items: Array<{ id: string; salesmanMemberId: string | null; salesmanName?: string | null; plateType: string; matchesVisiblePrice?: boolean; propertyCommunityId?: string | null }>;
         total: number;
         plateTypeCounts: { PRIVATE: number; PUBLIC: number };
         auditStatusCounts?: { PENDING: number; APPROVED: number };
@@ -590,6 +578,16 @@ export function ReserveHousingTab({
   });
   const filterSummary = filterError ? undefined : summaryData;
   const batchSalesmanCandidates = filterSummary?.items;
+  const hasUnlinkedProperty = batchSalesmanCandidates?.some((row) => !row.propertyCommunityId);
+  const propertyName = selectedCommunity?.communityName ?? filters.propertyAddress.trim();
+  const multipleProperties = (communityNameCounts.get(propertyName) ?? 0) > 1;
+  const ambiguousPropertyTransferError = selectedCommunity && hasUnlinkedProperty
+    ? multipleProperties
+      ? `存在多个同名物业「${propertyName}」，其中有房源未绑定物业，请勾选具体房源后再批量移交。`
+      : '存在未绑定物业的房源，请勾选具体房源后再批量移交。'
+    : !selectedCommunity && multipleProperties
+      ? `存在多个同名物业「${propertyName}」，请选择物业或勾选具体房源后再批量移交。`
+      : '';
   const matchingTransferIds = batchSalesmanCandidates
     ?.filter((row) => row.salesmanMemberId === batchSalesmanForm.oldSalesmanMemberId && row.matchesVisiblePrice !== false)
     .map((row) => row.id);
@@ -864,7 +862,7 @@ export function ReserveHousingTab({
   const openBatchSalesmanModal = () => {
     setModalError(null);
     restoreVerifySeqRef.current += 1;
-    let matchedPlan: { key: string; plan: HousingTransferPlan } | null = null;
+    let matchedPlan: { key: string; raw: string; plan: HousingTransferPlan } | null = null;
     if (profileCompanyId && profileMemberId) {
       const candidateKeys = Array.from(
         new Set([transferStorageKey, legacyWorkScopeStorageKey, legacyBaseStorageKey]),
@@ -874,7 +872,7 @@ export function ReserveHousingTab({
         if (!rawSaved) continue;
         const parsed = parseHousingTransferPlan(rawSaved);
         if (parsed && parsed.batches.length > 0) {
-          matchedPlan = { key, plan: parsed };
+          matchedPlan = { key, raw: rawSaved, plan: parsed };
           break;
         }
         sessionStorage.removeItem(key);
@@ -882,77 +880,83 @@ export function ReserveHousingTab({
     }
 
     if (matchedPlan) {
-      const { key: candidateKey, plan: savedPlan } = matchedPlan;
-      const checkIds = Array.from(
-        new Set([
-          ...savedPlan.skippedIds,
-          ...savedPlan.batches.flatMap((batch) => batch.ids),
-        ]),
-      );
-      const currentVisibleIds = new Set<string>([
-        ...(batchSalesmanCandidates ?? []).map((item) => item.id),
-        ...filteredHousings.map((item) => item.id),
-      ]);
-      const syncAuthorized =
-        candidateKey === transferStorageKey &&
-        checkIds.length > 0 &&
-        checkIds.every((id) => currentVisibleIds.has(id));
-      if (syncAuthorized) {
-        setVerifyingRestore(false);
-        setPendingTransfer(savedPlan);
-        setBatchSalesmanForm(savedPlan.assignment);
-        setSelectedIds(checkIds);
-        setBatchSalesmanOpen(true);
-        return;
-      }
-
-      // 未完成恢复授权确认前，绝不展示旧计划、旧 skippedIds 或将旧 ID 写入勾选。
+      const { key: candidateKey, raw, plan: savedPlan } = matchedPlan;
+      const [firstBatch, ...laterBatches] = savedPlan.batches;
+      const remainingIds = [...savedPlan.skippedIds, ...laterBatches.flatMap((batch) => batch.ids)];
       setPendingTransfer(null);
+      setRestoreBlocked(true);
       initializeDefaultBatchSalesmanForm();
       setVerifyingRestore(true);
       setBatchSalesmanOpen(true);
       const runEpoch = scopeEpochRef.current;
       const reqId = restoreVerifySeqRef.current;
+      const isStale = () =>
+        !isMountedRef.current || scopeEpochRef.current !== runEpoch || restoreVerifySeqRef.current !== reqId;
       void (async () => {
         try {
           const res = await apiRequest<{ items?: Array<{ id: string }> }>(
             '/api/v1/crm/reserve-housings/filter-summary',
           );
-          if (!isMountedRef.current || scopeEpochRef.current !== runEpoch || restoreVerifySeqRef.current !== reqId) {
-            return;
+          if (isStale()) return;
+          if (!Array.isArray(res?.data?.items)) throw new Error('权限核验结果无效');
+          const serverVisibleIds = new Set(res.data.items.map((item) => item.id));
+          const remainingVisible = remainingIds.every((id) => serverVisibleIds.has(id));
+          let firstAuthorized = firstBatch.ids.every((id) => serverVisibleIds.has(id));
+          if (remainingVisible && !firstAuthorized) {
+            // 第一批可能已经写入并移出当前员工范围，只查询回执，不在打开弹窗时写入。
+            const receipt = await apiRequest<{ confirmed: boolean }>(
+              '/api/v1/crm/reserve-housings/batch-salesman/receipt',
+              {
+                method: 'POST',
+                body: buildBatchSalesmanBody({
+                  targetType: 'RESERVE_HOUSING',
+                  ...savedPlan.assignment,
+                  oldSalesmanMemberId: savedPlan.assignment.oldSalesmanMemberId || undefined,
+                  newFollowerMemberId: savedPlan.assignment.newFollowerMemberId || undefined,
+                  ids: firstBatch.ids,
+                  operationId: firstBatch.operationId,
+                  filters: savedPlan.filters,
+                }),
+              },
+            );
+            if (isStale()) return;
+            if (typeof receipt?.data?.confirmed !== 'boolean') throw new Error('回执核验结果无效');
+            firstAuthorized = receipt.data.confirmed;
           }
-          const items = res?.data?.items;
-          const serverVisibleIds = Array.isArray(items) ? new Set(items.map((item) => item.id)) : null;
-          if (serverVisibleIds && checkIds.length > 0 && checkIds.every((id) => serverVisibleIds.has(id))) {
-            if (candidateKey !== transferStorageKey) {
-              sessionStorage.setItem(transferStorageKey, JSON.stringify(savedPlan));
+          if (sessionStorage.getItem(candidateKey) !== raw) {
+            throw new Error('待确认计划已变化');
+          }
+          if (!remainingVisible || !firstAuthorized) {
+            // 已明确失去旧跳过记录或后续批次的可见权限时，清理当前范围的旧计划。
+            if (!remainingVisible && candidateKey === transferStorageKey) {
               sessionStorage.removeItem(candidateKey);
+              setRestoreBlocked(false);
             }
-            setPendingTransfer(savedPlan);
-            setBatchSalesmanForm(savedPlan.assignment);
-            setSelectedIds(checkIds);
-            setVerifyingRestore(false);
+            setModalError('当前权限或工作范围已变化，原未完成移交计划无法恢复，请重新核对权限');
             return;
           }
-          if (candidateKey === transferStorageKey) {
+          if (candidateKey !== transferStorageKey) {
+            if (sessionStorage.getItem(transferStorageKey) !== null) throw new Error('待确认计划已变化');
+            sessionStorage.setItem(transferStorageKey, raw);
             sessionStorage.removeItem(candidateKey);
           }
-          setPendingTransfer(null);
-          setVerifyingRestore(false);
-          setModalError('当前权限或工作范围已变化，原未完成移交计划无法恢复，请重新确认目标房源');
+          setPendingTransfer(savedPlan);
+          setBatchSalesmanForm(savedPlan.assignment);
+          setSelectedIds(Array.from(new Set([...firstBatch.ids, ...remainingIds])).filter((id) => serverVisibleIds.has(id)));
+          setRestoreBlocked(false);
         } catch {
-          if (!isMountedRef.current || scopeEpochRef.current !== runEpoch || restoreVerifySeqRef.current !== reqId) {
-            return;
+          if (!isStale()) {
+            setModalError('未能确认待恢复计划的当前权限。已保留原批次，请重新核验后继续');
           }
-          setPendingTransfer(null);
-          setVerifyingRestore(false);
-          setModalError('未能确认待恢复计划的当前权限，已取消恢复原计划，请重新选择目标房源');
+        } finally {
+          if (!isStale()) setVerifyingRestore(false);
         }
       })();
       return;
     }
 
     setVerifyingRestore(false);
+    setRestoreBlocked(false);
     setPendingTransfer(null);
     initializeDefaultBatchSalesmanForm();
     setBatchSalesmanOpen(true);
@@ -963,7 +967,7 @@ export function ReserveHousingTab({
    * 只带房源自己的勾选 id。搬家时这里曾被接成客源接口，B2 就是这条回归的修复。
    */
   const submitBatchSalesmanForHousings = async () => {
-    if (transferInFlight.current || verifyingRestore) return;
+    if (transferInFlight.current || verifyingRestore || restoreBlocked) return;
     setModalError(null);
     let ids: string[] | undefined;
     if (!pendingTransfer) {
@@ -984,7 +988,8 @@ export function ReserveHousingTab({
     const runStorageKey = transferStorageKey;
     const runId = activeTransferRunRef.current + 1;
     activeTransferRunRef.current = runId;
-    const isStale = () => !isMountedRef.current || scopeEpochRef.current !== runEpoch;
+    const isStale = () =>
+      !isMountedRef.current || scopeEpochRef.current !== runEpoch || activeTransferRunRef.current !== runId;
 
     transferInFlight.current = true;
     setBatchSalesmanSaving(true);
@@ -1006,7 +1011,20 @@ export function ReserveHousingTab({
           skippedIds: [],
         };
       plan = activePlan;
-      sessionStorage.setItem(runStorageKey, JSON.stringify(activePlan));
+      let storedPlan = sessionStorage.getItem(runStorageKey);
+      if (pendingTransfer && (!storedPlan ||
+        JSON.stringify(parseHousingTransferPlan(storedPlan)) !== JSON.stringify(pendingTransfer))) {
+        setRestoreBlocked(true);
+        setModalError('待确认计划已变化，请重新核验');
+        return;
+      }
+      if (!pendingTransfer && storedPlan) {
+        setRestoreBlocked(true);
+        setModalError('存在待确认移交计划，请核验后继续');
+        return;
+      }
+      storedPlan = JSON.stringify(activePlan);
+      sessionStorage.setItem(runStorageKey, storedPlan);
       setPendingTransfer(activePlan);
       while (activePlan.batches.length > 0) {
         const batch = activePlan.batches[0]!;
@@ -1030,11 +1048,14 @@ export function ReserveHousingTab({
             }),
           },
         );
-        const verified = verifyBatchTransferResponse(batch.ids, res?.data);
-        if (!verified.ok) {
-          if (isStale()) return;
-          throw new Error(verified.error);
+        if (isStale()) return;
+        if (sessionStorage.getItem(runStorageKey) !== storedPlan) {
+          setRestoreBlocked(true);
+          setModalError('待确认计划已变化，请重新核验');
+          return;
         }
+        const verified = verifyBatchTransferResponse(batch.ids, res?.data);
+        if (!verified.ok) throw new Error(verified.error);
         attemptUpdatedCount += verified.updatedIds.length;
         activePlan = {
           ...activePlan,
@@ -1043,11 +1064,11 @@ export function ReserveHousingTab({
           batches: activePlan.batches.slice(1),
         };
         plan = activePlan;
-        if (activePlan.batches.length) sessionStorage.setItem(runStorageKey, JSON.stringify(activePlan));
-        else sessionStorage.removeItem(runStorageKey);
-        if (isStale()) {
-          // 切换企业或工作范围后的在途请求不得回写新页面的勾选、弹窗或提示，并停止继续发送后续批次。
-          return;
+        if (activePlan.batches.length) {
+          storedPlan = JSON.stringify(activePlan);
+          sessionStorage.setItem(runStorageKey, storedPlan);
+        } else {
+          sessionStorage.removeItem(runStorageKey);
         }
         setPendingTransfer(activePlan);
       }
@@ -1984,7 +2005,7 @@ export function ReserveHousingTab({
         onPlateTypeChange={setFormPlateType}
         stores={stores || []}
         members={members}
-        propertyOptions={(communities || []).map((c) => c.communityName)}
+        propertyOptions={communities ?? []}
         saving={saving}
         error={modalError}
         onSubmit={(e) => {
@@ -2177,7 +2198,7 @@ export function ReserveHousingTab({
               <span className="text-[11.5px] text-[#526077]">原业务员（选填，未勾选时按当前列表该业务员房源转移）</span>
               <MwSelect
                 aria-label="原业务员"
-                disabled={Boolean(pendingTransfer) || verifyingRestore || batchSalesmanSaving}
+                disabled={Boolean(pendingTransfer) || verifyingRestore || restoreBlocked || batchSalesmanSaving}
                 size="sm"
                 value={batchSalesmanForm.oldSalesmanMemberId}
                 onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, oldSalesmanMemberId: e.target.value })}
@@ -2196,7 +2217,7 @@ export function ReserveHousingTab({
               <span className="text-[11.5px] text-[#526077]">目标新业务员 *</span>
               <MwSelect
                 aria-label="目标新业务员"
-                disabled={Boolean(pendingTransfer) || verifyingRestore || batchSalesmanSaving}
+                disabled={Boolean(pendingTransfer) || verifyingRestore || restoreBlocked || batchSalesmanSaving}
                 size="sm"
                 value={batchSalesmanForm.newSalesmanMemberId}
                 onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, newSalesmanMemberId: e.target.value })}
@@ -2215,7 +2236,7 @@ export function ReserveHousingTab({
               <span className="text-[11.5px] text-[#526077]">目标跟进人（选填，留空跟随新业务员）</span>
               <MwSelect
                 aria-label="目标跟进人"
-                disabled={Boolean(pendingTransfer) || verifyingRestore || batchSalesmanSaving}
+                disabled={Boolean(pendingTransfer) || verifyingRestore || restoreBlocked || batchSalesmanSaving}
                 size="sm"
                 value={batchSalesmanForm.newFollowerMemberId}
                 onChange={(e) => setBatchSalesmanForm({ ...batchSalesmanForm, newFollowerMemberId: e.target.value })}
@@ -2231,7 +2252,12 @@ export function ReserveHousingTab({
             </label>
 
             <div className="flex justify-end gap-2 pt-2">
-              {pendingTransfer && !verifyingRestore && !batchSalesmanSaving && (
+              {restoreBlocked && !verifyingRestore && (
+                <button type="button" className="mw-btn mw-btn-outline" onClick={openBatchSalesmanModal}>
+                  重新核验
+                </button>
+              )}
+              {pendingTransfer && !verifyingRestore && !restoreBlocked && !batchSalesmanSaving && (
                 <button type="button" className="mw-btn mw-btn-outline" onClick={() => {
                   const keptSkipped = pendingTransfer.skippedIds;
                   sessionStorage.removeItem(transferStorageKey);
@@ -2257,7 +2283,8 @@ export function ReserveHousingTab({
                 disabled={
                   batchSalesmanSaving ||
                   verifyingRestore ||
-                  Boolean(filterError) ||
+                  restoreBlocked ||
+                  Boolean(!pendingTransfer && filterError) ||
                   Boolean(!pendingTransfer && !selectedIds.length && ambiguousPropertyTransferError)
                 }
                 className="mw-btn mw-btn-primary"
