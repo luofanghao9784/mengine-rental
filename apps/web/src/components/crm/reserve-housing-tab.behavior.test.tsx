@@ -462,6 +462,8 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     communitiesMock = [
       { id: '11111111-0005-4000-8000-000000000001', communityName: '同名小区', address: '一号院' },
       { id: '11111111-0005-4000-8000-000000000002', communityName: '同名小区', address: '二号院' },
+      { id: '11111111-0005-4000-8000-000000000003', communityName: '同名小区', address: '三号院' },
+      { id: '11111111-0005-4000-8000-000000000004', communityName: '同名小区', address: '三号院' },
     ];
     housingPageMock = { items: [{ ...APPROVED_ROW, propertyCommunityId: communitiesMock[1]!.id }], total: 1 };
     ({ container, root } = renderTab());
@@ -470,7 +472,11 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(select.textContent).toContain('同名小区（二号院）');
     await act(async () => select.click());
     const options = Array.from(document.body.querySelectorAll('[role="option"]'));
-    expect(options.map((option) => option.textContent?.trim())).toEqual(['请选择物业', '同名小区（一号院）', '同名小区（二号院）']);
+    expect(options.map((option) => option.textContent?.trim())).toEqual([
+      '请选择物业', '同名小区（一号院）', '同名小区（二号院）',
+      `同名小区（三号院）（${communitiesMock[2]!.id}）`,
+      `同名小区（三号院）（${communitiesMock[3]!.id}）`,
+    ]);
     expect(options.find((option) => option.getAttribute('aria-selected') === 'true')?.getAttribute('data-value'))
       .toBe(communitiesMock[1]!.id);
   });
@@ -984,7 +990,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(retryCalls[1]![1].body.operationId).toMatch(/^[\da-f-]{36}$/);
     expect(retryCalls[1]![1].body.operationId).not.toBe(retryCalls[0]![1].body.operationId);
     expect(retryCalls[2]![1].body).toEqual(retryCalls[1]![1].body);
-    expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 1 条储备房源');
+    expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 201 条储备房源');
   });
 
   it('分批失败后卸载重挂（模拟刷新页面）再打开弹窗仍可沿用原标识重试剩余批次', async () => {
@@ -1061,6 +1067,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await act(async () => window.dispatchEvent(new Event('focus')));
     expect(restoredForm.textContent).not.toContain('已成功转移');
     expect(restoredForm.textContent).toContain('已保留原批次');
+    expect(buttonByText(restoredForm, '结束本次移交').disabled).toBe(false);
     expect(buttonByText(restoredForm, '确认批量修改').disabled).toBe(true);
     canReadReceipt = true;
     await act(async () => buttonByText(restoredForm, '重新核验').click());
@@ -1071,7 +1078,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     const retryCalls = batchCalls();
     expect(retryCalls).toHaveLength(3);
     expect(retryCalls[2]![1].body).toEqual(retryCalls[1]![1].body);
-    expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 1 条储备房源');
+    expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 201 条储备房源');
   });
 
   it('有权看价但只改备注时，编辑请求体不带打开草稿时的 expectedPrice', async () => {
@@ -1288,6 +1295,9 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     const onNotice = vi.fn();
     let failedSecondBatchOnce = false;
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (opts?.method === 'POST' && url.endsWith('/filter-summary')) {
+        return { data: { items: [{ id: skippedId }] } };
+      }
       if (opts?.method === 'POST' && url.includes('batch-salesman')) {
         const body = opts.body as { ids: string[] };
         if (body.ids.length === 200) {
@@ -1433,9 +1443,11 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     // 场景 B：当前恢复键存在旧计划但当前列表 / 摘要已找不到该房源（如后台刚撤销分组授权），
     // 打开弹窗先核验首批回执，再核验候选；本次无法继续时应由用户明确结束。
     let resolveVerify!: (value: unknown) => void;
+    let forbidCandidates = false;
     apiRequest.mockImplementation(async (url: string) => {
       if (url.includes('/batch-salesman/receipt')) return { data: { confirmed: false } };
       if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/filter-summary')) {
+        if (forbidCandidates) throw new ApiClientError(403, 'FORBIDDEN', '候选权限已撤销');
         return await new Promise((resolve) => {
           resolveVerify = resolve;
         });
@@ -1473,6 +1485,10 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(batchForm.textContent?.includes(REVOKED_SKIPPED_ID)).toBe(false);
     expect(batchForm.textContent?.includes('原未完成移交计划无法恢复')).toBe(true);
     expect(sessionStorage.getItem(currentKey)).not.toBeNull();
+    forbidCandidates = true;
+    await act(async () => buttonByText(batchForm, '重新核验').click());
+    expect(buttonByText(batchForm, '结束本次移交').disabled).toBe(false);
+    expect(batchForm.textContent).not.toContain(REVOKED_SKIPPED_ID);
     await act(async () => buttonByText(batchForm, '结束本次移交').click());
     expect(sessionStorage.getItem(currentKey)).toBeNull();
 
@@ -1520,16 +1536,18 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
   });
 
   it('恢复时用服务端和回执核验已移出的第一批，核验失败时保留原标识及后续批次', async () => {
+    const noLongerVisibleId = '99999999-aaaa-4111-8111-111111111112';
+    const unverifiedId = '99999999-aaaa-4111-8111-111111111113';
     const firstOperationId = '11111111-1111-4111-8111-111111111120';
     const laterOperationId = '11111111-1111-4111-8111-111111111121';
     const storageKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}/default/default`;
     const plan = JSON.stringify({
       assignment: { oldSalesmanMemberId: '', newSalesmanMemberId: MEMBER_B_ID, newFollowerMemberId: '' },
       batches: [
-        { operationId: firstOperationId, ids: [HOUSING_ID] },
+        { operationId: firstOperationId, ids: [HOUSING_ID, noLongerVisibleId] },
         { operationId: laterOperationId, ids: [CROSS_PAGE_ID] },
       ],
-      transferredIds: [],
+      transferredIds: [unverifiedId],
       skippedIds: [],
     });
     sessionStorage.setItem(storageKey, plan);
@@ -1568,14 +1586,20 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       method: 'POST', body: { ids: [CROSS_PAGE_ID], filters: undefined, oldSalesmanMemberId: undefined },
     });
     expect(form.textContent).toContain('确认上次操作的剩余批次');
+    expect(form.textContent).toMatch(/已成功转移\s*1\s*条/);
+    expect(form.textContent).toMatch(/已确认跳过\s*1\s*条/);
+    expect(form.textContent).toContain('历史结果待核实：转移 1 条');
+    expect(JSON.parse(sessionStorage.getItem(storageKey)!).unverifiedResult.transferredIds).toEqual([unverifiedId]);
+    expect(form.textContent).not.toContain(noLongerVisibleId);
+    expect(form.textContent).not.toContain(unverifiedId);
     await act(async () => buttonByText(form, '确认批量修改').click());
     await settle(6);
     const writes = apiRequest.mock.calls.filter(([url]) => url === path).map(([, opts]) => opts?.body);
     expect(writes.map((body) => [body?.operationId, body?.ids])).toEqual([
-      [firstOperationId, [HOUSING_ID]],
       [laterOperationId, [CROSS_PAGE_ID]],
     ]);
     expect(sessionStorage.getItem(storageKey)).toBeNull();
+    expect(container!.textContent).not.toContain('批量修改业务员 (');
   });
 
   it('切换企业后，旧企业未结束的批量改派成功或失败回调均不得把旧勾选与提示写回新页面', async () => {
@@ -1771,6 +1795,9 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
 
     let attempt = 0;
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string }) => {
+      if (opts?.method === 'POST' && url.endsWith('/filter-summary')) {
+        return { data: { items: [{ id: ID_A }] } };
+      }
       if (opts?.method === 'POST' && url.includes('batch-salesman')) {
         attempt += 1;
         if (attempt === 1) {

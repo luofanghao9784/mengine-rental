@@ -265,7 +265,7 @@ export class CrmController {
 
   @Post('reserve-housings/batch-salesman')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission(AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
   batchTransferReserveHousingSalesman(
     @CurrentTenant() tenant: TenantContext,
     @Body(new ZodValidationPipe(BatchTransferCrmSalesmanSchema))

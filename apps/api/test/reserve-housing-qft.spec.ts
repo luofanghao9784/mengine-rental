@@ -3638,18 +3638,20 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       account,
       storeId: DEMO_IDS.storePudong,
       departmentId: DEMO_IDS.deptAlphaPudong,
-      dataRange: 'SELF',
+      dataRange: 'STORE',
+      visibleRangePolicy: { primaryScopeMode: 'SELF_RELATED' },
       authCodes: ['lease:housing:view', 'lease:housing:write', 'reserve_housing_batch_saleman'],
       fieldMaskingConfig: { viewHouseJoePrice: true },
       corePermissions: { WHOLE: CORE_ALL_VISIBLE, JOINT: CORE_PARTIAL_PRICE, CENTRALIZED: CORE_PARTIAL_PRICE },
     });
     const actorId = roleMemberIds['R15回执字段'];
     const legacyRow = await createReserveHousing(adminToken);
-    const pricedRow = await createReserveHousing(adminToken, { expectedPrice: '1800.00' });
+    const pricedRow = await createReserveHousing(adminToken, { expectedPrice: '1800.00', businessType: 'JOINT' });
+    const skippedRow = await createReserveHousing(adminToken);
     const positionId = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.reserveHousing.updateMany({
         where: { id: { in: [legacyRow.id, pricedRow.id] } },
-        data: { followerMemberId: actorId },
+        data: { salesmanMemberId: DEMO_IDS.memberAlphaAdmin, followerMemberId: actorId },
       });
       return (await tx.companyMember.findUniqueOrThrow({ where: { id: actorId } })).positionId;
     });
@@ -3659,7 +3661,10 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     };
     const url = '/api/v1/crm/reserve-housings/batch-salesman';
     const legacy = { ...assignment, ids: [legacyRow.id], operationId: randomUUID() };
-    const priced = { ...assignment, ids: [pricedRow.id], operationId: randomUUID(), filters: { priceMax: '2000' } };
+    const priced = {
+      ...assignment, ids: [pricedRow.id], operationId: randomUUID(), filters: { priceMax: '2000' },
+      oldSalesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+    };
     const firstLegacy = await req('POST', url, { token, body: legacy });
     const firstPriced = await req('POST', url, { token, body: priced });
     expect(firstLegacy.status).toBe(200);
@@ -3675,6 +3680,11 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
         where: { afterState: { path: ['operationId'], equals: legacy.operationId } },
       });
       const afterState: Prisma.JsonObject = { ...(current.afterState as Prisma.JsonObject), operationId: legacyOperationId };
+      // 模拟旧版本在同一事务里写房源和审计回执。
+      await tx.reserveHousing.updateMany({
+        where: { id: { in: [legacyRow.id, pricedRow.id] } },
+        data: { salesmanMemberId: assignment.newSalesmanMemberId, followerMemberId: assignment.newSalesmanMemberId },
+      });
       delete afterState.scopeRecords;
       delete afterState.filterScopeRecords;
       await tx.financialAuditLog.create({
@@ -3722,6 +3732,14 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       };
       delete legacyPricedState.filterScopeRecords;
       delete legacyPricedState.scopeRecords;
+      const legacyPriceHash = createHash('sha256').update(JSON.stringify([
+        {
+          target: 'HOUSING', targetType: priced.targetType, oldSalesmanMemberId: priced.oldSalesmanMemberId,
+          newSalesmanMemberId: priced.newSalesmanMemberId, newFollowerMemberId: priced.newSalesmanMemberId,
+        },
+        [pricedRow.id, skippedRow.id].sort(),
+        priced.filters,
+      ])).digest('hex');
       await tx.financialAuditLog.create({
         data: {
           companyId: pricedReceipt.companyId,
@@ -3730,7 +3748,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
           actionCode: pricedReceipt.actionCode,
           actorMemberId: pricedReceipt.actorMemberId,
           requestId: 'legacy-priced-' + tag,
-          afterState: legacyPricedState,
+          afterState: { ...legacyPricedState, requestHash: legacyPriceHash },
         },
       });
     });
@@ -3741,14 +3759,24 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const replay = await req('POST', url, { token, body: legacyBody });
     expect(replay.status).toBe(200);
     expect(replay.json.data).toEqual(firstLegacy.json.data);
+    const readLoginTimestamps = () => prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.companyMember.findUniqueOrThrow({
+      where: { id: actorId }, select: { updatedAt: true, lastPcLoginAt: true },
+    }));
+    const beforeLogin = await readLoginTimestamps();
     const newLoginToken = await login(account, DEMO_IDS.companyAlpha);
+    const afterLogin = await readLoginTimestamps();
+    expect(afterLogin.updatedAt).toEqual(beforeLogin.updatedAt);
+    expect(afterLogin.lastPcLoginAt!.getTime()).toBeGreaterThan(beforeLogin.lastPcLoginAt!.getTime());
     const oldestReplay = await req('POST', url, { token: newLoginToken, body: { ...legacy, operationId: oldestOperationId } });
     expect(oldestReplay.status, JSON.stringify(oldestReplay.json)).toBe(200);
     expect(oldestReplay.json.data).toEqual(firstLegacy.json.data);
-    const pricedLegacyBody = { ...priced, operationId: pricedLegacyOperationId };
+    const pricedLegacyBody = { ...priced, operationId: pricedLegacyOperationId, ids: [pricedRow.id, skippedRow.id] };
     const legacyPriceReceipt = await req('POST', url + '/receipt?includeResult=true', { token: newLoginToken, body: pricedLegacyBody });
     expect(legacyPriceReceipt.status, JSON.stringify(legacyPriceReceipt.json)).toBe(200);
     expect(legacyPriceReceipt.json.data).toEqual({ confirmed: true, updatedCount: 1, updatedIds: [pricedRow.id] });
+    const legacyPriceReplay = await req('POST', url, { token: newLoginToken, body: pricedLegacyBody });
+    expect(legacyPriceReplay.status).toBe(200);
+    expect(legacyPriceReplay.json.data.updatedIds).toEqual([pricedRow.id]);
 
     await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.positionRole.update({ where: { id: positionId }, data: { fieldMaskingConfig: { viewHouseJoePrice: false } } }),
@@ -3760,6 +3788,139 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const revokedLegacy = await req('POST', url + '/receipt', { token: newLoginToken, body: pricedLegacyBody });
     expect(revokedLegacy.status).toBe(403);
     expect(JSON.stringify(revokedLegacy.json)).not.toContain(pricedRow.id);
+  });
+
+  it('店级旧回执可按原跟进人核验报价，撤销跟进人豁免后即失权', async () => {
+    const token = await createRole({
+      label: 'R21跟进人报价',
+      account: 'test.rh.r21.' + tag + '@demo.local',
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+      fieldMaskingConfig: { viewHouseJoePrice: true },
+      corePermissions: { WHOLE: CORE_ALL_VISIBLE, JOINT: CORE_PARTIAL_PRICE, CENTRALIZED: CORE_PARTIAL_PRICE },
+    });
+    const employee = roleMemberIds['R21跟进人报价'];
+    const row = await createReserveHousing(adminToken, { businessType: 'JOINT' });
+    const positionId = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.reserveHousing.update({
+        where: { id: row.id },
+        data: { salesmanMemberId: DEMO_IDS.memberAlphaAdmin, followerMemberId: employee },
+      });
+      return (await tx.companyMember.findUniqueOrThrow({ where: { id: employee } })).positionId;
+    });
+    const newSalesmanMemberId = roleMemberIds['R2财务'];
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [row.id],
+      oldSalesmanMemberId: DEMO_IDS.memberAlphaAdmin, newSalesmanMemberId, filters: { priceMax: '2000' },
+    };
+    const url = '/api/v1/crm/reserve-housings/batch-salesman';
+    const first = await req('POST', url, { token, body });
+    expect(first.json.data.updatedIds).toEqual([row.id]);
+
+    const legacyBody = { ...body, operationId: randomUUID() };
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const receipt = await tx.financialAuditLog.findFirstOrThrow({
+        where: { afterState: { path: ['operationId'], equals: body.operationId } },
+      });
+      const oldReceipt = { ...(receipt.afterState as Prisma.JsonObject) };
+      delete oldReceipt.scopeRecords;
+      delete oldReceipt.filterScopeRecords;
+      await tx.financialAuditLog.create({
+        data: {
+          companyId: receipt.companyId,
+          entityType: receipt.entityType,
+          entityId: receipt.entityId,
+          actionCode: receipt.actionCode,
+          actorMemberId: receipt.actorMemberId,
+          afterState: { ...oldReceipt, operationId: legacyBody.operationId },
+        },
+      });
+      await tx.reserveHousing.update({
+        where: { id: row.id }, data: { salesmanMemberId: newSalesmanMemberId, followerMemberId: newSalesmanMemberId },
+      });
+    });
+    const allowed = await req('POST', url + '/receipt?includeResult=true', { token, body: legacyBody });
+    expect(allowed.json.data).toEqual({ confirmed: true, updatedCount: 1, updatedIds: [row.id] });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.positionRole.update({
+      where: { id: positionId },
+      data: {
+        corePermissions: {
+          WHOLE: CORE_ALL_VISIBLE,
+          JOINT: { ...CORE_PARTIAL_PRICE, butlerSelfBypass: false },
+          CENTRALIZED: CORE_PARTIAL_PRICE,
+        },
+      },
+    }));
+    const denied = await req('POST', url, { token, body: legacyBody });
+    expect(denied.status).toBe(403);
+    expect(JSON.stringify(denied.json)).not.toContain(row.id);
+  });
+
+  it('旧回执不能用现任 SELF 岗位补作移交前的原跟进人', async () => {
+    const role = {
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+    };
+    await createRole({
+      ...role,
+      label: 'R19旧自有岗位',
+      account: 'test.rh.r19.' + tag + '@demo.local',
+      dataRange: 'SELF',
+    });
+    const account = 'test.rh.r20.' + tag + '@demo.local';
+    const storeToken = await createRole({ ...role, label: 'R20原店级', account, dataRange: 'STORE' });
+    const row = await createReserveHousing(adminToken);
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [row.id],
+      newSalesmanMemberId: roleMemberIds['R2财务'],
+    };
+    const url = '/api/v1/crm/reserve-housings/batch-salesman';
+    const first = await req('POST', url, { token: storeToken, body });
+    expect(first.status).toBe(200);
+    expect(first.json.data.updatedIds).toEqual([row.id]);
+
+    const legacyBody = { ...body, operationId: randomUUID() };
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const receipt = await tx.financialAuditLog.findFirstOrThrow({
+        where: { afterState: { path: ['operationId'], equals: body.operationId } },
+      });
+      const oldReceipt = { ...(receipt.afterState as Prisma.JsonObject) };
+      delete oldReceipt.workScope;
+      delete oldReceipt.scopeRecords;
+      delete oldReceipt.filterScopeRecords;
+      await tx.financialAuditLog.create({
+        data: {
+          companyId: receipt.companyId,
+          entityType: receipt.entityType,
+          entityId: receipt.entityId,
+          actionCode: receipt.actionCode,
+          actorMemberId: receipt.actorMemberId,
+          afterState: { ...oldReceipt, operationId: legacyBody.operationId },
+        },
+      });
+      await tx.reserveHousing.update({
+        where: { id: row.id },
+        data: { salesmanMemberId: body.newSalesmanMemberId, followerMemberId: body.newSalesmanMemberId },
+      });
+    });
+    const oldReceipt = await req('POST', url + '/receipt?includeResult=true', { token: storeToken, body: legacyBody });
+    expect(oldReceipt.json.data.updatedIds).toEqual([row.id]);
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const selfMember = await tx.companyMember.findUniqueOrThrow({ where: { id: roleMemberIds['R19旧自有岗位'] } });
+      await tx.companyMember.update({
+        where: { id: roleMemberIds['R20原店级'] },
+        data: { positionId: selfMember.positionId },
+      });
+    });
+    const selfToken = await login(account, DEMO_IDS.companyAlpha);
+    for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+      const result = await req('POST', endpoint, { token: selfToken, body: legacyBody });
+      expect(result.status).toBe(403);
+      expect(JSON.stringify(result.json)).not.toContain(row.id);
+    }
   });
 
   it('等待批量行锁时一条房源失权，已提交的同批结果仍可核验和重放', async () => {
@@ -3858,6 +4019,32 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const authorized = await req('POST', summary, { token: adminToken, body });
     expect(authorized.status).toBe(200);
     expect(authorized.json.data.items).toEqual([{ id: row.id }]);
+
+    const transferOnly = await createRole({
+      label: 'R18改派无查看',
+      account: 'test.rh.r18.' + tag + '@demo.local',
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['reserve_housing_batch_saleman'],
+    });
+    const transferUrl = '/api/v1/crm/reserve-housings/batch-salesman';
+    const transferBody = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [row.id],
+      newSalesmanMemberId: roleMemberIds['R2财务'],
+    };
+    const denied = await req('POST', transferUrl, { token: transferOnly, body: transferBody });
+    expect(denied.status).toBe(403);
+    const deniedReceipt = await req('POST', transferUrl + '/receipt', { token: transferOnly, body: transferBody });
+    expect(deniedReceipt.status).toBe(403);
+    const auditCount = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.financialAuditLog.count({
+      where: { afterState: { path: ['operationId'], equals: transferBody.operationId } },
+    }));
+    expect(auditCount).toBe(0);
+    const unchanged = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: row.id } }),
+    );
+    expect(unchanged.salesmanMemberId).not.toBe(transferBody.newSalesmanMemberId);
   });
 
   it('同名物业按 propertyCommunityId 隔离跨城选项，旧房源未绑定时阻止按筛选移交且拒绝非法户型', async () => {
@@ -4114,6 +4301,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     });
 
     const createdHousingIdsLocal: string[] = [];
+    const boundCommunityId = 'abababab-0005-4000-8000-' + randomUUID().slice(-12);
     const quotaBefore = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.tenantQuotaLedger.findUnique({
         where: { companyId_quotaType: { companyId: DEMO_IDS.companyAlpha, quotaType: 'ROOM_COUNT' } },
@@ -4173,10 +4361,19 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expect(moveRowAfter.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
 
       // 7b: 并发两次转正同一条已审批储备房源：恰好 1 次成功、1 次失败，配额仅扣减 1 次。
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.propertyCommunity.create({
+        data: {
+          id: boundCommunityId,
+          companyId: DEMO_IDS.companyAlpha,
+          cityId: DEMO_IDS.cityShanghai,
+          communityName: `测试-勿用 转正大小写物业-${tag}`,
+          address: `测试-勿用 转正大小写地址-${tag}`,
+        },
+      }));
       const rowDouble = await createReserveHousing(adminToken, {
         storeId: DEMO_IDS.storePudong,
         propertyAddress: `测试-勿用 并发双转正-${tag}`,
-        propertyCommunityId: DEMO_IDS.communityAlpha1,
+        propertyCommunityId: boundCommunityId,
       });
       await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
         tx.reserveHousing.update({ where: { id: rowDouble.id }, data: { auditStatus: 'APPROVED' } }),
@@ -4197,7 +4394,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
         }),
       }));
       expect(afterWrongProperty.reserve.deletedAt).toBeNull();
-      expect(afterWrongProperty.reserve.propertyCommunityId).toBe(DEMO_IDS.communityAlpha1);
+      expect(afterWrongProperty.reserve.propertyCommunityId).toBe(boundCommunityId);
       expect(afterWrongProperty.housingCount).toBe(0);
       expect(afterWrongProperty.quota?.usedAmount).toBe(quotaBefore?.usedAmount);
 
@@ -4220,7 +4417,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
         req('POST', `/api/v1/crm/reserve-housings/${rowDouble.id}/convert`, {
           token: adminToken,
           body: {
-            communityId: DEMO_IDS.communityAlpha1,
+            communityId: boundCommunityId.toUpperCase(),
             doorNumber: `CV-A-${tag}`,
             roomNumber: '整套',
             pricingAmount: '3600.00',
@@ -4230,7 +4427,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
         req('POST', `/api/v1/crm/reserve-housings/${rowDouble.id}/convert`, {
           token: adminToken,
           body: {
-            communityId: DEMO_IDS.communityAlpha1,
+            communityId: boundCommunityId.toUpperCase(),
             doorNumber: `CV-B-${tag}`,
             roomNumber: '整套',
             pricingAmount: '3600.00',
@@ -4243,7 +4440,12 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expect(successes).toHaveLength(1);
       expect(failures).toHaveLength(1);
       expect([404, 409]).toContain(failures[0]!.status);
-      createdHousingIdsLocal.push(successes[0]!.json.data.housingId as string);
+      const housingId = successes[0]!.json.data.housingId as string;
+      createdHousingIdsLocal.push(housingId);
+      const convertedHousing = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.housing.findUniqueOrThrow({ where: { id: housingId } }),
+      );
+      expect(convertedHousing.communityId).toBe(boundCommunityId);
 
       if (quotaBefore) {
         ledgerUsedRestoreDelta = 1;
@@ -4299,6 +4501,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
           await tx.room.deleteMany({ where: { housingId: { in: createdHousingIdsLocal } } });
           await tx.housing.deleteMany({ where: { id: { in: createdHousingIdsLocal } } });
         }
+        await tx.propertyCommunity.deleteMany({ where: { id: boundCommunityId } });
         if (quotaBefore && ledgerUsedRestoreDelta > 0) {
           await tx.tenantQuotaLedger.update({
             where: { id: quotaBefore.id },

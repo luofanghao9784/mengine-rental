@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
-  AUTH_CODES,
   ERROR_CODES,
   RESERVE_CUSTOMER_DEFAULT_DATA_SOURCE,
   RESERVE_CUSTOMER_EXPORT_HEADERS,
@@ -1300,37 +1299,6 @@ export class CrmService {
     });
   }
 
-  private async loadLegacyHousingFilterScope(
-    tx: Prisma.TransactionClient,
-    tenant: TenantContext,
-    previous: BatchTransferReceipt,
-    requestIds: string[],
-  ): Promise<BatchTransferScopeRecord[]> {
-    const updatedIds = new Set(previous.ids);
-    const ids = updatedIds.size > 0 ? [...updatedIds] : requestIds;
-    const rows = await tx.reserveHousing.findMany({
-      where: { companyId: tenant.companyId, id: { in: ids } },
-      select: {
-        id: true, storeId: true, groupId: true, plateType: true, salesmanMemberId: true,
-        followerMemberId: true, businessType: true, creatorMemberId: true,
-      },
-    });
-    if (rows.length !== ids.length) return [];
-    return rows.flatMap((row) => {
-      const historical = previous.scopeRecords?.filter((record) =>
-        record.storeId === row.storeId && record.groupId === row.groupId && record.plateType === row.plateType &&
-        (!record.businessType || record.businessType === row.businessType),
-      );
-      if (historical?.length) {
-        return historical.map((record) => ({ ...row, ...record, businessType: row.businessType }));
-      }
-      // 已更新行的当前承接人不是筛选时的归属，不能用于个人字段权限豁免。
-      return updatedIds.has(row.id)
-        ? [{ ...row, salesmanMemberId: previous.oldSalesmanMemberId ?? null, followerMemberId: null }]
-        : [row];
-    });
-  }
-
   async listReserveHousings(
     tenant: TenantContext,
     filters: ReserveHousingListFilters & { onlyMineMemberId?: string },
@@ -2070,8 +2038,9 @@ export class CrmService {
         assertFocusAddHousingPermission(tenant);
       }
 
-      await this.lockActivePropertyCommunity(tx, tenant.companyId, input.communityId, reserve.storeId);
-      if (reserve.propertyCommunityId && reserve.propertyCommunityId !== input.communityId) {
+      const communityId = input.communityId.toLowerCase();
+      await this.lockActivePropertyCommunity(tx, tenant.companyId, communityId, reserve.storeId);
+      if (reserve.propertyCommunityId && reserve.propertyCommunityId.toLowerCase() !== communityId) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
           ERROR_CODES.VERSION_CONFLICT,
@@ -2097,7 +2066,7 @@ export class CrmService {
           companyId: tenant.companyId,
           storeId: reserve.storeId,
           groupId: reserve.groupId ?? tenant.groupId,
-          communityId: input.communityId,
+          communityId,
           businessType: reserve.businessType,
           houseCode,
           building: input.building ?? null,
@@ -2862,104 +2831,101 @@ export class CrmService {
     return this.upsertProtectRuleConfig(tenant, input);
   }
 
-  private async isBatchReceiptAuthorized(
+  private async isCustomerBatchReceiptAuthorized(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    target: 'HOUSING' | 'CUSTOMER',
     uniqueIds: string[],
     previous: BatchTransferReceipt,
-    receivedAt: Date,
   ): Promise<boolean> {
+    if (previous.scopeRecords?.length) {
+      return previous.scopeRecords.every((record) => isBatchTargetAuthorizedByTenant(tenant, 'CUSTOMER', record));
+    }
+    const updatedIds = new Set(previous.ids);
+    const checkIds = [...new Set([...uniqueIds, ...updatedIds])];
+    const rows = await tx.reserveCustomer.findMany({
+      where: { companyId: tenant.companyId, id: { in: checkIds } },
+      select: {
+        id: true, storeId: true, groupId: true, publicOrPrivate: true, salesmanMemberId: true, followerMemberId: true,
+      },
+    });
+    return rows.length === checkIds.length && rows.every((row) => isBatchTargetAuthorizedByTenant(tenant, 'CUSTOMER', {
+      ...row,
+      salesmanMemberId: updatedIds.has(row.id) ? previous.oldSalesmanMemberId ?? row.salesmanMemberId : row.salesmanMemberId,
+    }));
+  }
+
+  private async loadLegacyHousingReceiptScope(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    uniqueIds: string[],
+    previous: BatchTransferReceipt,
+    receipt: { id: string; createdAt: Date },
+    verifyFieldPolicy: boolean,
+  ): Promise<{ rowsAuthorized: boolean; fieldRecords: BatchTransferScopeRecord[]; assignmentUnchanged: boolean }> {
+    const hasUpdates = previous.ids.length > 0;
+    const ids = hasUpdates ? previous.ids : uniqueIds;
+    const rows = await tx.$queryRaw<Array<BatchTransferScopeRecord & { writtenWithReceipt: boolean }>>`
+      SELECT h."store_id" AS "storeId", h."group_id" AS "groupId", h."plate_type" AS "plateType",
+        h."salesman_member_id" AS "salesmanMemberId", h."follower_member_id" AS "followerMemberId",
+        h."business_type" AS "businessType", h."creator_member_id" AS "creatorMemberId",
+        (h.xmin = a.xmin AND h.xmin::text::bigint > 2) AS "writtenWithReceipt"
+      FROM "reserve_housings" h
+      JOIN "financial_audit_logs" a ON a."id" = ${receipt.id}::uuid AND a."company_id" = h."company_id"
+      WHERE h."company_id" = ${tenant.companyId}::uuid AND h."id" = ANY(${ids}::uuid[])
+    `;
+    if (rows.length !== ids.length) return { rowsAuthorized: false, fieldRecords: [], assignmentUnchanged: false };
+
     const sameWorkScope = isSameReceiptWorkScope(tenant, previous.workScope);
-    if (Array.isArray(previous.scopeRecords) && (previous.scopeRecords.length > 0 || previous.filterScopeRecords)) {
-      const originalRowsAuthorized = previous.scopeRecords.every((record) =>
-        isBatchTargetAuthorizedByTenant(tenant, target, record),
-      );
-      if (!originalRowsAuthorized && (target !== 'HOUSING' || !sameWorkScope)) {
-        return false;
-      }
-      if (target === 'HOUSING' && sameWorkScope && previous.filterScopeRecords && previous.updatedCount === 0) {
-        return true;
-      }
-      if (originalRowsAuthorized &&
-        (target !== 'HOUSING' || sameWorkScope ||
-          (previous.filterScopeRecords && previous.scopeRecords.length > 0))) {
-        return true;
-      }
-    }
-    const updatedIds = Array.isArray(previous.ids) ? previous.ids : [];
-    const checkIds = [...new Set(
-      target === 'HOUSING' && updatedIds.length > 0 ? updatedIds : [...uniqueIds, ...updatedIds],
-    )];
-    if (checkIds.length === 0) return false;
-    const rows: Array<{ id: string } & BatchTransferScopeRecord> =
-      target === 'HOUSING'
-        ? await tx.reserveHousing.findMany({
-            where: { companyId: tenant.companyId, id: { in: checkIds } },
-            select: {
-              id: true,
-              storeId: true,
-              groupId: true,
-              plateType: true,
-              salesmanMemberId: true,
-              followerMemberId: true,
-            },
-          })
-        : await tx.reserveCustomer.findMany({
-            where: { companyId: tenant.companyId, id: { in: checkIds } },
-            select: {
-              id: true,
-              storeId: true,
-              groupId: true,
-              publicOrPrivate: true,
-              salesmanMemberId: true,
-              followerMemberId: true,
-            },
-          });
-    if (rows.length !== checkIds.length) return false;
-    const updatedSet = new Set(updatedIds);
-    if (target === 'CUSTOMER') {
-      return rows.every((row) => isBatchTargetAuthorizedByTenant(tenant, target, {
-        ...row,
-        salesmanMemberId: updatedSet.has(row.id) && previous.oldSalesmanMemberId
-          ? previous.oldSalesmanMemberId
-          : row.salesmanMemberId,
-      }));
-    }
-    let sameSelfScope = sameWorkScope && previous.workScope?.dataRange === 'SELF';
-    if (!previous.workScope && tenant.dataRange === 'SELF') {
-      // 普通登录会更新员工行。旧回执以当前 SELF 岗位及行权限配置为证，并逐条复核当前门店和分组。
-      const unchangedPosition = await tx.positionRole.findFirst({
-        where: {
-          id: tenant.positionId,
-          dataRange: 'SELF',
-          isSuperManager: false,
+    const workScope = previous.workScope;
+    const needsAssignmentProof = !workScope ||
+      (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED' && !workScope.primaryScopeMode);
+    const assignmentUnchanged = (needsAssignmentProof || verifyFieldPolicy) && Boolean(await tx.companyMember.findFirst({
+      where: {
+        id: tenant.memberId,
+        companyId: tenant.companyId,
+        positionId: tenant.positionId,
+        updatedAt: { lt: receipt.createdAt },
+        position: {
           deletedAt: null,
-          updatedAt: { lt: receivedAt },
+          updatedAt: { lt: receipt.createdAt },
           OR: [
             { visibleRangePolicy: null },
-            { visibleRangePolicy: { updatedAt: { lt: receivedAt } } },
+            { visibleRangePolicy: { updatedAt: { lt: receipt.createdAt } } },
           ],
         },
-        select: { id: true },
-      });
-      sameSelfScope = Boolean(unchangedPosition);
-    }
-    return rows.every((row) => {
-      if (isBatchTargetAuthorizedByTenant(tenant, target, row)) return true;
-      if (!updatedSet.has(row.id)) return false;
-      // 发生过后续改派时，当前归属不足以证明这张旧回执适用。
-      if (row.salesmanMemberId !== previous.newSalesmanMemberId || row.followerMemberId !== previous.newFollowerMemberId) {
-        return false;
+      },
+      select: { id: true },
+    }));
+    const canProveOriginalScope = (!workScope || sameWorkScope) && (!needsAssignmentProof || assignmentUnchanged);
+
+    const allowedGroups = resolveAllowedGroupIds(tenant);
+    const fieldRecords: BatchTransferScopeRecord[] = [];
+    let allFieldRowsProven = hasUpdates;
+    const rowsAuthorized = rows.every(({ writtenWithReceipt, ...row }) => {
+      // 旧回执没有逐行原值。只有房源仍是该次事务写入的版本，才能绑定当时的业态和归属。
+      if (!hasUpdates || !writtenWithReceipt || row.salesmanMemberId !== previous.newSalesmanMemberId ||
+        row.followerMemberId !== previous.newFollowerMemberId) {
+        allFieldRowsProven = false;
+        return isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', row);
       }
-      // 有原 SELF 范围的旧回执，证明这笔已提交的移交当时通过了 SELF 写权限。
-      // 只在原范围未变化时沿用这项证明，且仍按当前门店和分组校验。
-      return isBatchTargetAuthorizedByTenant(tenant, target, {
-        ...row,
-        salesmanMemberId: previous.oldSalesmanMemberId ?? row.salesmanMemberId,
-        followerMemberId: sameSelfScope ? tenant.memberId : row.followerMemberId,
-      });
+      const original = { ...row, salesmanMemberId: previous.oldSalesmanMemberId ?? null, followerMemberId: null };
+      const needsSelfRelation = !isUnrestrictedScope(tenant) && (
+        tenant.dataRange === 'SELF' ||
+        (tenant.dataRange === 'GROUP'
+          ? Boolean(workScope?.allowedGroupIds) && (!row.groupId || !allowedGroups.includes(row.groupId))
+          : tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED')
+      );
+      const candidates: BatchTransferScopeRecord[] = [original];
+      if (canProveOriginalScope && needsSelfRelation && row.plateType === 'PRIVATE' &&
+        original.salesmanMemberId !== tenant.memberId) {
+        // 写入成功证明至少一种自有归属。未指定原业务员时，两种归属都需通过当前字段权限。
+        candidates[0] = { ...original, followerMemberId: tenant.memberId };
+        if (!previous.oldSalesmanMemberId) candidates.push({ ...original, salesmanMemberId: tenant.memberId });
+      }
+      fieldRecords.push(...candidates);
+      return candidates.every((record) => isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record));
     });
+    return { rowsAuthorized, fieldRecords: allFieldRowsProven ? fieldRecords : [], assignmentUnchanged };
   }
 
   async batchTransferReserveSalesman(
@@ -3037,8 +3003,8 @@ export class CrmService {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
         // ECMAScript trim() 的空白和换行集合，包括全角空格与 BOM。
         const whitespaceChars = ' \t\r\n\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
-        const receipts = await tx.$queryRaw<Array<{ afterState: Prisma.JsonValue | null; createdAt: Date }>>`
-          SELECT "after_state" AS "afterState", "created_at" AS "createdAt"
+        const receipts = await tx.$queryRaw<Array<{ id: string; afterState: Prisma.JsonValue | null; createdAt: Date }>>`
+          SELECT "id", "after_state" AS "afterState", "created_at" AS "createdAt"
           FROM "financial_audit_logs"
           WHERE "company_id" = ${tenant.companyId}::uuid
             AND "actor_member_id" = ${tenant.memberId}::uuid
@@ -3055,10 +3021,22 @@ export class CrmService {
         const receipt = receipts[0];
         if (receipt?.afterState) {
           const previous = receipt.afterState as unknown as BatchTransferReceipt;
-          if (target === 'HOUSING' && !tenant.isSuperManager && !tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_VIEW)) {
-            throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '无权查看储备房源移交结果');
-          }
-          const authorized = await this.isBatchReceiptAuthorized(tx, tenant, target, uniqueIds, previous, receipt.createdAt);
+          const sameWorkScope = isSameReceiptWorkScope(tenant, previous.workScope);
+          const savedHousingScope = previous.filterScopeRecords && previous.scopeRecords;
+          const savedRowsAuthorized = savedHousingScope && (previous.updatedCount === 0
+            ? sameWorkScope
+            : savedHousingScope.length > 0 && savedHousingScope.every((row) =>
+              isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', row),
+            ));
+          // 较早的快照可能记录了整批候选。范围相同时用实际写入的行复核被跳过的候选。
+          const legacyScope = target === 'HOUSING' && !savedRowsAuthorized &&
+            (!savedHousingScope || sameWorkScope)
+            ? await this.loadLegacyHousingReceiptScope(tx, tenant, uniqueIds, previous, receipt,
+              Boolean(transferFilters && !previous.filterScopeRecords))
+            : null;
+          const authorized = target === 'CUSTOMER'
+            ? await this.isCustomerBatchReceiptAuthorized(tx, tenant, uniqueIds, previous)
+            : savedRowsAuthorized || legacyScope?.rowsAuthorized;
           if (!authorized) {
             throw new DomainHttpException(
               HttpStatus.FORBIDDEN,
@@ -3071,18 +3049,29 @@ export class CrmService {
           }
           const fieldContexts = await this.loadBatchFilterFieldContexts(tx, tenant, transferFilters);
           const fields = Object.keys(fieldContexts) as ReserveHousingFilterField[];
-          const legacyFilterScope = fields.some((field) => !previous.filterScopeRecords?.[field])
-            ? await this.loadLegacyHousingFilterScope(tx, tenant, previous, uniqueIds)
-            : [];
+          let companyFieldPolicyUnchanged: boolean | undefined;
           for (const field of fields) {
             const ctx = fieldContexts[field]!;
             const savedRecords = previous.filterScopeRecords?.[field];
-            const records = savedRecords ?? legacyFilterScope;
+            const records = savedRecords ?? legacyScope?.fieldRecords ?? [];
             const noRowsWereChecked = savedRecords?.length === 0 && previous.updatedCount === 0;
-            const canReplay = tenant.isSuperManager || noRowsWereChecked || (records.length > 0 && records.every((record) =>
-              (!savedRecords || isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record)) &&
+            let canReplay = tenant.isSuperManager || noRowsWereChecked || (records.length > 0 && records.every((record) =>
+              isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record) &&
               this.canUseBatchFilterField(tenant, ctx, field, record),
             ));
+            if (!canReplay && !savedRecords && records.length > 0 && ctx.enabled && legacyScope?.assignmentUnchanged) {
+              // 实际写入也证明历史筛选通过。任职、职位和企业字段配置均未变时，可沿用这项证据。
+              companyFieldPolicyUnchanged ??= !(await tx.businessRuleConfig.findFirst({
+                where: {
+                  companyId: tenant.companyId,
+                  ruleDomain: 'CRM_PROTECT',
+                  ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+                  updatedAt: { gte: receipt.createdAt },
+                },
+                select: { id: true },
+              }));
+              canReplay = companyFieldPolicyUnchanged;
+            }
             if (!canReplay) {
               throw new DomainHttpException(
                 HttpStatus.FORBIDDEN,
