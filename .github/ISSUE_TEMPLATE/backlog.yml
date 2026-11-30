@@ -1,0 +1,55 @@
+name: 可后补 backlog
+description: 登记分级审核中只剩可后补的非阻塞项；同一 PR 的多条可后补写进同一个 issue。
+title: "可后补：#"
+labels: [backlog]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本表单只登记分级审核留下的可后补项。必须修（金额、权限、数据对错、安全问题及主流程明显不一致）不得记到这里，仍须阻塞合并。
+        同一 PR 的多条可后补写进同一个 issue，并在 BACKLOG-NEXT.md 对应 PR 分组下注明本 issue 号。
+        提交后会自动打上 `backlog` 标签；若还需要对应的 `batch-N` 标签，由仓库主账号另行创建并补打。
+  - type: input
+    id: related-pr
+    attributes:
+      label: 关联 PR
+      description: 这些可后补来自哪个已合并的 PR。
+      placeholder: 例如：#123
+    validations:
+      required: true
+  - type: input
+    id: backlog-group
+    attributes:
+      label: BACKLOG-NEXT.md 中的分组标题
+      description: 填写该 PR 在 BACKLOG-NEXT.md 中的分组标题，便于回查。
+      placeholder: 例如：## PR #123
+    validations:
+      required: true
+  - type: textarea
+    id: review-source
+    attributes:
+      label: 涉及审核轮次与日期（UTC+8）
+      description: 汇总本 issue 涉及哪些审核轮次与日期，例如「第 1 轮，2026-11-30 13:29（UTC+8）」。逐条明细仍写在下方条目的「来源审核轮次与日期」里。
+    validations:
+      required: true
+  - type: textarea
+    id: backlog-items
+    attributes:
+      label: 可后补条目
+      description: 逐条写来源审核轮次与日期（UTC+8）、问题简述、为何归可后补（不涉及金额 / 权限 / 数据对错）、建议后续处理。
+      value: |
+        ### 条目 1
+
+        - 来源审核轮次与日期（UTC+8）：
+        - 问题简述：
+        - 为何归可后补（不涉及金额 / 权限 / 数据对错）：
+        - 建议后续处理：
+
+        ### 条目 2
+
+        - 来源审核轮次与日期（UTC+8）：
+        - 问题简述：
+        - 为何归可后补（不涉及金额 / 权限 / 数据对错）：
+        - 建议后续处理：
+    validations:
+      required: true

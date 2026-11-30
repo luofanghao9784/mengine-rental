@@ -1,0 +1,70 @@
+name: 需求条目
+description: 开发前登记一条全房通复刻需求，正文按需求说明、对照来源、验收标准、权限 / 金额要点与待采集填写。
+title: "第X批 X.X："
+labels: [requirement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本表单用于在开发前登记需求条目。不确定的内容一律写「待采集」，不要编造。
+        提交后会自动打上 `requirement` 标签；若还需要 `batch-N` 标签，由仓库主账号另行创建并补打，本表单不会自动添加。
+  - type: input
+    id: batch-entry
+    attributes:
+      label: 批次与条目号
+      description: 可选。填写本需求所属批次与条目号，便于与批次计划对照；需要 `batch-N` 标签时由仓库主账号另行创建并补打。
+      placeholder: 例如：第9批 9.4
+    validations:
+      required: false
+  - type: textarea
+    id: requirement
+    attributes:
+      label: 需求说明
+      description: 本条目要做成什么，以及明确不做什么。
+      placeholder: 写清目标、范围与明确排除项。
+    validations:
+      required: true
+  - type: textarea
+    id: qft-source
+    attributes:
+      label: 全房通对照来源
+      description: 采集文档与差异条目，并写批次计划或进度文件位置。
+      placeholder: 例如：collect/batch-E.md「9.4 维修保洁」、diff-round2.md D39、D40；批次计划见 ...
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 对照验收要点、权限与金额验收要点、合并后点页要点。只写已采到或 PR / 计划里已写明的标准，不发明未采到的标准。
+    validations:
+      required: true
+  - type: textarea
+    id: permission-amount
+    attributes:
+      label: 权限 / 金额要点
+      description: 读写权限码、跨店 / 跨公司、脱敏、金额是否由接口快照展示、是否允许重算。
+    validations:
+      required: true
+  - type: textarea
+    id: pending-collection
+    attributes:
+      label: 待采集
+      description: 本条目明确不编、继续标待采集的项；没有则写「无」。
+    validations:
+      required: true
+  - type: textarea
+    id: pending-confirm
+    attributes:
+      label: 相关 PENDING-CONFIRM 编号
+      description: 只写编号，详情见 PENDING-CONFIRM.md。没有则写「无（开发过程中若有自行拍板，须追加后再补到本 issue）」。
+    validations:
+      required: true
+  - type: input
+    id: related-pr
+    attributes:
+      label: 关联（实现 PR）
+      description: 开发前可暂空；开 PR 后在这里补 PR 编号。
+      placeholder: 例如：#123
+    validations:
+      required: false
