@@ -29,6 +29,37 @@ export function assertStoreIdInTenantScope(
   }
 }
 
+/**
+ * 工单人员最终写入前的统一校验：必须属于最终工单门店、在职或试用、未停用。
+ * 创建、编辑管家、派单执行人、巡房转单都必须走这一组条件。
+ */
+export async function assertWorkOrderMemberEligible(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  storeId: string,
+  memberId: string | null | undefined,
+  label: string,
+): Promise<void> {
+  if (!memberId) return;
+  const found = await tx.companyMember.findFirst({
+    where: {
+      id: memberId,
+      companyId,
+      storeId,
+      employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
+      isDisabled: false,
+    },
+    select: { id: true },
+  });
+  if (!found) {
+    throw new DomainHttpException(
+      HttpStatus.NOT_FOUND,
+      ERROR_CODES.NOT_FOUND,
+      `${label}不存在、已调店或已停用`,
+    );
+  }
+}
+
 export function buildPrimaryRoomOperationalScopeWhere(tenant: TenantContext): Prisma.RoomWhereInput {
   const store = workStoreWhere(tenant);
   const scope = buildPrimaryRoomOperationalScopeConditions(tenant);

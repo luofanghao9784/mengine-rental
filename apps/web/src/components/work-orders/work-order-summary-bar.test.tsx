@@ -61,6 +61,9 @@ describe('工单底栏', () => {
     });
     expect(host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('350.50元');
     expect(host.querySelector('[data-testid="work-order-parts-total"]')?.textContent).toBe('80.00元');
+    const text = (host.textContent ?? '').replace(/\s+/g, '');
+    expect(text).toBe('微信报修：2条|员工报修：5条|收租客费：350.50元|配件花费：80.00元');
+    expect(host.querySelectorAll('strong')).toHaveLength(4);
   });
 
   it('保洁底栏保留确认删除，收租客费为零时写 0.00元，且不出现配件花费', () => {

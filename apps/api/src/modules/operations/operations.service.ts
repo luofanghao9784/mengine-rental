@@ -26,6 +26,7 @@ import {
   assertHousingOperationalInScope,
   assertRoomOperationalInScope,
   assertStoreIdInTenantScope,
+  assertWorkOrderMemberEligible,
   buildContractOperationalScopeWhere,
   buildEntrustPayoutScopeWhere,
   buildFinanceBillScopeWhere,
@@ -665,25 +666,8 @@ export class OperationsService {
         { id: resolvedButlerId, label: '工单管家' },
         { id: input.assigneeMemberId, label: '维修/保洁人员' },
       ]) {
-        if (!member.id) continue;
         // 与工单表单人员名单使用同一组条件：本门店、在职/试用、未停用。
-        const found = await tx.companyMember.findFirst({
-          where: {
-            id: member.id,
-            companyId: tenant.companyId,
-            storeId: store.id,
-            employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
-            isDisabled: false,
-          },
-          select: { id: true },
-        });
-        if (!found) {
-          throw new DomainHttpException(
-            HttpStatus.NOT_FOUND,
-            ERROR_CODES.NOT_FOUND,
-            `${member.label}不存在、已调店或已停用`,
-          );
-        }
+        await assertWorkOrderMemberEligible(tx, tenant.companyId, store.id, member.id, member.label);
       }
 
       const gateConfig = await tx.businessRuleConfig.findUnique({
@@ -775,7 +759,6 @@ export class OperationsService {
     input: {
       roomId?: string;
       kind?: 'REPAIR' | 'CLEANING' | 'PATROL';
-      source?: 'PC' | 'APP' | 'WECHAT_TENANT' | 'SYSTEM_AUTO';
       categoryCode?: string | null;
       description?: string;
       expectedVisitAt?: string | null;
@@ -810,6 +793,18 @@ export class OperationsService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '已归档或已取消工单不可修改');
       }
 
+      // 巡房工单在员工登记入口是免前审的 PATROL；允许编辑类型会绕过前审，
+      // 把 SUBMITTED / NOT_REQUIRED 变成可直接派单、可入账的维修或保洁单。
+      if (input.kind !== undefined && input.kind !== existing.kind) {
+        if (existing.kind === 'PATROL' && input.kind !== 'PATROL') {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '巡房工单不能直接改为维修或保洁工单，请取消后重新登记',
+          );
+        }
+      }
+
       let nextStoreId: string | undefined;
       if (input.roomId && input.roomId !== existing.roomId) {
         const room = await tx.room.findFirst({ where: { id: input.roomId, deletedAt: null } });
@@ -820,11 +815,37 @@ export class OperationsService {
         nextStoreId = room.storeId;
       }
 
-      if (input.butlerMemberId) {
-        const butler = await tx.companyMember.findFirst({ where: { id: input.butlerMemberId }, select: { id: true } });
-        if (!butler) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '工单管家成员不存在');
+      // 审批按实例门店授权、按工单 ID 回写；待审期间换店会让旧店审批人决定新店工单。
+      if (nextStoreId && nextStoreId !== existing.storeId) {
+        const pendingApprovals = await tx.approvalInstance.count({
+          where: {
+            bizEntityType: 'RepairWorkOrder',
+            bizEntityId: existing.id,
+            auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+          },
+        });
+        if (
+          pendingApprovals > 0 ||
+          existing.orderStatus === 'PRE_AUDIT_PENDING' ||
+          existing.preAuditStatus === 'PENDING' ||
+          existing.creditPostStatus === 'PENDING_POST'
+        ) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '待审批工单不能更换门店，请先完成或撤回审批',
+          );
         }
+      }
+
+      if (input.butlerMemberId) {
+        await assertWorkOrderMemberEligible(
+          tx,
+          tenant.companyId,
+          nextStoreId ?? existing.storeId,
+          input.butlerMemberId,
+          '工单管家',
+        );
       }
 
       const updated = await tx.repairWorkOrder.update({
@@ -832,7 +853,6 @@ export class OperationsService {
         data: {
           ...(input.roomId !== undefined ? { roomId: input.roomId, storeId: nextStoreId } : {}),
           ...(input.kind !== undefined ? { kind: input.kind } : {}),
-          ...(input.source !== undefined ? { source: input.source } : {}),
           ...(input.categoryCode !== undefined ? { categoryCode: input.categoryCode } : {}),
           ...(input.description !== undefined ? { description: input.description } : {}),
           ...(input.expectedVisitAt !== undefined
@@ -992,14 +1012,22 @@ export class OperationsService {
 
       const allowedNext: Record<string, string[]> = {
         PRE_AUDIT_PENDING: ['CANCELLED'],
-        SUBMITTED: ['DISPATCHED', 'IN_PROGRESS', 'COMPLETED_WAIT_CONFIRM', 'POSTED_TO_FINANCE', 'CANCELLED'],
+        SUBMITTED: ['DISPATCHED', 'IN_PROGRESS', 'COMPLETED_WAIT_CONFIRM', 'CANCELLED'],
         DISPATCHED: ['IN_PROGRESS', 'COMPLETED_WAIT_CONFIRM', 'CANCELLED'],
         IN_PROGRESS: ['COMPLETED_WAIT_CONFIRM', 'CANCELLED'],
-        COMPLETED_WAIT_CONFIRM: ['POSTED_TO_FINANCE', 'CLOSED_ARCHIVED', 'CANCELLED'],
+        COMPLETED_WAIT_CONFIRM: ['CLOSED_ARCHIVED', 'CANCELLED'],
         POSTED_TO_FINANCE: ['CLOSED_ARCHIVED'],
         CLOSED_ARCHIVED: [],
         CANCELLED: [],
       };
+      // 财务终态只能由实际出账事务写入，普通流转不能只改状态而不建账单、不同步 creditPostStatus。
+      if (input.nextStatus === 'POSTED_TO_FINANCE') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '已财务入账状态只能通过实际出账写入，请使用财务入账接口',
+        );
+      }
       if (existing.orderStatus === 'PRE_AUDIT_PENDING' && input.nextStatus === 'SUBMITTED') {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
@@ -1017,21 +1045,19 @@ export class OperationsService {
       }
 
       if (input.assigneeMemberId) {
-        const assignee = await tx.companyMember.findFirst({
-          where: { id: input.assigneeMemberId },
-          select: { id: true },
-        });
-        if (!assignee) {
-          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '指派维修人员不存在');
-        }
+        await assertWorkOrderMemberEligible(
+          tx,
+          tenant.companyId,
+          existing.storeId,
+          input.assigneeMemberId,
+          '指派维修人员',
+        );
       }
 
-      const data: Prisma.RepairWorkOrderUpdateInput = {
+      const data: Prisma.RepairWorkOrderUncheckedUpdateManyInput = {
         orderStatus: input.nextStatus,
         version: { increment: 1 },
-        ...(input.assigneeMemberId !== undefined
-          ? { assignee: input.assigneeMemberId ? { connect: { id: input.assigneeMemberId } } : { disconnect: true } }
-          : {}),
+        ...(input.assigneeMemberId !== undefined ? { assigneeMemberId: input.assigneeMemberId } : {}),
         ...(input.responsibility !== undefined ? { responsibility: input.responsibility } : {}),
         ...(input.collectCost !== undefined ? { collectCost: input.collectCost } : {}),
         ...(input.partsCost !== undefined ? { partsCost: input.partsCost } : {}),
@@ -1042,19 +1068,34 @@ export class OperationsService {
       };
 
       if (input.nextStatus === 'DISPATCHED') {
-        data.dispatcher = { connect: { id: tenant.memberId } };
+        data.dispatcherMemberId = tenant.memberId;
         if (!existing.assigneeMemberId && !input.assigneeMemberId) {
-          data.assignee = { connect: { id: tenant.memberId } };
+          data.assigneeMemberId = tenant.memberId;
         }
       }
       if (input.nextStatus === 'COMPLETED_WAIT_CONFIRM') {
         data.intersectionDone = input.intersectionDone ?? true;
       }
       if (input.nextStatus === 'CLOSED_ARCHIVED') {
-        data.confirmer = { connect: { id: tenant.memberId } };
+        data.confirmMemberId = tenant.memberId;
       }
 
-      const updated = await tx.repairWorkOrder.update({ where: { id: orderId }, data });
+      // 版本和原状态进入同一条条件更新；并发流转未命中时整体回滚。
+      const transitioned = await tx.repairWorkOrder.updateMany({
+        where: { id: orderId, version: input.version, orderStatus: existing.orderStatus },
+        data,
+      });
+      if (transitioned.count === 0) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Work order version mismatch');
+      }
+      const updated = await tx.repairWorkOrder.findUniqueOrThrow({ where: { id: orderId } });
+
+      if (input.nextStatus === 'CANCELLED') {
+        await tx.approvalInstance.updateMany({
+          where: { bizEntityType: 'RepairWorkOrder', bizEntityId: orderId, auditStatus: { in: ['PENDING', 'IN_REVIEW'] } },
+          data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+        });
+      }
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
@@ -1131,6 +1172,19 @@ export class OperationsService {
       if (order.creditPostStatus === 'POSTED') {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '工单费用已完成入账，禁止重复入账');
       }
+      if (order.financeBillId) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '工单已存在关联账单，禁止重复入账');
+      }
+      if (order.creditPostStatus === 'PENDING_POST') {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '工单已有待审批的入账申请，请先处理');
+      }
+      if (order.orderStatus === 'POSTED_TO_FINANCE' || order.orderStatus === 'CLOSED_ARCHIVED') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '工单已进入财务终态或已归档，不可重复入账',
+        );
+      }
 
       const isTenantCharge = order.responsibility === 'TENANT';
       const direction = isTenantCharge ? 'RECEIVABLE' : 'PAYABLE';
@@ -1173,13 +1227,29 @@ export class OperationsService {
       });
       const gatePayload = (gateConfig?.rulePayload || {}) as { repairCreditPost?: boolean };
       if (gatePayload.repairCreditPost) {
-        await tx.repairWorkOrder.update({
-          where: { id: order.id },
+        const approvalId = randomUUID();
+        const appliedPending = await tx.repairWorkOrder.updateMany({
+          where: {
+            id: order.id,
+            version: input.version,
+            creditPostStatus: { in: ['UNPOSTED', 'WAIVED'] },
+            financeBillId: null,
+            orderStatus: { notIn: ['CANCELLED', 'PRE_AUDIT_PENDING', 'POSTED_TO_FINANCE', 'CLOSED_ARCHIVED'] },
+            preAuditStatus: { not: 'PENDING' },
+          },
           data: { creditPostStatus: 'PENDING_POST', version: { increment: 1 } },
         });
+        if (appliedPending.count === 0) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.VERSION_CONFLICT,
+            '工单状态已变化，入账申请未提交',
+          );
+        }
         const approvalNo = `SP-GDZ-${Date.now().toString().slice(-5)}-${randomUUID().slice(0, 3).toUpperCase()}`;
         const approval = await tx.approvalInstance.create({
           data: {
+            id: approvalId,
             companyId: tenant.companyId,
             approvalNo,
             bizScene: 'REPAIR_CREDIT_POST',
@@ -1195,6 +1265,8 @@ export class OperationsService {
               billAmount,
               direction,
               responsibility: order.responsibility,
+              // 只有本次待批实例可以回写工单；旧实例/残留实例审批时会被拒绝并整体回滚。
+              creditPostApprovalId: approvalId,
             },
           },
         });
@@ -1244,8 +1316,15 @@ export class OperationsService {
         },
       });
 
-      const updatedOrder = await tx.repairWorkOrder.update({
-        where: { id: order.id },
+      const posted = await tx.repairWorkOrder.updateMany({
+        where: {
+          id: order.id,
+          version: input.version,
+          creditPostStatus: { in: ['UNPOSTED', 'WAIVED'] },
+          financeBillId: null,
+          orderStatus: { notIn: ['CANCELLED', 'PRE_AUDIT_PENDING', 'POSTED_TO_FINANCE', 'CLOSED_ARCHIVED'] },
+          preAuditStatus: { not: 'PENDING' },
+        },
         data: {
           creditPostStatus: 'POSTED',
           orderStatus: 'POSTED_TO_FINANCE',
@@ -1254,6 +1333,15 @@ export class OperationsService {
           version: { increment: 1 },
         },
       });
+      if (posted.count === 0) {
+        // 未命中时整体回滚，连同上面刚建的账单一起撤销，避免并发双账单。
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.VERSION_CONFLICT,
+          '工单状态已变化，入账失败',
+        );
+      }
+      const updatedOrder = await tx.repairWorkOrder.findUniqueOrThrow({ where: { id: order.id } });
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,

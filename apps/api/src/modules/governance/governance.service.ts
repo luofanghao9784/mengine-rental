@@ -322,8 +322,12 @@ export class GovernanceService {
         },
       });
 
-      await tx.approvalInstance.update({
-        where: { id: a.id },
+      const approvalUpdated = await tx.approvalInstance.updateMany({
+        where: {
+          id: a.id,
+          version: input.version,
+          auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+        },
         data: {
           auditStatus: nextStatus,
           currentStepNo: { increment: 1 },
@@ -331,6 +335,13 @@ export class GovernanceService {
           version: { increment: 1 },
         },
       });
+      if (approvalUpdated.count === 0) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.VERSION_CONFLICT,
+          'Approval version mismatch or already decided',
+        );
+      }
 
       // Propagate outcome cleanly across all 13 QFT approval scenes
       const snap = (a.payloadSnapshot || {}) as Record<string, unknown>;
@@ -542,84 +553,157 @@ export class GovernanceService {
           creditPostStatus: { not: 'POSTED' as const },
           financeBillId: null,
         };
-        if (nextStatus === 'APPROVED') {
-          await tx.repairWorkOrder.updateMany({
-            where: pendingWritebackWhere,
-            data: { preAuditStatus: 'APPROVED', orderStatus: 'SUBMITTED', version: { increment: 1 } },
-          });
-        } else if (nextStatus === 'REJECTED') {
-          await tx.repairWorkOrder.updateMany({
-            where: pendingWritebackWhere,
-            data: { preAuditStatus: 'REJECTED', orderStatus: 'CANCELLED', version: { increment: 1 } },
-          });
+        const writeback = await tx.repairWorkOrder.updateMany({
+          where: pendingWritebackWhere,
+          data:
+            nextStatus === 'APPROVED'
+              ? { preAuditStatus: 'APPROVED', orderStatus: 'SUBMITTED', version: { increment: 1 } }
+              : nextStatus === 'REJECTED'
+                ? { preAuditStatus: 'REJECTED', orderStatus: 'CANCELLED', version: { increment: 1 } }
+                : {},
+        });
+        if ((nextStatus === 'APPROVED' || nextStatus === 'REJECTED') && writeback.count === 0) {
+          // 工单已取消/已入账/已流转时不能让审批结果与工单状态相反，整个决定回滚。
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '工单当前状态已变化，前置审核决定已回滚',
+          );
         }
       } else if (a.bizScene === 'REPAIR_CREDIT_POST' && a.bizEntityType === 'RepairWorkOrder') {
-        if (nextStatus === 'APPROVED') {
-          const order = await tx.repairWorkOrder.findUnique({
-            where: { id: a.bizEntityId },
-            include: { room: { include: { housing: { include: { community: true } } } } },
+        const order = await tx.repairWorkOrder.findUnique({
+          where: { id: a.bizEntityId },
+          include: { room: { include: { housing: { include: { community: true } } } } },
+        });
+        if (!order) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
+        }
+        const expectedApprovalId = snap.creditPostApprovalId ? String(snap.creditPostApprovalId) : null;
+        if (expectedApprovalId && expectedApprovalId !== a.id) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '该入账审批实例已不是当前待批实例，审批已回滚',
+          );
+        }
+        if (!expectedApprovalId) {
+          const otherPending = await tx.approvalInstance.count({
+            where: {
+              bizScene: 'REPAIR_CREDIT_POST',
+              bizEntityType: 'RepairWorkOrder',
+              bizEntityId: a.bizEntityId,
+              auditStatus: 'PENDING',
+              id: { not: a.id },
+            },
           });
-          if (order && order.creditPostStatus !== 'POSTED') {
-            const billAmount = String(snap.billAmount || toMoneyStr(order.collectCost));
-            const direction = order.responsibility === 'TENANT' ? 'RECEIVABLE' : 'PAYABLE';
-            const subj =
-              (await tx.feeSubject.findFirst({ where: { groupCode: direction === 'RECEIVABLE' ? '121' : '102', subjectCode: { contains: 'repair' } } })) ??
-              (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
-            if (subj && toDecimal(billAmount).greaterThan(0)) {
-              const bill = await tx.financeBill.create({
-                data: {
-                  companyId: tenant.companyId,
-                  billCode: `ZD-GD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
-                  storeId: order.storeId,
-                  housingId: order.room.housingId,
-                  roomId: order.roomId,
-                  sourceType: 'WORK_ORDER',
-                  tradeDirection: direction,
-                  counterpartyType: direction === 'RECEIVABLE' ? 'TENANT' : order.responsibility,
-                  counterpartyName: direction === 'RECEIVABLE' ? '租客维修承担方' : '维修配件商',
-                  propertyAddressSnapshot: String(snap.address || `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`),
-                  houseCodeSnapshot: order.room.houseCode,
-                  billTerm: `工单审结入账 ${order.orderNo}`,
-                  tradeDate: new Date(),
-                  receivableAmount: billAmount,
-                  realAmount: '0.00',
-                  debtAmount: billAmount,
-                  billStatus: 'PENDING',
-                  salesmanMemberId: tenant.memberId,
-                },
-              });
-              await tx.financeBillItem.create({
-                data: {
-                  companyId: tenant.companyId,
-                  billId: bill.id,
-                  billItemCode: `ZDMX-GD-${randomUUID().slice(0, 6).toUpperCase()}`,
-                  feeSubjectId: subj.id,
-                  level1Code: subj.groupCode,
-                  level2Code: subj.subjectCode,
-                  tradeDirection: direction,
-                  itemTradeDate: new Date(),
-                  amount: billAmount,
-                  costBearingParty: order.responsibility === 'THIRD_PARTY' ? 'SHARED' : order.responsibility,
-                  remark: `${order.orderNo}：${order.description.slice(0, 120)}`,
-                },
-              });
-              await tx.repairWorkOrder.update({
-                where: { id: order.id },
-                data: {
-                  creditPostStatus: 'POSTED',
-                  orderStatus: 'POSTED_TO_FINANCE',
-                  financeBillId: bill.id,
-                  confirmMemberId: tenant.memberId,
-                  version: { increment: 1 },
-                },
-              });
-            }
+          if (otherPending > 0) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '存在其他待批入账实例，本次审批已回滚',
+            );
+          }
+        }
+        // 当前工单必须仍处于本次待批、无账单、未取消、未待前审；否则整体回滚。
+        const currentPendingWhere: Prisma.RepairWorkOrderWhereInput = {
+          id: order.id,
+          version: order.version,
+          creditPostStatus: 'PENDING_POST',
+          financeBillId: null,
+          orderStatus: { notIn: ['CANCELLED', 'PRE_AUDIT_PENDING', 'POSTED_TO_FINANCE', 'CLOSED_ARCHIVED'] },
+          preAuditStatus: { not: 'PENDING' },
+        };
+        const canWriteback =
+          order.creditPostStatus === 'PENDING_POST' &&
+          order.financeBillId === null &&
+          !['CANCELLED', 'PRE_AUDIT_PENDING', 'POSTED_TO_FINANCE', 'CLOSED_ARCHIVED'].includes(order.orderStatus) &&
+          order.preAuditStatus !== 'PENDING';
+        if (nextStatus === 'APPROVED') {
+          if (!canWriteback) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '工单已取消、待前审、已有账单或已入账，本次入账审批已回滚',
+            );
+          }
+          const billAmount = String(snap.billAmount || toMoneyStr(order.collectCost));
+          const direction = order.responsibility === 'TENANT' ? 'RECEIVABLE' : 'PAYABLE';
+          const subj =
+            (await tx.feeSubject.findFirst({ where: { groupCode: direction === 'RECEIVABLE' ? '121' : '102', subjectCode: { contains: 'repair' } } })) ??
+            (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
+          if (!subj || !toDecimal(billAmount).greaterThan(0)) {
+            throw new DomainHttpException(
+              HttpStatus.BAD_REQUEST,
+              ERROR_CODES.VALIDATION_ERROR,
+              '入账金额或费用科目不可用，本次入账审批已回滚',
+            );
+          }
+          const bill = await tx.financeBill.create({
+            data: {
+              companyId: tenant.companyId,
+              billCode: `ZD-GD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
+              storeId: order.storeId,
+              housingId: order.room.housingId,
+              roomId: order.roomId,
+              sourceType: 'WORK_ORDER',
+              tradeDirection: direction,
+              counterpartyType: direction === 'RECEIVABLE' ? 'TENANT' : order.responsibility,
+              counterpartyName: direction === 'RECEIVABLE' ? '租客维修承担方' : '维修配件商',
+              propertyAddressSnapshot: String(snap.address || `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`),
+              houseCodeSnapshot: order.room.houseCode,
+              billTerm: `工单审结入账 ${order.orderNo}`,
+              tradeDate: new Date(),
+              receivableAmount: billAmount,
+              realAmount: '0.00',
+              debtAmount: billAmount,
+              billStatus: 'PENDING',
+              salesmanMemberId: tenant.memberId,
+            },
+          });
+          await tx.financeBillItem.create({
+            data: {
+              companyId: tenant.companyId,
+              billId: bill.id,
+              billItemCode: `ZDMX-GD-${randomUUID().slice(0, 6).toUpperCase()}`,
+              feeSubjectId: subj.id,
+              level1Code: subj.groupCode,
+              level2Code: subj.subjectCode,
+              tradeDirection: direction,
+              itemTradeDate: new Date(),
+              amount: billAmount,
+              costBearingParty: order.responsibility === 'THIRD_PARTY' ? 'SHARED' : order.responsibility,
+              remark: `${order.orderNo}：${order.description.slice(0, 120)}`,
+            },
+          });
+          const posted = await tx.repairWorkOrder.updateMany({
+            where: currentPendingWhere,
+            data: {
+              creditPostStatus: 'POSTED',
+              orderStatus: 'POSTED_TO_FINANCE',
+              financeBillId: bill.id,
+              confirmMemberId: tenant.memberId,
+              version: { increment: 1 },
+            },
+          });
+          if (posted.count === 0) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '工单状态已变化，本次入账审批已回滚',
+            );
           }
         } else if (nextStatus === 'REJECTED') {
-          await tx.repairWorkOrder.updateMany({
-            where: { id: a.bizEntityId },
+          const waived = await tx.repairWorkOrder.updateMany({
+            where: currentPendingWhere,
             data: { creditPostStatus: 'WAIVED', version: { increment: 1 } },
           });
+          if (waived.count === 0) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '工单已取消、待前审或已入账，驳回结果已回滚，未改写入账状态',
+            );
+          }
         }
       }
 

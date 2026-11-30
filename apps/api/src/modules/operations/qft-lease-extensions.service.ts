@@ -8,6 +8,7 @@ import {
   assertHousingOperationalInScope,
   assertRoomOperationalInScope,
   assertStoreIdInTenantScope,
+  assertWorkOrderMemberEligible,
   buildPrimaryRoomOperationalScopeWhere,
   isUnrestrictedScope,
   resolveAllowedStoreIds,
@@ -1379,6 +1380,16 @@ export class QftLeaseExtensionsService {
       }
 
       const orderNo = `GD-XF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
+      const resolvedButlerId =
+        task.butlerMemberId ?? targetRoom.roomButlerMemberId ?? targetRoom.butlerMemberId ?? null;
+      // 巡房转维修也必须复用创建时的最终人员校验：本店、在职/试用、未停用。
+      await assertWorkOrderMemberEligible(
+        tx,
+        tenant.companyId,
+        targetRoom.storeId,
+        resolvedButlerId,
+        '工单管家',
+      );
       const workOrder = await tx.repairWorkOrder.create({
         data: {
           companyId: tenant.companyId,
@@ -1395,7 +1406,7 @@ export class QftLeaseExtensionsService {
           collectCost: '0.00',
           partsCost: '0.00',
           dispatcherMemberId: tenant.memberId,
-          butlerMemberId: task.butlerMemberId ?? targetRoom.roomButlerMemberId ?? targetRoom.butlerMemberId ?? null,
+          butlerMemberId: resolvedButlerId,
         },
       });
 

@@ -845,7 +845,6 @@ export const CreateWorkOrderRequestSchema = z.object({
 export const UpdateWorkOrderRequestSchema = z.object({
   roomId: uuidSchema.optional(),
   kind: WorkOrderKindSchema.optional(),
-  source: WorkOrderSourceSchema.optional(),
   categoryCode: z.string().max(64).nullable().optional(),
   description: z.string().min(2).max(2000).optional(),
   expectedVisitAt: z.string().datetime().nullable().optional(),

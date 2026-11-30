@@ -322,6 +322,10 @@ describe('维修 tab', () => {
     expect(barSegments).toHaveLength(4);
     expect(view.host.querySelector('[data-testid="work-order-summary-bar"]')?.children).toHaveLength(7);
     expect(barSegments[3]).toBe('配件花费：0.00元');
+    // 两行各 1.00，整页不能出现错误的行合计 2.00；底栏只能显示服务端 31.00。
+    expect(view.host.textContent?.includes('2.00元')).toBe(false);
+    expect(view.host.textContent?.includes('2.00 元')).toBe(false);
+    expect(view.host.textContent?.includes('31.00元')).toBe(true);
   });
 
   it('无金额权限时收租客费和配件花费显示星号，不当成零', () => {

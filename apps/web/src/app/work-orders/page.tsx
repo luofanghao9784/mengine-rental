@@ -158,7 +158,6 @@ function WorkOrdersContent() {
   const [editForm, setEditForm] = useState({
     roomId: '',
     kind: 'REPAIR' as 'REPAIR' | 'CLEANING' | 'PATROL',
-    source: 'PC' as 'PC' | 'APP' | 'WECHAT_TENANT',
     butlerMemberId: '',
     expectedVisitAt: '',
     description: '',
@@ -271,7 +270,6 @@ function WorkOrdersContent() {
         body: {
           roomId: editForm.roomId,
           kind: editForm.kind,
-          source: editForm.source,
           description: editForm.description,
           expectedVisitAt: expectedVisitAtSubmitValue(editForm.expectedVisitAt, editTarget.expectedVisitAt),
           directEnterRepair: editForm.directEnterRepair,
@@ -436,7 +434,6 @@ function WorkOrdersContent() {
     setEditForm({
       roomId: wo.roomId,
       kind: wo.kind as typeof editForm.kind,
-      source: (wo.source === 'SYSTEM_AUTO' ? 'PC' : wo.source) as typeof editForm.source,
       butlerMemberId: wo.butlerMemberId || '',
       expectedVisitAt: expectedVisitAtInputValue(wo.expectedVisitAt),
       description: wo.description,
@@ -449,6 +446,7 @@ function WorkOrdersContent() {
   };
 
   const canManage = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
+  const canDecideApproval = hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE);
 
   const orderTabProps = {
     rows: orders,
@@ -581,7 +579,7 @@ function WorkOrdersContent() {
                   </option>
                 ))}
               </MwSelect>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <MwSelect
                   size="md"
                   value={editForm.kind}
@@ -591,16 +589,6 @@ function WorkOrdersContent() {
                   <option value="REPAIR">工程维修</option>
                   <option value="CLEANING">保洁</option>
                   <option value="PATROL">巡房</option>
-                </MwSelect>
-                <MwSelect
-                  size="md"
-                  value={editForm.source}
-                  onChange={(e) => setEditForm({ ...editForm, source: e.target.value as typeof editForm.source })}
-                  className="w-full"
-                >
-                  <option value="PC">PC后台</option>
-                  <option value="APP">管家App</option>
-                  <option value="WECHAT_TENANT">微信报修</option>
                 </MwSelect>
                 <MwSelect
                   size="md"
@@ -846,7 +834,9 @@ function WorkOrdersContent() {
           headerActions={
             detailOrder && (
               <>
-                {detailOrder.orderStatus === 'PRE_AUDIT_PENDING' && (
+                {detailOrder.orderStatus === 'PRE_AUDIT_PENDING' &&
+                  canDecideApproval &&
+                  Boolean(detailOrder.preAuditApprovalId) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -891,6 +881,8 @@ function WorkOrdersContent() {
                   </button>
                 )}
                 {detailOrder.creditPostStatus === 'UNPOSTED' &&
+                  detailOrder.orderStatus !== 'PRE_AUDIT_PENDING' &&
+                  detailOrder.preAuditStatus !== 'PENDING' &&
                   (shownMoneyIsPositive(detailOrder.collectCost) || shownMoneyIsPositive(detailOrder.partsCost)) && (
                     <button
                       type="button"

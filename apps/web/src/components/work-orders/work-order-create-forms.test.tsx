@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { act, createElement, StrictMode } from 'react';
+import { act, createElement, StrictMode, type ComponentType, type PropsWithChildren } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -12,6 +12,7 @@ import {
   VacantRepairDialog,
   CleaningRegisterDialog,
 } from './work-order-create-forms';
+import { QftDetailModal } from '@/components/qft-detail-modal';
 
 const apiRequest = vi.hoisted(() => vi.fn(async () => ({ data: { orderNo: 'GD-WX-000001' } })));
 const queryState = vi.hoisted(() => ({
@@ -631,5 +632,28 @@ describe('登记保洁表单', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(buttonByText(view.host, '确认').textContent).toBe('确认');
     expect(buttonByText(view.host, '关闭').disabled).toBe(false);
+  });
+
+  it('房间详情内嵌登记弹窗时，Escape 不会关闭父详情跳过成功回调', () => {
+    const onDetailClose = vi.fn();
+    const DetailModal = QftDetailModal as unknown as ComponentType<
+      PropsWithChildren<{ open: boolean; title: string; onClose: () => void }>
+    >;
+    const view = render(
+      createElement(
+        DetailModal,
+        { open: true, title: '房间详情', onClose: onDetailClose },
+        createElement(VacantRepairDialog, {
+          roomId: 'room-a',
+          storeId: 'store-a',
+          onClose: () => undefined,
+        }),
+      ),
+    );
+    root = view.root;
+    act(() => {
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(onDetailClose).not.toHaveBeenCalled();
   });
 });

@@ -93,6 +93,16 @@ function DialogShell({
   children: React.ReactNode;
   footer: React.ReactNode;
 }) {
+  useEffect(() => {
+    // 嵌套登记弹窗打开时，Escape 不得继续冒泡关闭父级房间详情，
+    // 否则子表单卸载后会跳过成功回调与详情刷新。
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') event.stopImmediatePropagation();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
       <form
