@@ -198,6 +198,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
   let container: HTMLDivElement | null = null;
 
   beforeEach(() => {
+    sessionStorage.clear();
     apiRequest.mockReset();
     observed.queryKeys = [];
     housingPageMock = {
@@ -227,7 +228,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       }
       if (opts?.method === 'POST' && url.includes('batch-salesman')) {
         const body = opts?.body as { ids?: string[] } | undefined;
-        return { data: { updatedCount: body?.ids?.length ?? 1 } };
+        return { data: { updatedCount: body?.ids?.length ?? 1, updatedIds: body?.ids ?? [] } };
       }
       if (opts?.method === 'POST' && url.includes('/convert')) {
         return { data: { houseCode: 'H-001' } };
@@ -237,6 +238,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
   });
 
   afterEach(() => {
+    sessionStorage.clear();
     act(() => root?.unmount());
     container?.remove();
     root = null;
@@ -935,15 +937,9 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       );
     expect(batchCallsAfterFailure()).toHaveLength(2);
 
-    // 刷新页面后重新打开同一操作，仍应使用第二批最初的标识和归属。
-    act(() => root!.unmount());
-    container!.remove();
-    ({ container, root } = renderTab({ onNotice, onRefresh }));
-    await act(async () => buttonByText(container!, '批量修改业务员').click());
-    const restoredForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
-    expect(restoredForm.textContent).toMatch(/确认上次操作的剩余批次/);
+    // 保持弹窗打开并直接在原弹窗内重试：只提交第二批剩余的那 1 条，不再重复写入已成功的 200 条。
     await act(async () => {
-      buttonByText(restoredForm, '确认批量修改').click();
+      buttonByText(batchForm, '确认批量修改').click();
     });
     await settle(10);
     const retryCalls = batchCallsAfterFailure();
@@ -952,6 +948,74 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(retryBody.ids).toEqual([ids[200]]);
     expect(retryCalls[1]![1].body.operationId).toMatch(/^[\da-f-]{36}$/);
     expect(retryCalls[1]![1].body.operationId).not.toBe(retryCalls[0]![1].body.operationId);
+    expect(retryCalls[2]![1].body).toEqual(retryCalls[1]![1].body);
+    expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 1 条储备房源');
+  });
+
+  it('分批失败后卸载重挂（模拟刷新页面）再打开弹窗仍可沿用原标识重试剩余批次', async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `22223333-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);
+    filterSummaryMock = {
+      items: ids.map((id) => ({
+        id,
+        salesmanMemberId: MEMBER_ID,
+        salesmanName: '测试-勿用 张三',
+        plateType: 'PRIVATE',
+      })),
+      total: 201,
+      plateTypeCounts: { PRIVATE: 201, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 201, APPROVED: 0 },
+    };
+    housingPageMock = { items: [MASKED_ROW], total: 201 };
+    const onNotice = vi.fn();
+    const onRefresh = vi.fn(async () => undefined);
+    let failedOnce = false;
+    apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (opts?.method === 'POST' && url.includes('batch-salesman')) {
+        const body = opts.body as { ids: string[] };
+        if (body.ids.length === 1 && !failedOnce) {
+          failedOnce = true;
+          throw new Error('模拟第二批网络失败');
+        }
+        return { data: { updatedCount: body.ids.length, updatedIds: body.ids } };
+      }
+      if (opts?.method === 'PATCH') return { data: MASKED_ROW };
+      return { data: [] };
+    });
+    ({ container, root } = renderTab({ onNotice, onRefresh }));
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '批量修改业务员').click();
+    });
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    await pickSelectOption(batchForm, '原业务员', MEMBER_ID);
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_B_ID);
+    await act(async () => {
+      buttonByText(batchForm, '确认批量修改').click();
+    });
+    await settle(10);
+
+    const batchCalls = () =>
+      apiRequest.mock.calls.filter(
+        ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+      );
+    expect(batchCalls()).toHaveLength(2);
+
+    act(() => root!.unmount());
+    container!.remove();
+    ({ container, root } = renderTab({ onNotice, onRefresh }));
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const restoredForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(restoredForm.textContent).toMatch(/确认上次操作的剩余批次/);
+    await act(async () => {
+      buttonByText(restoredForm, '确认批量修改').click();
+    });
+    await settle(10);
+    const retryCalls = batchCalls();
+    expect(retryCalls).toHaveLength(3);
     expect(retryCalls[2]![1].body).toEqual(retryCalls[1]![1].body);
     expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 1 条储备房源');
   });
@@ -1044,14 +1108,6 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(3);
     expect(lastHousingQuery()).toContain('page=2');
 
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(priceMin, '1,500');
-      priceMin.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    expect((buttonByText(container!, '批量修改业务员') as HTMLButtonElement).disabled).toBe(true);
-    expect((buttonByText(container!, '导出房源') as HTMLButtonElement).disabled).toBe(true);
-    expect(container!.querySelector('[role="alert"]')?.textContent).toMatch(/报价格式有误/);
-
     const createdFrom = container!.querySelector('input[aria-label="更多筛选录入时间起"]') as HTMLInputElement;
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -1062,6 +1118,25 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(3);
     expect(lastHousingQuery()).toContain('page=1');
     expect(lastHousingQuery()).toContain('createdFrom=2026-11-01');
+  });
+
+  it('非法报价格式立即提示并禁用批量修改与导出', async () => {
+    housingPageMock = { items: [MASKED_ROW], total: 40 };
+    ({ container, root } = renderTab());
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '展开').click();
+    });
+    await settle(2);
+    const priceMin = container!.querySelector('input[aria-label="更多筛选报价下限"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(priceMin, '1,500');
+      priceMin.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect((buttonByText(container!, '批量修改业务员') as HTMLButtonElement).disabled).toBe(true);
+    expect((buttonByText(container!, '导出房源') as HTMLButtonElement).disabled).toBe(true);
+    expect(container!.querySelector('[role="alert"]')?.textContent).toMatch(/报价格式有误/);
   });
 
   it('按门店搜索操作日志后关闭再重开：控件与请求同时清空筛选', async () => {
@@ -1102,5 +1177,163 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       .filter(([url]) => typeof url === 'string' && url.includes('/reserve-housings/operation-logs'))
       .pop();
     expect(String(lastCall?.[0])).not.toContain('storeId=');
+  });
+
+  it('切换工作范围后不恢复旧范围下未完成的批量改派计划', async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `33334444-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);
+    filterSummaryMock = {
+      items: ids.map((id) => ({ id, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' })),
+      total: 201,
+      plateTypeCounts: { PRIVATE: 201, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 201, APPROVED: 0 },
+    };
+    apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (opts?.method === 'POST' && url.includes('batch-salesman')) {
+        const body = opts.body as { ids: string[] };
+        if (body.ids.length === 1) throw new Error('模拟网络中断');
+        return { data: { updatedCount: body.ids.length, updatedIds: body.ids } };
+      }
+      return { data: [] };
+    });
+
+    ({ container, root } = renderTab({
+      profileWorkContext: { workScopeMode: 'COMPANY', currentWorkCityId: null, currentWorkStoreId: null },
+    }));
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    await pickSelectOption(batchForm, '原业务员', MEMBER_ID);
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_B_ID);
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(10);
+
+    // 切到单店工作范围重新渲染并打开弹窗，不应恢复公司范围下的剩余批次计划。
+    act(() => root!.unmount());
+    container!.remove();
+    ({ container, root } = renderTab({
+      profileWorkContext: { workScopeMode: 'STORE', currentWorkCityId: 'city-1', currentWorkStoreId: STORE_ID },
+    }));
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const storeForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(storeForm.textContent).not.toMatch(/确认上次操作的剩余批次/);
+  });
+
+  it('未勾选按筛选移交时携带当前筛选条件，且部分命中与末批失败时保留确认跳过项与待确认项', async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `55556666-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);
+    const skippedId = ids[199]!;
+    filterSummaryMock = {
+      items: ids.map((id) => ({ id, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' })),
+      total: 201,
+      plateTypeCounts: { PRIVATE: 201, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 201, APPROVED: 0 },
+    };
+    housingPageMock = { items: [MASKED_ROW], total: 201 };
+    const onNotice = vi.fn();
+    let failedSecondBatchOnce = false;
+    apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (opts?.method === 'POST' && url.includes('batch-salesman')) {
+        const body = opts.body as { ids: string[] };
+        if (body.ids.length === 200) {
+          // 首批 200 条中仅 199 条命中，skippedId 未移交。
+          const updatedIds = body.ids.filter((id) => id !== skippedId);
+          return { data: { updatedCount: updatedIds.length, updatedIds } };
+        }
+        if (!failedSecondBatchOnce) {
+          failedSecondBatchOnce = true;
+          throw new Error('模拟末批超时');
+        }
+        return { data: { updatedCount: body.ids.length, updatedIds: body.ids } };
+      }
+      return { data: [] };
+    });
+
+    ({ container, root } = renderTab({ onNotice }));
+    await settle();
+    await act(async () => buttonByText(container!, '展开').click());
+    await settle(2);
+    const priceMin = container!.querySelector('input[aria-label="更多筛选报价下限"]') as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(priceMin, '2000');
+      priceMin.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle(2);
+
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    await pickSelectOption(batchForm, '原业务员', MEMBER_ID);
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_B_ID);
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(10);
+
+    const calls = () =>
+      apiRequest.mock.calls.filter(
+        ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+      );
+    expect(calls()).toHaveLength(2);
+    expect(calls()[0]![1].body.filters).toEqual({ priceMin: '2000' });
+    expect(calls()[1]![1].body.filters).toEqual({ priceMin: '2000' });
+    expect(document.body.textContent).toContain('已成功转移 199 条');
+    expect(document.body.textContent).toContain('已确认跳过 1 条');
+    expect(document.body.textContent).toContain('待确认剩余 1 条');
+    expect(document.body.textContent).toContain(skippedId);
+    expect(container!.textContent).toContain('批量修改业务员 (2)');
+
+    // 在弹窗内原地重试：只发末批 1 条且带相同 filters，不重发首批或 skippedId。
+    await act(async () => buttonByText(batchForm, '确认批量修改').click());
+    await settle(10);
+    expect(calls()).toHaveLength(3);
+    expect(calls()[2]![1].body.ids).toEqual([ids[200]]);
+    expect(calls()[2]![1].body.filters).toEqual({ priceMin: '2000' });
+    // 完成后确认跳过项仍保留勾选以便用户核对。
+    expect(container!.textContent).toContain('批量修改业务员 (1)');
+    expect(onNotice).toHaveBeenCalledWith(
+      '批量修改业务员完成：已转移 200 条，已确认跳过 1 条未移交储备房源（已保留勾选以便核对）',
+    );
+  });
+
+  it('存量房源 detailInfo.squareness 含非字符串异常值时仍可打开编辑并保存备注', async () => {
+    const malformedRow: ReserveHousingRow = {
+      ...LEGACY_UNASSIGNED_ROW,
+      id: '11111111-9999-4111-8111-111111111111',
+      propertyAddress: '测试-勿用 异常squareness行',
+      detailInfo: { squareness: 123, lighting: '通透' },
+    };
+    housingPageMock = { items: [malformedRow], total: 1 };
+    filterSummaryMock = {
+      items: [{ id: malformedRow.id, salesmanMemberId: null, plateType: 'PRIVATE' }],
+      total: 1,
+      plateTypeCounts: { PRIVATE: 1, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 1, APPROVED: 0 },
+    };
+    ({ container, root } = renderTab());
+    await settle();
+
+    const moreBtn = Array.from(container!.querySelectorAll('button')).find((b) => b.textContent?.trim() === '更多');
+    expect(moreBtn).toBeTruthy();
+    await act(async () => moreBtn!.click());
+    await settle(4);
+    await act(async () => buttonByText(document.body, '编辑资料').click());
+    await settle(4);
+
+    const form = document.body.querySelector('form[aria-label="编辑储备房源"]') as HTMLFormElement | null;
+    expect(form).toBeTruthy();
+    const remark = form!.querySelector('textarea[aria-label="备注"]') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(remark, '测试-勿用 异常详情可改备注');
+      remark.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle(2);
+    await act(async () => buttonByText(form!, '保存修改').click());
+    await settle(6);
+
+    const patchCall = apiRequest.mock.calls.find(
+      ([url, opts]) => typeof url === 'string' && url.includes(malformedRow.id) && opts?.method === 'PATCH',
+    );
+    expect(patchCall).toBeTruthy();
+    expect(patchCall![1].body).toEqual({ remark: '测试-勿用 异常详情可改备注' });
   });
 });

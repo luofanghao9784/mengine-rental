@@ -184,15 +184,19 @@ export { REDACTED_MONEY };
  * - 电话留空表示不改，不带 `ownerPhone`；
  * - `keyNote` 保留旧值，不因本次表单没有输入框而被清空。
  */
+function trimText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 export function buildReserveHousingFormBody(
   { form, businessType, plateType, mode }: ReserveHousingFormBodyInput,
   options: ReserveHousingFormBodyOptions = {},
 ): Record<string, unknown> {
   const trimmedDetail = Object.fromEntries(
-    Object.entries(form.detailInfo).filter(([, value]) => value.trim() !== ''),
+    Object.entries(form.detailInfo).filter(([, value]) => trimText(value) !== ''),
   );
   const trimmedTrusteeship = Object.fromEntries(
-    Object.entries(form.trusteeshipInfo).filter(([, value]) => value.trim() !== ''),
+    Object.entries(form.trusteeshipInfo).filter(([, value]) => trimText(value) !== ''),
   );
 
   const detailInfoValue =
@@ -282,8 +286,8 @@ function diffInfoValues<T extends { [K in keyof T]: string }>(
 ): Partial<Record<keyof T, string | null>> | undefined {
   const changed: Partial<Record<keyof T, string | null>> = {};
   for (const key of Object.keys(current) as Array<keyof T>) {
-    const next = current[key].trim();
-    const prev = (original[key] ?? '').trim();
+    const next = trimText(current[key]);
+    const prev = trimText(original[key]);
     if (next === prev) continue;
     changed[key] = next === '' ? null : next;
   }

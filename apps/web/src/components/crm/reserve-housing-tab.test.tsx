@@ -554,6 +554,49 @@ describe('录入房源请求体：新列与空值', () => {
     expect(html).toContain('无权查看，保持原押金');
     expect(html).toMatch(/aria-label="押金"[^>]*disabled/);
   });
+
+  it('明确清空后的 detailInfo 或异常非字符串 squareness 回填时保持安全空串', () => {
+    const baseRow: ReserveHousingRow = {
+      id: '11111111-2222-4222-8222-000000000004',
+      storeId: STORES[0].id,
+      storeName: STORES[0].storeName,
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      auditStatus: 'PENDING',
+      propertyAddress: '测试-勿用 小区F3 详情回填',
+      ownerSurname: '测试-勿用 赵六',
+      ownerPhoneMasked: '138****0000',
+      sourceChannelCode: null,
+      renovationState: null,
+      expectedPrice: '1800.00',
+      salesmanMemberId: MEMBERS[0].id,
+      followerMemberId: null,
+      creatorMemberId: MEMBERS[0].id,
+      followUpAt: null,
+    };
+
+    // 显式清空 layoutComment（含 null）后，不得再用历史 squareness 补回旧值。
+    const cleared = buildReserveHousingEditFormState({
+      ...baseRow,
+      detailInfo: { layoutComment: null, squareness: '旧方正', ventilation: '南北通透' },
+    });
+    expect(cleared.form.detailInfo.layoutComment).toBe('');
+
+    // 非字符串异常 squareness 应回填为空串，避免后续 .trim() 抛错。
+    const malformed = buildReserveHousingEditFormState({
+      ...baseRow,
+      detailInfo: { squareness: 123, lighting: 456 },
+    });
+    expect(malformed.form.detailInfo.layoutComment).toBe('');
+    expect(malformed.form.detailInfo.lighting).toBe('');
+    const body = buildReserveHousingFormBody({
+      form: { ...malformed.form, remark: '只改备注' },
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
+    expect(body.remark).toBe('只改备注');
+  });
 });
 
 describe('已采下拉与钥匙：只锁定 batch-E 原文，不臆造枚举', () => {

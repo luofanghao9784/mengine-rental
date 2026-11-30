@@ -1925,13 +1925,55 @@ export const TransferStoreGroupSchema = z
     message: '请选择目标门店或目标分组',
   });
 
-export const BatchTransferCrmSalesmanSchema = z.object({
-  operationId: z.string().min(16).max(128).optional(),
-  targetType: z.enum(['RESERVE_CUSTOMER', 'RESERVE_HOUSING']),
+export const ReserveHousingBatchTransferFiltersSchema = z
+  .object({
+    plateType: z.string().trim().min(1).max(32).optional(),
+    auditStatus: z.string().trim().min(1).max(32).optional(),
+    businessType: z.string().trim().min(1).max(32).optional(),
+    storeId: uuidSchema.optional(),
+    groupId: uuidSchema.optional(),
+    doorNumber: z.string().trim().min(1).max(64).optional(),
+    onlyMine: z.boolean().optional(),
+    renovationState: z.string().trim().min(1).max(64).optional(),
+    sourceChannelCode: z.string().trim().min(1).max(64).optional(),
+    ownerPhone: z.string().trim().min(1).max(32).optional(),
+    areaName: z.string().trim().min(1).max(120).optional(),
+    propertyAddress: z.string().trim().min(1).max(255).optional(),
+    salesmanMemberId: uuidSchema.optional(),
+    layout: z.string().trim().min(1).max(32).optional(),
+    createdFrom: z.string().trim().min(1).max(32).optional(),
+    createdTo: z.string().trim().min(1).max(32).optional(),
+    priceMin: z.string().trim().min(1).max(32).optional(),
+    priceMax: z.string().trim().min(1).max(32).optional(),
+    housingStatus: z.string().trim().min(1).max(32).optional(),
+  })
+  .strict();
+
+export type ReserveHousingBatchTransferFilters = z.infer<typeof ReserveHousingBatchTransferFiltersSchema>;
+
+export const BatchTransferReserveHousingSalesmanSchema = z.object({
+  operationId: z.string().trim().min(16).max(128),
+  targetType: z.literal('RESERVE_HOUSING'),
   ids: z.array(uuidSchema).min(1).max(200),
   newSalesmanMemberId: uuidSchema,
   newFollowerMemberId: uuidSchema.nullable().optional(),
+  oldSalesmanMemberId: uuidSchema.optional(),
+  filters: ReserveHousingBatchTransferFiltersSchema.optional(),
 });
+
+export const BatchTransferReserveCustomerSalesmanSchema = z.object({
+  operationId: z.string().trim().min(16).max(128).optional(),
+  targetType: z.literal('RESERVE_CUSTOMER'),
+  ids: z.array(uuidSchema).min(1).max(200),
+  newSalesmanMemberId: uuidSchema,
+  newFollowerMemberId: uuidSchema.nullable().optional(),
+  oldSalesmanMemberId: uuidSchema.optional(),
+});
+
+export const BatchTransferCrmSalesmanSchema = z.discriminatedUnion('targetType', [
+  BatchTransferReserveHousingSalesmanSchema,
+  BatchTransferReserveCustomerSalesmanSchema,
+]);
 
 // Shared Registration Sub-Schemas (Landlord & Tenant 1:1)
 export const TrustTypeSchema = z.enum(['LEASED_FROM_LANDLORD', 'SELF_OWNED']).default('LEASED_FROM_LANDLORD');

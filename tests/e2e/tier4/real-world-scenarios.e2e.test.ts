@@ -852,6 +852,7 @@ describe('Tier 4: Real-World Business Lifecycle E2E Scenarios (S1 .. S6)', () =>
     tracker.trackReserveHousing(rh.id, client);
 
     await client.post('/api/v1/crm/reserve-housings/batch-salesman', {
+      operationId: randomUUID(),
       targetType: 'RESERVE_HOUSING',
       ids: [rh.id],
       newSalesmanMemberId: inSalesman.id,

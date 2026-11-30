@@ -3235,6 +3235,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     const rhBatch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
       token: adminToken,
       body: {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [rhRes.json.data.id],
         newSalesmanMemberId: DEMO_IDS.memberAlphaMgr,

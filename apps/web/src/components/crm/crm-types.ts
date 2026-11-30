@@ -34,7 +34,7 @@ export interface ReserveHousingRow {
   entrustType?: string | null;
   keyNote?: string | null;
   ownerSalutation?: string | null;
-  detailInfo?: Record<string, string | null> | null;
+  detailInfo?: Record<string, unknown> | null;
   trusteeshipInfo?: Record<string, string | null> | null;
   remark?: string | null;
   housingStatus?: string | null;

@@ -80,7 +80,9 @@ export const RESERVE_HOUSING_DETAIL_INFO_KEYS = [
 const detailInfoSchema = z
   .object({
     layoutComment: z.string().max(255).nullable().optional(),
+    squareness: z.string().max(64).nullable().optional(),
     lighting: z.string().max(64).nullable().optional(),
+    ventilation: z.string().max(64).nullable().optional(),
     noise: z.string().max(64).nullable().optional(),
     communityFacilities: z.string().max(255).nullable().optional(),
     busStation: z.string().max(255).nullable().optional(),

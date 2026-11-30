@@ -226,6 +226,7 @@ function CrmContent() {
               profileCompanyId={profile?.companyId}
               profileDisplayName={profile?.displayName}
               profileMemberId={profile?.memberId}
+              profileWorkContext={profile?.workContext}
               rankings={rankingsData}
             />
           ) : (

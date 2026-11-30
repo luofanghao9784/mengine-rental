@@ -11,7 +11,6 @@ import {
   UpdateReserveHousingAuditRuleSchema,
   UpdateReserveHousingRequestSchema,
   UpsertCrmProtectRuleSchema,
-  uuidSchema,
 } from '@mengine/contracts';
 import { DomainHttpException, paginated } from '../../common/http-envelope';
 import { sendExcelReply } from '../../common/excel.util';
@@ -20,10 +19,6 @@ import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-valid
 import { CrmService } from './crm.service';
 
 const PatchCrmProtectRuleSchema = UpsertCrmProtectRuleSchema.partial();
-
-const BatchCrmSalesmanBodySchema = BatchTransferCrmSalesmanSchema.extend({
-  oldSalesmanMemberId: uuidSchema.optional(),
-});
 
 interface ReserveCustomerQuery {
   demandKind?: string;
@@ -248,8 +243,8 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
   batchTransferReserveHousingSalesman(
     @CurrentTenant() tenant: TenantContext,
-    @Body(new ZodValidationPipe(BatchCrmSalesmanBodySchema))
-    body: ReturnType<typeof BatchCrmSalesmanBodySchema.parse>,
+    @Body(new ZodValidationPipe(BatchTransferCrmSalesmanSchema))
+    body: ReturnType<typeof BatchTransferCrmSalesmanSchema.parse>,
   ) {
     if (body.targetType !== 'RESERVE_HOUSING') {
       throw new DomainHttpException(
@@ -393,8 +388,8 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.RESERVE_BACTH_EDITSALESMAN)
   batchTransferReserveCustomerSalesman(
     @CurrentTenant() tenant: TenantContext,
-    @Body(new ZodValidationPipe(BatchCrmSalesmanBodySchema))
-    body: ReturnType<typeof BatchCrmSalesmanBodySchema.parse>,
+    @Body(new ZodValidationPipe(BatchTransferCrmSalesmanSchema))
+    body: ReturnType<typeof BatchTransferCrmSalesmanSchema.parse>,
   ) {
     if (body.targetType !== 'RESERVE_CUSTOMER') {
       throw new DomainHttpException(

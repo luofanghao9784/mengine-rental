@@ -68,6 +68,44 @@ export function buildReserveHousingListQuery(input: ReserveHousingListQueryInput
 }
 
 /**
+ * 未勾选房源、按当前筛选移交时，把当前生效条件冻结并透传给批量移交接口，
+ * 以便服务端在行锁写入当下重新核对价格区间、物业地址等条件是否仍满足。
+ */
+export function buildActiveReserveHousingTransferFilters(
+  input: ReserveHousingListQueryInput,
+): Record<string, string | boolean> | undefined {
+  const result: Record<string, string | boolean> = {};
+  const stringKeys = [
+    'plateType',
+    'storeId',
+    'businessType',
+    'auditStatus',
+    'groupId',
+    'doorNumber',
+    'renovationState',
+    'sourceChannelCode',
+    'ownerPhone',
+    'areaName',
+    'propertyAddress',
+    'salesmanMemberId',
+    'layout',
+    'createdFrom',
+    'createdTo',
+    'housingStatus',
+  ] as const;
+  for (const key of stringKeys) {
+    const value = input[key]?.trim();
+    if (value) result[key] = value;
+  }
+  if (input.onlyMine) result.onlyMine = true;
+  const priceMin = input.priceMin?.trim();
+  if (priceMin && validReserveHousingPrice(priceMin)) result.priceMin = priceMin;
+  const priceMax = input.priceMax?.trim();
+  if (priceMax && validReserveHousingPrice(priceMax)) result.priceMax = priceMax;
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/**
  * 批量修改业务员的请求体。房源页签与客源页签各自调用，targetType 只由调用方决定，
  * 不看当前页签，避免搬错对象。
  */
@@ -77,13 +115,17 @@ export function buildBatchSalesmanBody(input: {
   newSalesmanMemberId: string;
   newFollowerMemberId?: string;
   oldSalesmanMemberId?: string;
+  operationId?: string;
+  filters?: Record<string, string | boolean>;
 }): Record<string, unknown> {
   return {
+    ...(input.operationId ? { operationId: input.operationId } : {}),
     targetType: input.targetType,
     ids: input.ids,
     ...(input.oldSalesmanMemberId ? { oldSalesmanMemberId: input.oldSalesmanMemberId } : {}),
     newSalesmanMemberId: input.newSalesmanMemberId,
     ...(input.newFollowerMemberId ? { newFollowerMemberId: input.newFollowerMemberId } : {}),
+    ...(input.filters && Object.keys(input.filters).length > 0 ? { filters: input.filters } : {}),
   };
 }
 

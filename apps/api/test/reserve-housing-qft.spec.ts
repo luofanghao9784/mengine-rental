@@ -618,7 +618,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
 
   it('本人录入的私盘在业务员与跟进人均移交后仍在全部列表和摘要，报价继续遮蔽', async () => {
     const row = await createReserveHousing(r4SelfToken, { expectedPrice: '2345', plateType: 'PRIVATE' });
-    const body = { targetType: 'RESERVE_HOUSING', ids: [row.id], newSalesmanMemberId: DEMO_IDS.memberAlphaAdmin };
+    const body = { operationId: randomUUID(), targetType: 'RESERVE_HOUSING', ids: [row.id], newSalesmanMemberId: DEMO_IDS.memberAlphaAdmin };
     const moved = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', { token: adminToken, body });
     expect(moved.json.data.updatedIds).toEqual([row.id]);
     const list = await req('GET', '/api/v1/crm/reserve-housings?pageSize=100', { token: r4SelfToken });
@@ -1623,7 +1623,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       squareness: '旧方正',
     });
 
-    // 表单全部清空（detailInfo: null）时，只清六个展示键，历史键继续保留。
+    // 表单全部清空（detailInfo: null）时，清六个展示键与回显来源 squareness，其他无关历史键继续保留。
     const clearShown = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
       token: adminToken,
       body: { detailInfo: null },
@@ -1632,7 +1632,6 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     raw = await readDetail();
     expect(raw.detailInfo).toEqual({
       ventilation: '南北通透',
-      squareness: '旧方正',
     });
   });
 
@@ -2117,7 +2116,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const transfer = async (ids: string[]) => {
       const res = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
         token: adminToken,
-        body: { targetType: 'RESERVE_HOUSING', ids, newSalesmanMemberId: target },
+        body: { operationId: randomUUID(), targetType: 'RESERVE_HOUSING', ids, newSalesmanMemberId: target },
       });
       expect(res.status).toBe(200);
       return res;
@@ -2197,6 +2196,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const transfer = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
       token: adminToken,
       body: {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [matched.id, unmatched.id],
         oldSalesmanMemberId: roleMemberIds['R3店长'],
@@ -2254,14 +2254,24 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       actorMemberId: DEMO_IDS.memberAlphaAdmin,
     };
     // 旧日志形态：ids 是提交的全部 ID，updatedCount 才是实际命中数。
-    // updatedCount 与 ids 长度不一致时无法证明“实际命中范围”，整批都不得作为交集放行。
-    const unproven = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+    // updatedCount 与 ids 长度不一致时无法证明“实际命中范围”，无论 entityId 是员工还是房源都不得作为交集放行。
+    const unprovenByMember = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financialAuditLog.create({
+        data: {
+          ...base,
+          entityId: roleMemberIds['R3店长'],
+          afterState: { ids: [xuhui.id, pudong.id], updatedCount: 1 },
+          createdAt: new Date('2026-11-25T10:00:00.000Z'),
+        },
+      }),
+    );
+    const unprovenByHousing = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.financialAuditLog.create({
         data: {
           ...base,
           entityId: pudong.id,
           afterState: { ids: [xuhui.id, pudong.id], updatedCount: 1 },
-          createdAt: new Date('2026-11-25T10:00:00.000Z'),
+          createdAt: new Date('2026-11-25T10:00:00.500Z'),
         },
       }),
     );
@@ -2286,13 +2296,16 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const xuhuiLogs = await logs(r3StoreMgrToken);
     expect(xuhuiLogs.status).toBe(200);
     expect(idsOf(xuhuiLogs.json).filter((id) => id === provable.id)).toEqual([provable.id]);
-    expect(idsOf(xuhuiLogs.json).includes(unproven.id)).toBe(false);
-    expect(JSON.stringify(xuhuiLogs.json).includes(unproven.id)).toBe(false);
+    expect(idsOf(xuhuiLogs.json).includes(unprovenByMember.id)).toBe(false);
+    expect(idsOf(xuhuiLogs.json).includes(unprovenByHousing.id)).toBe(false);
+    expect(JSON.stringify(xuhuiLogs.json).includes(unprovenByMember.id)).toBe(false);
+    expect(JSON.stringify(xuhuiLogs.json).includes(unprovenByHousing.id)).toBe(false);
 
     // 浦东店即使旧日志 ids 里出现本店 ID，也不能证明该行实际被改，同样不得放行。
     const pudongLogs = await logs(r6NoAmountToken);
     expect(pudongLogs.status).toBe(200);
-    expect(idsOf(pudongLogs.json).includes(unproven.id)).toBe(false);
+    expect(idsOf(pudongLogs.json).includes(unprovenByMember.id)).toBe(false);
+    expect(idsOf(pudongLogs.json).includes(unprovenByHousing.id)).toBe(false);
   });
 
   it('R2 公司角色切到单店后，不带筛选打开操作日志也看不到他店记录', async () => {
@@ -2440,6 +2453,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const batchOutOfScope = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
       token: r2FinanceToken,
       body: {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [created.id],
         newSalesmanMemberId: roleMemberIds['R3店长'],
@@ -2490,6 +2504,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       const batch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
         token: r2FinanceToken,
         body: {
+          operationId: randomUUID(),
           targetType: 'RESERVE_HOUSING',
           ids: [visible.id],
           newSalesmanMemberId: targetId,
@@ -2506,14 +2521,14 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(missingPatch.status).toBe(404);
     const missingBatch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
       token: r2FinanceToken,
-      body: { targetType: 'RESERVE_HOUSING', ids: [visible.id], newSalesmanMemberId: missingId },
+      body: { operationId: randomUUID(), targetType: 'RESERVE_HOUSING', ids: [visible.id], newSalesmanMemberId: missingId },
     });
     expect(missingBatch.status).toBe(404);
 
     for (const oldSalesmanMemberId of [disabledOtherStoreId, randomUUID()]) {
       const result = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
         token: r2FinanceToken,
-        body: { targetType: 'RESERVE_HOUSING', ids: [visible.id], oldSalesmanMemberId, newSalesmanMemberId: roleMemberIds['R2财务'] },
+        body: { operationId: randomUUID(), targetType: 'RESERVE_HOUSING', ids: [visible.id], oldSalesmanMemberId, newSalesmanMemberId: roleMemberIds['R2财务'] },
       });
       expect(result.status).toBe(404);
       expect(result.json.error.message).toBe('可见线索中没有该原业务员');
@@ -2605,6 +2620,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const request = req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
       token: selfBatchToken,
       body: {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [first.id, second.id],
         newSalesmanMemberId: targetId,
@@ -2719,7 +2735,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const batch = (body: Record<string, unknown>) =>
       req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
         token: adminToken,
-        body: { targetType: 'RESERVE_HOUSING', ...body },
+        body: { operationId: randomUUID(), targetType: 'RESERVE_HOUSING', ...body },
       });
 
     const byLeft = await batch({ ids: [target.id], newSalesmanMemberId: leftId });
@@ -2975,5 +2991,347 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       });
       expect(restore.status).toBe(200);
     }
+  });
+
+  it('切换到单店后不得重放读取公司范围下提交的跨店改派回执', async () => {
+    const pudong = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区R1 浦东 ${tag}`,
+    });
+    const xuhui = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 小区R1 徐汇 ${tag}`,
+    });
+    const targetMemberId = roleMemberIds['R2财务'];
+    const operationId = randomUUID();
+
+    try {
+      const toCompany = await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'COMPANY' },
+      });
+      expect(toCompany.status).toBe(200);
+
+      const body = {
+        operationId,
+        targetType: 'RESERVE_HOUSING',
+        ids: [pudong.id, xuhui.id],
+        newSalesmanMemberId: targetMemberId,
+      };
+      const first = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body,
+      });
+      expect(first.status).toBe(200);
+      expect(first.json.data.updatedIds).toEqual(expect.arrayContaining([pudong.id, xuhui.id]));
+
+      const countEvents = () =>
+        prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.domainOutboxEvent.count({
+            where: { aggregateId: targetMemberId, eventType: 'crm.batch_salesman_transferred' },
+          }),
+        );
+      const eventCountBefore = await countEvents();
+      const auditCountBefore = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financialAuditLog.count({ where: { afterState: { path: ['operationId'], equals: operationId } } }),
+      );
+
+      const toSingleStore = await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+      });
+      expect(toSingleStore.status).toBe(200);
+
+      const replayInSingleStore = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body,
+      });
+      expect(replayInSingleStore.status).toBe(403);
+      expect(JSON.stringify(replayInSingleStore.json)).not.toContain(xuhui.id);
+      expect(JSON.stringify(replayInSingleStore.json)).not.toContain('updatedIds');
+      expect(await countEvents()).toBe(eventCountBefore);
+      const auditCountAfter = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financialAuditLog.count({ where: { afterState: { path: ['operationId'], equals: operationId } } }),
+      );
+      expect(auditCountAfter).toBe(auditCountBefore);
+
+      const backToCompany = await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'COMPANY' },
+      });
+      expect(backToCompany.status).toBe(200);
+      const replayInCompany = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body,
+      });
+      expect(replayInCompany.status).toBe(200);
+      expect(replayInCompany.json.data).toEqual(first.json.data);
+      expect(await countEvents()).toBe(eventCountBefore);
+    } finally {
+      await req('PUT', '/api/v1/auth/work-context', {
+        token: r2FinanceToken,
+        body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+      });
+    }
+  });
+
+  it('房源批量改派缺少或空白 operationId 返回 400，且不写库或日志', async () => {
+    const row = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区R2 缺标识 ${tag}`,
+    });
+    const beforeLogCount = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.count({ where: { actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN' } }),
+    );
+    const missingRes = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: adminToken,
+      body: {
+        targetType: 'RESERVE_HOUSING',
+        ids: [row.id],
+        newSalesmanMemberId: roleMemberIds['R2财务'],
+      },
+    });
+    expect(missingRes.status).toBe(400);
+
+    const blankRes = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: adminToken,
+      body: {
+        operationId: '                ',
+        targetType: 'RESERVE_HOUSING',
+        ids: [row.id],
+        newSalesmanMemberId: roleMemberIds['R2财务'],
+      },
+    });
+    expect(blankRes.status).toBe(400);
+
+    const afterLogCount = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financialAuditLog.count({ where: { actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN' } }),
+    );
+    expect(afterLogCount).toBe(beforeLogCount);
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: row.id } }),
+    );
+    expect(raw.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
+  });
+
+  it('物业筛选精确匹配选项且批量移交原子复核最新报价与筛选条件', async () => {
+    const exactAddr = `金阳安置房-${tag}`;
+    const buildingA = `${exactAddr}-A栋`;
+    const buildingB = `${exactAddr}-B栋`;
+
+    const exactRow1 = await createReserveHousing(adminToken, {
+      propertyAddress: exactAddr,
+      expectedPrice: '3000.00',
+    });
+    const exactRow2 = await createReserveHousing(adminToken, {
+      propertyAddress: exactAddr,
+      expectedPrice: '3200.00',
+    });
+    const buildingARow = await createReserveHousing(adminToken, {
+      propertyAddress: buildingA,
+      expectedPrice: '3000.00',
+    });
+    const buildingBRow = await createReserveHousing(adminToken, {
+      propertyAddress: buildingB,
+      expectedPrice: '3000.00',
+    });
+
+    const encodedExact = encodeURIComponent(exactAddr);
+    const listRes = await req('GET', `/api/v1/crm/reserve-housings?propertyAddress=${encodedExact}&pageSize=100`, {
+      token: adminToken,
+    });
+    expect(listRes.status).toBe(200);
+    const listedIds = (listRes.json.data as Array<{ id: string }>).map((item) => item.id);
+    expect(listedIds).toContain(exactRow1.id);
+    expect(listedIds).toContain(exactRow2.id);
+    expect(listedIds).not.toContain(buildingARow.id);
+    expect(listedIds).not.toContain(buildingBRow.id);
+
+    const summaryRes = await req(
+      'GET',
+      `/api/v1/crm/reserve-housings/filter-summary?propertyAddress=${encodedExact}`,
+      { token: adminToken },
+    );
+    expect(summaryRes.status).toBe(200);
+    const summaryIds = (summaryRes.json.data.items as Array<{ id: string }>).map((item) => item.id);
+    expect(summaryIds).toEqual(expect.arrayContaining([exactRow1.id, exactRow2.id]));
+    expect(summaryIds).not.toContain(buildingARow.id);
+    expect(summaryIds).not.toContain(buildingBRow.id);
+
+    // 摘要之后、批量提交之前，exactRow2 报价被改为超出筛选上限 5000。
+    const priceChanged = await req('PATCH', `/api/v1/crm/reserve-housings/${exactRow2.id}`, {
+      token: adminToken,
+      body: { expectedPrice: '8000.00' },
+    });
+    expect(priceChanged.status).toBe(200);
+
+    const targetId = roleMemberIds['R2财务'];
+    const batch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: adminToken,
+      body: {
+        operationId: randomUUID(),
+        targetType: 'RESERVE_HOUSING',
+        ids: [exactRow1.id, exactRow2.id],
+        newSalesmanMemberId: targetId,
+        filters: {
+          propertyAddress: exactAddr,
+          priceMin: '1000',
+          priceMax: '5000',
+        },
+      },
+    });
+    expect(batch.status).toBe(200);
+    expect(batch.json.data.updatedIds).toEqual([exactRow1.id]);
+    expect(batch.json.data.updatedCount).toBe(1);
+
+    const after2 = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: exactRow2.id } }),
+    );
+    expect(after2.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
+
+    // 无看价权限者带价格筛选条件提交批量移交：不得命中不可核实报价的房源。
+    const r6BatchPermToken = await createRole({
+      label: 'R6批改无价',
+      account: `test.rh.r6b.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+      fieldMaskingConfig: { viewHouseJoePrice: false },
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const hiddenPriceRow = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: exactAddr,
+      expectedPrice: '3100.00',
+    });
+    const noPricePermBatch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: r6BatchPermToken,
+      body: {
+        operationId: randomUUID(),
+        targetType: 'RESERVE_HOUSING',
+        ids: [hiddenPriceRow.id],
+        newSalesmanMemberId: targetId,
+        filters: {
+          propertyAddress: exactAddr,
+          priceMin: '1000',
+          priceMax: '5000',
+        },
+      },
+    });
+    expect(noPricePermBatch.status).toBe(200);
+    expect(noPricePermBatch.json.data.updatedIds).toEqual([]);
+    expect(noPricePermBatch.json.data.updatedCount).toBe(0);
+  });
+
+  it('SELF 原录入人移交私盘后保留读权限但不得编辑、改派、删除或取消待审实例', async () => {
+    const selfTokenWithAllPerms = await createRole({
+      label: 'R4全权录入',
+      account: `test.rh.r4w.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'SELF',
+      authCodes: ['lease:housing:view', 'lease:housing:write', 'reserve_housing_batch_saleman'],
+      fieldMaskingConfig: { viewHouseJoePrice: false, viewHouseDepositMoney: false },
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+
+    const row = await createReserveHousing(selfTokenWithAllPerms, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区R5 录入后移交 ${tag}`,
+      expectedPrice: '2800.00',
+      plateType: 'PRIVATE',
+    });
+
+    const submit = await req('POST', `/api/v1/crm/reserve-housings/${row.id}/submit-approval`, {
+      token: selfTokenWithAllPerms,
+    });
+    expect(submit.status).toBe(200);
+    const approvalId = submit.json.data.approvalId as string;
+    createdApprovalIds.push(approvalId);
+
+    const handoff = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: adminToken,
+      body: {
+        operationId: randomUUID(),
+        targetType: 'RESERVE_HOUSING',
+        ids: [row.id],
+        newSalesmanMemberId: roleMemberIds['R2财务'],
+        newFollowerMemberId: roleMemberIds['R2财务'],
+      },
+    });
+    expect(handoff.status).toBe(200);
+
+    // 读接口（列表、摘要、详情）仍允许原录入人查看且报价脱敏。
+    const detail = await req('GET', `/api/v1/crm/reserve-housings/${row.id}`, { token: selfTokenWithAllPerms });
+    expect(detail.status).toBe(200);
+    expect(detail.json.data.expectedPrice).toBe('***');
+
+    // 写接口（编辑、批量改派、删除、发起审批）全部返回 403 且数据与待审单不被篡改。
+    const editRes = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: selfTokenWithAllPerms,
+      body: { remark: '测试-勿用 越权修改' },
+    });
+    expect(editRes.status).toBe(403);
+
+    const batchRes = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: selfTokenWithAllPerms,
+      body: {
+        operationId: randomUUID(),
+        targetType: 'RESERVE_HOUSING',
+        ids: [row.id],
+        newSalesmanMemberId: roleMemberIds['R4全权录入'],
+      },
+    });
+    expect(batchRes.status).toBe(403);
+
+    const delRes = await req('DELETE', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: selfTokenWithAllPerms,
+    });
+    expect(delRes.status).toBe(403);
+
+    const submitAgain = await req('POST', `/api/v1/crm/reserve-housings/${row.id}/submit-approval`, {
+      token: selfTokenWithAllPerms,
+    });
+    expect(submitAgain.status).toBe(403);
+
+    const rawRow = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: row.id } }),
+    );
+    expect(rawRow.deletedAt).toBeNull();
+    expect(rawRow.salesmanMemberId).toBe(roleMemberIds['R2财务']);
+
+    const approval = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.approvalInstance.findUniqueOrThrow({ where: { id: approvalId } }),
+    );
+    expect(approval.auditStatus).toBe('PENDING');
+  });
+
+  it('detailInfo 对历史键 squareness / ventilation 恢复字符串类型校验，拒绝非字符串写入', async () => {
+    const createInvalid = await req('POST', '/api/v1/crm/reserve-housings', {
+      token: adminToken,
+      body: {
+        storeId: DEMO_IDS.storePudong,
+        businessType: 'WHOLE',
+        plateType: 'PRIVATE',
+        propertyAddress: `测试-勿用 小区R6 非法squareness ${tag}`,
+        detailInfo: { squareness: 123 },
+      },
+    });
+    expect(createInvalid.status).toBe(400);
+
+    const validRow = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区R6 正常行 ${tag}`,
+    });
+    const patchInvalidSquareness = await req('PATCH', `/api/v1/crm/reserve-housings/${validRow.id}`, {
+      token: adminToken,
+      body: { detailInfo: { squareness: { bad: true } } },
+    });
+    expect(patchInvalidSquareness.status).toBe(400);
+
+    const patchInvalidVentilation = await req('PATCH', `/api/v1/crm/reserve-housings/${validRow.id}`, {
+      token: adminToken,
+      body: { detailInfo: { ventilation: false } },
+    });
+    expect(patchInvalidVentilation.status).toBe(400);
   });
 });

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
@@ -57,6 +58,7 @@ describe('Tier 1 — F9: Reserve Housing & Customer CRM Batch Transfer & Convers
     expect(Array.isArray(updated.followUpLogs) && updated.followUpLogs.length).toBeGreaterThanOrEqual(1);
 
     const batchRes = await client.post<Record<string, any>>('/api/v1/crm/reserve-housings/batch-salesman', {
+      operationId: randomUUID(),
       targetType: 'RESERVE_HOUSING',
       ids: [rh1.id, rh2.id],
       newSalesmanMemberId: DEMO_IDS.memberAlphaAgent,
