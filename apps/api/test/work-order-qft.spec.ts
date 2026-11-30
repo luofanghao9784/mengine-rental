@@ -12,6 +12,9 @@ import { AUTH_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
+import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
+import { assertWorkOrderDispatcherEligible } from '../src/common/data-scope.helper';
+import type { TenantContext } from '../src/common/tenant.context';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -4596,6 +4599,204 @@ describe('维修保洁对齐全房通', () => {
       token: adminToken,
     });
     expect(orphanConverted.status).toBe(400);
+  });
+
+  it('跨店有权操作者可巡房转单与显式派单，跨店目标人员或失去门店范围操作者仍返回404', async () => {
+    const xuhuiCase = await createHousing(DEMO_IDS.storeXuhui, `测试-勿用 跨店巡房派单${stamp}`);
+
+    // 1. 公司管理员（隶属浦东门店，COMPANY 模式）在徐汇门店巡房转单应成功（S3 主路径）
+    const okPatrol = await req('POST', '/api/v1/patrol/tasks', {
+      token: adminToken,
+      body: {
+        housingId: xuhuiCase.housingId,
+        roomId: xuhuiCase.roomId,
+        roomAddress: xuhuiCase.doorNumber,
+        storeId: DEMO_IDS.storeXuhui,
+        butlerMemberId: memberIds.r8,
+        inspectorName: '测试-勿用 徐汇巡检员',
+        scheduledDate: '2026-12-01',
+        remark: `测试-勿用 跨店转单成功${stamp}`,
+      },
+    });
+    expect(okPatrol.status).toBe(201);
+    const okPatrolId = (okPatrol.json?.data as { id: string }).id;
+    patrolTaskIds.push(okPatrolId);
+    await reportPatrolIssue(okPatrolId);
+
+    const converted = await req('POST', `/api/v1/patrol/tasks/${okPatrolId}/convert-repair`, {
+      token: adminToken,
+      body: {},
+    });
+    expect(converted.status).toBe(200);
+    const convertedOrderId = (converted.json?.data as { workOrderId: string }).workOrderId;
+    expect(typeof convertedOrderId).toBe('string');
+    orderIds.push(convertedOrderId);
+    const convertedOrder = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.repairWorkOrder.findUniqueOrThrow({
+        where: { id: convertedOrderId },
+        select: {
+          storeId: true,
+          roomId: true,
+          dispatcherMemberId: true,
+          butlerMemberId: true,
+        },
+      }),
+    );
+    expect(convertedOrder).toEqual({
+      storeId: DEMO_IDS.storeXuhui,
+      roomId: xuhuiCase.roomId,
+      dispatcherMemberId: DEMO_IDS.memberAlphaAdmin,
+      butlerMemberId: memberIds.r8,
+    });
+
+    // 2. 跨店管家巡房转单仍必须返回 404 并回滚占用标记
+    const badButlerPatrol = await req('POST', '/api/v1/patrol/tasks', {
+      token: adminToken,
+      body: {
+        housingId: xuhuiCase.housingId,
+        roomId: xuhuiCase.roomId,
+        roomAddress: xuhuiCase.doorNumber,
+        storeId: DEMO_IDS.storeXuhui,
+        butlerMemberId: memberIds.r5,
+        inspectorName: '测试-勿用 跨店管家',
+        scheduledDate: '2026-12-01',
+      },
+    });
+    expect(badButlerPatrol.status).toBe(201);
+    const badButlerPatrolId = (badButlerPatrol.json?.data as { id: string }).id;
+    patrolTaskIds.push(badButlerPatrolId);
+    await reportPatrolIssue(badButlerPatrolId);
+
+    const badButlerConverted = await req('POST', `/api/v1/patrol/tasks/${badButlerPatrolId}/convert-repair`, {
+      token: adminToken,
+      body: {},
+    });
+    expect(badButlerConverted.status).toBe(404);
+    expect(badButlerConverted.json?.error?.message).toBe('工单管家不存在、已调店或已停用');
+    const badButlerTaskAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.patrolTask.findUniqueOrThrow({
+        where: { id: badButlerPatrolId },
+        select: { convertedWorkOrderId: true },
+      }),
+    );
+    expect(badButlerTaskAfter.convertedWorkOrderId).toBeNull();
+
+    // 3. 公司管理员跨店显式派单给目标门店在职人员应成功
+    const explicitOrderId = await createOrder({
+      roomId: xuhuiCase.roomId,
+      storeId: DEMO_IDS.storeXuhui,
+      description: `${formTag} 跨店显式派单${stamp}`,
+      collectCost: '15.00',
+    });
+    const explicitDispatched = await req('POST', `/api/v1/work-orders/${explicitOrderId}/transition`, {
+      token: adminToken,
+      body: {
+        nextStatus: 'DISPATCHED',
+        assigneeMemberId: memberIds.r8,
+        version: 1,
+      },
+    });
+    expect(explicitDispatched.status).toBe(200);
+    const explicitOrderAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.repairWorkOrder.findUniqueOrThrow({
+        where: { id: explicitOrderId },
+        select: {
+          orderStatus: true,
+          dispatcherMemberId: true,
+          assigneeMemberId: true,
+        },
+      }),
+    );
+    expect(explicitOrderAfter).toEqual({
+      orderStatus: 'DISPATCHED',
+      dispatcherMemberId: DEMO_IDS.memberAlphaAdmin,
+      assigneeMemberId: memberIds.r8,
+    });
+
+    // 4. 派单人并发调店、停用或切出目标门店工作上下文仍返回 404
+    const makeTenant = (overrides: Partial<TenantContext>): TenantContext => ({
+      userId: DEMO_IDS.userAdmin,
+      memberId: DEMO_IDS.memberAlphaAdmin,
+      companyId: DEMO_IDS.companyAlpha,
+      sessionId: randomUUID(),
+      storeId: DEMO_IDS.storePudong,
+      groupId: null,
+      cityId: DEMO_IDS.cityShanghai,
+      positionId: DEMO_IDS.posAlphaStoreMgr,
+      isSuperManager: false,
+      dataRange: 'STORE',
+      visibleRangePolicy: DEFAULT_VISIBLE_RANGE,
+      fieldMaskingConfig: {},
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+      displayName: '测试派单人',
+      phoneMasked: '138****0000',
+      requestId: `req-${stamp}`,
+      ...overrides,
+    });
+
+    const staleSingleStoreTenant = makeTenant({
+      memberId: memberIds.r8,
+      storeId: DEMO_IDS.storePudong,
+      dataRange: 'STORE',
+      isSuperManager: false,
+    });
+    await expect(
+      tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        assertWorkOrderDispatcherEligible(tx, staleSingleStoreTenant, DEMO_IDS.storePudong, '派单人'),
+      ),
+    ).rejects.toMatchObject({ status: 404, message: '派单人不存在、已调店或已停用' });
+
+    const adminScopedToPudongTenant = makeTenant({
+      memberId: DEMO_IDS.memberAlphaAdmin,
+      storeId: DEMO_IDS.storePudong,
+      isSuperManager: true,
+      dataRange: 'COMPANY',
+      workContextOptions: {
+        canSelectCompany: true,
+        canSelectCity: true,
+        stores: [
+          { id: DEMO_IDS.storePudong, storeName: '浦东店', cityId: DEMO_IDS.cityShanghai, cityName: '上海' },
+          { id: DEMO_IDS.storeXuhui, storeName: '徐汇店', cityId: DEMO_IDS.cityShanghai, cityName: '上海' },
+        ],
+        context: {
+          workScopeMode: 'STORE',
+          currentWorkCityId: DEMO_IDS.cityShanghai,
+          currentWorkStoreId: DEMO_IDS.storePudong,
+        },
+      },
+    });
+    await expect(
+      tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        assertWorkOrderDispatcherEligible(tx, adminScopedToPudongTenant, DEMO_IDS.storeXuhui, '派单人'),
+      ),
+    ).rejects.toMatchObject({ status: 404, message: '派单人不存在、已调店或已停用' });
+
+    const disabledDispatcherTenant = makeTenant({
+      memberId: memberIds.r13,
+      storeId: DEMO_IDS.storePudong,
+      dataRange: 'STORE',
+      isSuperManager: false,
+    });
+    try {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.companyMember.update({
+          where: { id: memberIds.r13 },
+          data: { isDisabled: true },
+        });
+      });
+      await expect(
+        tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          assertWorkOrderDispatcherEligible(tx, disabledDispatcherTenant, DEMO_IDS.storePudong, '派单人'),
+        ),
+      ).rejects.toMatchObject({ status: 404, message: '派单人不存在、已调店或已停用' });
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.companyMember.update({
+          where: { id: memberIds.r13 },
+          data: { isDisabled: false },
+        });
+      });
+    }
   });
 
 });

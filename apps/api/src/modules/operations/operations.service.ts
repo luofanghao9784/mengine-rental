@@ -27,6 +27,7 @@ import {
   assertHousingOperationalInScope,
   assertRoomOperationalInScope,
   assertStoreIdInTenantScope,
+  assertWorkOrderDispatcherEligible,
   assertWorkOrderMemberEligible,
   buildContractOperationalScopeWhere,
   buildEntrustPayoutScopeWhere,
@@ -36,6 +37,7 @@ import {
   buildPrimaryRoomOperationalScopeWhere,
   isStoreIdInTenantScope,
   isUnrestrictedScope,
+  lockCompanyMembersForUpdate,
   lockRoomForUpdate,
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
@@ -1471,10 +1473,16 @@ export class OperationsService {
           (input.nextStatus === 'DISPATCHED'
             ? existing.assigneeMemberId ?? tenant.memberId
             : existing.assigneeMemberId);
-      if (
+      const checkAssignee =
         !explicitAssigneeClear &&
-        (input.assigneeMemberId !== undefined || input.nextStatus === 'DISPATCHED')
-      ) {
+        (input.assigneeMemberId !== undefined || input.nextStatus === 'DISPATCHED');
+      if (checkAssignee || input.nextStatus === 'DISPATCHED') {
+        await lockCompanyMembersForUpdate(tx, tenant.companyId, [
+          checkAssignee ? finalAssigneeMemberId : null,
+          input.nextStatus === 'DISPATCHED' ? tenant.memberId : null,
+        ]);
+      }
+      if (checkAssignee) {
         await assertWorkOrderMemberEligible(
           tx,
           tenant.companyId,
@@ -1505,7 +1513,7 @@ export class OperationsService {
       };
 
       if (input.nextStatus === 'DISPATCHED') {
-        await assertWorkOrderMemberEligible(tx, tenant.companyId, existing.storeId, tenant.memberId, '派单人');
+        await assertWorkOrderDispatcherEligible(tx, tenant, existing.storeId, '派单人');
         data.dispatcherMemberId = tenant.memberId;
         data.assigneeMemberId = finalAssigneeMemberId;
       }

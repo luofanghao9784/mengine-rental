@@ -8,9 +8,11 @@ import {
   assertHousingOperationalInScope,
   assertRoomOperationalInScope,
   assertStoreIdInTenantScope,
+  assertWorkOrderDispatcherEligible,
   assertWorkOrderMemberEligible,
   buildPrimaryRoomOperationalScopeWhere,
   isUnrestrictedScope,
+  lockCompanyMembersForUpdate,
   lockRoomForUpdate,
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
@@ -1423,6 +1425,7 @@ export class QftLeaseExtensionsService {
       const orderNo = `GD-XF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
       const resolvedButlerId =
         task.butlerMemberId ?? targetRoom.roomButlerMemberId ?? targetRoom.butlerMemberId ?? null;
+      await lockCompanyMembersForUpdate(tx, tenant.companyId, [resolvedButlerId, tenant.memberId]);
       // 巡房转维修也必须复用创建时的最终人员校验：本店、在职/试用、未停用。
       await assertWorkOrderMemberEligible(
         tx,
@@ -1431,7 +1434,7 @@ export class QftLeaseExtensionsService {
         resolvedButlerId,
         '工单管家',
       );
-      await assertWorkOrderMemberEligible(tx, tenant.companyId, targetRoom.storeId, tenant.memberId, '派单人');
+      await assertWorkOrderDispatcherEligible(tx, tenant, targetRoom.storeId, '派单人');
       const workOrder = await tx.repairWorkOrder.create({
         data: {
           id: workOrderId,

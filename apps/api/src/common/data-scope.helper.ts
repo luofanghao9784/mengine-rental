@@ -1,6 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
-import type { Prisma } from '@mengine/database';
+import { Prisma } from '@mengine/database';
 import { DomainHttpException } from './http-envelope';
 import { isUnrestrictedScope, resolveAllowedStoreIds, workStoreWhere } from './work-context';
 export { isUnrestrictedScope, resolveAllowedStoreIds } from './work-context';
@@ -27,6 +27,28 @@ export function assertStoreIdInTenantScope(
   if (!isStoreIdInTenantScope(tenant, storeId)) {
     throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, notFoundMessage);
   }
+}
+
+/**
+ * 按 ID 升序锁定同一事务内即将校验或写入的多名人员行，
+ * 与离职交接的加锁顺序保持一致，避免交叉行锁死锁。
+ */
+export async function lockCompanyMembersForUpdate(
+  tx: Prisma.TransactionClient,
+  companyId: string,
+  memberIds: Array<string | null | undefined>,
+): Promise<void> {
+  const uniqueIds = Array.from(
+    new Set(memberIds.filter((id): id is string => Boolean(id))),
+  );
+  if (uniqueIds.length === 0) return;
+  await tx.$queryRaw`
+    SELECT "id" FROM "company_members"
+    WHERE "company_id" = ${companyId}::uuid
+      AND "id" IN (${Prisma.join(uniqueIds.map((id) => Prisma.sql`${id}::uuid`))})
+    ORDER BY "id"
+    FOR UPDATE
+  `;
 }
 
 /**
@@ -59,6 +81,88 @@ export async function assertWorkOrderMemberEligible(
       ERROR_CODES.NOT_FOUND,
       `${label}不存在、已调店或已停用`,
     );
+  }
+}
+
+/**
+ * 工单派单人 / 转单操作者校验：
+ * - 操作者须在当前工作上下文范围内有该工单门店的业务权限；
+ * - 锁住操作者人员行与离职交接串行化，校验其在本企业内仍处于在职/试用且未停用；
+ * - 锁后重读其最新门店与岗位数据范围（对齐 work-context 主业务门店口径），
+ *   允许公司/城市/跨店授权管理员在本企业合法门店派单或巡房转单，
+ *   同时拦截已离职、停用、无跨店权限或并发调店失去范围的操作者。
+ */
+export async function assertWorkOrderDispatcherEligible(
+  tx: Prisma.TransactionClient,
+  tenant: TenantContext,
+  storeId: string,
+  label = '派单人',
+): Promise<void> {
+  const notFound = () =>
+    new DomainHttpException(
+      HttpStatus.NOT_FOUND,
+      ERROR_CODES.NOT_FOUND,
+      `${label}不存在、已调店或已停用`,
+    );
+
+  if (!isStoreIdInTenantScope(tenant, storeId)) {
+    throw notFound();
+  }
+
+  const locked = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "company_members"
+    WHERE "id" = ${tenant.memberId}::uuid
+      AND "company_id" = ${tenant.companyId}::uuid
+      AND "employment_status" IN ('ACTIVE', 'PROBATION')
+      AND "is_disabled" = false
+    FOR UPDATE
+  `;
+  if (locked.length === 0) {
+    throw notFound();
+  }
+
+  const [member, targetStore] = await Promise.all([
+    tx.companyMember.findFirst({
+      where: {
+        id: tenant.memberId,
+        companyId: tenant.companyId,
+        employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
+        isDisabled: false,
+      },
+      select: {
+        storeId: true,
+        store: { select: { cityId: true, deletedAt: true } },
+        position: {
+          select: {
+            deletedAt: true,
+            isSuperManager: true,
+            dataRange: true,
+            visibleRangePolicy: { select: { canSeeCityIds: true, canSeeStoreIds: true } },
+          },
+        },
+      },
+    }),
+    tx.storeFront.findFirst({
+      where: { id: storeId, companyId: tenant.companyId, deletedAt: null },
+      select: { id: true, cityId: true },
+    }),
+  ]);
+  if (!member || !targetStore || member.position.deletedAt !== null) {
+    throw notFound();
+  }
+
+  const vr = member.position.visibleRangePolicy;
+  const hasStoreAccess =
+    member.storeId === targetStore.id ||
+    member.position.isSuperManager ||
+    member.position.dataRange === 'COMPANY' ||
+    (member.position.dataRange === 'CITY' &&
+      member.store.deletedAt === null &&
+      member.store.cityId === targetStore.cityId) ||
+    (Array.isArray(vr?.canSeeStoreIds) && vr.canSeeStoreIds.includes(targetStore.id)) ||
+    (Array.isArray(vr?.canSeeCityIds) && vr.canSeeCityIds.includes(targetStore.cityId));
+  if (!hasStoreAccess) {
+    throw notFound();
   }
 }
 
