@@ -1113,6 +1113,7 @@ export class QftLeaseExtensionsService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联门店不存在');
       }
       if (input.roomId) {
+        await lockRoomForUpdate(tx, input.roomId);
         await assertRoomOperationalInScope(tx, tenant, input.roomId, '关联房间不存在');
       }
       if (input.housingId) {
@@ -1139,6 +1140,12 @@ export class QftLeaseExtensionsService {
         : null;
       if (input.housingId && !explicitHousing) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联房源不存在');
+      }
+      if (room && explicitHousing && room.housingId !== explicitHousing.id) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '巡房房间不属于指定房源');
+      }
+      if (store && (room || explicitHousing) && store.id !== (room?.storeId ?? explicitHousing?.storeId)) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '巡房房源不属于指定门店');
       }
       const resolvedHousingId = input.housingId ?? room?.housingId ?? null;
       const housing = explicitHousing;
@@ -1229,6 +1236,7 @@ export class QftLeaseExtensionsService {
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM patrol_tasks WHERE id = ${id}::uuid FOR UPDATE`;
       const existing = await tx.patrolTask.findFirst({ where: { id } });
       if (!existing) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务不存在');
       await this.assertPatrolTaskInScope(tx, tenant, existing);
@@ -1326,6 +1334,7 @@ export class QftLeaseExtensionsService {
     input: { cancelType?: 'MANUAL' | 'AUTO'; remark?: string | null },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await tx.$queryRaw`SELECT id FROM patrol_tasks WHERE id = ${id}::uuid FOR UPDATE`;
       const existing = await tx.patrolTask.findFirst({ where: { id } });
       if (!existing) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务不存在');
       await this.assertPatrolTaskInScope(tx, tenant, existing);
@@ -1365,58 +1374,50 @@ export class QftLeaseExtensionsService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const task = await tx.patrolTask.findFirst({ where: { id } });
       if (!task) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务不存在');
-      await this.assertPatrolTaskInScope(tx, tenant, task);
+      if (task.storeId) assertStoreIdInTenantScope(tenant, task.storeId, '巡房任务不存在');
+      if (!task.roomId) await this.assertPatrolTaskInScope(tx, tenant, task);
 
-      // 先条件占用转单标记：两个并发转换只有一个能命中，另一个整笔回滚，
-      // 避免两张维修单同时保存、任务只保留最后一个 ID。
+      // 先锁原房间再判断它是否存活。原房间存在但不属于任务房源时拒绝，
+      // 只有原房间缺失或已软删时才允许从同房源选择其它可见房间。
+      const roomScope: Prisma.RoomWhereInput = {
+        AND: [buildPrimaryRoomOperationalScopeWhere(tenant)],
+        deletedAt: null,
+        ...(task.housingId ? { housingId: task.housingId } : {}),
+        ...(task.storeId ? { storeId: task.storeId } : {}),
+      };
+      let roomId = task.roomId;
+      if (roomId) {
+        await lockRoomForUpdate(tx, roomId);
+        const original = await tx.room.findFirst({ where: { id: roomId, deletedAt: null }, select: { housingId: true } });
+        if (original && task.housingId && original.housingId !== task.housingId) {
+          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '巡房房间不属于任务房源');
+        }
+        if (!original) roomId = null;
+      }
+      if (!roomId && task.housingId) {
+        const fallback = await tx.room.findFirst({
+          where: roomScope, orderBy: [{ roomNumber: 'asc' }, { id: 'asc' }], select: { id: true },
+        });
+        roomId = fallback?.id ?? null;
+        if (roomId) await lockRoomForUpdate(tx, roomId);
+      }
+      if (!roomId) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '巡房任务未关联有效房源房间，无法转为维修工单');
+      }
+      const targetRoom = await tx.room.findFirst({ where: { ...roomScope, id: roomId } });
+      if (!targetRoom) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务关联房间超出数据权限范围');
+      }
       const workOrderId = randomUUID();
       const claimed = await tx.patrolTask.updateMany({
-        where: { id: task.id, convertedWorkOrderId: null },
+        where: {
+          id: task.id, status: 'ISSUE_FOUND', convertedWorkOrderId: null,
+          storeId: task.storeId, housingId: task.housingId, roomId: task.roomId, butlerMemberId: task.butlerMemberId,
+        },
         data: { convertedWorkOrderId: workOrderId },
       });
-      if (claimed.count === 0) {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '该巡房隐患已转为维修工单，请勿重复转单');
-      }
-
-      // 选房必须限定任务房源：原房间还在时只能用它；原房间已删除时，
-      // 只允许在同一任务房源内回退，不能取操作者范围内的任意房间。
-      let targetRoomId: string | null = null;
-      if (task.roomId) {
-        const recordedRoom = await tx.room.findFirst({
-          where: { id: task.roomId, deletedAt: null },
-          select: { id: true },
-        });
-        if (recordedRoom) {
-          const scopedRoom = await tx.room.findFirst({
-            where: { AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { id: recordedRoom.id }] },
-            select: { id: true },
-          });
-          if (!scopedRoom) {
-            throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '巡房任务关联房间超出数据权限范围');
-          }
-          targetRoomId = scopedRoom.id;
-        }
-      }
-      if (!targetRoomId && task.housingId) {
-        const fallbackRoom = await tx.room.findFirst({
-          where: { AND: [buildPrimaryRoomOperationalScopeWhere(tenant), { housingId: task.housingId, deletedAt: null }] },
-          orderBy: [{ roomNumber: 'asc' }],
-          select: { id: true },
-        });
-        targetRoomId = fallbackRoom?.id ?? null;
-      }
-      if (!targetRoomId) {
-        throw new DomainHttpException(
-          HttpStatus.BAD_REQUEST,
-          ERROR_CODES.VALIDATION_ERROR,
-          '巡房任务未关联有效房源房间，无法转为维修工单',
-        );
-      }
-      // 与新建/换房同一把房间锁：转店并发时等待转店落库后再取门店。
-      await lockRoomForUpdate(tx, targetRoomId);
-      const targetRoom = await tx.room.findFirst({ where: { id: targetRoomId } });
-      if (!targetRoom) {
-        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '未找到可关联的有效房间');
+      if (!claimed.count) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '仅当前发现隐患且尚未转单的巡房任务可转报修');
       }
 
       const orderNo = `GD-XF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
@@ -1430,6 +1431,7 @@ export class QftLeaseExtensionsService {
         resolvedButlerId,
         '工单管家',
       );
+      await assertWorkOrderMemberEligible(tx, tenant.companyId, targetRoom.storeId, tenant.memberId, '派单人');
       const workOrder = await tx.repairWorkOrder.create({
         data: {
           id: workOrderId,

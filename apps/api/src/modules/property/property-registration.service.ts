@@ -1,3 +1,4 @@
+import { cancelRoomCreditPostApprovals } from '../../common/work-order-finance.helper';
 import { randomUUID } from 'node:crypto';
 import { HttpStatus } from '@nestjs/common';
 import {
@@ -3774,6 +3775,9 @@ export class PropertyRegistrationService {
 
   async updateHousingLandlord(tenant: TenantContext, housingId: string, rawInput: Record<string, unknown>) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      if (rawInput.doorNumber !== undefined) {
+        await tx.$queryRaw`SELECT id FROM housings WHERE id = ${housingId}::uuid FOR UPDATE`;
+      }
       const existing = await tx.housing.findFirst({
         where: { id: housingId, companyId: tenant.companyId, deletedAt: null },
         include: {
@@ -4337,29 +4341,8 @@ export class PropertyRegistrationService {
       // 既保留原工单，也允许按当前资料重新提交。
       const doorNumberChanged =
         rawInput.doorNumber !== undefined && String(rawInput.doorNumber).trim() !== (existing.doorNumber ?? '');
-      if (doorNumberChanged && existing.rooms.length > 0) {
-        const roomIdsInHousing = existing.rooms.map((room) => room.id);
-        const affectedOrderIds = (
-          await tx.repairWorkOrder.findMany({
-            where: { roomId: { in: roomIdsInHousing }, deletedAt: null },
-            select: { id: true },
-          })
-        ).map((order) => order.id);
-        if (affectedOrderIds.length > 0) {
-          await tx.approvalInstance.updateMany({
-            where: {
-              bizScene: 'REPAIR_CREDIT_POST',
-              bizEntityType: 'RepairWorkOrder',
-              bizEntityId: { in: affectedOrderIds },
-              auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
-            },
-            data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
-          });
-          await tx.repairWorkOrder.updateMany({
-            where: { id: { in: affectedOrderIds }, creditPostStatus: 'PENDING_POST' },
-            data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null, version: { increment: 1 } },
-          });
-        }
+      if (doorNumberChanged) {
+        await cancelRoomCreditPostApprovals(tx, { room: { housingId: existing.id }, deletedAt: null });
       }
 
       if (rawInput.butlerMemberId !== undefined) {

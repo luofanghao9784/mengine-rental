@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ContractStatusSchema, ERROR_CODES } from '@mengine/contracts';
+import { ContractStatusSchema, ERROR_CODES, uuidSchema } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { addMoney, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, REDACTED_MONEY, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
@@ -10,7 +10,8 @@ import {
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
-import { workOrderBillAmount, workOrderBillDirection } from '../../common/work-order-finance.helper';
+import { lockWorkOrderForFinance, workOrderBillAmount, workOrderBillDirection, writeWorkOrderBill } from '../../common/work-order-finance.helper';
+import { preAuditMatchesOrder } from '../../common/work-order-pre-audit';
 import { workOrderMoneyVisible } from '../operations/operations.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
@@ -129,10 +130,11 @@ export class GovernanceService {
   }
 
   private buildApprovalScopeWhere(tenant: TenantContext): Prisma.ApprovalInstanceWhereInput {
-    if (isUnrestrictedScope(tenant)) return {};
-    const allowedStores = resolveAllowedStoreIds(tenant)!;
+    const allowedStores = resolveAllowedStoreIds(tenant);
+    if (allowedStores === null) return {};
     const storeFilter: Prisma.ApprovalInstanceWhereInput =
       allowedStores.length === 1 ? { storeId: allowedStores[0] } : { storeId: { in: allowedStores } };
+    if (isUnrestrictedScope(tenant)) return storeFilter;
     if (tenant.dataRange === 'SELF' || tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
       return { ...storeFilter, applicantMemberId: tenant.memberId };
     }
@@ -149,10 +151,10 @@ export class GovernanceService {
       bizEntityId: string;
     },
   ): Promise<void> {
-    if (isUnrestrictedScope(tenant)) return;
     if (!isStoreIdInTenantScope(tenant, approval.storeId)) {
       throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Approval instance not found');
     }
+    if (isUnrestrictedScope(tenant)) return;
     if (tenant.dataRange === 'SELF' || tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
       if (approval.applicantMemberId === tenant.memberId) return;
       let isRelated = false;
@@ -319,6 +321,13 @@ export class GovernanceService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Approval instance not found');
       }
       await this.assertApprovalInScope(tx, tenant, a);
+      const financeOrder = a.bizEntityType === 'RepairWorkOrder' && a.bizScene === 'REPAIR_CREDIT_POST'
+        ? await lockWorkOrderForFinance(tx, a.bizEntityId, {})
+        : null;
+      if (a.bizEntityType === 'RepairWorkOrder' && a.bizScene === 'REPAIR_PRE_AUDIT') {
+        await tx.$queryRaw`SELECT id FROM repair_work_orders WHERE id = ${a.bizEntityId}::uuid FOR UPDATE`;
+      }
+      if (financeOrder) await this.assertApprovalInScope(tx, tenant, a);
       if (a.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Approval version mismatch');
       }
@@ -576,12 +585,7 @@ export class GovernanceService {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
         }
         if (nextStatus === 'APPROVED' || nextStatus === 'REJECTED') {
-          const snapshotKind = snap.kind !== undefined && snap.kind !== null ? String(snap.kind) : null;
-          const snapshotDescription = snap.description !== undefined && snap.description !== null ? String(snap.description) : null;
-          if (
-            (snapshotKind !== null && snapshotKind !== currentOrder.kind) ||
-            (snapshotDescription !== null && snapshotDescription !== currentOrder.description.slice(0, 120))
-          ) {
+          if (!preAuditMatchesOrder(a.payloadSnapshot, currentOrder)) {
             throw new DomainHttpException(
               HttpStatus.CONFLICT,
               ERROR_CODES.STATE_TRANSITION_INVALID,
@@ -646,15 +650,12 @@ export class GovernanceService {
           });
         }
       } else if (a.bizScene === 'REPAIR_CREDIT_POST' && a.bizEntityType === 'RepairWorkOrder') {
-        const order = await tx.repairWorkOrder.findUnique({
-          where: { id: a.bizEntityId },
-          include: { room: { include: { housing: { include: { community: true } } } } },
-        });
+        const order = financeOrder;
         if (!order) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
         }
         // 审批实例与工单必须同店：兼容升级前已错位的数据，错位时整笔回滚，
-// 避免旧店审批人决定已换到新店的工单。
+        // 避免旧店审批人决定已换到新店的工单。
         if (!a.storeId || order.storeId !== a.storeId) {
           throw new DomainHttpException(
             HttpStatus.CONFLICT,
@@ -746,61 +747,16 @@ export class GovernanceService {
               '工单已取消、待前审、已有账单或已入账，本次入账审批已回滚',
             );
           }
-          const billAmount = snapshotBillAmount ?? currentBillAmount;
-          const direction = currentDirection;
-          const snapshotFeeSubjectId = snap.feeSubjectId ? String(snap.feeSubjectId) : null;
-          const snapshotTradeDate = snap.tradeDate ? String(snap.tradeDate) : null;
-          // 按申请快照出账：科目和交易日期都用申请人当时指定的值，
-          // 旧快照没有这两个键时才回退到默认科目与批准当天。
-          const tradeDate = new Date(`${snapshotTradeDate || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
-          const subj = snapshotFeeSubjectId
-            ? await tx.feeSubject.findUnique({ where: { id: snapshotFeeSubjectId } })
-            : (await tx.feeSubject.findFirst({ where: { groupCode: direction === 'RECEIVABLE' ? '121' : '102', subjectCode: { contains: 'repair' } } })) ??
-              (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
-          if (!subj || !toDecimal(billAmount).greaterThan(0)) {
+          const subjectId = uuidSchema.safeParse(snap.feeSubjectId);
+          const subj = subjectId.success
+            ? await tx.feeSubject.findFirst({ where: { id: subjectId.data, isActive: true } })
+            : null;
+          if (!subj || typeof snap.tradeDate !== 'string' || !toDecimal(currentBillAmount).greaterThan(0)) {
             throw new DomainHttpException(
-              HttpStatus.BAD_REQUEST,
-              ERROR_CODES.VALIDATION_ERROR,
-              '入账金额或费用科目不可用，本次入账审批已回滚',
+              HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '入账申请缺少有效科目、账期或金额，请驳回后重新申请',
             );
           }
-          const bill = await tx.financeBill.create({
-            data: {
-              companyId: tenant.companyId,
-              billCode: `ZD-GD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
-              storeId: order.storeId,
-              housingId: order.room.housingId,
-              roomId: order.roomId,
-              sourceType: 'WORK_ORDER',
-              tradeDirection: direction,
-              counterpartyType: direction === 'RECEIVABLE' ? 'TENANT' : order.responsibility,
-              counterpartyName: direction === 'RECEIVABLE' ? '租客维修承担方' : '维修配件商',
-              propertyAddressSnapshot: snapshotAddress || currentAddress,
-              houseCodeSnapshot: order.room.houseCode,
-              billTerm: `工单审结入账 ${order.orderNo}`,
-              tradeDate,
-              receivableAmount: billAmount,
-              realAmount: '0.00',
-              debtAmount: billAmount,
-              billStatus: 'PENDING',
-              salesmanMemberId: tenant.memberId,
-            },
-          });
-          await tx.financeBillItem.create({
-            data: {
-              companyId: tenant.companyId,
-              billId: bill.id,
-              billItemCode: `ZDMX-GD-${randomUUID().slice(0, 6).toUpperCase()}`,
-              feeSubjectId: subj.id,
-              level1Code: subj.groupCode,
-              level2Code: subj.subjectCode,
-              tradeDirection: direction,
-              itemTradeDate: tradeDate,
-              amount: billAmount,
-              costBearingParty: order.responsibility === 'THIRD_PARTY' ? 'SHARED' : order.responsibility,
-              remark: `${order.orderNo}：${order.description.slice(0, 120)}`,
-            },
-          });
+          const bill = await writeWorkOrderBill(tx, order, subj, snap.tradeDate, `工单审结入账 ${order.orderNo}`, tenant.memberId);
           const posted = await tx.repairWorkOrder.updateMany({
             where: currentPendingWhere,
             data: {

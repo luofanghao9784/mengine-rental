@@ -2261,6 +2261,17 @@ export class PropertyService {
         }
       }
 
+      // 查询具体房间的审核门时，继承范围与执行端一样来自该房间。
+      const gateRoom = query.ruleDomain === 'AUDIT_GATE' && query.roomId
+        ? await tx.room.findFirst({
+            where: { id: query.roomId, AND: [buildPrimaryRoomOperationalScopeWhere(tenant)] },
+            select: { storeId: true, businessType: true, housing: { select: { communityId: true } } },
+          })
+        : null;
+      if (query.ruleDomain === 'AUDIT_GATE' && query.roomId && !gateRoom) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房间不存在或超出数据权限范围');
+      }
+
       const entries = await tx.businessRuleConfig.findMany({
         where: { ruleDomain: query.ruleDomain as Prisma.EnumRuleDomainFilter },
       });
@@ -2284,10 +2295,11 @@ export class PropertyService {
         })),
         {
           companyId: tenant.companyId,
-          storeId: query.storeId ?? null,
-          communityId: query.communityId ?? null,
+          ruleDomain: query.ruleDomain,
+          storeId: gateRoom?.storeId ?? query.storeId ?? null,
+          communityId: gateRoom?.housing.communityId ?? query.communityId ?? null,
           roomId: query.roomId ?? null,
-          businessType: query.businessType ?? null,
+          businessType: gateRoom?.businessType ?? query.businessType ?? null,
         },
       );
     });

@@ -30,6 +30,7 @@ export function resolveEffectiveRules(
   entries: ScopedRuleEntry[],
   context: {
     companyId: string;
+    ruleDomain?: string;
     storeId?: string | null;
     communityId?: string | null;
     roomId?: string | null;
@@ -56,15 +57,14 @@ export function resolveEffectiveRules(
 
   const results: ResolvedRuleResult[] = [];
   for (const [ruleKey, list] of byKey.entries()) {
-    const sorted = [...list].sort((a, b) => TIER_PRECEDENCE[a.scopeType] - TIER_PRECEDENCE[b.scopeType]);
+    const precedence = context.ruleDomain === 'AUDIT_GATE' && ruleKey === 'contract_gates'
+      ? { COMPANY: 1, COMMUNITY: 2, STORE: 3, ROOM: 4 }
+      : TIER_PRECEDENCE;
+    const sorted = [...list].sort((a, b) => precedence[a.scopeType] - precedence[b.scopeType]);
     const effectiveValue: Record<string, unknown> = {};
     const keySources: Record<string, ScopeTier> = {};
-    let highestTier: ScopeTier = sorted[0].scopeType;
 
     for (const item of sorted) {
-      if (TIER_PRECEDENCE[item.scopeType] >= TIER_PRECEDENCE[highestTier]) {
-        highestTier = item.scopeType;
-      }
       for (const [k, v] of Object.entries(item.rulePayload)) {
         effectiveValue[k] = v;
         keySources[k] = item.scopeType;
@@ -74,7 +74,7 @@ export function resolveEffectiveRules(
     results.push({
       ruleKey,
       effectiveValue,
-      sourceScope: highestTier,
+      sourceScope: sorted[sorted.length - 1].scopeType,
       keySources,
     });
   }

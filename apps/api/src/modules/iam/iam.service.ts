@@ -677,24 +677,24 @@ export class IamService {
     }
 
     const result = await this.prisma.withTenant(tenant.companyId, async (tx) => {
-      // 与工单创建/派单的人员校验共用同一行锁：先锁离职人员，再扫描并移交存量工单。
+      // 按固定顺序锁离职人和继任人，扫描与写入工单期间两人的任职状态稳定。
       // 校验方若先拿到锁会先写入新单，本事务随后扫描即可带走；本事务先拿到锁时，
       // 校验方等待后会读到 RESIGNED 并拒绝，不会把新单留给已离职人员。
       await tx.$queryRaw`
         SELECT "id" FROM "company_members"
-        WHERE "id" = ${memberId}::uuid AND "company_id" = ${tenant.companyId}::uuid
-        FOR UPDATE
+        WHERE "id" IN (${memberId}::uuid, ${input.successorMemberId}::uuid) AND "company_id" = ${tenant.companyId}::uuid
+        ORDER BY "id" FOR UPDATE
       `;
       const target = await tx.companyMember.findUnique({ where: { id: memberId } });
       const successor = await tx.companyMember.findUnique({ where: { id: input.successorMemberId } });
       if (!target || !successor) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Target or successor member not found');
       }
-      if (successor.employmentStatus === 'RESIGNED') {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, 'Successor member is already resigned');
+      if (!['ACTIVE', 'PROBATION'].includes(successor.employmentStatus) || successor.isDisabled) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '继任人须在职且未停用');
       }
 
-      const [hSales, hButler, rSales, rButler, cSales, cKeeper, woAssign, woDisp] = await Promise.all([
+      const [hSales, hButler, rSales, rButler, cSales, cKeeper] = await Promise.all([
         tx.housing.updateMany({ where: { salesmanMemberId: memberId }, data: { salesmanMemberId: successor.id } }),
         tx.housing.updateMany({ where: { butlerMemberId: memberId }, data: { butlerMemberId: successor.id } }),
         tx.room.updateMany({ where: { salesmanMemberId: memberId }, data: { salesmanMemberId: successor.id } }),
@@ -707,15 +707,26 @@ export class IamService {
           where: { housekeeperMemberId: memberId, contractStatus: { not: 'SETTLED_CLOSED' } },
           data: { housekeeperMemberId: successor.id },
         }),
-        tx.repairWorkOrder.updateMany({
-          where: { assigneeMemberId: memberId, orderStatus: { not: 'CLOSED_ARCHIVED' } },
-          data: { assigneeMemberId: successor.id },
-        }),
-        tx.repairWorkOrder.updateMany({
-          where: { dispatcherMemberId: memberId, orderStatus: { not: 'CLOSED_ARCHIVED' } },
-          data: { dispatcherMemberId: successor.id },
-        }),
       ]);
+      const openOrders: Prisma.RepairWorkOrderWhereInput = { orderStatus: { not: 'CLOSED_ARCHIVED' } };
+      const affectedOrders = await tx.$queryRaw<Array<{ store_id: string }>>`
+        SELECT store_id FROM repair_work_orders
+        WHERE order_status <> 'CLOSED_ARCHIVED'
+          AND ${memberId}::uuid IN (assignee_member_id, dispatcher_member_id, butler_member_id)
+        ORDER BY id FOR UPDATE
+      `;
+      if (affectedOrders.some((order) => order.store_id !== successor.storeId)) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '继任人须属于交接工单所在门店');
+      }
+
+      let transferredWorkOrders = 0;
+      for (const role of ['assigneeMemberId', 'dispatcherMemberId', 'butlerMemberId'] as const) {
+        const transferred = await tx.repairWorkOrder.updateMany({
+          where: { ...openOrders, storeId: successor.storeId, [role]: memberId },
+          data: { [role]: successor.id, version: { increment: 1 } },
+        });
+        transferredWorkOrders += transferred.count;
+      }
 
       await tx.companyMember.update({
         where: { id: memberId },
@@ -730,7 +741,7 @@ export class IamService {
         transferredHousings: hSales.count + hButler.count,
         transferredRooms: rSales.count + rButler.count,
         transferredContracts: cSales.count + cKeeper.count,
-        transferredWorkOrders: woAssign.count + woDisp.count,
+        transferredWorkOrders,
       };
 
       await appendAuditLog(tx, {

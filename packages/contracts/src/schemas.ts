@@ -866,9 +866,10 @@ export const TransitionWorkOrderRequestSchema = z.object({
   tenantCommentText: z.string().max(500).nullable().optional(),
   version: z.number().int().min(1),
 });
+export const workOrderTradeDateSchema = z.string().date();
 export const PostWorkOrderToFinanceRequestSchema = z.object({
   feeSubjectId: uuidSchema.optional(),
-  tradeDate: dateStringSchema.optional(),
+  tradeDate: workOrderTradeDateSchema.optional(),
   version: z.number().int().min(1),
 });
 export const CreateWeChatComplainRequestSchema = z.object({
