@@ -1602,6 +1602,116 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(container!.textContent).not.toContain('批量修改业务员 (');
   });
 
+  it('恢复时一个已完成批次失权后仍核验其余批次，分别展示已核实小计和待核实结果', async () => {
+    const deniedId = '99999999-aaaa-4111-8111-111111111114';
+    const unknownId = '99999999-aaaa-4111-8111-111111111115';
+    const skippedId = '99999999-aaaa-4111-8111-111111111116';
+    const denied = { operationId: '11111111-1111-4111-8111-111111111124', ids: [deniedId, unknownId] };
+    const available = { operationId: '11111111-1111-4111-8111-111111111125', ids: [HOUSING_ID, skippedId] };
+    const unconfirmed = { operationId: '11111111-1111-4111-8111-111111111126', ids: [CROSS_PAGE_ID] };
+    const storageKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}/default/default`;
+    const plan = JSON.stringify({
+      assignment: { oldSalesmanMemberId: '', newSalesmanMemberId: MEMBER_B_ID, newFollowerMemberId: '' },
+      batches: [unconfirmed],
+      completedBatches: [denied, available],
+      transferredIds: [deniedId, HOUSING_ID],
+      skippedIds: [skippedId],
+    });
+    sessionStorage.setItem(storageKey, plan);
+    const path = '/api/v1/crm/reserve-housings/batch-salesman';
+    const receiptPath = path + '/receipt?includeResult=true';
+    apiRequest.mockImplementation(async (url: string, opts?: { body?: { operationId?: string } }) => {
+      if (url.endsWith('/filter-summary')) return { data: { items: [{ id: skippedId }] } };
+      if (url === receiptPath) {
+        if (opts?.body?.operationId === denied.operationId) throw new ApiClientError(403, 'FORBIDDEN', '权限已撤销');
+        const updatedIds = [opts?.body?.operationId === available.operationId ? HOUSING_ID : CROSS_PAGE_ID];
+        return { data: { confirmed: true, updatedCount: 1, updatedIds } };
+      }
+      return { data: [] };
+    });
+
+    ({ container, root } = renderTab());
+    await settle();
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    await settle(4);
+    const form = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(apiRequest.mock.calls.filter(([url]) => url === receiptPath).map(([, opts]) => opts?.body?.operationId))
+      .toEqual([unconfirmed.operationId, denied.operationId, available.operationId]);
+    expect(form.textContent).toMatch(/已成功转移\s*2\s*条/);
+    expect(form.textContent).toMatch(/已确认跳过\s*1\s*条/);
+    expect(form.textContent).toContain('历史结果待核实：转移 1 条');
+    expect(form.textContent).toMatch(/另有\s*1\s*条历史结果待核实/);
+    expect(form.textContent).toContain(skippedId);
+    expect(form.textContent).not.toContain(deniedId);
+    expect(form.textContent).not.toContain(unknownId);
+    expect(buttonByText(form, '确认批量修改').disabled).toBe(true);
+    expect(sessionStorage.getItem(storageKey)).toBe(plan);
+    await act(async () => buttonByText(form, '结束本次移交').click());
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+    expect(apiRequest.mock.calls.filter(([url]) => url === path)).toHaveLength(0);
+  });
+
+  it('最后一批已写入后若跳过项核验断网，保留只读核验入口和原回执', async () => {
+    const skippedAddress = '测试-勿用 待核验跳过房源';
+    housingPageMock = { items: [MASKED_ROW, { ...MASKED_ROW, id: CROSS_PAGE_ID, propertyAddress: skippedAddress }], total: 2 };
+    filterSummaryMock.items = [HOUSING_ID, CROSS_PAGE_ID].map((id) => ({ id, plateType: 'PRIVATE', salesmanMemberId: MEMBER_ID }));
+    const storageKey = `crm.housing-transfer/${COMPANY_ID}/${MEMBER_ID}/default/default`;
+    const path = '/api/v1/crm/reserve-housings/batch-salesman';
+    const receiptPath = path + '/receipt?includeResult=true';
+    const summaryPath = '/api/v1/crm/reserve-housings/filter-summary';
+    let canCheckSkipped = false;
+    apiRequest.mockImplementation(async (url: string) => {
+      const data = { updatedCount: 1, updatedIds: [HOUSING_ID] };
+      if (url === path) return { data };
+      if (url === receiptPath) return { data: { ...data, confirmed: true } };
+      if (url === summaryPath) {
+        if (!canCheckSkipped) throw new Error('跳过项核验网络错误');
+        return { data: { items: [{ id: CROSS_PAGE_ID }] } };
+      }
+      return { data: [] };
+    });
+    const onNotice = vi.fn();
+    ({ container, root } = renderTab({ onNotice }));
+    await settle();
+    const checkboxes = Array.from(container!.querySelectorAll<HTMLInputElement>('tbody input[type="checkbox"]'));
+    expect(checkboxes).toHaveLength(2);
+    await act(async () => checkboxes.forEach((checkbox) => checkbox.click()));
+    await act(async () => buttonByText(container!, '批量修改业务员').click());
+    const form = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    await act(async () => buttonByText(form, '确认批量修改').click());
+    await settle(4);
+
+    const writes = apiRequest.mock.calls.filter(([url]) => url === path);
+    expect(writes).toHaveLength(1);
+    const originalBody = writes[0]![1].body;
+    const savedPlan = JSON.parse(sessionStorage.getItem(storageKey)!);
+    expect(savedPlan.batches).toEqual([]);
+    expect(savedPlan.completedBatches).toEqual([{ operationId: originalBody.operationId, ids: [HOUSING_ID, CROSS_PAGE_ID] }]);
+    expect(savedPlan.transferredIds).toEqual([HOUSING_ID]);
+    expect(savedPlan.skippedIds).toEqual([CROSS_PAGE_ID]);
+    expect(form.textContent).toMatch(/已成功转移\s*1\s*条/);
+    expect(form.textContent).toMatch(/已确认跳过\s*1\s*条/);
+    expect(form.textContent).not.toContain(skippedAddress);
+    expect(form.textContent).not.toContain(CROSS_PAGE_ID);
+    expect(checkboxes.every((checkbox) => !checkbox.checked)).toBe(true);
+    expect(buttonByText(form, '确认批量修改').disabled).toBe(true);
+    expect(onNotice).toHaveBeenCalledWith('批量修改业务员完成：已转移 1 条，已确认跳过 1 条未移交储备房源');
+
+    canCheckSkipped = true;
+    await act(async () => buttonByText(form, '重新核验').click());
+    await settle(4);
+    expect(apiRequest).toHaveBeenCalledWith(receiptPath, { method: 'POST', body: originalBody });
+    expect(apiRequest).toHaveBeenCalledWith(summaryPath, {
+      method: 'POST', body: { ids: [CROSS_PAGE_ID], filters: undefined, oldSalesmanMemberId: undefined },
+    });
+    expect(form.textContent).toContain(skippedAddress);
+    expect(buttonByText(form, '确认批量修改').disabled).toBe(true);
+    await act(async () => buttonByText(form, '结束本次移交').click());
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+    expect(checkboxes.map((checkbox) => checkbox.checked)).toEqual([false, true]);
+    expect(apiRequest.mock.calls.filter(([url]) => url === path)).toHaveLength(1);
+  });
+
   it('切换企业后，旧企业未结束的批量改派成功或失败回调均不得把旧勾选与提示写回新页面', async () => {
     const COMPANY_B_ID = '22222222-2222-4222-8222-222222222222';
     const ids = Array.from({ length: 201 }, (_, index) => `66667777-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);

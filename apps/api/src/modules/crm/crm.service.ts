@@ -300,6 +300,7 @@ interface BatchTransferScopeRecord {
 type ReserveHousingFilterField = 'purchasePrice' | 'landlordPhone';
 type ReserveHousingFieldContext = { enabled: boolean; coreCtx: Awaited<ReturnType<typeof loadCoreFieldAccessContext>> };
 type ReserveHousingFilterScopes = Partial<Record<ReserveHousingFilterField, BatchTransferScopeRecord[]>>;
+const RESERVE_HOUSING_BUSINESS_TYPES = ['CENTRALIZED', 'WHOLE', 'JOINT'] as const;
 
 interface BatchTransferReceipt {
   requestHash: string;
@@ -666,9 +667,8 @@ export class CrmService {
   ): Prisma.ReserveHousingWhereInput | null {
     if (tenant.isSuperManager) return {};
     if (!ctx.enabled) return null;
-    const businessTypes = ['CENTRALIZED', 'WHOLE', 'JOINT'] as const;
     const visibleClauses: Prisma.ReserveHousingWhereInput[] = [];
-    for (const businessType of businessTypes) {
+    for (const businessType of RESERVE_HOUSING_BUSINESS_TYPES) {
       const companySlice = ctx.coreCtx.companyCoreConfig[businessType];
       const posSlice = ctx.coreCtx.positionCorePerms[businessType];
       // 公司未把该字段标为受保护，或职位明确授予：该业务类型所有行都可见。
@@ -1288,7 +1288,7 @@ export class CrmService {
     tenant: TenantContext,
     ctx: ReserveHousingFieldContext,
     field: ReserveHousingFilterField,
-    row: BatchTransferScopeRecord,
+    row: Pick<BatchTransferScopeRecord, 'businessType' | 'creatorMemberId' | 'salesmanMemberId' | 'followerMemberId'>,
   ): boolean {
     if (tenant.isSuperManager) return true;
     if (!ctx.enabled || !row.businessType) return false;
@@ -2861,6 +2861,7 @@ export class CrmService {
     previous: BatchTransferReceipt,
     receipt: { id: string; createdAt: Date },
     verifyFieldPolicy: boolean,
+    candidateScopes?: BatchTransferScopeRecord[],
   ): Promise<{ rowsAuthorized: boolean; fieldRecords: BatchTransferScopeRecord[]; assignmentUnchanged: boolean }> {
     const hasUpdates = previous.ids.length > 0;
     const ids = hasUpdates ? previous.ids : uniqueIds;
@@ -2902,13 +2903,24 @@ export class CrmService {
     const fieldRecords: BatchTransferScopeRecord[] = [];
     let allFieldRowsProven = hasUpdates;
     const rowsAuthorized = rows.every(({ writtenWithReceipt, ...row }) => {
-      // 旧回执没有逐行原值。只有房源仍是该次事务写入的版本，才能绑定当时的业态和归属。
-      if (!hasUpdates || !writtenWithReceipt || row.salesmanMemberId !== previous.newSalesmanMemberId ||
+      if (!hasUpdates) return isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', row);
+      const original = { ...row, salesmanMemberId: previous.oldSalesmanMemberId ?? null, followerMemberId: null };
+      // 当前行版本只能在同次事务写入时证明原盘源和业态。原业务员筛选仍能证明已命中房源的原业务员。
+      if (!writtenWithReceipt || row.salesmanMemberId !== previous.newSalesmanMemberId ||
         row.followerMemberId !== previous.newFollowerMemberId) {
         allFieldRowsProven = false;
-        return isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', row);
+        return !candidateScopes && isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', { ...original, plateType: undefined });
       }
-      const original = { ...row, salesmanMemberId: previous.oldSalesmanMemberId ?? null, followerMemberId: null };
+      if (candidateScopes) {
+        // 少数旧回执保存了整批候选。只能用同事务写入的行缩小可能的原归属，所有可能项都须通过。
+        const matching = candidateScopes.filter((record) => record.storeId === row.storeId &&
+          record.groupId === row.groupId && record.plateType === row.plateType &&
+          (!record.businessType || record.businessType === row.businessType) &&
+          (record.creatorMemberId === undefined || record.creatorMemberId === row.creatorMemberId) &&
+          (!previous.oldSalesmanMemberId || record.salesmanMemberId === previous.oldSalesmanMemberId));
+        fieldRecords.push(...matching);
+        return matching.length > 0 && matching.every((record) => isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record));
+      }
       const needsSelfRelation = !isUnrestrictedScope(tenant) && (
         tenant.dataRange === 'SELF' ||
         (tenant.dataRange === 'GROUP'
@@ -2916,7 +2928,9 @@ export class CrmService {
           : tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED')
       );
       const candidates: BatchTransferScopeRecord[] = [original];
-      if (canProveOriginalScope && needsSelfRelation && row.plateType === 'PRIVATE' &&
+      // 旧 SELF 和 SELF_RELATED 写范围也允许原录入人改派。命中且排除这条路径后，才能推断原自有归属。
+      const creatorCouldTransfer = tenant.dataRange !== 'GROUP' && row.creatorMemberId === tenant.memberId;
+      if (canProveOriginalScope && needsSelfRelation && !creatorCouldTransfer && row.plateType === 'PRIVATE' &&
         original.salesmanMemberId !== tenant.memberId) {
         // 写入成功证明至少一种自有归属。未指定原业务员时，两种归属都需通过当前字段权限。
         candidates[0] = { ...original, followerMemberId: tenant.memberId };
@@ -2925,7 +2939,7 @@ export class CrmService {
       fieldRecords.push(...candidates);
       return candidates.every((record) => isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record));
     });
-    return { rowsAuthorized, fieldRecords: allFieldRowsProven ? fieldRecords : [], assignmentUnchanged };
+    return { rowsAuthorized, fieldRecords: allFieldRowsProven && rowsAuthorized ? fieldRecords : [], assignmentUnchanged };
   }
 
   async batchTransferReserveSalesman(
@@ -3021,22 +3035,22 @@ export class CrmService {
         const receipt = receipts[0];
         if (receipt?.afterState) {
           const previous = receipt.afterState as unknown as BatchTransferReceipt;
+          const matchesRequest = compatibleHashes.has(previous.requestHash);
           const sameWorkScope = isSameReceiptWorkScope(tenant, previous.workScope);
-          const savedHousingScope = previous.filterScopeRecords && previous.scopeRecords;
-          const savedRowsAuthorized = savedHousingScope && (previous.updatedCount === 0
-            ? sameWorkScope
-            : savedHousingScope.length > 0 && savedHousingScope.every((row) =>
-              isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', row),
-            ));
-          // 较早的快照可能记录了整批候选。范围相同时用实际写入的行复核被跳过的候选。
-          const legacyScope = target === 'HOUSING' && !savedRowsAuthorized &&
-            (!savedHousingScope || sameWorkScope)
-            ? await this.loadLegacyHousingReceiptScope(tx, tenant, uniqueIds, previous, receipt,
-              Boolean(transferFilters && !previous.filterScopeRecords))
-            : null;
+          const savedHousingScope = previous.scopeRecords;
+          const savedRowsAuthorized = savedHousingScope?.length
+            ? savedHousingScope.every((row) => isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', row))
+            : previous.updatedCount === 0 && sameWorkScope && savedHousingScope !== undefined;
+          const candidateScopes = sameWorkScope && savedHousingScope?.length && previous.ids.length > 0 && (
+            savedHousingScope.length > previous.ids.length || (matchesRequest && uniqueIds.length > previous.ids.length)
+          ) ? savedHousingScope : undefined;
+          let legacyScope: ReturnType<CrmService['loadLegacyHousingReceiptScope']> | undefined;
+          const loadLegacyScope = () => legacyScope ??= this.loadLegacyHousingReceiptScope(
+            tx, tenant, uniqueIds, previous, receipt, Boolean(transferFilters), candidateScopes,
+          );
           const authorized = target === 'CUSTOMER'
             ? await this.isCustomerBatchReceiptAuthorized(tx, tenant, uniqueIds, previous)
-            : savedRowsAuthorized || legacyScope?.rowsAuthorized;
+            : savedRowsAuthorized || ((!savedHousingScope || candidateScopes) && (await loadLegacyScope()).rowsAuthorized);
           if (!authorized) {
             throw new DomainHttpException(
               HttpStatus.FORBIDDEN,
@@ -3044,7 +3058,7 @@ export class CrmService {
               '当前工作范围或数据权限与首次提交不一致，无权查看或回放该批次结果',
             );
           }
-          if (!compatibleHashes.has(previous.requestHash)) {
+          if (!matchesRequest) {
             throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.IDEMPOTENCY_CONFLICT, '同一操作标识不能用于不同批次');
           }
           const fieldContexts = await this.loadBatchFilterFieldContexts(tx, tenant, transferFilters);
@@ -3053,24 +3067,35 @@ export class CrmService {
           for (const field of fields) {
             const ctx = fieldContexts[field]!;
             const savedRecords = previous.filterScopeRecords?.[field];
-            const records = savedRecords ?? legacyScope?.fieldRecords ?? [];
             const noRowsWereChecked = savedRecords?.length === 0 && previous.updatedCount === 0;
-            let canReplay = tenant.isSuperManager || noRowsWereChecked || (records.length > 0 && records.every((record) =>
-              isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record) &&
-              this.canUseBatchFilterField(tenant, ctx, field, record),
-            ));
-            if (!canReplay && !savedRecords && records.length > 0 && ctx.enabled && legacyScope?.assignmentUnchanged) {
-              // 实际写入也证明历史筛选通过。任职、职位和企业字段配置均未变时，可沿用这项证据。
-              companyFieldPolicyUnchanged ??= !(await tx.businessRuleConfig.findFirst({
-                where: {
-                  companyId: tenant.companyId,
-                  ruleDomain: 'CRM_PROTECT',
-                  ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
-                  updatedAt: { gte: receipt.createdAt },
-                },
-                select: { id: true },
-              }));
-              canReplay = companyFieldPolicyUnchanged;
+            const canUseFieldForRecords = (records: BatchTransferScopeRecord[] | undefined) =>
+              Boolean(records?.length && records.every((record) =>
+                isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record) &&
+                this.canUseBatchFilterField(tenant, ctx, field, record),
+              ));
+            let canReplay = tenant.isSuperManager || noRowsWereChecked || canUseFieldForRecords(savedRecords);
+            if (!canReplay && !savedRecords && ctx.enabled) {
+              // 零命中的旧回执无法从写入证明业态。全业态均可用时，无需从当前房源推断原字段权限。
+              canReplay = RESERVE_HOUSING_BUSINESS_TYPES.every((businessType) =>
+                this.canUseBatchFilterField(tenant, ctx, field, { businessType, salesmanMemberId: null, followerMemberId: null }),
+              ) || (previous.updatedCount > 0 && savedRowsAuthorized && canUseFieldForRecords(savedHousingScope));
+              if (!canReplay && previous.updatedCount > 0) {
+                const { fieldRecords, assignmentUnchanged } = await loadLegacyScope();
+                canReplay = canUseFieldForRecords(fieldRecords);
+                if (!canReplay && fieldRecords.length > 0 && assignmentUnchanged) {
+                  // 实际写入也证明历史筛选通过。任职、职位和企业字段配置均未变时，可沿用这项证据。
+                  companyFieldPolicyUnchanged ??= !(await tx.businessRuleConfig.findFirst({
+                    where: {
+                      companyId: tenant.companyId,
+                      ruleDomain: 'CRM_PROTECT',
+                      ruleKey: 'RBAC_CORE_FIELDS_CONFIG',
+                      updatedAt: { gte: receipt.createdAt },
+                    },
+                    select: { id: true },
+                  }));
+                  canReplay = companyFieldPolicyUnchanged;
+                }
+              }
             }
             if (!canReplay) {
               throw new DomainHttpException(

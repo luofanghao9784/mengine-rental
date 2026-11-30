@@ -96,6 +96,10 @@ interface HousingTransferPlan extends HousingTransferResult {
 
 const HOUSING_TRANSFER_PATH = '/api/v1/crm/reserve-housings/batch-salesman';
 
+function isTransferVerificationDenied(err: unknown): boolean {
+  return err instanceof ApiClientError && [400, 403, 404].includes(err.status);
+}
+
 function buildHousingTransferBatchBody(plan: HousingTransferPlan, batch: HousingTransferBatch) {
   return buildBatchSalesmanBody({
     targetType: 'RESERVE_HOUSING',
@@ -1033,19 +1037,32 @@ export function ReserveHousingTab({
         let visibleIds = new Set<string>();
         let authorizedSkippedIds = new Set<string>();
         let invalidCandidates = false;
-        try {
-          for (const batch of savedPlan.completedBatches) {
+        let verificationFailed = false;
+        for (const batch of savedPlan.completedBatches) {
+          try {
             const receipt = await readReceipt(batch);
             if (isStale()) return;
             if (!receipt) throw new Error('已完成批次缺少回执');
             result = mergeHousingTransferResult(result, receipt);
+          } catch (err) {
+            if (isStale()) return;
+            if (isTransferVerificationDenied(err)) invalidCandidates = true;
+            else verificationFailed = true;
           }
+        }
+        try {
           visibleIds = await readVisibleTransferCandidates(savedPlan, candidateIds, isStale);
-          if (isStale()) return;
+          invalidCandidates ||= candidateIds.some((id) => !visibleIds.has(id));
+        } catch (err) {
+          if (isTransferVerificationDenied(err)) invalidCandidates = true;
+          else verificationFailed = true;
+        }
+        if (isStale()) return;
+        try {
           authorizedSkippedIds = await readVisibleTransferCandidates(savedPlan, result.skippedIds, isStale, false);
         } catch (err) {
-          if (!(err instanceof ApiClientError) || ![400, 403, 404].includes(err.status)) throw err;
-          invalidCandidates = true;
+          if (isTransferVerificationDenied(err)) invalidCandidates = true;
+          else verificationFailed = true;
         }
         if (isStale()) return;
         if (sessionStorage.getItem(key) !== raw ||
@@ -1053,15 +1070,19 @@ export function ReserveHousingTab({
           throw new Error('待确认计划已变化');
         }
 
-        const unverifiedResult = remainingUnverifiedResult(savedPlan.unverifiedResult, result);
+        const unverifiedResult = remainingUnverifiedResult({
+          transferredIds: [...new Set([...savedPlan.transferredIds, ...(savedPlan.unverifiedResult?.transferredIds ?? [])])],
+          skippedIds: [...new Set([...savedPlan.skippedIds, ...(savedPlan.unverifiedResult?.skippedIds ?? [])])],
+        }, result);
         const restoredPlan = { ...savedPlan, ...result, batches, completedBatches, unverifiedResult };
         const selectedCandidates = candidateIds.filter((id) => visibleIds.has(id));
         const visibleSkipped = result.skippedIds.filter((id) => authorizedSkippedIds.has(id));
-        const cannotContinue = invalidCandidates || selectedCandidates.length !== candidateIds.length;
-        if (cannotContinue) {
-          setEndableTransfer({ key, raw });
-          setModalError('部分候选或回执已无法核验，已保留原批次。原未完成移交计划无法恢复，可结束此计划');
-          if (result.transferredIds.length || result.skippedIds.length || unverifiedResult) {
+        if (invalidCandidates || verificationFailed) {
+          if (invalidCandidates) setEndableTransfer({ key, raw });
+          setModalError(invalidCandidates
+            ? '部分候选或回执已无法核验，已保留原批次。原未完成移交计划无法恢复，可结束此计划'
+            : '未能核验所有回执或记录的当前可见性。已保留原批次，可重新核验');
+          if (completedBatches.length || unverifiedResult) {
             setPendingTransfer(restoredPlan);
           }
         } else {
@@ -1225,7 +1246,7 @@ export function ReserveHousingTab({
         setPendingTransfer(activePlan);
       }
       const visible = await readVisibleTransferCandidates(activePlan, activePlan.skippedIds, isStale, false)
-        .catch(() => new Set<string>());
+        .catch(() => null);
       if (isStale()) return;
       if (sessionStorage.getItem(runStorageKey) !== storedPlan) {
         setPendingTransfer(null);
@@ -1233,12 +1254,17 @@ export function ReserveHousingTab({
         setModalError('待确认计划已变化，请重新核验');
         return;
       }
-      sessionStorage.removeItem(runStorageKey);
-      const visibleSkipped = activePlan.skippedIds.filter((id) => visible.has(id));
-      setPendingTransfer(null);
+      const visibleSkipped = activePlan.skippedIds.filter((id) => visible?.has(id));
       setVisibleSkippedIds([]);
       setSelectedIds(visibleSkipped);
-      setBatchSalesmanOpen(false);
+      if (visible) {
+        sessionStorage.removeItem(runStorageKey);
+        setPendingTransfer(null);
+        setBatchSalesmanOpen(false);
+      } else {
+        setRestoreBlocked(true);
+        setModalError('移交结果已确认，暂时无法核验跳过记录的当前可见性。可重新核验');
+      }
       const unverifiedCount = (activePlan.unverifiedResult?.transferredIds.length ?? 0) +
         (activePlan.unverifiedResult?.skippedIds.length ?? 0);
       const unverifiedNotice = unverifiedCount ? `，另有 ${unverifiedCount} 条历史结果未核实` : '';
@@ -1295,6 +1321,14 @@ export function ReserveHousingTab({
     e.preventDefault();
     await submitBatchSalesmanForHousings();
   };
+
+  const uncheckedCompletedIds = new Set(pendingTransfer?.completedBatches.flatMap((batch) => batch.ids));
+  if (pendingTransfer) {
+    for (const id of [
+      ...pendingTransfer.transferredIds, ...pendingTransfer.skippedIds,
+      ...(pendingTransfer.unverifiedResult?.transferredIds ?? []), ...(pendingTransfer.unverifiedResult?.skippedIds ?? []),
+    ]) uncheckedCompletedIds.delete(id);
+  }
 
   const activeRowForMenu = openRowMenu ? filteredHousings.find((r) => r.id === openRowMenu.id) || null : null;
 
@@ -2344,12 +2378,16 @@ export function ReserveHousingTab({
               ) : pendingTransfer ? (
                 <div className="space-y-1">
                   <div>
-                    已成功转移 <strong>{pendingTransfer.transferredIds.length}</strong> 条，
-                    已确认跳过 <strong>{pendingTransfer.skippedIds.length}</strong> 条。
+                    {(pendingTransfer.transferredIds.length > 0 || pendingTransfer.skippedIds.length > 0 ||
+                      (!pendingTransfer.unverifiedResult && !uncheckedCompletedIds.size)) && (
+                      <>已成功转移 <strong>{pendingTransfer.transferredIds.length}</strong> 条，
+                        已确认跳过 <strong>{pendingTransfer.skippedIds.length}</strong> 条。</>
+                    )}
                     {pendingTransfer.unverifiedResult && (
                       <>历史结果待核实：转移 {pendingTransfer.unverifiedResult.transferredIds.length} 条，
                         跳过 {pendingTransfer.unverifiedResult.skippedIds.length} 条。</>
                     )}
+                    {uncheckedCompletedIds.size > 0 && <>另有 <strong>{uncheckedCompletedIds.size}</strong> 条历史结果待核实。</>}
                     {!restoreBlocked && (
                       <>待确认剩余 <strong>{pendingTransfer.batches.reduce((sum, batch) => sum + batch.ids.length, 0)}</strong> 条。
                         继续提交将确认上次操作的剩余批次。</>
