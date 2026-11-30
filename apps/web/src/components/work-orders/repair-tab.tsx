@@ -7,6 +7,7 @@ import { QftPagination } from '@/components/qft-pagination';
 import { WorkOrderMoreMenu } from './work-order-more-menu';
 import { WorkOrderMoreFiltersDrawer } from './work-order-more-filters';
 import { WorkOrderSummaryBar } from './work-order-summary-bar';
+import { formatExpectedVisitAt } from './work-order-edit-date';
 
 /** 待与全房通核对：已采到的进展示例句，不能当成状态枚举映射。 */
 export const WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT = ['完成维修/任务', '维修任务已结束', '入户没有电源'] as const;
@@ -333,7 +334,7 @@ export function workOrderCellText(header: string, row: WorkOrderTableRow): strin
     case '登记人':
       return row.registrarLabel || '待接入';
     case '期望时间': {
-      const stamp = formatStamp(row.expectedVisitAt);
+      const stamp = formatExpectedVisitAt(row.expectedVisitAt);
       return row.timeSlot ? `${stamp} ${row.timeSlot}` : stamp;
     }
     case '客户电话':

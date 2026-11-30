@@ -10,6 +10,7 @@ import {
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
+import { workOrderBillAmount, workOrderBillDirection } from '../../common/work-order-finance.helper';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { finalizeCheckoutInTx, type FinalizeCheckoutParams } from '../contract/checkout-finalizer';
@@ -578,21 +579,63 @@ export class GovernanceService {
         if (!order) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
         }
-        const expectedApprovalId = snap.creditPostApprovalId ? String(snap.creditPostApprovalId) : null;
-        if (expectedApprovalId && expectedApprovalId !== a.id) {
+        // 审批实例与工单必须同店：兼容升级前已错位的数据，错位时整笔回滚，
+// 避免旧店审批人决定已换到新店的工单。
+        if (!a.storeId || order.storeId !== a.storeId) {
           throw new DomainHttpException(
             HttpStatus.CONFLICT,
             ERROR_CODES.STATE_TRANSITION_INVALID,
-            '该入账审批实例已不是当前待批实例，审批已回滚',
+            '工单门店与审批实例门店不一致，本次审批已回滚',
           );
         }
-        if (!expectedApprovalId) {
+
+        const currentAddress = `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`;
+        const currentBillAmount = workOrderBillAmount(order);
+        const currentDirection = workOrderBillDirection(order.responsibility);
+        // 申请后若责任方、费用、房间/门店或地址变化，快照金额与当前责任方会混进同一张账单；
+        // 这里要求重新申请，整个决定回滚。
+        const snapshotResponsibility = snap.responsibility ? String(snap.responsibility) : null;
+        const snapshotBillAmount = snap.billAmount ? toMoneyStr(String(snap.billAmount)) : null;
+        const snapshotCollectCost = snap.collectCost ? toMoneyStr(String(snap.collectCost)) : null;
+        const snapshotPartsCost = snap.partsCost ? toMoneyStr(String(snap.partsCost)) : null;
+        const snapshotDirection = snap.direction ? String(snap.direction) : null;
+        const snapshotRoomId = snap.roomId ? String(snap.roomId) : null;
+        const snapshotStoreId = snap.storeId ? String(snap.storeId) : null;
+        const snapshotAddress = snap.address ? String(snap.address) : null;
+        if (
+          (snapshotResponsibility && snapshotResponsibility !== order.responsibility) ||
+          (snapshotDirection && snapshotDirection !== currentDirection) ||
+          (snapshotBillAmount && snapshotBillAmount !== currentBillAmount) ||
+          (snapshotCollectCost && snapshotCollectCost !== toMoneyStr(order.collectCost)) ||
+          (snapshotPartsCost && snapshotPartsCost !== toMoneyStr(order.partsCost)) ||
+          (snapshotRoomId && snapshotRoomId !== order.roomId) ||
+          (snapshotStoreId && snapshotStoreId !== order.storeId) ||
+          (snapshotAddress && snapshotAddress !== currentAddress)
+        ) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '入账申请后责任方、金额或房间已变化，请重新申请，本次审批已回滚',
+          );
+        }
+
+        // “本次待批”必须由工单记录；旧数据没有记录时，只有存在唯一可处理实例才放行。
+        const boundApprovalId = order.creditPostApprovalId ? String(order.creditPostApprovalId) : null;
+        if (boundApprovalId) {
+          if (boundApprovalId !== a.id) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '该入账审批实例已不是当前待批实例，审批已回滚',
+            );
+          }
+        } else {
           const otherPending = await tx.approvalInstance.count({
             where: {
               bizScene: 'REPAIR_CREDIT_POST',
               bizEntityType: 'RepairWorkOrder',
               bizEntityId: a.bizEntityId,
-              auditStatus: 'PENDING',
+              auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
               id: { not: a.id },
             },
           });
@@ -600,18 +643,21 @@ export class GovernanceService {
             throw new DomainHttpException(
               HttpStatus.CONFLICT,
               ERROR_CODES.STATE_TRANSITION_INVALID,
-              '存在其他待批入账实例，本次审批已回滚',
+              '无法唯一识别本次入账申请，本次审批已回滚',
             );
           }
         }
+
         // 当前工单必须仍处于本次待批、无账单、未取消、未待前审；否则整体回滚。
         const currentPendingWhere: Prisma.RepairWorkOrderWhereInput = {
           id: order.id,
           version: order.version,
+          storeId: a.storeId,
           creditPostStatus: 'PENDING_POST',
           financeBillId: null,
           orderStatus: { notIn: ['CANCELLED', 'PRE_AUDIT_PENDING', 'POSTED_TO_FINANCE', 'CLOSED_ARCHIVED'] },
           preAuditStatus: { not: 'PENDING' },
+          ...(boundApprovalId ? { creditPostApprovalId: a.id } : {}),
         };
         const canWriteback =
           order.creditPostStatus === 'PENDING_POST' &&
@@ -626,8 +672,8 @@ export class GovernanceService {
               '工单已取消、待前审、已有账单或已入账，本次入账审批已回滚',
             );
           }
-          const billAmount = String(snap.billAmount || toMoneyStr(order.collectCost));
-          const direction = order.responsibility === 'TENANT' ? 'RECEIVABLE' : 'PAYABLE';
+          const billAmount = snapshotBillAmount ?? currentBillAmount;
+          const direction = currentDirection;
           const subj =
             (await tx.feeSubject.findFirst({ where: { groupCode: direction === 'RECEIVABLE' ? '121' : '102', subjectCode: { contains: 'repair' } } })) ??
             (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
@@ -649,7 +695,7 @@ export class GovernanceService {
               tradeDirection: direction,
               counterpartyType: direction === 'RECEIVABLE' ? 'TENANT' : order.responsibility,
               counterpartyName: direction === 'RECEIVABLE' ? '租客维修承担方' : '维修配件商',
-              propertyAddressSnapshot: String(snap.address || `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`),
+              propertyAddressSnapshot: snapshotAddress || currentAddress,
               houseCodeSnapshot: order.room.houseCode,
               billTerm: `工单审结入账 ${order.orderNo}`,
               tradeDate: new Date(),
@@ -679,6 +725,7 @@ export class GovernanceService {
             where: currentPendingWhere,
             data: {
               creditPostStatus: 'POSTED',
+              creditPostApprovalId: null,
               orderStatus: 'POSTED_TO_FINANCE',
               financeBillId: bill.id,
               confirmMemberId: tenant.memberId,
@@ -695,7 +742,7 @@ export class GovernanceService {
         } else if (nextStatus === 'REJECTED') {
           const waived = await tx.repairWorkOrder.updateMany({
             where: currentPendingWhere,
-            data: { creditPostStatus: 'WAIVED', version: { increment: 1 } },
+            data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null, version: { increment: 1 } },
           });
           if (waived.count === 0) {
             throw new DomainHttpException(

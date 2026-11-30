@@ -59,6 +59,8 @@ describe('工单底栏', () => {
         }),
       );
     });
+    expect(host.querySelector('[data-testid="work-order-wechat-total"]')?.textContent).toBe('2');
+    expect(host.querySelector('[data-testid="work-order-staff-total"]')?.textContent).toBe('5');
     expect(host.querySelector('[data-testid="work-order-collect-total"]')?.textContent).toBe('350.50元');
     expect(host.querySelector('[data-testid="work-order-parts-total"]')?.textContent).toBe('80.00元');
     const text = (host.textContent ?? '').replace(/\s+/g, '');

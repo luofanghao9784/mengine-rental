@@ -2137,6 +2137,8 @@ model RepairWorkOrder {
   partsCost           Decimal                 @default(0) @map("parts_cost") @db.Decimal(14, 2)
   intersectionDone    Boolean                 @default(false) @map("intersection_done")
   creditPostStatus    CreditPostStatus        @default(UNPOSTED) @map("credit_post_status")
+  // 当前待批的入账申请实例。入账审批只认这一个实例；旧数据为空时按唯一可处理实例兼容。
+  creditPostApprovalId String?                @map("credit_post_approval_id") @db.Uuid
   financeBillId       String?                 @map("finance_bill_id") @db.Uuid
   aiReturnVisitFlag   Boolean                 @default(false) @map("ai_return_visit_flag")
   tenantCommentRating Int?                    @map("tenant_comment_rating")

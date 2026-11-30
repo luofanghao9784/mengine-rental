@@ -52,11 +52,11 @@ export function WorkOrderSummaryBar({
       {kind === 'REPAIR' ? (
         <>
           <span>
-            微信报修：<strong className="text-[#191b2e]">{wechatCount}</strong>条
+            微信报修：<strong data-testid="work-order-wechat-total" className="text-[#191b2e]">{wechatCount}</strong>条
           </span>
           <span className="text-[#c7cedb]">|</span>
           <span>
-            员工报修：<strong className="text-[#191b2e]">{staffReportCount}</strong>条
+            员工报修：<strong data-testid="work-order-staff-total" className="text-[#191b2e]">{staffReportCount}</strong>条
           </span>
           <span className="text-[#c7cedb]">|</span>
           <span>
