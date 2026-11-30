@@ -25,6 +25,7 @@ import {
 import * as jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { getJwtSecret } from '../../common/auth.guards';
+import { canMemberDispatchStore, lockCompanyMembersForUpdate } from '../../common/data-scope.helper';
 import { DomainHttpException } from '../../common/http-envelope';
 import { assessLoginCredentials, loginIpThrottle } from '../../common/login-throttle';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
@@ -666,9 +667,18 @@ export class IamService {
   async resignAndTransfer(
     tenant: TenantContext,
     memberId: string,
-    input: { successorMemberId: string; leaveDate: string; leaveReason?: string | null },
+    input: {
+      successorMemberId: string;
+      workOrderStoreSuccessors?: Record<string, string>;
+      leaveDate: string;
+      leaveReason?: string | null;
+    },
   ) {
-    if (memberId === input.successorMemberId) {
+    const storeSuccessors = input.workOrderStoreSuccessors ?? {};
+    const allSuccessorIds = Array.from(
+      new Set([input.successorMemberId, ...Object.values(storeSuccessors)]),
+    );
+    if (allSuccessorIds.includes(memberId)) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
         ERROR_CODES.VALIDATION_ERROR,
@@ -677,21 +687,44 @@ export class IamService {
     }
 
     const result = await this.prisma.withTenant(tenant.companyId, async (tx) => {
-      // 按固定顺序锁离职人和继任人，扫描与写入工单期间两人的任职状态稳定。
+      // 按固定顺序锁离职人和全部候选继任人，扫描与写入工单期间各人的任职状态稳定。
       // 校验方若先拿到锁会先写入新单，本事务随后扫描即可带走；本事务先拿到锁时，
       // 校验方等待后会读到 RESIGNED 并拒绝，不会把新单留给已离职人员。
-      await tx.$queryRaw`
-        SELECT "id" FROM "company_members"
-        WHERE "id" IN (${memberId}::uuid, ${input.successorMemberId}::uuid) AND "company_id" = ${tenant.companyId}::uuid
-        ORDER BY "id" FOR UPDATE
-      `;
-      const target = await tx.companyMember.findUnique({ where: { id: memberId } });
-      const successor = await tx.companyMember.findUnique({ where: { id: input.successorMemberId } });
-      if (!target || !successor) {
+      await lockCompanyMembersForUpdate(tx, tenant.companyId, [memberId, ...allSuccessorIds]);
+
+      const lockedMembers = await tx.companyMember.findMany({
+        where: {
+          companyId: tenant.companyId,
+          id: { in: [memberId, ...allSuccessorIds] },
+        },
+        select: {
+          id: true,
+          userId: true,
+          storeId: true,
+          employmentStatus: true,
+          isDisabled: true,
+          store: { select: { cityId: true, deletedAt: true } },
+          position: {
+            select: {
+              deletedAt: true,
+              isSuperManager: true,
+              dataRange: true,
+              visibleRangePolicy: { select: { canSeeCityIds: true, canSeeStoreIds: true } },
+            },
+          },
+        },
+      });
+      const memberMap = new Map(lockedMembers.map((member) => [member.id, member]));
+      const target = memberMap.get(memberId);
+      const successor = memberMap.get(input.successorMemberId);
+      if (!target || !successor || allSuccessorIds.some((id) => !memberMap.has(id))) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Target or successor member not found');
       }
-      if (!['ACTIVE', 'PROBATION'].includes(successor.employmentStatus) || successor.isDisabled) {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '继任人须在职且未停用');
+      for (const successorId of allSuccessorIds) {
+        const candidate = memberMap.get(successorId)!;
+        if (!['ACTIVE', 'PROBATION'].includes(candidate.employmentStatus) || candidate.isDisabled) {
+          throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '继任人须在职且未停用');
+        }
       }
 
       const [hSales, hButler, rSales, rButler, cSales, cKeeper] = await Promise.all([
@@ -708,24 +741,101 @@ export class IamService {
           data: { housekeeperMemberId: successor.id },
         }),
       ]);
-      const openOrders: Prisma.RepairWorkOrderWhereInput = { orderStatus: { not: 'CLOSED_ARCHIVED' } };
-      const affectedOrders = await tx.$queryRaw<Array<{ store_id: string }>>`
-        SELECT store_id FROM repair_work_orders
-        WHERE order_status <> 'CLOSED_ARCHIVED'
-          AND ${memberId}::uuid IN (assignee_member_id, dispatcher_member_id, butler_member_id)
-        ORDER BY id FOR UPDATE
+
+      const affectedOrders = await tx.$queryRaw<
+        Array<{
+          id: string;
+          store_id: string;
+          assignee_member_id: string | null;
+          dispatcher_member_id: string | null;
+          butler_member_id: string | null;
+        }>
+      >`
+        SELECT "id", "store_id", "assignee_member_id", "dispatcher_member_id", "butler_member_id"
+        FROM "repair_work_orders"
+        WHERE "company_id" = ${tenant.companyId}::uuid
+          AND "deleted_at" IS NULL
+          AND "order_status" NOT IN ('CLOSED_ARCHIVED', 'CANCELLED')
+          AND (
+            "assignee_member_id" = ${memberId}::uuid
+            OR "dispatcher_member_id" = ${memberId}::uuid
+            OR "butler_member_id" = ${memberId}::uuid
+          )
+        ORDER BY "id" FOR UPDATE
       `;
-      if (affectedOrders.some((order) => order.store_id !== successor.storeId)) {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '继任人须属于交接工单所在门店');
+
+      const explicitStoreIds = Object.keys(storeSuccessors);
+      const queryStoreIds = Array.from(
+        new Set([...explicitStoreIds, ...affectedOrders.map((order) => order.store_id)]),
+      );
+      const stores =
+        queryStoreIds.length > 0
+          ? await tx.storeFront.findMany({
+              where: { companyId: tenant.companyId, id: { in: queryStoreIds }, deletedAt: null },
+              select: { id: true, cityId: true },
+            })
+          : [];
+      const storeMap = new Map(stores.map((store) => [store.id, store]));
+
+      for (const [storeId, successorId] of Object.entries(storeSuccessors)) {
+        const targetStore = storeMap.get(storeId);
+        if (!targetStore) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '交接目标门店不存在');
+        }
+        const candidate = memberMap.get(successorId)!;
+        if (!canMemberDispatchStore(candidate, targetStore)) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.CONFLICT,
+            '继任人须对交接工单所在门店具备派单权限',
+          );
+        }
+      }
+
+      const orderIdsByStore = new Map<string, string[]>();
+      for (const order of affectedOrders) {
+        const resolvedSuccessorId = storeSuccessors[order.store_id] ?? successor.id;
+        const orderSuccessor = memberMap.get(resolvedSuccessorId)!;
+        // 管家与执行人仍必须属于工单所在门店；跨店派单记录则要求继任人对该门店具备合法派单权限。
+        if (order.assignee_member_id === memberId || order.butler_member_id === memberId) {
+          if (orderSuccessor.storeId !== order.store_id) {
+            throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '继任人须属于交接工单所在门店');
+          }
+        }
+        if (order.dispatcher_member_id === memberId) {
+          const orderStore = storeMap.get(order.store_id) ?? null;
+          const canDispatchOrderStore = orderStore
+            ? canMemberDispatchStore(orderSuccessor, orderStore)
+            : orderSuccessor.position.deletedAt === null && orderSuccessor.storeId === order.store_id;
+          if (!canDispatchOrderStore) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.CONFLICT,
+              '继任人须对交接工单所在门店具备派单权限',
+            );
+          }
+        }
+        const list = orderIdsByStore.get(order.store_id) ?? [];
+        list.push(order.id);
+        orderIdsByStore.set(order.store_id, list);
       }
 
       let transferredWorkOrders = 0;
-      for (const role of ['assigneeMemberId', 'dispatcherMemberId', 'butlerMemberId'] as const) {
-        const transferred = await tx.repairWorkOrder.updateMany({
-          where: { ...openOrders, storeId: successor.storeId, [role]: memberId },
-          data: { [role]: successor.id, version: { increment: 1 } },
-        });
-        transferredWorkOrders += transferred.count;
+      for (const [storeId, storeOrderIds] of orderIdsByStore.entries()) {
+        const storeSuccessorId = storeSuccessors[storeId] ?? successor.id;
+        for (const role of ['assigneeMemberId', 'dispatcherMemberId', 'butlerMemberId'] as const) {
+          const transferred = await tx.repairWorkOrder.updateMany({
+            where: {
+              id: { in: storeOrderIds },
+              deletedAt: null,
+              orderStatus: { notIn: ['CLOSED_ARCHIVED', 'CANCELLED'] },
+              storeId,
+              [role]: memberId,
+            },
+            data: { [role]: storeSuccessorId, version: { increment: 1 } },
+          });
+          transferredWorkOrders += transferred.count;
+        }
       }
 
       await tx.companyMember.update({
@@ -744,6 +854,12 @@ export class IamService {
         transferredWorkOrders,
       };
 
+      const auditAfterState = {
+        successorMemberId: successor.id,
+        ...(explicitStoreIds.length > 0 ? { workOrderStoreSuccessors: storeSuccessors } : {}),
+        ...summary,
+      };
+
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
         entityType: 'CompanyMember',
@@ -751,13 +867,12 @@ export class IamService {
         actionCode: 'MEMBER_RESIGN_ASSET_TRANSFER',
         actorMemberId: tenant.memberId,
         requestId: tenant.requestId,
-        afterState: { successorMemberId: successor.id, ...summary },
+        afterState: auditAfterState,
       });
 
       await appendOutboxEvent(tx, tenant.companyId, 'CompanyMember', memberId, 'member.resigned_transferred', {
         memberId,
-        successorMemberId: successor.id,
-        ...summary,
+        ...auditAfterState,
       });
 
       return { targetUserId: target.userId, summary };

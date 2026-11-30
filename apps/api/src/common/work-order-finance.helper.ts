@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES, workOrderTradeDateSchema } from '@mengine/contracts';
-import type { FeeSubject, Prisma } from '@mengine/database';
+import { Prisma, type FeeSubject } from '@mengine/database';
 import { DomainHttpException } from './http-envelope';
 import { lockRoomForUpdate } from './data-scope.helper';
 import { toDecimal, toMoneyStr, type DecimalInput } from '@mengine/domain-rules';
@@ -123,22 +123,169 @@ export async function writeWorkOrderBill(
   return bill;
 }
 
-/** 调用方在同一事务内持有房源锁或房间锁，直至已失效的申请全部解除绑定。 */
+function dedupeNonEmptyIds(ids: Array<string | null | undefined>): string[] {
+  return Array.from(new Set(ids.filter((id): id is string => Boolean(id))));
+}
+
+/** 按 ID 升序共享锁定房源，作为「房源 -> 房间 -> 工单」全局锁层次的第一层。 */
+export async function lockHousingsForShare(
+  tx: Prisma.TransactionClient,
+  housingIds: Array<string | null | undefined>,
+): Promise<void> {
+  const uniqueIds = dedupeNonEmptyIds(housingIds);
+  if (uniqueIds.length === 0) return;
+  await tx.$queryRaw`
+    SELECT "id" FROM "housings"
+    WHERE "id" IN (${Prisma.join(uniqueIds.map((id) => Prisma.sql`${id}::uuid`))})
+    ORDER BY "id"
+    FOR SHARE
+  `;
+}
+
+/** 按 ID 升序排他锁定房间，作为「房源 -> 房间 -> 工单」全局锁层次的第二层。 */
+export async function lockRoomsForUpdate(
+  tx: Prisma.TransactionClient,
+  roomIds: Array<string | null | undefined>,
+): Promise<void> {
+  const uniqueIds = dedupeNonEmptyIds(roomIds);
+  if (uniqueIds.length === 0) return;
+  await tx.$queryRaw`
+    SELECT "id" FROM "rooms"
+    WHERE "id" IN (${Prisma.join(uniqueIds.map((id) => Prisma.sql`${id}::uuid`))})
+    ORDER BY "id"
+    FOR UPDATE
+  `;
+}
+
+/** 按 ID 升序排他锁定工单，作为「房源 -> 房间 -> 工单」全局锁层次的第三层。 */
+export async function lockWorkOrdersForUpdate(
+  tx: Prisma.TransactionClient,
+  orderIds: Array<string | null | undefined>,
+): Promise<void> {
+  const uniqueIds = dedupeNonEmptyIds(orderIds);
+  if (uniqueIds.length === 0) return;
+  await tx.$queryRaw`
+    SELECT "id" FROM "repair_work_orders"
+    WHERE "id" IN (${Prisma.join(uniqueIds.map((id) => Prisma.sql`${id}::uuid`))})
+    ORDER BY "id"
+    FOR UPDATE
+  `;
+}
+
+/**
+ * 调用方在同一事务内须先持有房源锁与房间锁；本函数再按 ID 升序锁住候选工单，
+ * 持锁后复核当前房源/门店条件与待批实例归属，只取消实际已失效的那次申请。
+ */
 export async function cancelRoomCreditPostApprovals(tx: Prisma.TransactionClient, orders: Prisma.RepairWorkOrderWhereInput) {
-  const affected = await tx.repairWorkOrder.findMany({ where: orders, select: { id: true } });
-  const ids = affected.map((order) => order.id);
-  if (!ids.length) return;
-  await tx.repairWorkOrder.updateMany({
-    where: { id: { in: ids }, creditPostStatus: 'PENDING_POST' },
-    data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null, version: { increment: 1 } },
+  const candidates = await tx.repairWorkOrder.findMany({
+    where: orders,
+    orderBy: { id: 'asc' },
+    select: { id: true },
   });
-  await tx.approvalInstance.updateMany({
+  const candidateIds = candidates.map((order) => order.id);
+  if (candidateIds.length === 0) return;
+
+  await lockWorkOrdersForUpdate(tx, candidateIds);
+
+  // 持锁后再次按调用方条件复核：若候选工单已换房至其他房源，此处会被排除，
+  // 不会误取消其在目标房源上的新入账审批实例。
+  const verifiedOrders = await tx.repairWorkOrder.findMany({
+    where: { AND: [orders, { id: { in: candidateIds } }] },
+    orderBy: { id: 'asc' },
+    select: {
+      id: true,
+      storeId: true,
+      roomId: true,
+      creditPostStatus: true,
+      creditPostApprovalId: true,
+      room: {
+        select: {
+          id: true,
+          housingId: true,
+          storeId: true,
+          roomNumber: true,
+          housing: {
+            select: {
+              doorNumber: true,
+              community: { select: { communityName: true } },
+            },
+          },
+        },
+      },
+    },
+  });
+  if (verifiedOrders.length === 0) return;
+
+  const verifiedIds = verifiedOrders.map((order) => order.id);
+  const verifiedById = new Map(verifiedOrders.map((order) => [order.id, order]));
+
+  const pendingApprovals = await tx.approvalInstance.findMany({
     where: {
-      bizEntityId: { in: ids },
+      bizEntityId: { in: verifiedIds },
       bizEntityType: 'RepairWorkOrder',
       bizScene: 'REPAIR_CREDIT_POST',
       auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
     },
-    data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+    orderBy: { id: 'asc' },
+    select: { id: true, bizEntityId: true, storeId: true, payloadSnapshot: true },
   });
+
+  const invalidatedApprovalIds: string[] = [];
+  for (const approval of pendingApprovals) {
+    const order = verifiedById.get(approval.bizEntityId);
+    if (!order) continue;
+    const snap =
+      approval.payloadSnapshot && typeof approval.payloadSnapshot === 'object' && !Array.isArray(approval.payloadSnapshot)
+        ? (approval.payloadSnapshot as Record<string, unknown>)
+        : {};
+    const currentAddress = `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`;
+    const targetStoreId = order.room.storeId;
+    const snapshotMismatch =
+      approval.storeId !== targetStoreId ||
+      (snap.storeId !== undefined && String(snap.storeId) !== targetStoreId) ||
+      (snap.roomId !== undefined && String(snap.roomId) !== order.roomId) ||
+      (snap.address !== undefined && String(snap.address) !== currentAddress);
+    const isBoundPending =
+      order.creditPostStatus === 'PENDING_POST' &&
+      (order.creditPostApprovalId === null || order.creditPostApprovalId === approval.id);
+    if (snapshotMismatch || isBoundPending) {
+      invalidatedApprovalIds.push(approval.id);
+    }
+  }
+
+  const invalidatedSet = new Set(invalidatedApprovalIds);
+  const remainingPendingByOrder = new Map<string, number>();
+  for (const approval of pendingApprovals) {
+    if (invalidatedSet.has(approval.id)) continue;
+    remainingPendingByOrder.set(
+      approval.bizEntityId,
+      (remainingPendingByOrder.get(approval.bizEntityId) ?? 0) + 1,
+    );
+  }
+
+  const orderIdsToWaive = verifiedOrders
+    .filter(
+      (order) =>
+        order.creditPostStatus === 'PENDING_POST' &&
+        (remainingPendingByOrder.get(order.id) ?? 0) === 0,
+    )
+    .map((order) => order.id);
+
+  if (orderIdsToWaive.length > 0) {
+    await tx.repairWorkOrder.updateMany({
+      where: { id: { in: orderIdsToWaive }, creditPostStatus: 'PENDING_POST' },
+      data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null, version: { increment: 1 } },
+    });
+  }
+  if (invalidatedApprovalIds.length > 0) {
+    await tx.approvalInstance.updateMany({
+      where: {
+        id: { in: invalidatedApprovalIds },
+        bizEntityType: 'RepairWorkOrder',
+        bizScene: 'REPAIR_CREDIT_POST',
+        auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+      },
+      data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+    });
+  }
 }

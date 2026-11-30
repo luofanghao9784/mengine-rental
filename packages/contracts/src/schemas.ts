@@ -211,6 +211,7 @@ export const CreateMemberRequestSchema = z.object({
 });
 export const ResignTransferRequestSchema = z.object({
   successorMemberId: uuidSchema,
+  workOrderStoreSuccessors: z.record(uuidSchema, uuidSchema).optional(),
   leaveDate: dateStringSchema,
   leaveReason: z.string().max(255).nullable().optional(),
 });

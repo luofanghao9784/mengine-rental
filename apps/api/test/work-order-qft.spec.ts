@@ -14,6 +14,7 @@ import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
 import { assertWorkOrderDispatcherEligible } from '../src/common/data-scope.helper';
+import { cancelRoomCreditPostApprovals } from '../src/common/work-order-finance.helper';
 import type { TenantContext } from '../src/common/tenant.context';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
@@ -253,6 +254,7 @@ describe('维修保洁对齐全房通', () => {
     authCodes: string[];
     viewOn?: string[];
     butlerBypass?: boolean;
+    visibleStoreIds?: string[];
   }) {
     const password = requirePassword();
     const position = await req('POST', '/api/v1/rbac/positions', {
@@ -269,7 +271,7 @@ describe('维修保洁对齐全房通', () => {
           JOINT: coreSlice(input.butlerBypass === true),
           CENTRALIZED: coreSlice(input.butlerBypass === true),
         },
-        visibleRangePolicy: visiblePolicy([input.storeId]),
+        visibleRangePolicy: visiblePolicy(input.visibleStoreIds ?? [input.storeId]),
       },
     });
     expect(position.status).toBe(201);
@@ -4797,6 +4799,519 @@ describe('维修保洁对齐全房通', () => {
         });
       });
     }
+  });
+
+  it('改门牌收结仅取消仍在原房源的失效申请，不影响已换到他房的有效申请与孤立态自愈', async () => {
+    const originalGate = await readAuditGatePayload();
+    const housingA = await createHousing(DEMO_IDS.storePudong, `测试-勿用 原门A${stamp}`);
+    const housingB = await createHousing(DEMO_IDS.storePudong, `测试-勿用 新门B${stamp}`);
+    const newDoorA = `测试-勿用 改门A${stamp}`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: true });
+
+      const w1 = await createOrder({
+        roomId: housingA.roomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${formTag} 原房入账W1`,
+        collectCost: '31.00',
+      });
+      const w2 = await createOrder({
+        roomId: housingA.roomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${formTag} 换房入账W2`,
+        collectCost: '42.00',
+      });
+
+      const appARes = await req('POST', `/api/v1/work-orders/${w1}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(appARes.status).toBe(200);
+      const appA = (appARes.json?.data as { approvalId: string }).approvalId;
+
+      // W2 未申请入账前换到同店房源 B 并申请入账。
+      const movedW2 = await req('PATCH', `/api/v1/work-orders/${w2}`, {
+        token: adminToken,
+        body: { roomId: housingB.roomId, version: 1 },
+      });
+      expect(movedW2.status).toBe(200);
+      const appBRes = await req('POST', `/api/v1/work-orders/${w2}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 2 },
+      });
+      expect(appBRes.status).toBe(200);
+      const appB = (appBRes.json?.data as { approvalId: string }).approvalId;
+
+      const housingAInfo = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.housing.findUniqueOrThrow({ where: { id: housingA.housingId }, select: { version: true } }),
+      );
+      const doorChanged = await req('PATCH', `/api/v1/housings/${housingA.housingId}`, {
+        token: adminToken,
+        body: { mode: 'UPDATE', version: housingAInfo.version, doorNumber: newDoorA },
+      });
+      expect(doorChanged.status).toBe(200);
+
+      const [w1After, w2After, appAAfter, appBAfter] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        Promise.all([
+          tx.repairWorkOrder.findUniqueOrThrow({
+            where: { id: w1 },
+            select: { creditPostStatus: true, creditPostApprovalId: true },
+          }),
+          tx.repairWorkOrder.findUniqueOrThrow({
+            where: { id: w2 },
+            select: { roomId: true, creditPostStatus: true, creditPostApprovalId: true },
+          }),
+          tx.approvalInstance.findUniqueOrThrow({ where: { id: appA }, select: { auditStatus: true } }),
+          tx.approvalInstance.findUniqueOrThrow({ where: { id: appB }, select: { auditStatus: true } }),
+        ]),
+      );
+      expect(w1After).toEqual({ creditPostStatus: 'WAIVED', creditPostApprovalId: null });
+      expect(appAAfter.auditStatus).toBe('CANCELLED');
+      expect(w2After).toEqual({
+        roomId: housingB.roomId,
+        creditPostStatus: 'PENDING_POST',
+        creditPostApprovalId: appB,
+      });
+      expect(appBAfter.auditStatus).toBe('PENDING');
+
+      // 直接以候选条件调用收结函数复核：已换出到房源 B 的 W2 绝不会被取消实例。
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        cancelRoomCreditPostApprovals(tx, {
+          id: { in: [w2] },
+          room: { housingId: housingA.housingId },
+          deletedAt: null,
+        }),
+      );
+      const appBStillPending = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.approvalInstance.findUniqueOrThrow({ where: { id: appB }, select: { auditStatus: true } }),
+      );
+      expect(appBStillPending.auditStatus).toBe('PENDING');
+
+      // 房源 B 上的有效实例可正常批准并按房源 B 门牌出账。
+      const approvedB = await req('POST', `/api/v1/approvals/${appB}/decision`, {
+        token: adminToken,
+        body: { decision: 'APPROVE', version: 1 },
+      });
+      expect(approvedB.status).toBe(200);
+      const w2BillDetail = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        const order = await tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id: w2 },
+          include: { room: { include: { housing: { include: { community: true } } } } },
+        });
+        const bill = await tx.financeBill.findUniqueOrThrow({
+          where: { id: order.financeBillId! },
+          select: { propertyAddressSnapshot: true, roomId: true },
+        });
+        return {
+          bill,
+          expectedAddress: `${order.room.housing.community.communityName} ${housingB.doorNumber} ${order.room.roomNumber}`,
+        };
+      });
+      expect(w2BillDetail.bill.roomId).toBe(housingB.roomId);
+      expect(w2BillDetail.bill.propertyAddressSnapshot).toBe(w2BillDetail.expectedAddress);
+
+      // 并发测试：房源 A 改门牌 与 W_race 换房到 B 后申请入账同时执行，不产生工单 PENDING_POST 却实例 CANCELLED 的半成品。
+      const wRace = await createOrder({
+        roomId: housingA.roomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${formTag} 并发换房改门牌`,
+        collectCost: '55.00',
+      });
+      const housingAInfo2 = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.housing.findUniqueOrThrow({ where: { id: housingA.housingId }, select: { version: true } }),
+      );
+      const moveAndApply = async () => {
+        const moved = await req('PATCH', `/api/v1/work-orders/${wRace}`, {
+          token: adminToken,
+          body: { roomId: housingB.roomId, version: 1 },
+        });
+        if (moved.status !== 200) return { movedStatus: moved.status, appliedStatus: null, approvalId: null };
+        const applied = await req('POST', `/api/v1/work-orders/${wRace}/post-to-finance`, {
+          token: adminToken,
+          body: { version: 2 },
+        });
+        return {
+          movedStatus: moved.status,
+          appliedStatus: applied.status,
+          approvalId: applied.status === 200 ? ((applied.json?.data as { approvalId: string }).approvalId) : null,
+        };
+      };
+      const [raceDoor, raceMove] = await Promise.all([
+        req('PATCH', `/api/v1/housings/${housingA.housingId}`, {
+          token: adminToken,
+          body: { mode: 'UPDATE', version: housingAInfo2.version, doorNumber: `${newDoorA}-2` },
+        }),
+        moveAndApply(),
+      ]);
+      expect(raceDoor.status).toBe(200);
+      expect(raceMove.movedStatus).toBe(200);
+      expect(raceMove.appliedStatus).toBe(200);
+      const [raceOrderAfter, raceAppAfter] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        Promise.all([
+          tx.repairWorkOrder.findUniqueOrThrow({
+            where: { id: wRace },
+            select: { roomId: true, creditPostStatus: true, creditPostApprovalId: true },
+          }),
+          tx.approvalInstance.findUniqueOrThrow({
+            where: { id: raceMove.approvalId! },
+            select: { auditStatus: true },
+          }),
+        ]),
+      );
+      expect(raceOrderAfter).toEqual({
+        roomId: housingB.roomId,
+        creditPostStatus: 'PENDING_POST',
+        creditPostApprovalId: raceMove.approvalId,
+      });
+      expect(raceAppAfter.auditStatus).toBe('PENDING');
+
+      // 历史脏数据兜底：工单仍为 PENDING_POST 但绑定实例已 CANCELLED 时，重提应自愈放行（200）。
+      const wOrphan = await createOrder({
+        roomId: housingB.roomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${formTag} 孤立态重提`,
+        collectCost: '66.00',
+      });
+      const orphanInit = await req('POST', `/api/v1/work-orders/${wOrphan}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(orphanInit.status).toBe(200);
+      const staleOrphanApprovalId = (orphanInit.json?.data as { approvalId: string }).approvalId;
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.approvalInstance.update({
+          where: { id: staleOrphanApprovalId },
+          data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+        }),
+      );
+      const orphanReapplied = await req('POST', `/api/v1/work-orders/${wOrphan}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 2 },
+      });
+      expect(orphanReapplied.status).toBe(200);
+      const newOrphanApprovalId = (orphanReapplied.json?.data as { approvalId: string }).approvalId;
+      expect(newOrphanApprovalId).not.toBe(staleOrphanApprovalId);
+      const orphanOrderAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id: wOrphan },
+          select: { creditPostStatus: true, creditPostApprovalId: true },
+        }),
+      );
+      expect(orphanOrderAfter).toEqual({
+        creditPostStatus: 'PENDING_POST',
+        creditPostApprovalId: newOrphanApprovalId,
+      });
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('合法跨店派单支持分店或跨店继任人交接，保留管家执行人本店校验且忽略已取消工单', async () => {
+    const crossAuthCodes = [
+      AUTH_CODES.WORKORDER_REPAIR_MANAGE,
+      AUTH_CODES.LEASE_HOUSING_VIEW,
+      AUTH_CODES.LEASE_HOUSING_WRITE,
+    ];
+    await createStaff({
+      key: 'dc1',
+      roleName: '跨店派单离职A',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      authCodes: crossAuthCodes,
+    });
+    await createStaff({
+      key: 'dc2',
+      roleName: '跨店派单离职B',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      authCodes: crossAuthCodes,
+    });
+    await createStaff({
+      key: 'dc3',
+      roleName: '跨店取消不阻塞',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      authCodes: crossAuthCodes,
+    });
+    await createStaff({
+      key: 'dpcs',
+      roleName: '浦东公司级继任人',
+      dataRange: 'COMPANY',
+      storeId: DEMO_IDS.storePudong,
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+    await createStaff({
+      key: 'dbh',
+      roleName: '本店管家执行人',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+    await createStaff({
+      key: 'dxc',
+      roleName: '徐汇公司级成员',
+      dataRange: 'COMPANY',
+      storeId: DEMO_IDS.storeXuhui,
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+
+    const pudongCase = await createHousing(DEMO_IDS.storePudong, `测试-勿用 浦东交接${stamp}`);
+    const xuhuiCase = await createHousing(DEMO_IDS.storeXuhui, `测试-勿用 徐汇交接${stamp}`);
+
+    const convertPatrolAs = async (
+      actorToken: string,
+      storeId: string,
+      housingId: string,
+      roomId: string,
+      doorNumber: string,
+      butlerMemberId: string,
+      label: string,
+    ) => {
+      const created = await req('POST', '/api/v1/patrol/tasks', {
+        token: adminToken,
+        body: {
+          housingId,
+          roomId,
+          roomAddress: doorNumber,
+          storeId,
+          butlerMemberId,
+          inspectorName: '测试-勿用 跨店巡检',
+          scheduledDate: '2026-12-02',
+          remark: `${formTag} ${label}`,
+        },
+      });
+      expect(created.status).toBe(201);
+      const taskId = (created.json?.data as { id: string }).id;
+      patrolTaskIds.push(taskId);
+      await reportPatrolIssue(taskId);
+      await switchScope(actorToken, { mode: 'STORE', storeId });
+      const converted = await req('POST', `/api/v1/patrol/tasks/${taskId}/convert-repair`, {
+        token: actorToken,
+        body: {},
+      });
+      expect(converted.status).toBe(200);
+      const workOrderId = (converted.json?.data as { workOrderId: string }).workOrderId;
+      orderIds.push(workOrderId);
+      return workOrderId;
+    };
+
+    // 1. 跨店派单两店各一单：单店继任人缺省时 409 回滚；按店指定 workOrderStoreSuccessors 时 200 成功。
+    const woP1 = await convertPatrolAs(
+      tokens.dc1,
+      DEMO_IDS.storePudong,
+      pudongCase.housingId,
+      pudongCase.roomId,
+      pudongCase.doorNumber,
+      memberIds.r14,
+      '浦东单1',
+    );
+    const woX1 = await convertPatrolAs(
+      tokens.dc1,
+      DEMO_IDS.storeXuhui,
+      xuhuiCase.housingId,
+      xuhuiCase.roomId,
+      xuhuiCase.doorNumber,
+      memberIds.r8,
+      '徐汇单1',
+    );
+    const missingXuhuiSucc = await req('POST', `/api/v1/org/members/${memberIds.dc1}/resign-transfer`, {
+      token: adminToken,
+      body: { successorMemberId: memberIds.r14, leaveDate: '2026-11-30' },
+    });
+    expect(missingXuhuiSucc.status).toBe(409);
+    const [d1StillActive, woP1RolledBack, woX1RolledBack] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      Promise.all([
+        tx.companyMember.findUniqueOrThrow({ where: { id: memberIds.dc1 }, select: { employmentStatus: true } }),
+        tx.repairWorkOrder.findUniqueOrThrow({ where: { id: woP1 }, select: { dispatcherMemberId: true } }),
+        tx.repairWorkOrder.findUniqueOrThrow({ where: { id: woX1 }, select: { dispatcherMemberId: true } }),
+      ]),
+    );
+    expect(d1StillActive.employmentStatus).toBe('ACTIVE');
+    expect(woP1RolledBack.dispatcherMemberId).toBe(memberIds.dc1);
+    expect(woX1RolledBack.dispatcherMemberId).toBe(memberIds.dc1);
+
+    const splitHandover = await req('POST', `/api/v1/org/members/${memberIds.dc1}/resign-transfer`, {
+      token: adminToken,
+      body: {
+        successorMemberId: memberIds.r14,
+        workOrderStoreSuccessors: { [DEMO_IDS.storeXuhui]: memberIds.r8 },
+        leaveDate: '2026-11-30',
+        leaveReason: '测试-勿用 分店交接',
+      },
+    });
+    expect(splitHandover.status).toBe(200);
+    expect((splitHandover.json?.data as { transferredWorkOrders: number }).transferredWorkOrders).toBe(2);
+    const [d1Resigned, woP1After, woX1After] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      Promise.all([
+        tx.companyMember.findUniqueOrThrow({ where: { id: memberIds.dc1 }, select: { employmentStatus: true } }),
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id: woP1 },
+          select: { dispatcherMemberId: true, butlerMemberId: true },
+        }),
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id: woX1 },
+          select: { dispatcherMemberId: true, butlerMemberId: true },
+        }),
+      ]),
+    );
+    expect(d1Resigned.employmentStatus).toBe('RESIGNED');
+    expect(woP1After).toEqual({ dispatcherMemberId: memberIds.r14, butlerMemberId: memberIds.r14 });
+    expect(woX1After).toEqual({ dispatcherMemberId: memberIds.r8, butlerMemberId: memberIds.r8 });
+
+    // 2. 单个具备跨店权限且归属浦东的继任人，可直接承接浦东本店管家/执行人 + 浦东与徐汇两店派单记录。
+    const woP2 = await convertPatrolAs(
+      tokens.dc2,
+      DEMO_IDS.storePudong,
+      pudongCase.housingId,
+      pudongCase.roomId,
+      pudongCase.doorNumber,
+      memberIds.r14,
+      '浦东单2',
+    );
+    const woX2 = await convertPatrolAs(
+      tokens.dc2,
+      DEMO_IDS.storeXuhui,
+      xuhuiCase.housingId,
+      xuhuiCase.roomId,
+      xuhuiCase.doorNumber,
+      memberIds.r8,
+      '徐汇单2',
+    );
+    const woP2Owner = await createOrder({
+      roomId: pudongCase.roomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${formTag} 本店管家执行人`,
+      collectCost: '12.00',
+      butlerMemberId: memberIds.dc2,
+      assigneeMemberId: memberIds.dc2,
+    });
+    const singleCrossHandover = await req('POST', `/api/v1/org/members/${memberIds.dc2}/resign-transfer`, {
+      token: adminToken,
+      body: { successorMemberId: memberIds.dpcs, leaveDate: '2026-11-30' },
+    });
+    expect(singleCrossHandover.status).toBe(200);
+    const [d2Resigned, woP2After, woX2After, woP2OwnerAfter] = await tenantPrisma.withTenant(
+      DEMO_IDS.companyAlpha,
+      (tx) =>
+        Promise.all([
+          tx.companyMember.findUniqueOrThrow({ where: { id: memberIds.dc2 }, select: { employmentStatus: true } }),
+          tx.repairWorkOrder.findUniqueOrThrow({ where: { id: woP2 }, select: { dispatcherMemberId: true } }),
+          tx.repairWorkOrder.findUniqueOrThrow({ where: { id: woX2 }, select: { dispatcherMemberId: true } }),
+          tx.repairWorkOrder.findUniqueOrThrow({
+            where: { id: woP2Owner },
+            select: { butlerMemberId: true, assigneeMemberId: true },
+          }),
+        ]),
+    );
+    expect(d2Resigned.employmentStatus).toBe('RESIGNED');
+    expect(woP2After.dispatcherMemberId).toBe(memberIds.dpcs);
+    expect(woX2After.dispatcherMemberId).toBe(memberIds.dpcs);
+    expect(woP2OwnerAfter).toEqual({
+      butlerMemberId: memberIds.dpcs,
+      assigneeMemberId: memberIds.dpcs,
+    });
+
+    // 3. 管家与执行人仍必须属于工单门店：归属徐汇的公司级管理员直接接管浦东管家/执行人应返回 409 回滚；指定浦东本店继任人后成功。
+    const woButler = await createOrder({
+      roomId: pudongCase.roomId,
+      storeId: DEMO_IDS.storePudong,
+      description: `${formTag} 管家本店约束`,
+      collectCost: '18.00',
+      butlerMemberId: memberIds.dbh,
+      assigneeMemberId: memberIds.dbh,
+    });
+    const crossButlerBlocked = await req('POST', `/api/v1/org/members/${memberIds.dbh}/resign-transfer`, {
+      token: adminToken,
+      body: { successorMemberId: memberIds.dxc, leaveDate: '2026-11-30' },
+    });
+    expect(crossButlerBlocked.status).toBe(409);
+    const [holderStillActive, woButlerRolledBack] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      Promise.all([
+        tx.companyMember.findUniqueOrThrow({
+          where: { id: memberIds.dbh },
+          select: { employmentStatus: true },
+        }),
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id: woButler },
+          select: { butlerMemberId: true, assigneeMemberId: true },
+        }),
+      ]),
+    );
+    expect(holderStillActive.employmentStatus).toBe('ACTIVE');
+    expect(woButlerRolledBack).toEqual({
+      butlerMemberId: memberIds.dbh,
+      assigneeMemberId: memberIds.dbh,
+    });
+
+    const crossWithStoreButler = await req('POST', `/api/v1/org/members/${memberIds.dbh}/resign-transfer`, {
+      token: adminToken,
+      body: {
+        successorMemberId: memberIds.dxc,
+        workOrderStoreSuccessors: { [DEMO_IDS.storePudong]: memberIds.r14 },
+        leaveDate: '2026-11-30',
+      },
+    });
+    expect(crossWithStoreButler.status).toBe(200);
+    const [holderResigned, woButlerAfter] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      Promise.all([
+        tx.companyMember.findUniqueOrThrow({
+          where: { id: memberIds.dbh },
+          select: { employmentStatus: true },
+        }),
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id: woButler },
+          select: { butlerMemberId: true, assigneeMemberId: true },
+        }),
+      ]),
+    );
+    expect(holderResigned.employmentStatus).toBe('RESIGNED');
+    expect(woButlerAfter).toEqual({ butlerMemberId: memberIds.r14, assigneeMemberId: memberIds.r14 });
+
+    // 4. 已取消工单不再阻塞离职交接。
+    const woP3 = await convertPatrolAs(
+      tokens.dc3,
+      DEMO_IDS.storePudong,
+      pudongCase.housingId,
+      pudongCase.roomId,
+      pudongCase.doorNumber,
+      memberIds.r14,
+      '浦东单3',
+    );
+    const woX3 = await convertPatrolAs(
+      tokens.dc3,
+      DEMO_IDS.storeXuhui,
+      xuhuiCase.housingId,
+      xuhuiCase.roomId,
+      xuhuiCase.doorNumber,
+      memberIds.r8,
+      '徐汇已取消3',
+    );
+    const cancelX3 = await req('POST', `/api/v1/work-orders/${woX3}/transition`, {
+      token: adminToken,
+      body: { nextStatus: 'CANCELLED', version: 1 },
+    });
+    expect(cancelX3.status).toBe(200);
+    const cancelledNotBlocking = await req('POST', `/api/v1/org/members/${memberIds.dc3}/resign-transfer`, {
+      token: adminToken,
+      body: { successorMemberId: memberIds.r14, leaveDate: '2026-11-30' },
+    });
+    expect(cancelledNotBlocking.status).toBe(200);
+    expect((cancelledNotBlocking.json?.data as { transferredWorkOrders: number }).transferredWorkOrders).toBe(1);
+    const [d3Resigned, woP3After, woX3After] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      Promise.all([
+        tx.companyMember.findUniqueOrThrow({ where: { id: memberIds.dc3 }, select: { employmentStatus: true } }),
+        tx.repairWorkOrder.findUniqueOrThrow({ where: { id: woP3 }, select: { dispatcherMemberId: true } }),
+        tx.repairWorkOrder.findUniqueOrThrow({ where: { id: woX3 }, select: { dispatcherMemberId: true } }),
+      ]),
+    );
+    expect(d3Resigned.employmentStatus).toBe('RESIGNED');
+    expect(woP3After.dispatcherMemberId).toBe(memberIds.r14);
+    expect(woX3After.dispatcherMemberId).toBe(memberIds.dc3);
   });
 
 });

@@ -42,7 +42,15 @@ import {
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
-import { lockWorkOrderForFinance, workOrderBillAmount, workOrderBillDirection, writeWorkOrderBill } from '../../common/work-order-finance.helper';
+import {
+  lockHousingsForShare,
+  lockRoomsForUpdate,
+  lockWorkOrderForFinance,
+  lockWorkOrdersForUpdate,
+  workOrderBillAmount,
+  workOrderBillDirection,
+  writeWorkOrderBill,
+} from '../../common/work-order-finance.helper';
 import { preAuditMatchesOrder } from '../../common/work-order-pre-audit';
 import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
@@ -428,7 +436,25 @@ export class OperationsService {
       },
       select: { id: true, storeId: true, payloadSnapshot: true },
     });
-    if (pending.length === 0) return false;
+    if (pending.length === 0) {
+      if (order.creditPostStatus !== 'PENDING_POST') return false;
+      // 若工单仍标记为 PENDING_POST，但已无待批实例且绑定实例缺失或已取消/驳回，
+      // 说明此前状态遗留不一致；在锁内清回 WAIVED 并保留原版本，避免重提永久被 409 卡死。
+      if (order.creditPostApprovalId) {
+        const bound = await tx.approvalInstance.findUnique({
+          where: { id: order.creditPostApprovalId },
+          select: { auditStatus: true },
+        });
+        if (bound && !['CANCELLED', 'REJECTED'].includes(bound.auditStatus)) {
+          return false;
+        }
+      }
+      const cleared = await tx.repairWorkOrder.updateMany({
+        where: { id: order.id, creditPostStatus: 'PENDING_POST' },
+        data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null },
+      });
+      return cleared.count === 1;
+    }
     const currentAddress = `${order.room.housing.community.communityName} ${order.room.housing.doorNumber} ${order.room.roomNumber}`;
     const currentBillAmount = workOrderBillAmount(order);
     const currentDirection = workOrderBillDirection(order.responsibility);
@@ -456,12 +482,26 @@ export class OperationsService {
       where: { id: { in: staleIds }, auditStatus: { in: ['PENDING', 'IN_REVIEW'] } },
       data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
     });
+    if (staleIds.length < pending.length) {
+      return false;
+    }
+    let canClearBound =
+      order.creditPostApprovalId === null || staleIds.includes(order.creditPostApprovalId);
+    if (!canClearBound && order.creditPostApprovalId) {
+      const bound = await tx.approvalInstance.findUnique({
+        where: { id: order.creditPostApprovalId },
+        select: { auditStatus: true },
+      });
+      canClearBound = !bound || ['CANCELLED', 'REJECTED'].includes(bound.auditStatus);
+    }
+    if (!canClearBound) {
+      return false;
+    }
     // 同一事务内收结当前待批记录，不推进版本，保证调用方可以用申请时拿到的版本重新申请。
     const cleared = await tx.repairWorkOrder.updateMany({
       where: {
         id: order.id,
         creditPostStatus: 'PENDING_POST',
-        OR: [{ creditPostApprovalId: { in: staleIds } }, { creditPostApprovalId: null }],
       },
       data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null },
     });
@@ -1015,9 +1055,41 @@ export class OperationsService {
 
       let nextStoreId: string | undefined;
       if (input.roomId && input.roomId !== existing.roomId) {
-        // 换房也要先锁目标房间：目标房间若正在转店，锁会等待转店提交，
-        // 再按锁后的房间门店写入，避免新店房间被换到旧店工单上。
-        await lockRoomForUpdate(tx, input.roomId);
+        // 换房按「房源 -> 房间 -> 工单」全局锁层次加锁，与改门牌、转店和入账串行，
+        // 避免房源 A 改门牌读取候选工单与换房/房源 B 申请入账产生交叉锁或误取消。
+        const roomMeta = await tx.room.findMany({
+          where: { id: { in: [existing.roomId, input.roomId] } },
+          select: { id: true, housingId: true, deletedAt: true },
+        });
+        const sourceMeta = roomMeta.find((item) => item.id === existing.roomId);
+        const targetMeta = roomMeta.find((item) => item.id === input.roomId && item.deletedAt === null);
+        if (!targetMeta) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Target room not found');
+        }
+        await lockHousingsForShare(tx, [sourceMeta?.housingId, targetMeta.housingId]);
+        await lockRoomsForUpdate(tx, [existing.roomId, input.roomId]);
+        await lockWorkOrdersForUpdate(tx, [existing.id]);
+
+        const locked = await tx.repairWorkOrder.findFirst({
+          where: { id: orderId, deletedAt: null },
+        });
+        if (!locked) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Work order not found');
+        }
+        if (
+          locked.version !== existing.version ||
+          locked.roomId !== existing.roomId ||
+          locked.storeId !== existing.storeId ||
+          locked.orderStatus !== existing.orderStatus ||
+          locked.creditPostStatus !== existing.creditPostStatus
+        ) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.VERSION_CONFLICT,
+            '工单状态已变化，修改未保存',
+          );
+        }
+
         const room = await tx.room.findFirst({ where: { id: input.roomId, deletedAt: null } });
         if (!room) {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Target room not found');

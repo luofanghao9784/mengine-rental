@@ -84,6 +84,39 @@ export async function assertWorkOrderMemberEligible(
   }
 }
 
+export interface DispatchEligibleMemberSnapshot {
+  storeId: string;
+  store: { cityId: string; deletedAt: Date | null };
+  position: {
+    deletedAt: Date | null;
+    isSuperManager: boolean;
+    dataRange: string;
+    visibleRangePolicy: { canSeeCityIds: unknown; canSeeStoreIds: unknown } | null;
+  };
+}
+
+/**
+ * 校验员工按所属门店、城市/公司数据范围及岗位跨店策略，是否对目标门店具备派单权限。
+ * 供运行时派单/转单校验与离职交接跨店派单继任人资格校验共用。
+ */
+export function canMemberDispatchStore(
+  member: DispatchEligibleMemberSnapshot,
+  targetStore: { id: string; cityId: string } | null,
+): boolean {
+  if (member.position.deletedAt !== null || !targetStore) return false;
+  const vr = member.position.visibleRangePolicy;
+  return (
+    member.storeId === targetStore.id ||
+    member.position.isSuperManager ||
+    member.position.dataRange === 'COMPANY' ||
+    (member.position.dataRange === 'CITY' &&
+      member.store.deletedAt === null &&
+      member.store.cityId === targetStore.cityId) ||
+    (Array.isArray(vr?.canSeeStoreIds) && vr.canSeeStoreIds.includes(targetStore.id)) ||
+    (Array.isArray(vr?.canSeeCityIds) && vr.canSeeCityIds.includes(targetStore.cityId))
+  );
+}
+
 /**
  * 工单派单人 / 转单操作者校验：
  * - 操作者须在当前工作上下文范围内有该工单门店的业务权限；
@@ -147,21 +180,7 @@ export async function assertWorkOrderDispatcherEligible(
       select: { id: true, cityId: true },
     }),
   ]);
-  if (!member || !targetStore || member.position.deletedAt !== null) {
-    throw notFound();
-  }
-
-  const vr = member.position.visibleRangePolicy;
-  const hasStoreAccess =
-    member.storeId === targetStore.id ||
-    member.position.isSuperManager ||
-    member.position.dataRange === 'COMPANY' ||
-    (member.position.dataRange === 'CITY' &&
-      member.store.deletedAt === null &&
-      member.store.cityId === targetStore.cityId) ||
-    (Array.isArray(vr?.canSeeStoreIds) && vr.canSeeStoreIds.includes(targetStore.id)) ||
-    (Array.isArray(vr?.canSeeCityIds) && vr.canSeeCityIds.includes(targetStore.cityId));
-  if (!hasStoreAccess) {
+  if (!member || !targetStore || !canMemberDispatchStore(member, targetStore)) {
     throw notFound();
   }
 }

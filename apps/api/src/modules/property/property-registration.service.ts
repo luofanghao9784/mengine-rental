@@ -4342,6 +4342,9 @@ export class PropertyRegistrationService {
       const doorNumberChanged =
         rawInput.doorNumber !== undefined && String(rawInput.doorNumber).trim() !== (existing.doorNumber ?? '');
       if (doorNumberChanged) {
+        // 已持有当前房源行锁（Level 1），再按 id 升序锁定房源下房间（Level 2），
+        // 然后进入工单锁与失效实例复核收结（Level 3），与换房、入账严格保持同一加锁顺序。
+        await tx.$queryRaw`SELECT "id" FROM "rooms" WHERE "housing_id" = ${existing.id}::uuid ORDER BY "id" FOR UPDATE`;
         await cancelRoomCreditPostApprovals(tx, { room: { housingId: existing.id }, deletedAt: null });
       }
 
