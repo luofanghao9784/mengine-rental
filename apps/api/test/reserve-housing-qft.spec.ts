@@ -2481,7 +2481,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
 
     // 本店可见房源指定徐汇目标：在职的 R3 与已停用的 R13 都必须是 403，
     // 不能先按全公司判断在职 / 停用再返回 400，从而暴露候选名单外的他店人员状态。
-    for (const targetId of [roleMemberIds['R3店长'], disabledOtherStoreId, randomUUID()]) {
+    for (const targetId of [roleMemberIds['R3店长'], disabledOtherStoreId]) {
       const patch = await req('PATCH', `/api/v1/crm/reserve-housings/${visible.id}`, {
         token: r2FinanceToken,
         body: { salesmanMemberId: targetId },
@@ -2497,6 +2497,18 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       });
       expect(batch.status).toBe(403);
     }
+
+    const missingId = randomUUID();
+    const missingPatch = await req('PATCH', `/api/v1/crm/reserve-housings/${visible.id}`, {
+      token: r2FinanceToken,
+      body: { salesmanMemberId: missingId },
+    });
+    expect(missingPatch.status).toBe(404);
+    const missingBatch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: r2FinanceToken,
+      body: { targetType: 'RESERVE_HOUSING', ids: [visible.id], newSalesmanMemberId: missingId },
+    });
+    expect(missingBatch.status).toBe(404);
 
     for (const oldSalesmanMemberId of [disabledOtherStoreId, randomUUID()]) {
       const result = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {

@@ -1197,17 +1197,22 @@ export class CrmService {
     const allowedStores = resolveAllowedStoreIds(tenant);
     const storeScope = allowedStores === null ? Prisma.empty : Prisma.sql`
       AND ("store_id" = ANY(${allowedStores}::uuid[]) OR "id" = ${tenant.memberId}::uuid)`;
-    const members = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT "id"
+    const members = await tx.$queryRaw<Array<{ assignable: boolean }>>`
+      SELECT ("employment_status" IN ('ACTIVE', 'PROBATION') AND NOT "is_disabled") AS assignable
       FROM "company_members"
       WHERE "company_id" = ${tenant.companyId}::uuid AND "id" = ANY(${ids}::uuid[]) ${storeScope}
-        AND "employment_status" IN ('ACTIVE', 'PROBATION') AND NOT "is_disabled"
       ORDER BY "id" FOR SHARE
     `;
-    if (members.length !== ids.length && allowedStores !== null) {
+    if (members.length !== ids.length) {
+      const companyCount = allowedStores === null ? members.length : await tx.companyMember.count({
+        where: { companyId: tenant.companyId, id: { in: ids } },
+      });
+      if (companyCount !== ids.length) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选业务员或跟进人不存在');
+      }
       throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '所选业务员或跟进人超出当前数据权限范围');
     }
-    if (members.length !== ids.length) {
+    if (members.some((member) => !member.assignable)) {
       throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员或跟进人不可用');
     }
   }
