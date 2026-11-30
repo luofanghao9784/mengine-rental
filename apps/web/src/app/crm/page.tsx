@@ -176,6 +176,8 @@ function CrmContent() {
   const refreshCrm = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['reserve-housings'] }),
+      // 页脚盘源 / 审核小计与下一次按业务员移交都读这个独立摘要，写入成功后必须一起刷新。
+      queryClient.invalidateQueries({ queryKey: ['reserve-housing-filter-summary'] }),
       queryClient.invalidateQueries({ queryKey: ['reserve-customers'] }),
       queryClient.invalidateQueries({ queryKey: ['crm-rankings'] }),
       queryClient.invalidateQueries({ queryKey: ['approvals'] }),

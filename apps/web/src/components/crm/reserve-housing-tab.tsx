@@ -69,6 +69,7 @@ import {
   buildBatchSalesmanBody,
   buildReserveHousingConvertBody,
   buildReserveHousingListQuery,
+  chunkBatchSalesmanIds,
 } from './reserve-housing-requests';
 
 export interface CrmRankingsData {
@@ -405,20 +406,38 @@ export function ReserveHousingTab({
     enabled: Boolean(profileCompanyId),
     queryFn: async () => {
       const res = await apiRequest<{
-        items: Array<{ id: string; salesmanMemberId: string | null; plateType: string }>;
+        items: Array<{ id: string; salesmanMemberId: string | null; salesmanName?: string | null; plateType: string }>;
         total: number;
         plateTypeCounts: { PRIVATE: number; PUBLIC: number };
+        auditStatusCounts?: { PENDING: number; APPROVED: number };
       }>(`/api/v1/crm/reserve-housings/filter-summary?${exportQuery}`);
       return (
         res.data ?? {
           items: [],
           total: 0,
           plateTypeCounts: { PRIVATE: 0, PUBLIC: 0 },
+          auditStatusCounts: { PENDING: 0, APPROVED: 0 },
         }
       );
     },
   });
   const batchSalesmanCandidates = filterSummary?.items;
+
+  /**
+   * 「原业务员」候选来自当前可见房源的历史归属，不能复用只含在职 / 试用人员的受限名单；
+   * 离职或停用人员只要仍挂在房源上，也要能选到并完成移交。
+   */
+  const oldSalesmanOptions = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const item of batchSalesmanCandidates ?? []) {
+      if (!item.salesmanMemberId) continue;
+      const name = item.salesmanName || memberMap.get(item.salesmanMemberId) || item.salesmanMemberId;
+      if (!byId.has(item.salesmanMemberId)) byId.set(item.salesmanMemberId, name);
+    }
+    return Array.from(byId, ([id, displayName]) => ({ id, displayName })).sort((a, b) =>
+      a.displayName.localeCompare(b.displayName, 'zh-CN'),
+    );
+  }, [batchSalesmanCandidates, memberMap]);
 
   /** 右栏「本月录入房源排名」按本月录入套数排序后再取前五，不能直接截综合分总榜。 */
   const topMonthlyRankings = useMemo(() => {
@@ -444,6 +463,12 @@ export function ReserveHousingTab({
 
   const resetFilters = () => {
     setFilters(EMPTY_FILTERS);
+    setPage(1);
+  };
+
+  /** 任何会收窄结果的筛选生效时都回到第一页，与门店等主筛选保持一致。 */
+  const applyFilterPatch = (patch: Partial<ReserveHousingListFilters>) => {
+    setFilters((prev) => ({ ...prev, ...patch }));
     setPage(1);
   };
 
@@ -635,11 +660,19 @@ export function ReserveHousingTab({
   /** 房源页签自己的批量弹窗：只算房源自己的勾选与列表，不看当前是哪个页签。 */
   const openBatchSalesmanModal = () => {
     setModalError(null);
-    const selectedRows = filteredHousings.filter((r) => selectedIds.includes(r.id));
+    // 已选 ID 可跨页保留，默认原业务员必须从全部已选记录推断；拿不到全量归属时留空，
+    // 不能把「当前页推断值」连同所有已选 ID 一起提交，导致未命中原业务员的记录漏改。
+    const selectedRows =
+      selectedIds.length > 0
+        ? selectedIds
+            .map((id) => (batchSalesmanCandidates ?? []).find((row) => row.id === id))
+            .filter((row): row is NonNullable<typeof row> => Boolean(row))
+        : [];
+    const completeSelection = selectedIds.length > 0 && selectedRows.length === selectedIds.length;
     const uniqueOldIds = Array.from(
-      new Set(selectedRows.map((r) => r.salesmanMemberId).filter((id): id is string => Boolean(id))),
+      new Set(selectedRows.map((row) => row.salesmanMemberId).filter((id): id is string => Boolean(id))),
     );
-    const defaultOld = uniqueOldIds.length === 1 ? uniqueOldIds[0] : '';
+    const defaultOld = completeSelection && uniqueOldIds.length === 1 ? uniqueOldIds[0] : '';
     const defaultNew = members.find((m) => m.id !== defaultOld)?.id || members[0]?.id || '';
     setBatchSalesmanForm({
       oldSalesmanMemberId: defaultOld,
@@ -689,19 +722,24 @@ export function ReserveHousingTab({
     }
     setBatchSalesmanSaving(true);
     try {
-      const res = await apiRequest<{ updatedCount: number }>('/api/v1/crm/reserve-housings/batch-salesman', {
-        method: 'POST',
-        body: buildBatchSalesmanBody({
-          targetType: 'RESERVE_HOUSING',
-          ids,
-          newSalesmanMemberId: form.newSalesmanMemberId,
-          newFollowerMemberId: form.newFollowerMemberId || undefined,
-          oldSalesmanMemberId: form.oldSalesmanMemberId || undefined,
-        }),
-      });
+      let updatedCount = 0;
+      // 契约上限 200：超过时按 200 拆批，逐批汇总成功数量，避免整批在进入服务前被 400 拒绝。
+      for (const chunkIds of chunkBatchSalesmanIds(ids)) {
+        const res = await apiRequest<{ updatedCount: number }>('/api/v1/crm/reserve-housings/batch-salesman', {
+          method: 'POST',
+          body: buildBatchSalesmanBody({
+            targetType: 'RESERVE_HOUSING',
+            ids: chunkIds,
+            newSalesmanMemberId: form.newSalesmanMemberId,
+            newFollowerMemberId: form.newFollowerMemberId || undefined,
+            oldSalesmanMemberId: form.oldSalesmanMemberId || undefined,
+          }),
+        });
+        updatedCount += res.data.updatedCount;
+      }
       setBatchSalesmanOpen(false);
       setSelectedIds([]);
-      onNotice(`批量修改业务员成功：已转移 ${res.data.updatedCount} 条储备房源`);
+      onNotice(`批量修改业务员成功：已转移 ${updatedCount} 条储备房源`);
       await onRefresh();
     } catch (err) {
       setModalError((err as Error).message);
@@ -1142,7 +1180,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选装修情况"
                 size="xs"
                 value={filters.renovationState}
-                onChange={(e) => setFilters({ ...filters, renovationState: e.target.value })}
+                onChange={(e) => applyFilterPatch({ renovationState: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1159,7 +1197,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选来源渠道"
                 size="xs"
                 value={filters.sourceChannelCode}
-                onChange={(e) => setFilters({ ...filters, sourceChannelCode: e.target.value })}
+                onChange={(e) => applyFilterPatch({ sourceChannelCode: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1176,7 +1214,7 @@ export function ReserveHousingTab({
                 aria-label="盘源筛选"
                 size="xs"
                 value={filters.plateType}
-                onChange={(e) => setFilters({ ...filters, plateType: e.target.value })}
+                onChange={(e) => applyFilterPatch({ plateType: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1189,7 +1227,7 @@ export function ReserveHousingTab({
               <input
                 aria-label="更多筛选联系电话"
                 value={filters.ownerPhone}
-                onChange={(e) => setFilters({ ...filters, ownerPhone: e.target.value })}
+                onChange={(e) => applyFilterPatch({ ownerPhone: e.target.value })}
                 placeholder="请输入"
                 className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
               />
@@ -1200,7 +1238,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选区域"
                 size="xs"
                 value={filters.areaName}
-                onChange={(e) => setFilters({ ...filters, areaName: e.target.value })}
+                onChange={(e) => applyFilterPatch({ areaName: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1217,7 +1255,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选物业地址"
                 size="xs"
                 value={filters.propertyAddress}
-                onChange={(e) => setFilters({ ...filters, propertyAddress: e.target.value })}
+                onChange={(e) => applyFilterPatch({ propertyAddress: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1234,7 +1272,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选业务员"
                 size="xs"
                 value={filters.salesmanMemberId}
-                onChange={(e) => setFilters({ ...filters, salesmanMemberId: e.target.value })}
+                onChange={(e) => applyFilterPatch({ salesmanMemberId: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1251,7 +1289,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选户型"
                 size="xs"
                 value={filters.layout}
-                onChange={(e) => setFilters({ ...filters, layout: e.target.value })}
+                onChange={(e) => applyFilterPatch({ layout: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1268,7 +1306,7 @@ export function ReserveHousingTab({
                 type="date"
                 aria-label="更多筛选录入时间起"
                 value={filters.createdFrom}
-                onChange={(e) => setFilters({ ...filters, createdFrom: e.target.value })}
+                onChange={(e) => applyFilterPatch({ createdFrom: e.target.value })}
                 className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
               />
               <span>至</span>
@@ -1276,7 +1314,7 @@ export function ReserveHousingTab({
                 type="date"
                 aria-label="更多筛选录入时间止"
                 value={filters.createdTo}
-                onChange={(e) => setFilters({ ...filters, createdTo: e.target.value })}
+                onChange={(e) => applyFilterPatch({ createdTo: e.target.value })}
                 className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 text-[12px]"
               />
             </label>
@@ -1286,7 +1324,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选报价下限"
                 inputMode="decimal"
                 value={filters.priceMin}
-                onChange={(e) => setFilters({ ...filters, priceMin: e.target.value })}
+                onChange={(e) => applyFilterPatch({ priceMin: e.target.value })}
                 className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono text-[12px]"
               />
               <span>至</span>
@@ -1294,7 +1332,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选报价上限"
                 inputMode="decimal"
                 value={filters.priceMax}
-                onChange={(e) => setFilters({ ...filters, priceMax: e.target.value })}
+                onChange={(e) => applyFilterPatch({ priceMax: e.target.value })}
                 className="h-[28px] w-full rounded-[6px] border border-[#dce4ec] px-2 font-mono text-[12px]"
               />
             </label>
@@ -1304,7 +1342,7 @@ export function ReserveHousingTab({
                 aria-label="更多筛选审批状态"
                 size="xs"
                 value={filters.auditStatus}
-                onChange={(e) => setFilters({ ...filters, auditStatus: e.target.value })}
+                onChange={(e) => applyFilterPatch({ auditStatus: e.target.value })}
                 className="w-full"
               >
                 <option value="">全部</option>
@@ -1401,10 +1439,10 @@ export function ReserveHousingTab({
                 <span>私盘 {filterSummary ? filterSummary.plateTypeCounts.PRIVATE : '—'}</span>
                 <span>公盘 {filterSummary ? filterSummary.plateTypeCounts.PUBLIC : '—'}</span>
                 <span className="text-[#9a5b10]">
-                  待审批 {filteredHousings.filter((r) => r.auditStatus === 'PENDING').length}
+                  待审批 {filterSummary ? filterSummary.auditStatusCounts?.PENDING ?? '—' : '—'}
                 </span>
                 <span className="text-[#216c54]">
-                  已过审 {filteredHousings.filter((r) => r.auditStatus === 'APPROVED').length}
+                  已过审 {filterSummary ? filterSummary.auditStatusCounts?.APPROVED ?? '—' : '—'}
                 </span>
               </div>
             }
@@ -1751,7 +1789,7 @@ export function ReserveHousingTab({
                 className="w-full"
               >
                 <option value="">不限原业务员（按勾选 ID 转移）</option>
-                {members.map((m) => (
+                {oldSalesmanOptions.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.displayName}
                   </option>

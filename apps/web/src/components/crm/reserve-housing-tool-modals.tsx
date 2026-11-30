@@ -170,6 +170,19 @@ export function ReserveHousingOperationLogModal({
     doorNumber: '',
   });
 
+  // 从工具栏重新打开时，父组件不带筛选重新请求；控件必须同步清空，避免显示门店却拿到其他门店日志。
+  useEffect(() => {
+    if (!open) return;
+    setFilters({
+      action: '',
+      storeId: '',
+      propertyAddress: '',
+      operatedFrom: '',
+      operatedTo: '',
+      doorNumber: '',
+    });
+  }, [open]);
+
   const rows = useMemo(() => logs, [logs]);
 
   if (!open) return null;

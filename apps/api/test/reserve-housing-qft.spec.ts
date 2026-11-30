@@ -1766,6 +1766,40 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(badMax.status).toBe(400);
   });
 
+  it('日期筛选非法输入在列表 / 摘要 / 导出 / 操作日志都返回 400，不构造成 Invalid Date', async () => {
+    const badDates = ['not-a-date', '2026-02-30', '2026-13-01'];
+    for (const bad of badDates) {
+      const encoded = encodeURIComponent(bad);
+      const list = await req('GET', `/api/v1/crm/reserve-housings?createdFrom=${encoded}`, { token: adminToken });
+      expect(list.status, `列表 createdFrom=${bad}`).toBe(400);
+      const summary = await req('GET', `/api/v1/crm/reserve-housings/filter-summary?createdTo=${encoded}`, {
+        token: adminToken,
+      });
+      expect(summary.status, `摘要 createdTo=${bad}`).toBe(400);
+      const exportRes = await req('GET', `/api/v1/crm/reserve-housings/export?createdFrom=${encoded}`, {
+        token: adminToken,
+      });
+      expect(exportRes.status, `导出 createdFrom=${bad}`).toBe(400);
+      const logsFrom = await req(
+        'GET',
+        `/api/v1/crm/reserve-housings/operation-logs?operatedFrom=${encoded}&pageSize=20`,
+        { token: adminToken },
+      );
+      expect(logsFrom.status, `操作日志 operatedFrom=${bad}`).toBe(400);
+      const logsTo = await req(
+        'GET',
+        `/api/v1/crm/reserve-housings/operation-logs?operatedTo=${encoded}&pageSize=20`,
+        { token: adminToken },
+      );
+      expect(logsTo.status, `操作日志 operatedTo=${bad}`).toBe(400);
+    }
+    // 合法日期仍按原口径返回 200。
+    const valid = await req('GET', '/api/v1/crm/reserve-housings?createdFrom=2026-11-01&createdTo=2026-11-30', {
+      token: adminToken,
+    });
+    expect(valid.status).toBe(200);
+  });
+
   it('批量改派候选 / 页脚分项使用全量筛选结果，不受当前页限制', async () => {
     const address = `测试-勿用 小区Z5 跨页候选 ${tag}`;
     for (let i = 0; i < 3; i += 1) {
@@ -1791,6 +1825,8 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect((summary.json.data.items as Array<{ id: string }>)).toHaveLength(3);
     expect(summary.json.data.total).toBe(3);
     expect(summary.json.data.plateTypeCounts).toEqual({ PRIVATE: 2, PUBLIC: 1 });
+    // 页脚「待审批 / 已过审」也取全量摘要，不能随当前页缩水。
+    expect(summary.json.data.auditStatusCounts).toEqual({ PENDING: 3, APPROVED: 0 });
   });
 
   it('区域筛选候选来自权限范围内全量房源，独立于列表分页', async () => {
@@ -2066,6 +2102,58 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(logIds(ownStoreByDoor.json)).toContain(xuhuiLog.id);
   });
 
+  it('批量改派日志 afterState.ids 只记录实际更新成功的房源，未命中原业务员的行不扩大日志范围', async () => {
+    const matched = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 小区Z9 日志实际命中 ${tag}`,
+      salesmanMemberId: roleMemberIds['R3店长'],
+    });
+    const unmatched = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z9 日志未命中 ${tag}`,
+      salesmanMemberId: roleMemberIds['R4业务员'],
+    });
+
+    const target = roleMemberIds['R8他店'];
+    const transfer = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: adminToken,
+      body: {
+        targetType: 'RESERVE_HOUSING',
+        ids: [matched.id, unmatched.id],
+        oldSalesmanMemberId: roleMemberIds['R3店长'],
+        newSalesmanMemberId: target,
+      },
+    });
+    expect(transfer.status, JSON.stringify(transfer.json)).toBe(200);
+    expect(transfer.json.data.updatedCount).toBe(1);
+
+    const batchLog = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financialAuditLog.findFirstOrThrow({
+        where: {
+          entityType: 'ReserveHousing',
+          entityId: target,
+          actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN',
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
+    const loggedIds = (batchLog.afterState as { ids: string[] }).ids;
+    expect(loggedIds).toEqual([matched.id]);
+    expect(loggedIds).not.toContain(unmatched.id);
+
+    const logsForStore = async (query: string, token: string) =>
+      req('GET', `/api/v1/crm/reserve-housings/operation-logs?${query}&pageSize=100`, { token });
+    const logIds = (json: { data: Array<{ id: string }> }) => json.data.map((row) => row.id);
+    const actionQuery = 'action=CRM_RESERVE_HOUSING_BATCH_SALESMAN';
+
+    // 徐汇店能看到本店实际被改派的记录；浦东店不能因为提交过该店 ID 就看到操作人 / 动作 / 时间。
+    const xuhuiLogs = await logsForStore(actionQuery, r3StoreMgrToken);
+    expect(logIds(xuhuiLogs.json)).toContain(batchLog.id);
+    const pudongLogs = await logsForStore(actionQuery, r4SelfToken);
+    expect(logIds(pudongLogs.json)).not.toContain(batchLog.id);
+    expect(JSON.stringify(pudongLogs.json)).not.toContain(batchLog.id);
+  });
+
   it('R2 公司角色切到单店后，不带筛选打开操作日志也看不到他店记录', async () => {
     const pudong = await createReserveHousing(adminToken, {
       storeId: DEMO_IDS.storePudong,
@@ -2314,6 +2402,17 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     });
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.reserveHousing.update({ where: { id: historical.id }, data: { salesmanMemberId: leftId } });
+    });
+    const historicalSummary = await req(
+      'GET',
+      `/api/v1/crm/reserve-housings/filter-summary?propertyAddress=${encodeURIComponent(`测试-勿用 小区Z10 历史离职移交 ${tag}`)}`,
+      { token: adminToken },
+    );
+    expect(historicalSummary.status).toBe(200);
+    expect(historicalSummary.json.data.items[0]).toMatchObject({
+      id: historical.id,
+      salesmanMemberId: leftId,
+      salesmanName: '测试-勿用 R10离职',
     });
     const transfer = await batch({
       ids: [historical.id],

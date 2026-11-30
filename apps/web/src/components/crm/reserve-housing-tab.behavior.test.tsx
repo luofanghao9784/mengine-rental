@@ -11,21 +11,25 @@ import { ReserveHousingTab } from './reserve-housing-tab';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const apiRequest = vi.hoisted(() => vi.fn());
+const observed = vi.hoisted(() => ({ queryKeys: [] as unknown[][] }));
 const STORE_ID = '11111111-0002-4000-8000-000000000001';
 const MEMBER_ID = '11111111-0004-4000-8000-000000000001';
 const MEMBER_B_ID = '11111111-0004-4000-8000-000000000002';
 const HOUSING_ID = '11111111-aaaa-4111-8111-111111111111';
 const COMPANY_ID = '11111111-1111-4111-8111-111111111111';
 const CROSS_PAGE_ID = '11111111-dddd-4111-8111-111111111111';
+const DEPARTED_MEMBER_ID = '11111111-0004-4000-8000-000000000099';
+const DEPARTED_HOUSING_ID = '11111111-ffff-4111-8111-111111111111';
 
 interface HousingPageMock {
   items: ReserveHousingRow[];
   total: number;
 }
 interface FilterSummaryMock {
-  items: Array<{ id: string; salesmanMemberId: string | null; plateType: string }>;
+  items: Array<{ id: string; salesmanMemberId: string | null; salesmanName?: string | null; plateType: string }>;
   total: number;
   plateTypeCounts: { PRIVATE: number; PUBLIC: number };
+  auditStatusCounts: { PENDING: number; APPROVED: number };
 }
 let housingPageMock: HousingPageMock;
 let filterSummaryMock: FilterSummaryMock;
@@ -58,6 +62,7 @@ vi.mock('next/link', () => ({
 
 vi.mock('@tanstack/react-query', () => ({
   useQuery: (opts: { queryKey?: unknown[]; enabled?: boolean; queryFn?: () => Promise<unknown> }) => {
+    observed.queryKeys.push(opts.queryKey ?? []);
     const key = opts.queryKey?.[0];
     if (key === 'reserve-housings') {
       return { data: housingPageMock };
@@ -142,7 +147,24 @@ async function settle(times = 8) {
   }
 }
 
-function renderTab() {
+async function pickSelectOption(scope: ParentNode, triggerLabel: string, value: string) {
+  const trigger = scope.querySelector(`button[aria-label="${triggerLabel}"]`) as HTMLButtonElement;
+  expect(trigger).toBeTruthy();
+  await act(async () => {
+    trigger.click();
+  });
+  await settle(1);
+  const option = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+    (el) => el.getAttribute('data-value') === value,
+  ) as HTMLButtonElement | undefined;
+  expect(option).toBeTruthy();
+  await act(async () => {
+    option!.click();
+  });
+  await settle(1);
+}
+
+function renderTab(overrides: Partial<React.ComponentProps<typeof ReserveHousingTab>> = {}) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -162,6 +184,7 @@ function renderTab() {
         profileDisplayName="测试-勿用 张三"
         profileMemberId={MEMBER_ID}
         rankings={undefined}
+        {...overrides}
       />,
     );
   });
@@ -174,6 +197,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
 
   beforeEach(() => {
     apiRequest.mockReset();
+    observed.queryKeys = [];
     housingPageMock = {
       items: [MASKED_ROW, APPROVED_ROW, LEGACY_UNASSIGNED_ROW],
       total: 3,
@@ -190,6 +214,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       ],
       total: 3,
       plateTypeCounts: { PRIVATE: 3, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 2, APPROVED: 1 },
     };
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
       if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings?')) {
@@ -199,7 +224,8 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
         return { data: MASKED_ROW };
       }
       if (opts?.method === 'POST' && url.includes('batch-salesman')) {
-        return { data: { updatedCount: 1 } };
+        const body = opts?.body as { ids?: string[] } | undefined;
+        return { data: { updatedCount: body?.ids?.length ?? 1 } };
       }
       if (opts?.method === 'POST' && url.includes('/convert')) {
         return { data: { houseCode: 'H-001' } };
@@ -313,6 +339,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       ],
       total: 4,
       plateTypeCounts: { PRIVATE: 2, PUBLIC: 2 },
+      auditStatusCounts: { PENDING: 3, APPROVED: 1 },
     };
     ({ container, root } = renderTab());
     await settle();
@@ -320,6 +347,9 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     // 页脚私盘 / 公盘与全量总数并列，必须用全量筛选结果统计，而不是当前页 2 条。
     expect(container!.textContent).toContain('私盘 2');
     expect(container!.textContent).toContain('公盘 2');
+    // 待审批 / 已过审同样按全量摘要统计，不能随翻页从全量数缩成当前页数。
+    expect(container!.textContent).toContain('待审批 3');
+    expect(container!.textContent).toContain('已过审 1');
 
     await act(async () => {
       buttonByText(container!, '批量修改业务员').click();
@@ -629,5 +659,267 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     // 第二页才有的区域也必须出现在候选里，而不是只从当前页两条 items 提取。
     expect(options).toContain('测试-勿用 区域第二页');
     expect(options).toContain('测试-勿用 区域当前页');
+  });
+
+  it('按原业务员移交 201 套时按 200 分批提交并汇总成功数量', async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `11111111-${index.toString(16).padStart(4, '0')}-4111-8111-111111111111`);
+    filterSummaryMock = {
+      items: ids.map((id) => ({
+        id,
+        salesmanMemberId: MEMBER_ID,
+        salesmanName: '测试-勿用 张三',
+        plateType: 'PRIVATE',
+      })),
+      total: 201,
+      plateTypeCounts: { PRIVATE: 201, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 201, APPROVED: 0 },
+    };
+    housingPageMock = { items: [MASKED_ROW], total: 201 };
+    const onNotice = vi.fn();
+    ({ container, root } = renderTab({ onNotice }));
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '批量修改业务员').click();
+    });
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm).toBeTruthy();
+    await pickSelectOption(batchForm, '原业务员', MEMBER_ID);
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_B_ID);
+
+    await act(async () => {
+      buttonByText(batchForm, '确认批量修改').click();
+    });
+    await settle(8);
+
+    const batchCalls = apiRequest.mock.calls.filter(
+      ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+    );
+    expect(batchCalls).toHaveLength(2);
+    const firstBody = batchCalls[0]?.[1]?.body as { ids: string[]; oldSalesmanMemberId?: string };
+    const secondBody = batchCalls[1]?.[1]?.body as { ids: string[]; oldSalesmanMemberId?: string };
+    expect(firstBody.ids).toHaveLength(200);
+    expect(secondBody.ids).toHaveLength(1);
+    expect(firstBody.ids.length + secondBody.ids.length).toBe(201);
+    expect(new Set([...firstBody.ids, ...secondBody.ids])).toEqual(new Set(ids));
+    expect(firstBody.oldSalesmanMemberId).toBe(MEMBER_ID);
+    expect(secondBody.oldSalesmanMemberId).toBe(MEMBER_ID);
+    expect(onNotice).toHaveBeenCalledWith('批量修改业务员成功：已转移 201 条储备房源');
+  });
+
+  it('原业务员候选来自可见房源历史归属，可选中已离职人员并完成移交', async () => {
+    filterSummaryMock = {
+      items: [
+        {
+          id: DEPARTED_HOUSING_ID,
+          salesmanMemberId: DEPARTED_MEMBER_ID,
+          salesmanName: '测试-勿用 离职王五',
+          plateType: 'PRIVATE',
+        },
+      ],
+      total: 1,
+      plateTypeCounts: { PRIVATE: 1, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 1, APPROVED: 0 },
+    };
+    housingPageMock = { items: [MASKED_ROW], total: 1 };
+    ({ container, root } = renderTab());
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '批量修改业务员').click();
+    });
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm).toBeTruthy();
+
+    // 受限新业务员名单里没有离职人员，但原业务员下拉必须仍能看到历史归属人。
+    const oldTrigger = batchForm.querySelector('button[aria-label="原业务员"]') as HTMLButtonElement;
+    await act(async () => {
+      oldTrigger.click();
+    });
+    await settle(1);
+    const oldOptions = Array.from(document.body.querySelectorAll('[role="option"]')).map((option) =>
+      option.textContent?.trim(),
+    );
+    expect(oldOptions).toContain('测试-勿用 离职王五');
+    await act(async () => {
+      (
+        Array.from(document.body.querySelectorAll('[role="option"]')).find(
+          (option) => option.getAttribute('data-value') === DEPARTED_MEMBER_ID,
+        ) as HTMLButtonElement
+      ).click();
+    });
+    await settle(1);
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_B_ID);
+
+    await act(async () => {
+      buttonByText(batchForm, '确认批量修改').click();
+    });
+    await settle(8);
+
+    const batchCall = apiRequest.mock.calls.find(
+      ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+    );
+    expect(batchCall).toBeTruthy();
+    const body = batchCall?.[1]?.body as { ids: string[]; oldSalesmanMemberId?: string };
+    expect(body.oldSalesmanMemberId).toBe(DEPARTED_MEMBER_ID);
+    expect(body.ids).toEqual([DEPARTED_HOUSING_ID]);
+  });
+
+  it('跨页勾选不同业务员时默认原业务员留空，避免只更新其中一部分', async () => {
+    housingPageMock = { items: [MASKED_ROW], total: 40 };
+    filterSummaryMock = {
+      items: [
+        { id: HOUSING_ID, salesmanMemberId: MEMBER_ID, salesmanName: '测试-勿用 张三', plateType: 'PRIVATE' },
+        { id: CROSS_PAGE_ID, salesmanMemberId: MEMBER_B_ID, salesmanName: '测试-勿用 李四', plateType: 'PRIVATE' },
+      ],
+      total: 2,
+      plateTypeCounts: { PRIVATE: 2, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 2, APPROVED: 0 },
+    };
+    ({ container, root } = renderTab());
+    await settle();
+
+    const firstPageCheckbox = container!.querySelector('tbody input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => {
+      firstPageCheckbox.click();
+    });
+    await settle(2);
+
+    // 切到第二页后勾选另一位业务员的房源，勾选 id 跨页保留。
+    housingPageMock = {
+      items: [
+        {
+          ...MASKED_ROW,
+          id: CROSS_PAGE_ID,
+          salesmanMemberId: MEMBER_B_ID,
+          propertyAddress: '测试-勿用 物业地址第二页',
+        },
+      ],
+      total: 40,
+    };
+    await act(async () => {
+      (container!.querySelector('button[aria-label="下一页"]') as HTMLButtonElement).click();
+    });
+    await settle(4);
+    const secondPageCheckbox = container!.querySelector('tbody input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => {
+      secondPageCheckbox.click();
+    });
+    await settle(2);
+
+    await act(async () => {
+      buttonByText(container!, '批量修改业务员').click();
+    });
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm).toBeTruthy();
+    const oldTrigger = batchForm.querySelector('button[aria-label="原业务员"]') as HTMLButtonElement;
+    expect(oldTrigger.textContent).toContain('不限原业务员');
+
+    await pickSelectOption(batchForm, '目标新业务员', MEMBER_ID);
+    await act(async () => {
+      buttonByText(batchForm, '确认批量修改').click();
+    });
+    await settle(8);
+
+    const batchCall = apiRequest.mock.calls.find(
+      ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+    );
+    expect(batchCall).toBeTruthy();
+    const body = batchCall?.[1]?.body as { ids: string[]; oldSalesmanMemberId?: string };
+    expect(body.ids).toEqual(expect.arrayContaining([HOUSING_ID, CROSS_PAGE_ID]));
+    expect(body.ids).toHaveLength(2);
+    expect(Object.prototype.hasOwnProperty.call(body, 'oldSalesmanMemberId')).toBe(false);
+  });
+
+  it('展开区的报价与录入日期筛选生效时回到第一页', async () => {
+    housingPageMock = { items: [MASKED_ROW], total: 40 };
+    ({ container, root } = renderTab());
+    await settle();
+
+    const lastHousingQuery = () => {
+      const keys = observed.queryKeys.filter((key) => key[0] === 'reserve-housings');
+      return String(keys[keys.length - 1]?.[2] ?? '');
+    };
+
+    await act(async () => {
+      (container!.querySelector('button[aria-label="下一页"]') as HTMLButtonElement).click();
+    });
+    await settle(3);
+    expect(lastHousingQuery()).toContain('page=2');
+
+    await act(async () => {
+      buttonByText(container!, '展开').click();
+    });
+    await settle(2);
+    const priceMin = container!.querySelector('input[aria-label="更多筛选报价下限"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(priceMin, '5000');
+      priceMin.dispatchEvent(new Event('input', { bubbles: true }));
+      priceMin.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle(3);
+    expect(lastHousingQuery()).toContain('page=1');
+    expect(lastHousingQuery()).toContain('priceMin=5000');
+
+    await act(async () => {
+      (container!.querySelector('button[aria-label="下一页"]') as HTMLButtonElement).click();
+    });
+    await settle(3);
+    expect(lastHousingQuery()).toContain('page=2');
+
+    const createdFrom = container!.querySelector('input[aria-label="更多筛选录入时间起"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(createdFrom, '2026-11-01');
+      createdFrom.dispatchEvent(new Event('input', { bubbles: true }));
+      createdFrom.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle(3);
+    expect(lastHousingQuery()).toContain('page=1');
+    expect(lastHousingQuery()).toContain('createdFrom=2026-11-01');
+  });
+
+  it('按门店搜索操作日志后关闭再重开：控件与请求同时清空筛选', async () => {
+    ({ container, root } = renderTab());
+    await settle();
+
+    await act(async () => {
+      buttonByText(container!, '操作日志').click();
+    });
+    await settle(2);
+    const firstDialog = document.body.querySelector('[role="dialog"][aria-label="操作日志"]') as HTMLElement;
+    expect(firstDialog).toBeTruthy();
+    await pickSelectOption(firstDialog, '操作日志店面', STORE_ID);
+    await act(async () => {
+      buttonByText(firstDialog, '搜索').click();
+    });
+    await settle(3);
+
+    const firstSearch = apiRequest.mock.calls
+      .filter(([url]) => typeof url === 'string' && url.includes('/reserve-housings/operation-logs'))
+      .pop();
+    expect(String(firstSearch?.[0])).toContain(`storeId=${STORE_ID}`);
+
+    await act(async () => {
+      (document.body.querySelector('button[aria-label="关闭操作日志"]') as HTMLButtonElement).click();
+    });
+    await settle(2);
+    await act(async () => {
+      buttonByText(container!, '操作日志').click();
+    });
+    await settle(3);
+
+    const reopened = document.body.querySelector('[role="dialog"][aria-label="操作日志"]') as HTMLElement;
+    expect(reopened).toBeTruthy();
+    const storeTrigger = reopened.querySelector('button[aria-label="操作日志店面"]') as HTMLButtonElement;
+    expect(storeTrigger.textContent).toContain('全部店面');
+    const lastCall = apiRequest.mock.calls
+      .filter(([url]) => typeof url === 'string' && url.includes('/reserve-housings/operation-logs'))
+      .pop();
+    expect(String(lastCall?.[0])).not.toContain('storeId=');
   });
 });

@@ -83,6 +83,17 @@ export function buildBatchSalesmanBody(input: {
   };
 }
 
+/** 契约 `BatchTransferCrmSalesmanSchema.ids` 最多 200；超过时必须拆成多个请求，不能整批被拒。 */
+export const BATCH_SALESMAN_MAX_IDS = 200;
+
+export function chunkBatchSalesmanIds(ids: string[], size = BATCH_SALESMAN_MAX_IDS): string[][] {
+  const chunks: string[][] = [];
+  for (let index = 0; index < ids.length; index += size) {
+    chunks.push(ids.slice(index, index + size));
+  }
+  return chunks;
+}
+
 export interface ReserveHousingConvertFormValues {
   communityId: string;
   doorNumber: string;

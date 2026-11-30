@@ -336,4 +336,13 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
     expect(saveBlock.includes('disabled={!protectRuleData}')).toBe(false);
     expect(pageSource.includes('disabled={!protectRuleData}')).toBe(true);
   });
+
+  it('page.tsx 写入成功后同时刷新 reserve-housing-filter-summary', () => {
+    const start = pageSource.indexOf('const refreshCrm');
+    const end = pageSource.indexOf('const switchTab');
+    const refreshBlock = pageSource.slice(start, end);
+    // 页脚分项与下一次按业务员移交依赖独立摘要，不能只刷新 reserve-housings。
+    expect(refreshBlock.includes("['reserve-housing-filter-summary']")).toBe(true);
+    expect(refreshBlock.includes("['reserve-housings']")).toBe(true);
+  });
 });

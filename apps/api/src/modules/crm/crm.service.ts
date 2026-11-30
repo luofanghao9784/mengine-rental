@@ -149,6 +149,38 @@ function parseReserveHousingPriceBound(value: string | undefined, label: string)
   return new Prisma.Decimal(trimmed);
 }
 
+/** 录入 / 操作日期只接受真正的日历日；`2026-02-30`、字母等直接 400，不能构造成 Invalid Date。 */
+const RESERVE_HOUSING_DATE_INPUT_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseReserveHousingDateBound(value: string | undefined, label: string): Date | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  const date = RESERVE_HOUSING_DATE_INPUT_PATTERN.test(trimmed)
+    ? new Date(`${trimmed}T00:00:00.000Z`)
+    : null;
+  if (!date || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== trimmed) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST,
+      ERROR_CODES.VALIDATION_ERROR,
+      `${label}格式不正确，请使用 YYYY-MM-DD 的合法日期`,
+    );
+  }
+  return date;
+}
+
+/** 在任何查询之前校验日期，避免非法字符串拖到 Prisma 才变成 Invalid Date / 500。 */
+function assertReserveHousingDateFilters(filters: {
+  createdFrom?: string;
+  createdTo?: string;
+  operatedFrom?: string;
+  operatedTo?: string;
+}): void {
+  parseReserveHousingDateBound(filters.createdFrom, '录入开始日期');
+  parseReserveHousingDateBound(filters.createdTo, '录入结束日期');
+  parseReserveHousingDateBound(filters.operatedFrom, '操作开始日期');
+  parseReserveHousingDateBound(filters.operatedTo, '操作结束日期');
+}
+
 /** 筛选入参可能是展示原文，也可能是旧码；两种写法都要命中同一组库值。 */
 function reserveHousingFilterVariants(
   value: string,
@@ -798,10 +830,13 @@ export class CrmService {
       }
     }
     if (filters.createdFrom) {
-      conditions.push({ createdAt: { gte: new Date(`${filters.createdFrom}T00:00:00.000Z`) } });
+      const from = parseReserveHousingDateBound(filters.createdFrom, '录入开始日期');
+      conditions.push({ createdAt: { gte: from! } });
     }
     if (filters.createdTo) {
-      conditions.push({ createdAt: { lte: new Date(`${filters.createdTo}T23:59:59.999Z`) } });
+      const to = parseReserveHousingDateBound(filters.createdTo, '录入结束日期');
+      const endOfDay = new Date(to!.getTime() + 24 * 60 * 60 * 1000 - 1);
+      conditions.push({ createdAt: { lte: endOfDay } });
     }
     if (priceWhere) conditions.push(priceWhere);
     if (filters.housingStatus) conditions.push({ housingStatus: filters.housingStatus });
@@ -817,6 +852,7 @@ export class CrmService {
     page = 1,
     pageSize = 20,
   ) {
+    assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
       // 权限上下文与行无关，整页只查一次；报价区间筛选也必须先按同一上下文算可见行。
@@ -863,6 +899,7 @@ export class CrmService {
     tenant: TenantContext,
     filters: ReserveHousingListFilters & { onlyMineMemberId?: string },
   ) {
+    assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
       const priceCtx = await this.loadReserveHousingPriceContext(tx, tenant);
@@ -876,21 +913,36 @@ export class CrmService {
       };
       const rows = await tx.reserveHousing.findMany({
         where,
-        select: { id: true, salesmanMemberId: true, plateType: true },
+        select: { id: true, salesmanMemberId: true, plateType: true, auditStatus: true },
         orderBy: { createdAt: 'desc' },
       });
       const plateTypeCounts = { PRIVATE: 0, PUBLIC: 0 };
+      const auditStatusCounts = { PENDING: 0, APPROVED: 0 };
       for (const row of rows) {
         if (row.plateType === 'PRIVATE' || row.plateType === 'PUBLIC') plateTypeCounts[row.plateType] += 1;
+        if (row.auditStatus === 'PENDING' || row.auditStatus === 'APPROVED') auditStatusCounts[row.auditStatus] += 1;
       }
+      // 原业务员候选不能只看在职名单：历史归属人可能已离职或停用，仍要能显示姓名并选中。
+      const salesmanIds = Array.from(
+        new Set(rows.map((row) => row.salesmanMemberId).filter((id): id is string => Boolean(id))),
+      );
+      const salesmen = salesmanIds.length
+        ? await tx.companyMember.findMany({
+            where: { companyId: tenant.companyId, id: { in: salesmanIds } },
+            select: { id: true, displayName: true },
+          })
+        : [];
+      const salesmanName = new Map(salesmen.map((member) => [member.id, member.displayName]));
       return {
         items: rows.map((row) => ({
           id: row.id,
           salesmanMemberId: row.salesmanMemberId ?? null,
+          salesmanName: row.salesmanMemberId ? salesmanName.get(row.salesmanMemberId) ?? null : null,
           plateType: row.plateType,
         })),
         total: rows.length,
         plateTypeCounts,
+        auditStatusCounts,
       };
     });
   }
@@ -918,6 +970,7 @@ export class CrmService {
     tenant: TenantContext,
     filters: ReserveHousingListFilters & { onlyMineMemberId?: string },
   ): Promise<Buffer> {
+    assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = this.buildReserveHousingScopeWhere(tenant);
       // 与列表同一口径：先算报价可见行，再拼区间条件；同一 where 也决定导出范围。
@@ -1015,6 +1068,7 @@ export class CrmService {
     page = 1,
     pageSize = 20,
   ) {
+    assertReserveHousingDateFilters(filters);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const and: Prisma.FinancialAuditLogWhereInput[] = [
         { entityType: { in: ['ReserveHousing', 'Housing'] } },
@@ -1034,10 +1088,11 @@ export class CrmService {
 
       if (filters.action) and.push({ actionCode: filters.action });
       if (filters.operatedFrom) {
-        and.push({ createdAt: { gte: new Date(`${filters.operatedFrom}T00:00:00.000Z`) } });
+        and.push({ createdAt: { gte: parseReserveHousingDateBound(filters.operatedFrom, '操作开始日期')! } });
       }
       if (filters.operatedTo) {
-        and.push({ createdAt: { lte: new Date(`${filters.operatedTo}T23:59:59.999Z`) } });
+        const to = parseReserveHousingDateBound(filters.operatedTo, '操作结束日期')!;
+        and.push({ createdAt: { lte: new Date(to.getTime() + 24 * 60 * 60 * 1000 - 1) } });
       }
       if (filters.storeId || filters.propertyAddress || filters.doorNumber) {
         const matchingRows = await tx.reserveHousing.findMany({
@@ -2352,8 +2407,9 @@ export class CrmService {
         input.newFollowerMemberId !== undefined ? input.newFollowerMemberId : input.newSalesmanMemberId;
 
       let updatedCount = 0;
+      let updatedIds: string[] = [];
       if (target === 'HOUSING') {
-        const res = await tx.reserveHousing.updateMany({
+        const rows = await tx.reserveHousing.updateManyAndReturn({
           where: {
             companyId: tenant.companyId,
             deletedAt: null,
@@ -2364,10 +2420,12 @@ export class CrmService {
             salesmanMemberId: input.newSalesmanMemberId,
             followerMemberId: resolvedFollowerId,
           },
+          select: { id: true },
         });
-        updatedCount = res.count;
+        updatedCount = rows.length;
+        updatedIds = rows.map((row) => row.id);
       } else {
-        const res = await tx.reserveCustomer.updateMany({
+        const rows = await tx.reserveCustomer.updateManyAndReturn({
           where: {
             companyId: tenant.companyId,
             deletedAt: null,
@@ -2378,8 +2436,10 @@ export class CrmService {
             salesmanMemberId: input.newSalesmanMemberId,
             followerMemberId: resolvedFollowerId,
           },
+          select: { id: true },
         });
-        updatedCount = res.count;
+        updatedCount = rows.length;
+        updatedIds = rows.map((row) => row.id);
       }
 
       await appendAuditLog(tx, {
@@ -2395,7 +2455,8 @@ export class CrmService {
           oldSalesmanMemberId: input.oldSalesmanMemberId ?? null,
           newSalesmanMemberId: input.newSalesmanMemberId,
           newFollowerMemberId: resolvedFollowerId ?? null,
-          ids: uniqueIds,
+          // 只记录真正命中原业务员并更新成功的房源；未命中的提交 ID 不得进入日志范围。
+          ids: updatedIds,
           updatedCount,
         },
       });
