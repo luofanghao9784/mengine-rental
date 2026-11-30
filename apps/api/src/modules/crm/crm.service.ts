@@ -1048,9 +1048,21 @@ export class CrmService {
       WHERE l."entity_type" = 'ReserveHousing'
         AND l."action_code" LIKE 'CRM_RESERVE_HOUSING%'
         AND jsonb_typeof(l."after_state"->'ids') = 'array'
+        -- 只有 updatedCount 与 ids 长度完全一致时，才能证明 ids 就是实际更新成功的集合；
+        -- 历史日志的 ids 可能是提交的全部 ID，含未命中的他店 ID，不能按交集放行。
+        AND l."after_state"->'updatedCount' = to_jsonb(
+          CASE WHEN jsonb_typeof(l."after_state"->'ids') = 'array'
+            THEN jsonb_array_length(l."after_state"->'ids')
+          END
+        )
         AND EXISTS (
           SELECT 1
-          FROM jsonb_array_elements_text(l."after_state"->'ids') AS housing_id
+          FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(l."after_state"->'ids') = 'array'
+              THEN l."after_state"->'ids'
+              ELSE '[]'::jsonb
+            END
+          ) AS housing_id
           WHERE housing_id::uuid IN (${idList})
         )
     `);
@@ -1163,24 +1175,28 @@ export class CrmService {
     tenant: TenantContext,
     memberId: string,
   ): Promise<void> {
+    // 先按公司取出员工（含停用 / 离职），先判断工作门店范围，再判断是否在职。
+    // 这样他店人员的在职 / 停用状态不会通过 403 与 400 的差异暴露出来。
     const member = await tx.companyMember.findFirst({
       where: {
         id: memberId,
         companyId: tenant.companyId,
-        employmentStatus: { in: ['ACTIVE', 'PROBATION'] },
-        isDisabled: false,
       },
-      select: { id: true, storeId: true },
+      select: { id: true, storeId: true, employmentStatus: true, isDisabled: true },
     });
     if (!member) {
       throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员不存在或已停用');
     }
     // 当前登录人自己不受工作门店限制：默认业务员可能就是主店员工，允许继续登记到当前工作店。
-    if (memberId === tenant.memberId) return;
-    // 公司角色切到单店后也必须与当前工作范围相交，不能因角色身份直接放行他店员工。
-    const allowedStores = resolveAllowedStoreIds(tenant);
-    if (allowedStores !== null && !allowedStores.includes(member.storeId)) {
-      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '所选业务员超出当前数据权限范围');
+    if (memberId !== tenant.memberId) {
+      // 公司角色切到单店后也必须与当前工作范围相交，不能因角色身份直接放行他店员工。
+      const allowedStores = resolveAllowedStoreIds(tenant);
+      if (allowedStores !== null && !allowedStores.includes(member.storeId)) {
+        throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '所选业务员超出当前数据权限范围');
+      }
+    }
+    if (!['ACTIVE', 'PROBATION'].includes(member.employmentStatus) || member.isDisabled) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '所选业务员不存在或已停用');
     }
   }
 
@@ -1377,6 +1393,9 @@ export class CrmService {
           ...(!nextLogs && input.followUpNow ? { followUpAt: new Date() } : {}),
         },
       });
+      // 写后按最新归属重新核对行级范围：SELF 用户若在同一次编辑中把房源交给别人，
+      // 更新后的行已经不在自己范围内，不能再借更新响应带回报价等业务数据。
+      await this.assertReserveHousingInScope(tx, tenant, updated.id);
       return {
         id: updated.id,
         businessType: updated.businessType,
@@ -2343,18 +2362,6 @@ export class CrmService {
         select: { id: true, storeId: true, employmentStatus: true, isDisabled: true },
       });
       const memberById = new Map(members.map((member) => [member.id, member]));
-      // 新业务员 / 新跟进人必须与单条改派、候选使用同一份资格：在职或试用、未停用。
-      const unqualifiedWriteTarget = writeMemberIds.some((id) => {
-        const member = memberById.get(id);
-        return !member || !['ACTIVE', 'PROBATION'].includes(member.employmentStatus) || member.isDisabled;
-      });
-      if (unqualifiedWriteTarget) {
-        throw new DomainHttpException(
-          HttpStatus.BAD_REQUEST,
-          ERROR_CODES.VALIDATION_ERROR,
-          '所选业务员或跟进人不存在或已停用',
-        );
-      }
       // 原业务员只用于按历史归属筛选 / 移交，允许其已离职或停用，但仍须属于当前企业。
       if (input.oldSalesmanMemberId && !memberById.has(input.oldSalesmanMemberId)) {
         throw new DomainHttpException(
@@ -2388,6 +2395,8 @@ export class CrmService {
 
       // 目标线索先按范围判 404，再做写入员工的跨店校验；避免他店线索被他店员工探测。
       // 新业务员与跟进人是本次写入值，必须落在当前工作范围相交的门店集合内（自己除外）。
+      // 门店范围先于在职状态判断：他店员工无论在职、停用还是离职，都统一返回 403，
+      // 不能通过 403 / 400 的差异暴露候选名单之外的人员资格。
       const allowedStores = resolveAllowedStoreIds(tenant);
       if (allowedStores !== null) {
         const storeCheckedIds = new Set(writeMemberIds.filter((id) => id !== tenant.memberId));
@@ -2403,6 +2412,19 @@ export class CrmService {
         }
       }
 
+      // 新业务员 / 新跟进人必须与单条改派、候选使用同一份资格：在职或试用、未停用。
+      const unqualifiedWriteTarget = writeMemberIds.some((id) => {
+        const member = memberById.get(id);
+        return !member || !['ACTIVE', 'PROBATION'].includes(member.employmentStatus) || member.isDisabled;
+      });
+      if (unqualifiedWriteTarget) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '所选业务员或跟进人不存在或已停用',
+        );
+      }
+
       const resolvedFollowerId =
         input.newFollowerMemberId !== undefined ? input.newFollowerMemberId : input.newSalesmanMemberId;
 
@@ -2411,10 +2433,15 @@ export class CrmService {
       if (target === 'HOUSING') {
         const rows = await tx.reserveHousing.updateManyAndReturn({
           where: {
-            companyId: tenant.companyId,
-            deletedAt: null,
-            id: { in: uniqueIds },
-            ...(input.oldSalesmanMemberId ? { salesmanMemberId: input.oldSalesmanMemberId } : {}),
+            AND: [
+              housingScope,
+              {
+                companyId: tenant.companyId,
+                deletedAt: null,
+                id: { in: uniqueIds },
+                ...(input.oldSalesmanMemberId ? { salesmanMemberId: input.oldSalesmanMemberId } : {}),
+              },
+            ],
           },
           data: {
             salesmanMemberId: input.newSalesmanMemberId,
@@ -2427,10 +2454,15 @@ export class CrmService {
       } else {
         const rows = await tx.reserveCustomer.updateManyAndReturn({
           where: {
-            companyId: tenant.companyId,
-            deletedAt: null,
-            id: { in: uniqueIds },
-            ...(input.oldSalesmanMemberId ? { salesmanMemberId: input.oldSalesmanMemberId } : {}),
+            AND: [
+              customerScope,
+              {
+                companyId: tenant.companyId,
+                deletedAt: null,
+                id: { in: uniqueIds },
+                ...(input.oldSalesmanMemberId ? { salesmanMemberId: input.oldSalesmanMemberId } : {}),
+              },
+            ],
           },
           data: {
             salesmanMemberId: input.newSalesmanMemberId,
@@ -2480,6 +2512,8 @@ export class CrmService {
         target,
         targetType: input.targetType ?? (target === 'HOUSING' ? 'RESERVE_HOUSING' : 'RESERVE_CUSTOMER'),
         updatedCount,
+        // 返回实际更新成功的 ID，前端部分批次失败时据此只重试剩余项，避免重复写入。
+        updatedIds,
         oldSalesmanMemberId: input.oldSalesmanMemberId ?? null,
         newSalesmanMemberId: input.newSalesmanMemberId,
         newFollowerMemberId: resolvedFollowerId ?? null,

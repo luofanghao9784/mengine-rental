@@ -79,6 +79,11 @@ export interface ReserveHousingFormState {
    */
   detailInfoOriginal?: ReserveHousingDetailInfoValues;
   trusteeshipInfoOriginal?: ReserveHousingTrusteeshipInfoValues;
+  /**
+   * 编辑打开时按同一套请求体规则生成的完整快照。保存时只提交与快照不同的键，
+   * 避免只改备注却把打开草稿时的过期报价、业务员等字段整包写回。
+   */
+  originalPayload?: Record<string, unknown>;
 }
 
 export const EMPTY_DETAIL_INFO: ReserveHousingDetailInfoValues = {
@@ -175,6 +180,7 @@ export { REDACTED_MONEY };
  * 编辑模式只带表单真有输入框的字段：
  * - `areaName` / `businessAreaName` 表单没有输入框，任何模式都不带，避免编辑一次清掉这两列；
  * - `expectedPriceUnchanged` 为真时不带 `expectedPrice`（B1：无权看价的人改别的字段不该清报价）；
+ * - 编辑打开时带了 `originalPayload` 的，保存时只提交与之不同的字段，避免过期草稿整包回写；
  * - 电话留空表示不改，不带 `ownerPhone`；
  * - `keyNote` 保留旧值，不因本次表单没有输入框而被清空。
  */
@@ -244,10 +250,20 @@ export function buildReserveHousingFormBody(
   };
 
   if (mode === 'edit') {
-    return {
+    const editBody: Record<string, unknown> = {
       ...shared,
       ...(form.ownerPhone.trim() ? { ownerPhone: form.ownerPhone.trim() } : {}),
     };
+    // 与打开草稿时的快照逐键比较，只保留实际改动过的字段；
+    // 这样只改备注时不会把过期报价、业务员等整包写回。
+    if (form.originalPayload) {
+      for (const key of Object.keys(editBody)) {
+        if (JSON.stringify(editBody[key]) === JSON.stringify(form.originalPayload[key])) {
+          delete editBody[key];
+        }
+      }
+    }
+    return editBody;
   }
   return {
     ...shared,

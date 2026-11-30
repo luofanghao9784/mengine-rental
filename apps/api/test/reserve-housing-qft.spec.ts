@@ -1089,6 +1089,49 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     }
   });
 
+  it('SELF 用户编辑中交出归属后，更新响应不得返回已不在范围内的报价', async () => {
+    const selfPriceToken = await createRole({
+      label: 'R12自身看价',
+      account: `test.rh.r12.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'SELF',
+      authCodes: ['lease:housing:view', 'lease:housing:write'],
+      fieldMaskingConfig: { viewHouseJoePrice: true },
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const selfPriceMemberId = roleMemberIds['R12自身看价'];
+    const created = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z12 交出归属 ${tag}`,
+      salesmanMemberId: selfPriceMemberId,
+      expectedPrice: '1800.00',
+    });
+
+    // 打开编辑前，房源由本人负责，报价可见。
+    const before = await req('GET', `/api/v1/crm/reserve-housings/${created.id}`, { token: selfPriceToken });
+    expect(before.status).toBe(200);
+    expect(before.json.data.expectedPrice).toBe('1800.00');
+
+    // 同一次编辑把业务员交给同店其他人：更新后的行已不在 SELF 范围内，
+    // 不能再借更新响应返回报价（此时再读该房源也会 404）。
+    const handoff = await req('PATCH', `/api/v1/crm/reserve-housings/${created.id}`, {
+      token: selfPriceToken,
+      body: { salesmanMemberId: roleMemberIds['R6无金额'] },
+    });
+    expect(handoff.status).toBe(404);
+    expect(JSON.stringify(handoff.json).includes('1800.00')).toBe(false);
+
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    // 响应拒绝时整个更新回滚，不能留下“已经交出但响应没说”的半完成状态。
+    expect(raw.salesmanMemberId).toBe(selfPriceMemberId);
+    const after = await req('GET', `/api/v1/crm/reserve-housings/${created.id}`, { token: selfPriceToken });
+    expect(after.status).toBe(200);
+    expect(after.json.data.expectedPrice).toBe('1800.00');
+  });
+
   it('B1 无金额权限的角色直接 PATCH 新底价 → 403，库不变', async () => {
     const created = await createReserveHousing(r4SelfToken, {
       propertyAddress: `测试-勿用 小区U 盲写 ${tag}`,
@@ -2154,6 +2197,68 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(JSON.stringify(pudongLogs.json)).not.toContain(batchLog.id);
   });
 
+  it('旧批量日志 ids 含未命中的他店 ID 时，受限查询不得按交集放行', async () => {
+    const xuhui = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 小区Z9 旧日志证明徐汇 ${tag}`,
+    });
+    const xuhuiProvable = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storeXuhui,
+      propertyAddress: `测试-勿用 小区Z9 旧日志可证明徐汇 ${tag}`,
+    });
+    const pudong = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z9 旧日志未命中浦东 ${tag}`,
+    });
+
+    const base = {
+      companyId: DEMO_IDS.companyAlpha,
+      entityType: 'ReserveHousing',
+      actionCode: 'CRM_RESERVE_HOUSING_BATCH_SALESMAN',
+      actorMemberId: DEMO_IDS.memberAlphaAdmin,
+    };
+    // 旧日志形态：ids 是提交的全部 ID，updatedCount 才是实际命中数。
+    // updatedCount 与 ids 长度不一致时无法证明“实际命中范围”，整批都不得作为交集放行。
+    const unproven = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financialAuditLog.create({
+        data: {
+          ...base,
+          entityId: roleMemberIds['R3店长'],
+          afterState: { ids: [xuhui.id, pudong.id], updatedCount: 1 },
+          createdAt: new Date('2026-11-25T10:00:00.000Z'),
+        },
+      }),
+    );
+    // 可证明批次：所有 ids 都是实际更新成功的行，仍应按本店可见房源放行。
+    const provable = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.financialAuditLog.create({
+        data: {
+          ...base,
+          entityId: roleMemberIds['R3店长'],
+          afterState: { ids: [xuhuiProvable.id], updatedCount: 1 },
+          createdAt: new Date('2026-11-25T10:00:01.000Z'),
+        },
+      }),
+    );
+
+    const logs = async (token: string) =>
+      req('GET', '/api/v1/crm/reserve-housings/operation-logs?action=CRM_RESERVE_HOUSING_BATCH_SALESMAN&pageSize=100', {
+        token,
+      });
+    const idsOf = (json: { data: Array<{ id: string }> }) => json.data.map((row) => row.id);
+
+    const xuhuiLogs = await logs(r3StoreMgrToken);
+    expect(xuhuiLogs.status).toBe(200);
+    expect(idsOf(xuhuiLogs.json).filter((id) => id === provable.id)).toEqual([provable.id]);
+    expect(idsOf(xuhuiLogs.json).includes(unproven.id)).toBe(false);
+    expect(JSON.stringify(xuhuiLogs.json).includes(unproven.id)).toBe(false);
+
+    // 浦东店即使旧日志 ids 里出现本店 ID，也不能证明该行实际被改，同样不得放行。
+    const pudongLogs = await logs(r6NoAmountToken);
+    expect(pudongLogs.status).toBe(200);
+    expect(idsOf(pudongLogs.json).includes(unproven.id)).toBe(false);
+  });
+
   it('R2 公司角色切到单店后，不带筛选打开操作日志也看不到他店记录', async () => {
     const pudong = await createReserveHousing(adminToken, {
       storeId: DEMO_IDS.storePudong,
@@ -2310,6 +2415,147 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
     );
     expect(raw.salesmanMemberId).not.toBe(roleMemberIds['R3店长']);
+  });
+
+  it('他店目标人员统一按范围返回 403，不因停用 / 离职差异暴露资格', async () => {
+    await createRole({
+      label: 'R13他店停用',
+      account: `test.rh.r13.${tag}@demo.local`,
+      storeId: DEMO_IDS.storeXuhui,
+      departmentId: DEMO_IDS.deptAlphaXuhui,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view'],
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storeXuhui] },
+    });
+    const disabledOtherStoreId = roleMemberIds['R13他店停用'];
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.update({ where: { id: disabledOtherStoreId }, data: { isDisabled: true } });
+    });
+
+    const switched = await req('PUT', '/api/v1/auth/work-context', {
+      token: r2FinanceToken,
+      body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+    });
+    expect(switched.status).toBe(200);
+
+    const visible = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z8 范围外资格 ${tag}`,
+    });
+
+    // 本店可见房源指定徐汇目标：在职的 R3 与已停用的 R13 都必须是 403，
+    // 不能先按全公司判断在职 / 停用再返回 400，从而暴露候选名单外的他店人员状态。
+    for (const targetId of [roleMemberIds['R3店长'], disabledOtherStoreId]) {
+      const patch = await req('PATCH', `/api/v1/crm/reserve-housings/${visible.id}`, {
+        token: r2FinanceToken,
+        body: { salesmanMemberId: targetId },
+      });
+      expect(patch.status).toBe(403);
+      const batch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: r2FinanceToken,
+        body: {
+          targetType: 'RESERVE_HOUSING',
+          ids: [visible.id],
+          newSalesmanMemberId: targetId,
+        },
+      });
+      expect(batch.status).toBe(403);
+    }
+
+    const untouched = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: visible.id } }),
+    );
+    expect(untouched.salesmanMemberId).not.toBe(roleMemberIds['R3店长']);
+    expect(untouched.salesmanMemberId).not.toBe(disabledOtherStoreId);
+  });
+
+  it('批量改派在同批另一笔改派移出行级范围后不得覆盖新归属', async () => {
+    const selfBatchToken = await createRole({
+      label: 'R14自身批改',
+      account: `test.rh.r14.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'SELF',
+      authCodes: ['lease:housing:view', 'lease:housing:write', 'reserve_housing_batch_saleman'],
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const selfMemberId = roleMemberIds['R14自身批改'];
+    const first = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z17 并发第一套 ${tag}`,
+      salesmanMemberId: selfMemberId,
+    });
+    const second = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z17 并发第二套 ${tag}`,
+      salesmanMemberId: selfMemberId,
+    });
+    const concurrentOwnerId = roleMemberIds['R6无金额'];
+    const targetId = roleMemberIds['R2财务'];
+
+    let releaseLock!: () => void;
+    const lockReleased = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockUpdated!: () => void;
+    const lockUpdatedSignal = new Promise<void>((resolve) => {
+      lockUpdated = resolve;
+    });
+    const lockTx = prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "reserve_housings" WHERE "id" = ${second.id}::uuid FOR UPDATE`;
+      await tx.reserveHousing.update({
+        where: { id: second.id },
+        data: { salesmanMemberId: concurrentOwnerId },
+      });
+      lockUpdated();
+      await lockReleased;
+    });
+    await lockUpdatedSignal;
+
+    // 计数发生在锁事务提交前，仍能看到第二条属于当前 SELF 用户；随后实际更新会被行锁挡住。
+    const request = req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+      token: selfBatchToken,
+      body: {
+        targetType: 'RESERVE_HOUSING',
+        ids: [first.id, second.id],
+        newSalesmanMemberId: targetId,
+      },
+    });
+
+    // 确认批量请求已经进入 UPDATE 并等待行锁，再提交另一笔改派，稳定复现两段语句之间的窗口。
+    const startedAt = Date.now();
+    let blocked = false;
+    while (Date.now() - startedAt < 3000) {
+      const waiting = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.$queryRaw<Array<{ count: bigint }>>`
+          SELECT count(*)::bigint AS "count"
+          FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock'
+            AND query ILIKE '%UPDATE%reserve_housings%'
+        `,
+      );
+      if ((waiting[0]?.count ?? 0n) > 0n) {
+        blocked = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(blocked).toBe(true);
+
+    releaseLock();
+    await lockTx;
+    const res = await request;
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json.data.updatedCount).toBe(1);
+
+    const [afterFirst, afterSecond] = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const a = await tx.reserveHousing.findUniqueOrThrow({ where: { id: first.id } });
+      const b = await tx.reserveHousing.findUniqueOrThrow({ where: { id: second.id } });
+      return [a, b] as const;
+    });
+    // 第一条仍在范围内，正常更新；第二条已被并发改派移出范围，不能被本次批量覆盖。
+    expect(afterFirst.salesmanMemberId).toBe(targetId);
+    expect(afterSecond.salesmanMemberId).toBe(concurrentOwnerId);
   });
 
   it('仅获某店分组权限时，业务员候选仍保留当前登录人本人', async () => {

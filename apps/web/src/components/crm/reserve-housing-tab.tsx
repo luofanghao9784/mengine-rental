@@ -492,9 +492,14 @@ export function ReserveHousingTab({
     setFormPlateType(row.plateType);
     // 接口在底价 / 押金不可见时返回占位符；此时表单显示空并锁定，保存时也不带该键。
     const { form, priceHidden, depositHidden } = buildReserveHousingEditFormState(row);
+    // 打开草稿时按同一套请求体规则记录快照，保存时只提交与快照不同的键。
+    const originalPayload = buildReserveHousingFormBody(
+      { form, businessType: row.businessType, plateType: row.plateType, mode: 'edit' },
+      { expectedPriceUnchanged: priceHidden },
+    );
     setExpectedPriceUnchanged(priceHidden);
     setTrusteeshipDepositHidden(depositHidden);
-    setFormState(form);
+    setFormState({ ...form, originalPayload });
     setFormOpen(true);
   };
 
@@ -669,10 +674,15 @@ export function ReserveHousingTab({
             .filter((row): row is NonNullable<typeof row> => Boolean(row))
         : [];
     const completeSelection = selectedIds.length > 0 && selectedRows.length === selectedIds.length;
-    const uniqueOldIds = Array.from(
-      new Set(selectedRows.map((row) => row.salesmanMemberId).filter((id): id is string => Boolean(id))),
-    );
-    const defaultOld = completeSelection && uniqueOldIds.length === 1 ? uniqueOldIds[0] : '';
+    // 只有每一条选中记录都属于同一个非空业务员时才回填默认原业务员。
+    // 勾选里混有未分配房源时留空（不限原业务员），否则服务端按旧业务员过滤会漏掉未分配记录。
+    const firstSalesman = selectedRows[0]?.salesmanMemberId ?? null;
+    const defaultOld =
+      completeSelection &&
+      firstSalesman !== null &&
+      selectedRows.every((row) => row.salesmanMemberId === firstSalesman)
+        ? firstSalesman
+        : '';
     const defaultNew = members.find((m) => m.id !== defaultOld)?.id || members[0]?.id || '';
     setBatchSalesmanForm({
       oldSalesmanMemberId: defaultOld,
@@ -721,28 +731,40 @@ export function ReserveHousingTab({
       return;
     }
     setBatchSalesmanSaving(true);
+    let updatedCount = 0;
+    const confirmedUpdatedIds: string[] = [];
     try {
-      let updatedCount = 0;
       // 契约上限 200：超过时按 200 拆批，逐批汇总成功数量，避免整批在进入服务前被 400 拒绝。
       for (const chunkIds of chunkBatchSalesmanIds(ids)) {
-        const res = await apiRequest<{ updatedCount: number }>('/api/v1/crm/reserve-housings/batch-salesman', {
-          method: 'POST',
-          body: buildBatchSalesmanBody({
-            targetType: 'RESERVE_HOUSING',
-            ids: chunkIds,
-            newSalesmanMemberId: form.newSalesmanMemberId,
-            newFollowerMemberId: form.newFollowerMemberId || undefined,
-            oldSalesmanMemberId: form.oldSalesmanMemberId || undefined,
-          }),
-        });
+        const res = await apiRequest<{ updatedCount: number; updatedIds?: string[] }>(
+          '/api/v1/crm/reserve-housings/batch-salesman',
+          {
+            method: 'POST',
+            body: buildBatchSalesmanBody({
+              targetType: 'RESERVE_HOUSING',
+              ids: chunkIds,
+              newSalesmanMemberId: form.newSalesmanMemberId,
+              newFollowerMemberId: form.newFollowerMemberId || undefined,
+              oldSalesmanMemberId: form.oldSalesmanMemberId || undefined,
+            }),
+          },
+        );
         updatedCount += res.data.updatedCount;
+        confirmedUpdatedIds.push(...(res.data.updatedIds ?? chunkIds));
       }
       setBatchSalesmanOpen(false);
       setSelectedIds([]);
       onNotice(`批量修改业务员成功：已转移 ${updatedCount} 条储备房源`);
       await onRefresh();
     } catch (err) {
-      setModalError((err as Error).message);
+      // 部分批次已成功：保留未确认成功的项，刷新实际状态后只让用户重试剩余项。
+      const confirmed = new Set(confirmedUpdatedIds);
+      const remainingIds = ids.filter((id) => !confirmed.has(id));
+      setSelectedIds(remainingIds);
+      await onRefresh();
+      setModalError(
+        `${(err as Error).message}；已成功转移 ${confirmed.size} 条，剩余 ${remainingIds.length} 条未完成，请仅重试剩余项`,
+      );
     } finally {
       setBatchSalesmanSaving(false);
     }
