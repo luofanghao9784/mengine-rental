@@ -223,6 +223,18 @@ export class CrmController {
     );
   }
 
+  @Post('reserve-housings/filter-summary')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  verifyReserveHousingTransferCandidates(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(BatchTransferReserveHousingSalesmanSchema.pick({ ids: true, filters: true, oldSalesmanMemberId: true })))
+    body: Pick<ReturnType<typeof BatchTransferReserveHousingSalesmanSchema.parse>, 'ids' | 'filters' | 'oldSalesmanMemberId'>,
+  ) {
+    return this.crmService.verifyReserveHousingTransferCandidates(tenant, body);
+  }
+
   /** 操作日志：只读本模块实体的审计流水。 */
   @Get('reserve-housings/operation-logs')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
@@ -271,13 +283,18 @@ export class CrmController {
 
   @Post('reserve-housings/batch-salesman/receipt')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission(AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
   async verifyReserveHousingTransferReceipt(
     @CurrentTenant() tenant: TenantContext,
     @Body(new ZodValidationPipe(BatchTransferReserveHousingSalesmanSchema))
     body: ReturnType<typeof BatchTransferReserveHousingSalesmanSchema.parse>,
+    @Query('includeResult') includeResult?: string,
   ) {
     const receipt = await this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', body, true);
+    if (receipt && includeResult === 'true') {
+      return { confirmed: true, updatedCount: receipt.updatedCount, updatedIds: receipt.updatedIds };
+    }
     return { confirmed: receipt !== null };
   }
 

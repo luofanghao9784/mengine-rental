@@ -214,11 +214,10 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     }
   });
 
-  it('转房请求体：挂牌金额归一、收房底价留空为 null（社区回退到列表第一个）', () => {
+  it('转房请求体：保留已选物业、挂牌金额归一、收房底价留空为 null', () => {
     expect(
       buildReserveHousingConvertBody(
-        { communityId: '', doorNumber: '608室', roomNumber: '整套', pricingAmount: '1800', ownerFloorPrice: '' },
-        '11111111-0005-4000-8000-000000000001',
+        { communityId: '11111111-0005-4000-8000-000000000001', doorNumber: '608室', roomNumber: '整套', pricingAmount: '1800', ownerFloorPrice: '' },
       ),
     ).toEqual({
       communityId: '11111111-0005-4000-8000-000000000001',

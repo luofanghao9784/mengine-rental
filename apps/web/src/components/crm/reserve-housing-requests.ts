@@ -192,11 +192,9 @@ export interface ReserveHousingConvertFormValues {
 /** 转正式房源的请求体。 */
 export function buildReserveHousingConvertBody(
   form: ReserveHousingConvertFormValues,
-  fallbackCommunityId: string | undefined,
 ): Record<string, unknown> {
   return {
     ...form,
-    communityId: form.communityId || fallbackCommunityId,
     pricingAmount: normalizeMoneyInput(form.pricingAmount),
     ownerFloorPrice: form.ownerFloorPrice.trim() ? normalizeMoneyInput(form.ownerFloorPrice) : null,
   };

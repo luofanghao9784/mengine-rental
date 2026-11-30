@@ -5,6 +5,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
+import { ApiClientError } from '@/lib/api';
 import type { ReserveHousingRow } from './crm-types';
 import { ReserveHousingTab } from './reserve-housing-tab';
 
@@ -437,6 +438,12 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(2);
 
     const convertForm = pricing.closest('form') as HTMLFormElement;
+    const communitySelect = convertForm.querySelector<HTMLButtonElement>('[aria-label="转正所属物业"]')!;
+    expect(communitySelect.textContent).toContain('请选择物业');
+    expect(convertForm.querySelector<HTMLInputElement>('input[aria-hidden="true"][required]')?.value).toBe('');
+    await act(async () => buttonByText(convertForm, '确认转正式房源').click());
+    expect(apiRequest.mock.calls.some(([url]) => typeof url === 'string' && url.endsWith('/convert'))).toBe(false);
+    await pickSelectOption(convertForm, '转正所属物业', communitiesMock[0]!.id);
     await act(async () => {
       buttonByText(convertForm, '确认转正式房源').click();
     });
@@ -448,6 +455,24 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(convertCall).toBeTruthy();
     const body = convertCall?.[1]?.body as Record<string, unknown>;
     expect(body.ownerFloorPrice).toBeNull();
+    expect(body.communityId).toBe(communitiesMock[0]!.id);
+  });
+
+  it('已关联的储备房源转正时沿用关联物业，并显示同名物业的地址', async () => {
+    communitiesMock = [
+      { id: '11111111-0005-4000-8000-000000000001', communityName: '同名小区', address: '一号院' },
+      { id: '11111111-0005-4000-8000-000000000002', communityName: '同名小区', address: '二号院' },
+    ];
+    housingPageMock = { items: [{ ...APPROVED_ROW, propertyCommunityId: communitiesMock[1]!.id }], total: 1 };
+    ({ container, root } = renderTab());
+    await act(async () => buttonByText(container!, '转正式').click());
+    const select = document.body.querySelector<HTMLButtonElement>('[aria-label="转正所属物业"]')!;
+    expect(select.textContent).toContain('同名小区（二号院）');
+    await act(async () => select.click());
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options.map((option) => option.textContent?.trim())).toEqual(['请选择物业', '同名小区（一号院）', '同名小区（二号院）']);
+    expect(options.find((option) => option.getAttribute('aria-selected') === 'true')?.getAttribute('data-value'))
+      .toBe(communitiesMock[1]!.id);
   });
 
   it('待采集入口只提示待采集，不发起写请求', async () => {
@@ -979,8 +1004,16 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     const onNotice = vi.fn();
     const onRefresh = vi.fn(async () => undefined);
     let failedOnce = false;
+    let canReadReceipt = true;
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
-      if (url === '/api/v1/crm/reserve-housings/filter-summary') {
+      if (url.includes('/batch-salesman/receipt')) {
+        const batchIds = opts?.body?.ids as string[];
+        if (!canReadReceipt && batchIds.length === 200) throw new ApiClientError(403, 'FORBIDDEN', '权限已撤销');
+        return { data: batchIds.length === 200
+          ? { confirmed: true, updatedCount: batchIds.length, updatedIds: batchIds }
+          : { confirmed: false } };
+      }
+      if (url === '/api/v1/crm/reserve-housings/filter-summary' && opts?.method === 'POST') {
         return { data: filterSummaryMock };
       }
       if (opts?.method === 'POST' && url.includes('batch-salesman')) {
@@ -1011,7 +1044,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
 
     const batchCalls = () =>
       apiRequest.mock.calls.filter(
-        ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+        ([url]) => url === '/api/v1/crm/reserve-housings/batch-salesman',
       );
     expect(batchCalls()).toHaveLength(2);
 
@@ -1023,6 +1056,14 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(4);
     const restoredForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
     expect(restoredForm.textContent).toMatch(/确认上次操作的剩余批次/);
+    expect(restoredForm.textContent).toMatch(/已成功转移\s*200\s*条/);
+    canReadReceipt = false;
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    expect(restoredForm.textContent).not.toContain('已成功转移');
+    expect(restoredForm.textContent).toContain('已保留原批次');
+    expect(buttonByText(restoredForm, '确认批量修改').disabled).toBe(true);
+    canReadReceipt = true;
+    await act(async () => buttonByText(restoredForm, '重新核验').click());
     await act(async () => {
       buttonByText(restoredForm, '确认批量修改').click();
     });
@@ -1390,9 +1431,10 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     sessionStorage.clear();
 
     // 场景 B：当前恢复键存在旧计划但当前列表 / 摘要已找不到该房源（如后台刚撤销分组授权），
-    // 打开弹窗时必须先向服务端核验权限，核验不通过则直接清除且绝不展示旧 skippedIds。
+    // 打开弹窗先核验首批回执，再核验候选；本次无法继续时应由用户明确结束。
     let resolveVerify!: (value: unknown) => void;
     apiRequest.mockImplementation(async (url: string) => {
+      if (url.includes('/batch-salesman/receipt')) return { data: { confirmed: false } };
       if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/filter-summary')) {
         return await new Promise((resolve) => {
           resolveVerify = resolve;
@@ -1430,6 +1472,8 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(4);
     expect(batchForm.textContent?.includes(REVOKED_SKIPPED_ID)).toBe(false);
     expect(batchForm.textContent?.includes('原未完成移交计划无法恢复')).toBe(true);
+    expect(sessionStorage.getItem(currentKey)).not.toBeNull();
+    await act(async () => buttonByText(batchForm, '结束本次移交').click());
     expect(sessionStorage.getItem(currentKey)).toBeNull();
 
     act(() => root!.unmount());
@@ -1447,6 +1491,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
       }),
     );
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (url.includes('/batch-salesman/receipt')) return { data: { confirmed: false } };
       if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/filter-summary')) {
         return { data: { items: [{ id: HOUSING_ID }] } };
       }
@@ -1468,7 +1513,7 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     await settle(8);
 
     const legacyCall = apiRequest.mock.calls.find(
-      ([url, opts]) => typeof url === 'string' && url.includes('batch-salesman') && opts?.method === 'POST',
+      ([url, opts]) => url === '/api/v1/crm/reserve-housings/batch-salesman' && opts?.method === 'POST',
     );
     expect(legacyCall?.[1]?.body?.operationId).toBe(LEGACY_OP);
     expect(legacyCall?.[1]?.body?.ids).toEqual([HOUSING_ID]);
@@ -1495,12 +1540,12 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     let verifyFailed = false;
     apiRequest.mockImplementation(async (url: string, opts?: { body?: { ids: string[] } }) => {
       if (url.endsWith('/filter-summary')) return { data: { items: [{ id: CROSS_PAGE_ID }] } };
-      if (url === `${path}/receipt`) {
+      if (url === path + '/receipt?includeResult=true') {
         if (!verifyFailed) {
           verifyFailed = true;
           throw new Error('回执查询网络错误');
         }
-        return { data: { confirmed: true } };
+        return { data: { confirmed: true, updatedCount: 1, updatedIds: [HOUSING_ID] } };
       }
       const ids = opts?.body?.ids ?? [];
       return { data: { updatedCount: ids.length, updatedIds: ids } };
@@ -1514,11 +1559,14 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     expect(form.textContent).toContain('已保留原批次');
     expect((buttonByText(form, '确认批量修改') as HTMLButtonElement).disabled).toBe(true);
     expect(sessionStorage.getItem(storageKey)).toBe(plan);
-    expect(apiRequest).toHaveBeenCalledWith('/api/v1/crm/reserve-housings/filter-summary');
+    expect(apiRequest).not.toHaveBeenCalledWith('/api/v1/crm/reserve-housings/filter-summary', expect.anything());
     expect(apiRequest.mock.calls.filter(([url]) => url === path)).toHaveLength(0);
 
     await act(async () => buttonByText(form, '重新核验').click());
     await settle(4);
+    expect(apiRequest).toHaveBeenCalledWith('/api/v1/crm/reserve-housings/filter-summary', {
+      method: 'POST', body: { ids: [CROSS_PAGE_ID], filters: undefined, oldSalesmanMemberId: undefined },
+    });
     expect(form.textContent).toContain('确认上次操作的剩余批次');
     await act(async () => buttonByText(form, '确认批量修改').click());
     await settle(6);
