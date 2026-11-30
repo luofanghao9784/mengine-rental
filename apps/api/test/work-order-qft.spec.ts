@@ -246,6 +246,33 @@ describe('维修保洁对齐全房通', () => {
     expect(res.status).toBe(200);
   }
 
+  async function createHistoricalCreditPostApproval(currentId: string, address?: string) {
+    const id = randomUUID();
+    return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const current = await tx.approvalInstance.findUniqueOrThrow({ where: { id: currentId } });
+      return tx.approvalInstance.create({
+        data: {
+          id,
+          companyId: current.companyId,
+          approvalNo: `SP-GDZ-HIST-${id.slice(0, 12)}`,
+          bizScene: current.bizScene,
+          bizEntityType: current.bizEntityType,
+          bizEntityId: current.bizEntityId,
+          requiredAuthCode: current.requiredAuthCode,
+          storeId: current.storeId,
+          applicantMemberId: current.applicantMemberId,
+          auditStatus: 'PENDING',
+          payloadSnapshot: {
+            ...(current.payloadSnapshot as Record<string, string>),
+            ...(address === undefined ? {} : { address }),
+            creditPostApprovalId: id,
+          },
+        },
+        select: { id: true },
+      });
+    });
+  }
+
   async function createStaff(input: {
     key: string;
     roleName: string;
@@ -4094,6 +4121,15 @@ describe('维修保洁对齐全房通', () => {
       expect(applied.status).toBe(200);
       const oldApprovalId = (applied.json?.data as { approvalId: string }).approvalId;
 
+      // 模拟历史实例的快照恰好等于改回后的门牌，但当前工单绑定的是另一笔申请。
+      const currentAddress = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        const room = await tx.room.findUniqueOrThrow({
+          where: { id: housing.roomId },
+          include: { housing: { include: { community: true } } },
+        });
+        return `${room.housing.community.communityName} ${newDoor} ${room.roomNumber}`;
+      });
+      const historical = await createHistoricalCreditPostApproval(oldApprovalId, currentAddress);
       const housingVersion = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
         tx.housing.findUnique({ where: { id: housing.housingId }, select: { version: true } }),
       );
@@ -4115,6 +4151,10 @@ describe('维修保洁对齐全房通', () => {
       expect(afterChange?.orderStatus).toBe('SUBMITTED');
       expect(afterChange?.creditPostStatus).toBe('WAIVED');
       expect(afterChange?.creditPostApprovalId).toBeNull();
+      const historicalAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.approvalInstance.findUniqueOrThrow({ where: { id: historical.id }, select: { auditStatus: true } }),
+      );
+      expect(historicalAfter.auditStatus).toBe('CANCELLED');
 
       const reapplied = await req('POST', `/api/v1/work-orders/${id}/post-to-finance`, {
         token: adminToken,
@@ -4978,6 +5018,7 @@ describe('维修保洁对齐全房通', () => {
       });
       expect(orphanInit.status).toBe(200);
       const staleOrphanApprovalId = (orphanInit.json?.data as { approvalId: string }).approvalId;
+      const historicalOrphan = await createHistoricalCreditPostApproval(staleOrphanApprovalId);
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
         tx.approvalInstance.update({
           where: { id: staleOrphanApprovalId },
@@ -5001,6 +5042,10 @@ describe('维修保洁对齐全房通', () => {
         creditPostStatus: 'PENDING_POST',
         creditPostApprovalId: newOrphanApprovalId,
       });
+      const historicalOrphanAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.approvalInstance.findUniqueOrThrow({ where: { id: historicalOrphan.id }, select: { auditStatus: true } }),
+      );
+      expect(historicalOrphanAfter.auditStatus).toBe('CANCELLED');
     } finally {
       await putAuditGatePayload(originalGate);
     }
@@ -5058,6 +5103,14 @@ describe('维修保洁对齐全房通', () => {
       storeId: DEMO_IDS.storeXuhui,
       visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
       authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+    await createStaff({
+      key: 'dview',
+      roleName: '跨店可见无工单管理权限',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      visibleStoreIds: [DEMO_IDS.storePudong, DEMO_IDS.storeXuhui],
+      authCodes: [AUTH_CODES.LEASE_HOUSING_VIEW],
     });
 
     const pudongCase = await createHousing(DEMO_IDS.storePudong, `测试-勿用 浦东交接${stamp}`);
@@ -5124,6 +5177,20 @@ describe('维修保洁对齐全房通', () => {
       body: { successorMemberId: memberIds.r14, leaveDate: '2026-11-30' },
     });
     expect(missingXuhuiSucc.status).toBe(409);
+    const defaultWithoutPermission = await req('POST', `/api/v1/org/members/${memberIds.dc1}/resign-transfer`, {
+      token: adminToken,
+      body: { successorMemberId: memberIds.dview, leaveDate: '2026-11-30' },
+    });
+    expect(defaultWithoutPermission.status).toBe(409);
+    const storeWithoutPermission = await req('POST', `/api/v1/org/members/${memberIds.dc1}/resign-transfer`, {
+      token: adminToken,
+      body: {
+        successorMemberId: memberIds.r14,
+        workOrderStoreSuccessors: { [DEMO_IDS.storeXuhui]: memberIds.dview },
+        leaveDate: '2026-11-30',
+      },
+    });
+    expect(storeWithoutPermission.status).toBe(409);
     const [d1StillActive, woP1RolledBack, woX1RolledBack] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       Promise.all([
         tx.companyMember.findUniqueOrThrow({ where: { id: memberIds.dc1 }, select: { employmentStatus: true } }),

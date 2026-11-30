@@ -248,27 +248,16 @@ export async function cancelRoomCreditPostApprovals(tx: Prisma.TransactionClient
     const isBoundPending =
       order.creditPostStatus === 'PENDING_POST' &&
       (order.creditPostApprovalId === null || order.creditPostApprovalId === approval.id);
-    if (snapshotMismatch || isBoundPending) {
+    // 有明确绑定时，其他实例无法回写，即使历史门牌与当前门牌一致也应收结。
+    const isSuperseded = order.creditPostApprovalId !== null && order.creditPostApprovalId !== approval.id;
+    if (snapshotMismatch || isBoundPending || isSuperseded) {
       invalidatedApprovalIds.push(approval.id);
     }
   }
 
-  const invalidatedSet = new Set(invalidatedApprovalIds);
-  const remainingPendingByOrder = new Map<string, number>();
-  for (const approval of pendingApprovals) {
-    if (invalidatedSet.has(approval.id)) continue;
-    remainingPendingByOrder.set(
-      approval.bizEntityId,
-      (remainingPendingByOrder.get(approval.bizEntityId) ?? 0) + 1,
-    );
-  }
-
+  // 已复核的待入账工单，其当前及残留待批实例都已列入收结范围。
   const orderIdsToWaive = verifiedOrders
-    .filter(
-      (order) =>
-        order.creditPostStatus === 'PENDING_POST' &&
-        (remainingPendingByOrder.get(order.id) ?? 0) === 0,
-    )
+    .filter((order) => order.creditPostStatus === 'PENDING_POST')
     .map((order) => order.id);
 
   if (orderIdsToWaive.length > 0) {

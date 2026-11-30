@@ -460,6 +460,10 @@ export class OperationsService {
     const currentDirection = workOrderBillDirection(order.responsibility);
     const staleIds = pending
       .filter((approval) => {
+        // 当前绑定存在时，历史实例即使快照一致也无法回写，不能拦截重新申请。
+        if (order.creditPostApprovalId !== null && order.creditPostApprovalId !== approval.id) {
+          return true;
+        }
         const snap =
           approval.payloadSnapshot && typeof approval.payloadSnapshot === 'object' && !Array.isArray(approval.payloadSnapshot)
             ? (approval.payloadSnapshot as Record<string, unknown>)

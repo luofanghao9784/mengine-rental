@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
+  AUTH_CODES,
   CORE_BIZ_TYPES,
   ERROR_CODES,
   QFT_PERMISSION_MODULES,
@@ -709,6 +710,10 @@ export class IamService {
               deletedAt: true,
               isSuperManager: true,
               dataRange: true,
+              permissions: {
+                where: { authCode: AUTH_CODES.WORKORDER_REPAIR_MANAGE },
+                select: { authCode: true },
+              },
               visibleRangePolicy: { select: { canSeeCityIds: true, canSeeStoreIds: true } },
             },
           },
@@ -804,10 +809,12 @@ export class IamService {
         }
         if (order.dispatcher_member_id === memberId) {
           const orderStore = storeMap.get(order.store_id) ?? null;
+          const { position } = orderSuccessor;
+          const hasDispatchPermission = position.isSuperManager || position.permissions.length > 0;
           const canDispatchOrderStore = orderStore
             ? canMemberDispatchStore(orderSuccessor, orderStore)
-            : orderSuccessor.position.deletedAt === null && orderSuccessor.storeId === order.store_id;
-          if (!canDispatchOrderStore) {
+            : position.deletedAt === null && orderSuccessor.storeId === order.store_id;
+          if (!hasDispatchPermission || !canDispatchOrderStore) {
             throw new DomainHttpException(
               HttpStatus.CONFLICT,
               ERROR_CODES.CONFLICT,
