@@ -15,6 +15,7 @@ import {
   WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT,
   WorkOrderAccessNotice,
   WorkOrderViewTabs,
+  dispatchAssigneePlaceholder,
   initialDispatchAssigneeId,
   type WorkOrderFilterState,
   type WorkOrderMoreFilterState,
@@ -356,6 +357,9 @@ describe('维修 tab', () => {
     expect(rowCellText(view.host, '配件花费')).toBe('*** 元');
     expect(view.host.textContent?.includes('0.00元')).toBe(false);
     expect(view.host.textContent?.includes('0.00 元')).toBe(false);
+    // 榜单汇总必须用服务端值；两行各 1.00，整页不能出现错误的行合计 2.00。
+    expect(view.host.textContent?.includes('2.00元')).toBe(false);
+    expect(view.host.textContent?.includes('2.00 元')).toBe(false);
   });
 
   it('进展列只读展示已有文本，点击不打开编辑器、不发改进展请求', () => {
@@ -372,7 +376,7 @@ describe('维修 tab', () => {
               createdAt: '2026-11-28T01:02:00.000Z',
               description: '水管',
               orderStatus: 'SUBMITTED',
-              progressLabel: '入户没有电源，等待处理',
+              progressLabel: '等待物业确认处理方案',
               collectCost: '0.00',
               partsCost: '0.00',
             },
@@ -383,14 +387,14 @@ describe('维修 tab', () => {
     );
     root = view.root;
     const cell = view.host.querySelector('[data-work-order-progress-pending="true"]');
-    expect(cell?.textContent).toBe('入户没有电源，等待处理');
+    expect(cell?.textContent).toBe('等待物业确认处理方案');
     expect(cell?.getAttribute('title')).toBe('进展编辑待采集');
     expect(cell?.querySelector('input, textarea, select, button')).toBeNull();
     act(() => {
       cell?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(view.host.querySelector('[data-work-order-progress-pending="true"]')?.textContent).toBe(
-      '入户没有电源，等待处理',
+      '等待物业确认处理方案',
     );
     expect(view.host.querySelector('dialog')).toBeNull();
     // 筛选里没有进展下拉，也不把已采例句当成下拉选项。
@@ -401,6 +405,8 @@ describe('维修 tab', () => {
     const optionTexts = [...view.host.querySelectorAll('[role="option"]')].map((option) => option.textContent ?? '');
     for (const example of WORK_ORDER_PROGRESS_EXAMPLES_PENDING_QFT) {
       expect(optionTexts.some((text) => text.includes(example))).toBe(false);
+      // 已采例句只用于说明，不能以任何形式落进整页展示文本。
+      expect(view.host.textContent?.includes(example)).toBe(false);
     }
   });
 
@@ -650,6 +656,12 @@ describe('维修 tab', () => {
     expect(initialDispatchAssigneeId({ assigneeMemberId: 'member-b' })).toBe('member-b');
     expect(initialDispatchAssigneeId({ assigneeMemberId: null })).toBe('');
     expect(initialDispatchAssigneeId({})).toBe('');
+  });
+
+  it('派单弹窗未选人时文案与实际行为一致：有原执行人保留，没有则由当前操作者接单', () => {
+    expect(dispatchAssigneePlaceholder({ assigneeMemberId: 'member-b' })).toBe('保留原执行人');
+    expect(dispatchAssigneePlaceholder({ assigneeMemberId: null })).toBe('由当前操作者接单');
+    expect(dispatchAssigneePlaceholder({})).toBe('由当前操作者接单');
   });
 
   it('无工单权限时页面提示无工单权限', () => {

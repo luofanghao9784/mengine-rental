@@ -639,7 +639,15 @@ export class OperationsService {
       }
       await assertRoomOperationalInScope(tx, tenant, room.id, 'Room not found');
 
-      const resolvedStoreId = input.storeId || room.storeId;
+      // 门店以房间为准：请求 storeId 只用于一致性校验，不能借它把工单挂到别的门店。
+      const resolvedStoreId = room.storeId;
+      if (input.storeId && input.storeId !== resolvedStoreId) {
+        throw new DomainHttpException(
+          HttpStatus.NOT_FOUND,
+          ERROR_CODES.NOT_FOUND,
+          '工单门店与房间所属门店不一致',
+        );
+      }
       const store = await tx.storeFront.findFirst({
         where: { id: resolvedStoreId, deletedAt: null },
         select: { id: true },
@@ -649,8 +657,12 @@ export class OperationsService {
       }
       assertStoreIdInTenantScope(tenant, store.id, 'Store not found');
 
+      // 最终写入的管家可能来自请求，也可能从房间/房源继承；必须对最终值执行同一组校验。
+      const resolvedButlerId =
+        input.butlerMemberId ?? room.roomButlerMemberId ?? room.butlerMemberId ?? room.housing.butlerMemberId ?? null;
+
       for (const member of [
-        { id: input.butlerMemberId, label: '工单管家' },
+        { id: resolvedButlerId, label: '工单管家' },
         { id: input.assigneeMemberId, label: '维修/保洁人员' },
       ]) {
         if (!member.id) continue;
@@ -674,9 +686,6 @@ export class OperationsService {
         }
       }
 
-      const resolvedButlerId =
-        input.butlerMemberId ?? room.roomButlerMemberId ?? room.butlerMemberId ?? room.housing.butlerMemberId ?? null;
-
       const gateConfig = await tx.businessRuleConfig.findUnique({
         where: {
           companyId_scopeType_scopeId_ruleDomain_ruleKey: {
@@ -691,13 +700,13 @@ export class OperationsService {
       const gatePayload = (gateConfig?.rulePayload || {}) as { repairPreAudit?: boolean };
       const prefix = input.kind === 'CLEANING' ? 'GD-BJ' : input.kind === 'PATROL' ? 'GD-XF' : 'GD-WX';
       const orderNo = `${prefix}-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
-      // 基础设置里的「维修、保洁登记后需审核」只作用于 PC/APP 的维修/保洁登记，
-      // 不把巡房转维修、系统自动单等一并拉进前置审批；微信报修原本强制前审保持不变。
-      const staffRepairOrCleaning =
-        (input.kind === 'REPAIR' || input.kind === 'CLEANING') &&
-        (input.source === 'PC' || input.source === 'APP');
+      // 通用创建入口只代表员工登记：来源由服务端按入口决定，不能由客户端声明 SYSTEM_AUTO
+      // 等免审来源来绕过前审。系统自动单、巡房转单由服务端可信路径直接写库，不经过本入口。
+      const submittedSource = input.source === 'SYSTEM_AUTO' ? 'PC' : input.source;
+      const staffRepairOrCleaning = input.kind === 'REPAIR' || input.kind === 'CLEANING';
+      // 微信报修继续强制前审；开启「维修、保洁登记后需审核」后，员工登记不分来源都要前审。
       const needPreAudit =
-        input.source === 'WECHAT_TENANT' || (staffRepairOrCleaning && Boolean(gatePayload.repairPreAudit));
+        submittedSource === 'WECHAT_TENANT' || (staffRepairOrCleaning && Boolean(gatePayload.repairPreAudit));
 
       const created = await tx.repairWorkOrder.create({
         data: {
@@ -706,7 +715,7 @@ export class OperationsService {
           storeId: store.id,
           roomId: room.id,
           kind: input.kind,
-          source: input.source,
+          source: submittedSource,
           categoryCode: input.categoryCode ?? null,
           repairItemLabel: input.repairItemLabel ?? null,
           timeSlot: input.timeSlot ?? null,
@@ -1106,6 +1115,14 @@ export class OperationsService {
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
           '已取消的工单不可挂账入账',
+        );
+      }
+      // 前审未完成的工单不得入账，否则后续审批回写会与已生成账单状态打架。
+      if (order.orderStatus === 'PRE_AUDIT_PENDING' || order.preAuditStatus === 'PENDING') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '待客服审核的工单不可入账，请先完成统一前审',
         );
       }
       if (order.version !== input.version) {

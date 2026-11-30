@@ -764,7 +764,23 @@ describe('M3 Leasing Submenus Backend Parity (F10 + F11 + FORCE RLS + RBAC + PII
     it('supports butlerMemberId auto-resolve/update, summary aliases, legal state transitions & shift-plans CRUD', async () => {
       const tag = randomUUID().slice(0, 6).toUpperCase();
 
-      // Create work order with explicit butlerMemberId
+      const roomDefaults = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.room.findUnique({
+          where: { id: DEMO_IDS.roomAlphaWhole1 },
+          select: {
+            roomButlerMemberId: true,
+            butlerMemberId: true,
+            housing: { select: { butlerMemberId: true } },
+          },
+        }),
+      );
+      const inheritedButlerId =
+        roomDefaults?.roomButlerMemberId ?? roomDefaults?.butlerMemberId ?? roomDefaults?.housing.butlerMemberId ?? null;
+      // 显式指定的管家必须与房间/房源默认继承值不同，才能独立证明「显式优先」。
+      expect(inheritedButlerId).toBe(DEMO_IDS.memberAlphaAgent);
+      expect(DEMO_IDS.memberAlphaAdmin).not.toBe(inheritedButlerId);
+
+      // Create work order with explicit butlerMemberId（同店、在职，且不同于房间默认管家）
       const woRes = await req('POST', '/api/v1/work-orders', {
         token: adminAlphaToken,
         body: {
@@ -775,28 +791,28 @@ describe('M3 Leasing Submenus Backend Parity (F10 + F11 + FORCE RLS + RBAC + PII
           description: `M3工单管家_${tag}`,
           collectCost: '100.00',
           partsCost: '40.00',
-          butlerMemberId: DEMO_IDS.memberAlphaAgent,
+          butlerMemberId: DEMO_IDS.memberAlphaAdmin,
         },
       });
       expect(woRes.status).toBe(201);
       const woId = woRes.json.data.id as string;
       cleanupIds.workOrders.push(woId);
-      expect(woRes.json.data.butlerMemberId).toBe(DEMO_IDS.memberAlphaAgent);
+      expect(woRes.json.data.butlerMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
 
       // Patch butlerMemberId via extended schema
       const patchWo = await req('PATCH', `/api/v1/work-orders/${woId}`, {
         token: adminAlphaToken,
-        body: { butlerMemberId: DEMO_IDS.memberAlphaAdmin, version: 1 },
+        body: { butlerMemberId: DEMO_IDS.memberAlphaPending, version: 1 },
       });
       expect(patchWo.status).toBe(200);
-      expect(patchWo.json.data.butlerMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
+      expect(patchWo.json.data.butlerMemberId).toBe(DEMO_IDS.memberAlphaPending);
 
       // List returns butlerMemberId & butlerName
-      const listRes = await req('GET', `/api/v1/work-orders?butlerMemberId=${DEMO_IDS.memberAlphaAdmin}&keyword=${tag}`, {
+      const listRes = await req('GET', `/api/v1/work-orders?butlerMemberId=${DEMO_IDS.memberAlphaPending}&keyword=${tag}`, {
         token: adminAlphaToken,
       });
       expect(listRes.status).toBe(200);
-      expect(listRes.json.data.some((w: { id: string; butlerMemberId: string }) => w.id === woId && w.butlerMemberId === DEMO_IDS.memberAlphaAdmin)).toBe(true);
+      expect(listRes.json.data.some((w: { id: string; butlerMemberId: string }) => w.id === woId && w.butlerMemberId === DEMO_IDS.memberAlphaPending)).toBe(true);
 
       // Summary includes QFT flat aliases
       const sumRes = await req('GET', '/api/v1/work-orders/summary', { token: adminAlphaToken });

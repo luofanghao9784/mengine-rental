@@ -180,6 +180,11 @@ export function initialDispatchAssigneeId(row: { assigneeMemberId?: string | nul
   return row.assigneeMemberId ?? '';
 }
 
+/** 派单弹窗未选人时的文案必须与后端行为一致：没有原执行人时由当前操作者接单。 */
+export function dispatchAssigneePlaceholder(row: { assigneeMemberId?: string | null }): string {
+  return row.assigneeMemberId ? '保留原执行人' : '由当前操作者接单';
+}
+
 export interface WorkOrderCommunityOption {
   id: string;
   communityName: string;

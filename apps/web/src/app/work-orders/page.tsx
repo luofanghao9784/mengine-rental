@@ -17,6 +17,7 @@ import {
   RepairTab,
   WorkOrderAccessNotice,
   WorkOrderViewTabs,
+  dispatchAssigneePlaceholder,
   initialDispatchAssigneeId,
   type WorkOrderFilterState,
   type WorkOrderMoreFilterState,
@@ -384,7 +385,7 @@ function WorkOrdersContent() {
         method: 'POST',
         body: {
           nextStatus: 'DISPATCHED',
-          // 未明确改选时不要覆盖登记时指定的执行人；后端会保留原执行人。
+          // 未明确改选时不传执行人；有原执行人后端保留，没有时由当前操作者接单。
           ...(assigneeId ? { assigneeMemberId: assigneeId } : {}),
           version: dispatchTarget.version,
         },
@@ -706,7 +707,7 @@ function WorkOrdersContent() {
                 onChange={(e) => setAssigneeId(e.target.value)}
                 className="w-full"
               >
-                <option value="">保留原执行人</option>
+                <option value="">{dispatchAssigneePlaceholder(dispatchTarget)}</option>
                 {dispatchTarget.assigneeMemberId &&
                   !dispatchMembers?.some((m) => m.id === dispatchTarget.assigneeMemberId) && (
                     <option value={dispatchTarget.assigneeMemberId}>

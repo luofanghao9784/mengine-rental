@@ -370,6 +370,7 @@ describe('房间详情 · 修改记录', () => {
       '操作设备',
     ]);
     expect(columnLabels('audit_logs')).toEqual([...QFT_AUDIT_LOG_COLUMNS]);
+    expect(container.textContent).not.toContain('查看了房间详情');
     expect(container.querySelector('[data-qft-records-table="audit_logs"] tbody td')?.textContent?.trim()).toBe(
       '暂无数据',
     );
@@ -529,6 +530,7 @@ describe('房间详情 · 记录类 tab 已实现清单', () => {
   ])('$tab 渲染已采列表而不是占位正文', ({ tab, table }) => {
     renderModal(tab);
     expect(container.querySelector(`[data-qft-records-table="${table}"]`)).not.toBeNull();
+    expect(container.textContent).not.toContain('该页签字段与列表尚未完成采集对齐');
     expect(
       container.querySelector(`[data-qft-records-table="${table}"] tbody td`)?.textContent?.trim(),
     ).toBe('暂无数据');

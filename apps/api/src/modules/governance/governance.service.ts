@@ -534,14 +534,22 @@ export class GovernanceService {
           }
         }
       } else if (a.bizScene === 'REPAIR_PRE_AUDIT' && a.bizEntityType === 'RepairWorkOrder') {
+        // 只回写仍处于待前审、且没有账单的工单；已入账的工单不得被审批倒退状态。
+        const pendingWritebackWhere = {
+          id: a.bizEntityId,
+          orderStatus: 'PRE_AUDIT_PENDING' as const,
+          preAuditStatus: 'PENDING' as const,
+          creditPostStatus: { not: 'POSTED' as const },
+          financeBillId: null,
+        };
         if (nextStatus === 'APPROVED') {
           await tx.repairWorkOrder.updateMany({
-            where: { id: a.bizEntityId },
+            where: pendingWritebackWhere,
             data: { preAuditStatus: 'APPROVED', orderStatus: 'SUBMITTED', version: { increment: 1 } },
           });
         } else if (nextStatus === 'REJECTED') {
           await tx.repairWorkOrder.updateMany({
-            where: { id: a.bizEntityId },
+            where: pendingWritebackWhere,
             data: { preAuditStatus: 'REJECTED', orderStatus: 'CANCELLED', version: { increment: 1 } },
           });
         }

@@ -2379,6 +2379,11 @@ export class PropertyService {
 
       if (input.mergeRulePayload) {
         // 按键合并必须在数据库内原子完成：不先读旧快照再整包写回，避免覆盖并发保存的其它键。
+        // 未提交 businessType 时保留库里原值，避免把限定整租等类型的规则扩大适用范围。
+        const mergedBusinessType =
+          input.businessType === undefined
+            ? Prisma.sql`"business_rule_configs"."business_type"`
+            : Prisma.sql`EXCLUDED."business_type"`;
         const mergedRows = await tx.$queryRaw<
           Array<{
             id: string;
@@ -2397,7 +2402,7 @@ export class PropertyService {
              ${tenant.memberId}::uuid, now())
           ON CONFLICT ("company_id", "scope_type", "scope_id", "rule_domain", "rule_key")
           DO UPDATE SET
-            "business_type" = EXCLUDED."business_type",
+            "business_type" = ${mergedBusinessType},
             "rule_payload" = "business_rule_configs"."rule_payload" || EXCLUDED."rule_payload",
             "updated_by_id" = EXCLUDED."updated_by_id",
             "updated_at" = now()
