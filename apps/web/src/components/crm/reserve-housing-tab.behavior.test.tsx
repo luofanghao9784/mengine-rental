@@ -16,6 +16,19 @@ const MEMBER_ID = '11111111-0004-4000-8000-000000000001';
 const MEMBER_B_ID = '11111111-0004-4000-8000-000000000002';
 const HOUSING_ID = '11111111-aaaa-4111-8111-111111111111';
 const COMPANY_ID = '11111111-1111-4111-8111-111111111111';
+const CROSS_PAGE_ID = '11111111-dddd-4111-8111-111111111111';
+
+interface HousingPageMock {
+  items: ReserveHousingRow[];
+  total: number;
+}
+interface FilterSummaryMock {
+  items: Array<{ id: string; salesmanMemberId: string | null; plateType: string }>;
+  total: number;
+  plateTypeCounts: { PRIVATE: number; PUBLIC: number };
+}
+let housingPageMock: HousingPageMock;
+let filterSummaryMock: FilterSummaryMock;
 
 vi.mock('@/lib/api', () => ({
   apiRequest,
@@ -47,7 +60,10 @@ vi.mock('@tanstack/react-query', () => ({
   useQuery: (opts: { queryKey?: unknown[]; enabled?: boolean; queryFn?: () => Promise<unknown> }) => {
     const key = opts.queryKey?.[0];
     if (key === 'reserve-housings') {
-      return { data: { items: [MASKED_ROW, APPROVED_ROW, LEGACY_UNASSIGNED_ROW], total: 3 } };
+      return { data: housingPageMock };
+    }
+    if (key === 'reserve-housing-filter-summary') {
+      return { data: filterSummaryMock };
     }
     if (key === 'crm-store-groups') {
       return { data: [] };
@@ -158,6 +174,23 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
 
   beforeEach(() => {
     apiRequest.mockReset();
+    housingPageMock = {
+      items: [MASKED_ROW, APPROVED_ROW, LEGACY_UNASSIGNED_ROW],
+      total: 3,
+    };
+    filterSummaryMock = {
+      items: [
+        { id: HOUSING_ID, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' },
+        { id: APPROVED_ROW.id, salesmanMemberId: APPROVED_ROW.salesmanMemberId ?? null, plateType: 'PRIVATE' },
+        {
+          id: LEGACY_UNASSIGNED_ROW.id,
+          salesmanMemberId: LEGACY_UNASSIGNED_ROW.salesmanMemberId ?? null,
+          plateType: 'PRIVATE',
+        },
+      ],
+      total: 3,
+      plateTypeCounts: { PRIVATE: 3, PUBLIC: 0 },
+    };
     apiRequest.mockImplementation(async (url: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
       if (typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings?')) {
         return { data: [MASKED_ROW, APPROVED_ROW] };
@@ -263,6 +296,72 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
 
     await settle(2);
     expect((checkboxes[0] as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('B4：按原业务员批量移交覆盖全量筛选结果，不受当前页与页脚分项误统计影响', async () => {
+    housingPageMock = { items: [MASKED_ROW, APPROVED_ROW], total: 4 };
+    filterSummaryMock = {
+      items: [
+        { id: HOUSING_ID, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' },
+        { id: CROSS_PAGE_ID, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' },
+        { id: APPROVED_ROW.id, salesmanMemberId: MEMBER_B_ID, plateType: 'PUBLIC' },
+        {
+          id: '11111111-eeee-4111-8111-111111111111',
+          salesmanMemberId: null,
+          plateType: 'PUBLIC',
+        },
+      ],
+      total: 4,
+      plateTypeCounts: { PRIVATE: 2, PUBLIC: 2 },
+    };
+    ({ container, root } = renderTab());
+    await settle();
+
+    // 页脚私盘 / 公盘与全量总数并列，必须用全量筛选结果统计，而不是当前页 2 条。
+    expect(container!.textContent).toContain('私盘 2');
+    expect(container!.textContent).toContain('公盘 2');
+
+    await act(async () => {
+      buttonByText(container!, '批量修改业务员').click();
+    });
+    await settle(4);
+    const batchForm = document.body.querySelector('form[aria-label="批量修改储备房源业务员"]') as HTMLFormElement;
+    expect(batchForm).toBeTruthy();
+
+    const pickOption = async (triggerLabel: string, value: string) => {
+      const trigger = batchForm.querySelector(`button[aria-label="${triggerLabel}"]`) as HTMLButtonElement;
+      await act(async () => {
+        trigger.click();
+      });
+      await settle(1);
+      const option = Array.from(document.querySelectorAll('[role="option"]')).find(
+        (el) => el.getAttribute('data-value') === value,
+      ) as HTMLButtonElement | undefined;
+      expect(option).toBeTruthy();
+      await act(async () => {
+        option!.click();
+      });
+      await settle(1);
+    };
+
+    await pickOption('原业务员', MEMBER_ID);
+    await pickOption('目标新业务员', MEMBER_B_ID);
+    await act(async () => {
+      buttonByText(batchForm, '确认批量修改').click();
+    });
+    await settle(8);
+
+    const batchCall = apiRequest.mock.calls.find(
+      ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/reserve-housings/batch-salesman'),
+    );
+    expect(batchCall).toBeTruthy();
+    const body = batchCall?.[1]?.body as { ids: string[]; oldSalesmanMemberId?: string; newSalesmanMemberId: string };
+    expect(body.oldSalesmanMemberId).toBe(MEMBER_ID);
+    // 当前页只有 HOUSING_ID，CROSS_PAGE_ID 在第二页；全量候选必须一起移交。
+    expect(body.ids).toEqual(expect.arrayContaining([HOUSING_ID, CROSS_PAGE_ID]));
+    expect(body.ids).toHaveLength(2);
+    expect(body.ids).not.toContain(APPROVED_ROW.id);
+    expect(body.newSalesmanMemberId).toBe(MEMBER_B_ID);
   });
 
   it('B3：转正式时遮蔽底价不预填金额并展示留空提示', async () => {

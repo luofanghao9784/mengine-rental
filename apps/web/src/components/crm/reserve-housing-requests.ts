@@ -25,6 +25,16 @@ export interface ReserveHousingListQueryInput {
 }
 
 /**
+ * 报价筛选只把已经构成金额的输入写进请求串。逐字输入过程中的 `.`、`12.`、
+ * `1..2` 等中间态先不提交，避免服务端报 400；服务端仍会独立校验。
+ */
+function setReserveHousingPriceQuery(p: URLSearchParams, key: 'priceMin' | 'priceMax', raw?: string): void {
+  const value = raw?.trim();
+  if (!value || !/^\d+(\.\d{1,2})?$/.test(value)) return;
+  p.set(key, value);
+}
+
+/**
  * 储备房源列表 / 导出请求的查询串。所有筛选都在服务端生效，列表再叠加分页。
  * `reserve-housing-move.equivalence.test.tsx` 用固定字面量锁住空筛选时的旧串。
  */
@@ -47,8 +57,8 @@ export function buildReserveHousingListQuery(input: ReserveHousingListQueryInput
   if (input.layout) p.set('layout', input.layout);
   if (input.createdFrom) p.set('createdFrom', input.createdFrom);
   if (input.createdTo) p.set('createdTo', input.createdTo);
-  if (input.priceMin?.trim()) p.set('priceMin', input.priceMin.trim());
-  if (input.priceMax?.trim()) p.set('priceMax', input.priceMax.trim());
+  if (input.priceMin !== undefined) setReserveHousingPriceQuery(p, 'priceMin', input.priceMin);
+  if (input.priceMax !== undefined) setReserveHousingPriceQuery(p, 'priceMax', input.priceMax);
   if (input.housingStatus) p.set('housingStatus', input.housingStatus);
   return p.toString();
 }

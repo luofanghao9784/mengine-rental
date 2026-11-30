@@ -399,6 +399,27 @@ export function ReserveHousingTab({
   const totalHousings = housingPage?.total ?? 0;
   const pagedHousings = filteredHousings;
 
+  // 批量改派与页脚分项必须看全量筛选结果，不能用当前页 items 代替。
+  const { data: filterSummary } = useQuery({
+    queryKey: ['reserve-housing-filter-summary', profileCompanyId, exportQuery],
+    enabled: Boolean(profileCompanyId),
+    queryFn: async () => {
+      const res = await apiRequest<{
+        items: Array<{ id: string; salesmanMemberId: string | null; plateType: string }>;
+        total: number;
+        plateTypeCounts: { PRIVATE: number; PUBLIC: number };
+      }>(`/api/v1/crm/reserve-housings/filter-summary?${exportQuery}`);
+      return (
+        res.data ?? {
+          items: [],
+          total: 0,
+          plateTypeCounts: { PRIVATE: 0, PUBLIC: 0 },
+        }
+      );
+    },
+  });
+  const batchSalesmanCandidates = filterSummary?.items;
+
   /** 右栏「本月录入房源排名」按本月录入套数排序后再取前五，不能直接截综合分总榜。 */
   const topMonthlyRankings = useMemo(() => {
     return [...(rankings?.rankings ?? [])]
@@ -637,7 +658,7 @@ export function ReserveHousingTab({
     newSalesmanMemberId: string;
     newFollowerMemberId: string;
     selectedIds: string[];
-    candidates: Array<{ id: string; salesmanMemberId?: string | null }>;
+    candidates?: Array<{ id: string; salesmanMemberId?: string | null }>;
   }) => {
     setModalError(null);
     if (!form.newSalesmanMemberId) {
@@ -652,10 +673,14 @@ export function ReserveHousingTab({
       setModalError('新业务员不可与原业务员相同');
       return;
     }
+    if (form.selectedIds.length === 0 && !form.candidates) {
+      setModalError('当前筛选结果尚未加载完成，请稍后重试');
+      return;
+    }
     const ids =
       form.selectedIds.length > 0
         ? form.selectedIds
-        : form.candidates
+        : (form.candidates ?? [])
             .filter((row) => row.salesmanMemberId === form.oldSalesmanMemberId)
             .map((row) => row.id);
     if (ids.length === 0) {
@@ -690,7 +715,7 @@ export function ReserveHousingTab({
     await submitBatchSalesmanForHousings({
       ...batchSalesmanForm,
       selectedIds,
-      candidates: filteredHousings,
+      candidates: batchSalesmanCandidates,
     });
   };
 
@@ -1373,8 +1398,8 @@ export function ReserveHousingTab({
                 <span>
                   共 <strong className="text-[#191b2e]">{totalHousings}</strong> 套储备房
                 </span>
-                <span>私盘 {filteredHousings.filter((r) => r.plateType === 'PRIVATE').length}</span>
-                <span>公盘 {filteredHousings.filter((r) => r.plateType === 'PUBLIC').length}</span>
+                <span>私盘 {filterSummary ? filterSummary.plateTypeCounts.PRIVATE : '—'}</span>
+                <span>公盘 {filterSummary ? filterSummary.plateTypeCounts.PUBLIC : '—'}</span>
                 <span className="text-[#9a5b10]">
                   待审批 {filteredHousings.filter((r) => r.auditStatus === 'PENDING').length}
                 </span>

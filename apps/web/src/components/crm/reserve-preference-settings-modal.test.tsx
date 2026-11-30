@@ -265,8 +265,20 @@ describe('储备房源偏好设置：四块原文与分享隐私联动', () => {
     expect(container!.textContent).toContain('拿房审核设置');
   });
 
-  it('先开窗、后加载规则：用户未改开关时回填真实值，直接保存不会把 true 写成 false', async () => {
-    // 先渲染成规则尚未加载。
+  it('先开窗、后加载规则：用户未改开关时回填真实值，保存不提交未改动的审核键', async () => {
+    // 先关闭一次，确保本次打开是从「规则尚未加载」的新会话开始。
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open={false}
+          protectRules={undefined}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(1);
     await act(async () => {
       root!.render(
         <ReserveHousingPreferenceModal
@@ -302,8 +314,50 @@ describe('储备房源偏好设置：四块原文与分享隐私联动', () => {
       buttonByText(container!, '保存').click();
     });
     await settle(4);
-    expect(apiRequest).toHaveBeenCalledTimes(1);
-    expect(apiRequest.mock.calls[0]![1]?.body).toEqual({ reserveHousingRequireAudit: true });
+    // 初值就是 true，本次未改动审核键：省略该键，绝不再写一次。
+    expect(apiRequest).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledWith(expect.stringContaining('未改动拿房审核开关'));
+  });
+
+  it('打开时为关闭、期间他人改为开启，只改其他设置保存不把审核键写回 false', async () => {
+    // beforeEach 已用关闭状态打开；模拟另一位管理员在后台把审核改为开启。
+    await act(async () => {
+      root!.render(
+        <ReserveHousingPreferenceModal
+          open
+          protectRules={{ ...PROTECT_RULES, reserveHousingRequireAudit: true }}
+          onClose={onClose}
+          onSaved={onSaved}
+          onError={onError}
+        />,
+      );
+    });
+    await settle(2);
+
+    // 用户只改其他设置，没有碰审核开关。
+    await act(async () => {
+      buttonByText(container!, '其他设置').click();
+    });
+    await settle(1);
+    const optional = container!.querySelector('input[aria-label="添加跟进的附件图片 非必填"]') as HTMLInputElement;
+    await act(async () => {
+      optional.click();
+    });
+    await settle(1);
+    await act(async () => {
+      buttonByText(container!, '保存').click();
+    });
+    await settle(4);
+
+    const auditWrites = apiRequest.mock.calls.filter(
+      ([url]) => typeof url === 'string' && url.includes('/api/v1/crm/protect-rules/reserve-housing-audit'),
+    );
+    expect(auditWrites).toHaveLength(0);
+    expect(
+      apiRequest.mock.calls.some(
+        ([, opts]) => (opts?.body as { reserveHousingRequireAudit?: boolean } | undefined)?.reserveHousingRequireAudit === false,
+      ),
+    ).toBe(false);
     expect(onSaved).toHaveBeenCalled();
   });
 

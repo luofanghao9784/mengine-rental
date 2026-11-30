@@ -41,6 +41,12 @@ const CORE_ALL_VISIBLE = {
   butlerSelfBypass: true,
 };
 
+/** 报价只对自己负责 / 跟进的行可见：用于覆盖部分可见 + 空归属的筛选分支。 */
+const CORE_PARTIAL_PRICE = {
+  ...CORE_ALL_VISIBLE,
+  landlordFields: { ...CORE_ALL_VISIBLE.landlordFields, purchasePrice: false },
+};
+
 const EMPTY_VISIBLE_RANGE = {
   viewRefineDataMode: 1,
   primaryScopeMode: 'ALL',
@@ -82,6 +88,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
   let r6NoAmountToken = '';
   let r7NoLeaseToken = '';
   let r8OtherStoreToken = '';
+  let r9PartialPriceToken = '';
   const createdPositionIds: string[] = [];
   const createdUserIds: string[] = [];
   const createdMemberIds: string[] = [];
@@ -350,6 +357,24 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       authCodes: [leaseView, leaseWrite],
       fieldMaskingConfig: { viewHouseJoePrice: true },
       visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storeXuhui] },
+    });
+
+    // R9 部分可看价：报价开关开，但核心字段 purchasePrice 只允许业务员本人 / 管家本人，
+    // 未分配业务员的房源报价应隐藏为 *** 且仍出现在列表 / 总数 / 导出里。
+    r9PartialPriceToken = await createRole({
+      label: 'R9部分报价',
+      account: `test.rh.r9.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: [leaseView, leaseWrite],
+      fieldMaskingConfig: { viewHouseJoePrice: true },
+      corePermissions: {
+        WHOLE: CORE_PARTIAL_PRICE,
+        JOINT: CORE_PARTIAL_PRICE,
+        CENTRALIZED: CORE_PARTIAL_PRICE,
+      },
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
     });
   });
 
@@ -1681,6 +1706,93 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(exported.every((r) => r[9] === '***')).toBe(true);
   });
 
+  it('部分可看价时未分配业务员的房源仍保留：列表、总数、导出都显示 *** ', async () => {
+    const address = `测试-勿用 小区Z5 部分报价 ${tag}`;
+    const assigned = await createReserveHousing(adminToken, {
+      propertyAddress: address,
+      doorNumber: `PA-${tag}`,
+      expectedPrice: '1800.00',
+      salesmanMemberId: roleMemberIds['R9部分报价'],
+    });
+    const unassigned = await createReserveHousing(adminToken, {
+      propertyAddress: address,
+      doorNumber: `PB-${tag}`,
+      // 隐藏行的真实报价故意落在区间外：仍应保留，证明区间没有先筛隐藏底价。
+      expectedPrice: '9000.00',
+    });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.reserveHousing.update({ where: { id: unassigned.id }, data: { salesmanMemberId: null } });
+    });
+    const encoded = encodeURIComponent(address);
+    const query = `propertyAddress=${encoded}&priceMin=1000&priceMax=5000&pageSize=100`;
+
+    const list = await req('GET', `/api/v1/crm/reserve-housings?${query}`, { token: r9PartialPriceToken });
+    expect(list.status).toBe(200);
+    const rows = list.json.data as Array<{ id: string; expectedPrice: string }>;
+    expect(rows.map((row) => row.id)).toContain(assigned.id);
+    expect(rows.map((row) => row.id)).toContain(unassigned.id);
+    expect(list.json.meta.pagination.total).toBe(2);
+    expect(rows.find((row) => row.id === assigned.id)?.expectedPrice).toBe('1800.00');
+    expect(rows.find((row) => row.id === unassigned.id)?.expectedPrice).toBe('***');
+
+    const exportRes = await req(
+      'GET',
+      `/api/v1/crm/reserve-housings/export?propertyAddress=${encoded}&priceMin=1000&priceMax=5000`,
+      { token: r9PartialPriceToken },
+    );
+    expect(exportRes.status).toBe(200);
+    const wb = XLSX.read(exportRes.raw, { type: 'buffer' });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    const exportedRows = XLSX.utils.sheet_to_json<Array<string | number>>(sheet, { header: 1, defval: '' });
+    const exported = exportedRows.slice(1).filter((row) => row[2] === address);
+    expect(exported).toHaveLength(2);
+    expect(exported.find((row) => row[4] === `PA-${tag}`)?.[9]).toBe('1800.00');
+    expect(exported.find((row) => row[4] === `PB-${tag}`)?.[9]).toBe('***');
+  });
+
+  it('报价筛选非法输入在列表与导出都返回 400，不落到 500', async () => {
+    for (const bad of ['.', 'abc', '1..2', '12.']) {
+      const encoded = encodeURIComponent(bad);
+      const list = await req('GET', `/api/v1/crm/reserve-housings?priceMin=${encoded}`, { token: adminToken });
+      expect(list.status, `列表 priceMin=${bad}`).toBe(400);
+      const exportRes = await req(
+        'GET',
+        `/api/v1/crm/reserve-housings/export?priceMin=${encoded}`,
+        { token: adminToken },
+      );
+      expect(exportRes.status, `导出 priceMin=${bad}`).toBe(400);
+    }
+    const badMax = await req('GET', '/api/v1/crm/reserve-housings?priceMax=1%2C000', { token: adminToken });
+    expect(badMax.status).toBe(400);
+  });
+
+  it('批量改派候选 / 页脚分项使用全量筛选结果，不受当前页限制', async () => {
+    const address = `测试-勿用 小区Z5 跨页候选 ${tag}`;
+    for (let i = 0; i < 3; i += 1) {
+      await createReserveHousing(adminToken, {
+        propertyAddress: address,
+        plateType: i === 2 ? 'PUBLIC' : 'PRIVATE',
+      });
+    }
+    const encoded = encodeURIComponent(address);
+    const list = await req('GET', `/api/v1/crm/reserve-housings?propertyAddress=${encoded}&pageSize=2`, {
+      token: adminToken,
+    });
+    expect(list.status).toBe(200);
+    expect((list.json.data as Array<{ id: string }>)).toHaveLength(2);
+    expect(list.json.meta.pagination.total).toBe(3);
+
+    const summary = await req(
+      'GET',
+      `/api/v1/crm/reserve-housings/filter-summary?propertyAddress=${encoded}&pageSize=2`,
+      { token: adminToken },
+    );
+    expect(summary.status).toBe(200);
+    expect((summary.json.data.items as Array<{ id: string }>)).toHaveLength(3);
+    expect(summary.json.data.total).toBe(3);
+    expect(summary.json.data.plateTypeCounts).toEqual({ PRIVATE: 2, PUBLIC: 1 });
+  });
+
   it('区域筛选候选来自权限范围内全量房源，独立于列表分页', async () => {
     const areaA = `测试-勿用 区域候选A ${tag}`;
     const areaB = `测试-勿用 区域候选B ${tag}`;
@@ -2110,6 +2222,126 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
     );
     expect(raw.salesmanMemberId).not.toBe(roleMemberIds['R3店长']);
+  });
+
+  it('仅获某店分组权限时，业务员候选仍保留当前登录人本人', async () => {
+    const group = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.storeGroup.create({
+        data: { companyId: DEMO_IDS.companyAlpha, storeId: DEMO_IDS.storePudong, groupName: `测试-勿用 分组权限-${tag}` },
+      }),
+    );
+    createdGroupIds.push(group.id);
+    const groupOnlyToken = await createRole({
+      label: 'R9分组权限',
+      account: `test.rh.r9g.${tag}@demo.local`,
+      storeId: DEMO_IDS.storeXuhui,
+      departmentId: DEMO_IDS.deptAlphaXuhui,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view'],
+      // 没有任何主可见门店，只能通过徐汇主店 + 浦东分组切入工作范围。
+      visibleRangePolicy: { canSeeStoreIds: [], canSeeStoreGroupIds: [group.id] },
+    });
+    const switched = await req('PUT', '/api/v1/auth/work-context', {
+      token: groupOnlyToken,
+      body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+    });
+    expect(switched.status).toBe(200);
+
+    const salesmen = await req('GET', '/api/v1/crm/reserve-housings/salesmen', { token: groupOnlyToken });
+    expect(salesmen.status).toBe(200);
+    const ids = (salesmen.json.data as Array<{ id: string }>).map((member) => member.id);
+    // resolveAllowedStoreIds 此时为空，本人仍必须可选；他店 / 本店其他员工不能混进来。
+    expect(ids).toContain(roleMemberIds['R9分组权限']);
+    expect(ids).not.toContain(roleMemberIds['R6无金额']);
+    expect(ids).not.toContain(roleMemberIds['R3店长']);
+  });
+
+  it('批量改派对新业务员 / 新跟进人校验在职未停用，历史原业务员仍可按离职人移交', async () => {
+    await createRole({
+      label: 'R10离职',
+      account: `test.rh.r10.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view'],
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+    await createRole({
+      label: 'R11停用',
+      account: `test.rh.r11.${tag}@demo.local`,
+      storeId: DEMO_IDS.storePudong,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      dataRange: 'STORE',
+      authCodes: ['lease:housing:view'],
+      visibleRangePolicy: { canSeeStoreIds: [DEMO_IDS.storePudong] },
+    });
+    const leftId = roleMemberIds['R10离职'];
+    const disabledId = roleMemberIds['R11停用'];
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.update({ where: { id: leftId }, data: { employmentStatus: 'RESIGNED' } });
+      await tx.companyMember.update({ where: { id: disabledId }, data: { isDisabled: true } });
+    });
+
+    const target = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z10 批量资格 ${tag}`,
+    });
+    const batch = (body: Record<string, unknown>) =>
+      req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
+        token: adminToken,
+        body: { targetType: 'RESERVE_HOUSING', ...body },
+      });
+
+    const byLeft = await batch({ ids: [target.id], newSalesmanMemberId: leftId });
+    expect(byLeft.status).toBe(400);
+    const byDisabled = await batch({ ids: [target.id], newSalesmanMemberId: disabledId });
+    expect(byDisabled.status).toBe(400);
+    const followerLeft = await batch({
+      ids: [target.id],
+      newSalesmanMemberId: roleMemberIds['R2财务'],
+      newFollowerMemberId: leftId,
+    });
+    expect(followerLeft.status).toBe(400);
+    const untouched = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: target.id } }),
+    );
+    expect(untouched.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAdmin);
+
+    // 历史原业务员已离职：允许作为「按原业务员移交」的筛选条件，但目标不能是他本人。
+    const historical = await createReserveHousing(adminToken, {
+      storeId: DEMO_IDS.storePudong,
+      propertyAddress: `测试-勿用 小区Z10 历史离职移交 ${tag}`,
+    });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.reserveHousing.update({ where: { id: historical.id }, data: { salesmanMemberId: leftId } });
+    });
+    const transfer = await batch({
+      ids: [historical.id],
+      oldSalesmanMemberId: leftId,
+      newSalesmanMemberId: roleMemberIds['R2财务'],
+    });
+    expect(transfer.status, JSON.stringify(transfer.json)).toBe(200);
+    expect(transfer.json.data.updatedCount).toBe(1);
+    const afterTransfer = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: historical.id } }),
+    );
+    expect(afterTransfer.salesmanMemberId).toBe(roleMemberIds['R2财务']);
+  });
+
+  it('编辑显式提交 salesmanMemberId:null 真正清空，不再提示成功却保留原人', async () => {
+    const row = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区Z10 显式清空业务员 ${tag}`,
+      salesmanMemberId: roleMemberIds['R2财务'],
+    });
+    const cleared = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: adminToken,
+      body: { salesmanMemberId: null },
+    });
+    expect(cleared.status).toBe(200);
+    const after = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: row.id } }),
+    );
+    expect(after.salesmanMemberId).toBeNull();
   });
 
   it('空业务员的旧行改备注后库里业务员仍为空，不补当前登录人', async () => {

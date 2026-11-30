@@ -198,6 +198,21 @@ export class CrmController {
     return this.crmService.listReserveHousingAreaOptions(tenant);
   }
 
+  /** 批量改派候选 / 页脚分项：与列表同筛选，但不受分页限制。 */
+  @Get('reserve-housings/filter-summary')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  summarizeReserveHousings(
+    @CurrentTenant() tenant: TenantContext,
+    @Query() query: ReserveHousingQuery,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    return this.crmService.summarizeReserveHousings(
+      tenant,
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId),
+    );
+  }
+
   /** 操作日志：只读本模块实体的审计流水。 */
   @Get('reserve-housings/operation-logs')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)

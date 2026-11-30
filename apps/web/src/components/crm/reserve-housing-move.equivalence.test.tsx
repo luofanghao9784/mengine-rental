@@ -94,7 +94,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       unitNo: null,
       suitableTypes: null,
       expectedPayment: null,
-      entrustType: null,
+      entrustType: 'NON_EXCLUSIVE',
       keyNote: null,
       ownerSalutation: null,
       detailInfo: null,
@@ -102,6 +102,35 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       remark: null,
       ownerPhone: '13800000000',
     });
+  });
+
+  it('新建默认非独家；编辑历史空值仍可保留为空', () => {
+    const created = buildReserveHousingFormBody({
+      form: form(),
+      businessType: 'JOINT',
+      plateType: 'PRIVATE',
+      mode: 'create',
+    });
+    expect(created.entrustType).toBe('NON_EXCLUSIVE');
+
+    const edited = buildReserveHousingFormBody({
+      form: form({ entrustType: '' }),
+      businessType: 'JOINT',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
+    expect(edited.entrustType).toBeNull();
+  });
+
+  it('报价筛选只提交完整金额，逐字输入中间态不进入查询串', () => {
+    const base = { plateType: '', storeId: '', businessType: '', auditStatus: '' };
+    expect(buildReserveHousingListQuery({ ...base, priceMin: '.' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMax: '12.' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMin: '1..2' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMin: 'abc' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMin: '1200', priceMax: '0.5' })).toBe(
+      'pageSize=100&priceMin=1200&priceMax=0.5',
+    );
   });
 
   it('录入请求体把空串折成 null', () => {

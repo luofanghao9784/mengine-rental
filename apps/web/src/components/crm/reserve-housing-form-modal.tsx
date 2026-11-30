@@ -126,7 +126,8 @@ export function createEmptyReserveHousingForm(storeId = '', salesmanMemberId = '
     buildingArea: '',
     innerArea: '',
     expectedPayment: '',
-    entrustType: '',
+    // 新建默认「非独家」；编辑历史空值仍由编辑回显保留为空。
+    entrustType: 'NON_EXCLUSIVE',
     keyNote: '',
     detailInfo: { ...EMPTY_DETAIL_INFO },
     trusteeshipInfo: { ...EMPTY_TRUSTEESHIP_INFO },

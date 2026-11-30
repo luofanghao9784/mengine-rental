@@ -48,6 +48,8 @@ export function ReserveHousingPreferenceModal({
   const [saving, setSaving] = useState(false);
   const [auditLinkNotice, setAuditLinkNotice] = useState<string | null>(null);
   const [auditTouched, setAuditTouched] = useState(false);
+  // 本次草稿拿到规则时的审核初值；null 表示规则还没到。保存时只提交真正改过的值。
+  const auditInitialRef = useRef<boolean | null>(null);
   const wasOpenRef = useRef(false);
   const sessionRef = useRef(0);
 
@@ -57,12 +59,15 @@ export function ReserveHousingPreferenceModal({
     if (changed) {
       // 打开 / 关闭都换代：两个弹窗共用一个开关，关闭房源弹窗后旧成功回调不能再关掉客源草稿。
       sessionRef.current += 1;
+      auditInitialRef.current = null;
       if (open) {
         // 重开时清掉上一次请求遗留的「保存中」；旧请求的 finally 会按会话跳过清理。
         setSaving(false);
         setAuditTouched(false);
         setActiveSection('audit');
-        setAuditEnabled(Boolean(protectRules?.reserveHousingRequireAudit));
+        const initial = protectRules ? Boolean(protectRules.reserveHousingRequireAudit) : null;
+        auditInitialRef.current = initial;
+        setAuditEnabled(initial ?? false);
         setPrivateProtectEnabled(false);
         setShareHideDoorNumber(false);
         setShareHideBuildingUnit(false);
@@ -71,11 +76,13 @@ export function ReserveHousingPreferenceModal({
       }
       return;
     }
-    // 先开窗、后加载规则：用户还没动过开关时回填真实值，避免拿 false 直接保存把审核关掉。
-    if (open && !auditTouched && protectRules) {
-      setAuditEnabled(Boolean(protectRules.reserveHousingRequireAudit));
+    // 先开窗、后加载规则：只在本次草稿还没有初值时回填一次。
+    // 后台刷新不得把「别人刚改的值」当成用户改动，也不能重置正在编辑的开关。
+    if (open && auditInitialRef.current === null && protectRules) {
+      const initial = Boolean(protectRules.reserveHousingRequireAudit);
+      auditInitialRef.current = initial;
+      if (!auditTouched) setAuditEnabled(initial);
     }
-    // 正在编辑时规则刷新不得悄悄重置开关：用户改过之后就不再回填。
   }, [open, protectRules, auditTouched]);
 
   if (!open) return null;
@@ -89,14 +96,24 @@ export function ReserveHousingPreferenceModal({
     setSaving(true);
     onError('');
     try {
-      await apiRequest('/api/v1/crm/protect-rules/reserve-housing-audit', {
-        method: 'PUT',
-        // 只提交这一个键，服务端按键合并，绝不整包覆盖其他保护规则。
-        body: { reserveHousingRequireAudit: auditEnabled },
-      });
+      // 只有用户把审核开关改到本次草稿初值之外时才写这个键。
+      // 打开时为关闭、期间别人改成开启、自己只改其他设置时，不能把 false 写回去。
+      const auditChanged =
+        auditInitialRef.current !== null && auditEnabled !== auditInitialRef.current;
+      if (auditChanged) {
+        await apiRequest('/api/v1/crm/protect-rules/reserve-housing-audit', {
+          method: 'PUT',
+          // 只提交这一个键，服务端按键合并，绝不整包覆盖其他保护规则。
+          body: { reserveHousingRequireAudit: auditEnabled },
+        });
+      }
       // 提交期间关闭再打开时，第一次请求成功不得关掉第二次草稿。
       if (sessionRef.current !== session) return;
-      onSaved('已保存偏好设置（拿房审核开关已写入，其余开关暂未接入）');
+      onSaved(
+        auditChanged
+          ? '已保存偏好设置（拿房审核开关已写入，其余开关暂未接入）'
+          : '已保存偏好设置（未改动拿房审核开关，其余开关暂未接入）',
+      );
       onClose();
     } catch (err) {
       if (sessionRef.current === session) onError((err as Error).message);
