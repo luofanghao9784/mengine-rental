@@ -513,6 +513,24 @@ describe('维修保洁对齐全房通', () => {
       storeId: DEMO_IDS.storePudong,
       authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
     });
+    await createStaff({
+      key: 'r10',
+      roleName: '旧店审批人',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [
+        AUTH_CODES.APPROVAL_BUSINESS_VIEW,
+        AUTH_CODES.APPROVAL_BUSINESS_DECIDE,
+        AUTH_CODES.WORKORDER_REPAIR_MANAGE,
+      ],
+    });
+    await createStaff({
+      key: 'r11',
+      roleName: '待解除执行人',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
 
     const moneyHousing = await createHousing(DEMO_IDS.storePudong, `测试-勿用甲${stamp}`);
     moneyRoomId = moneyHousing.roomId;
@@ -2981,6 +2999,566 @@ describe('维修保洁对齐全房通', () => {
       expect(approval?.auditStatus).toBe('CANCELLED');
       const after = await summaryOf(adminToken, `keyword=${encodeURIComponent(tag)}`);
       expect(after.auditStats.preAuditPending).toBe(0);
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('待入账审批期间完工交差不得改写费用、责任方或覆盖申请快照', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 完工锁费`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: true });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '100.00',
+        partsCost: '0.00',
+        responsibility: 'TENANT',
+      });
+      const applied = await req('POST', `/api/v1/work-orders/${id}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(applied.status).toBe(200);
+      const approvalId = (applied.json?.data as { approvalId: string }).approvalId;
+      const appliedRow = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      const applyVersion = appliedRow?.version as number;
+      const orderNo = appliedRow?.orderNo as string;
+      expect(appliedRow?.creditPostStatus).toBe('PENDING_POST');
+
+      for (const body of [
+        { collectCost: '999.00' },
+        { partsCost: '88.00' },
+        { responsibility: 'COMPANY' as const },
+      ]) {
+        const blocked = await req('POST', `/api/v1/work-orders/${id}/transition`, {
+          token: adminToken,
+          body: { nextStatus: 'COMPLETED_WAIT_CONFIRM', version: applyVersion, ...body },
+        });
+        expect(blocked.status).toBe(409);
+        expect(blocked.json?.error?.message).toContain('不可修改责任方、费用或房间');
+      }
+
+      const locked = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: {
+            orderStatus: true,
+            responsibility: true,
+            collectCost: true,
+            partsCost: true,
+            creditPostStatus: true,
+            creditPostApprovalId: true,
+            financeBillId: true,
+            version: true,
+          },
+        }),
+      );
+      expect(locked?.orderStatus).toBe('SUBMITTED');
+      expect(locked?.responsibility).toBe('TENANT');
+      expect(String(locked?.collectCost)).toBe('100');
+      expect(String(locked?.partsCost)).toBe('0');
+      expect(locked?.creditPostStatus).toBe('PENDING_POST');
+      expect(locked?.creditPostApprovalId).toBe(approvalId);
+      expect(locked?.financeBillId).toBeNull();
+      expect(locked?.version).toBe(applyVersion);
+      expect(await billsForOrder(orderNo)).toHaveLength(0);
+
+      // 快照未变，审批仍可按原金额正常出账。
+      const approved = await req('POST', `/api/v1/approvals/${approvalId}/decision`, {
+        token: adminToken,
+        body: { decision: 'APPROVE', version: 1 },
+      });
+      expect(approved.status).toBe(200);
+      const posted = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: { orderStatus: true, creditPostStatus: true, financeBillId: true },
+        }),
+      );
+      expect(posted?.orderStatus).toBe('POSTED_TO_FINANCE');
+      expect(posted?.creditPostStatus).toBe('POSTED');
+      const bills = await billsForOrder(orderNo);
+      expect(bills).toHaveLength(1);
+      expect(Number(bills[0]?.receivableAmount)).toBe(100);
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('房源转店后旧店审批人不能再放行或驳回新店工单的前审', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 转店前审`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: true, repairCreditPost: false });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '18.00',
+      });
+      const row = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      expect(row?.orderStatus).toBe('PRE_AUDIT_PENDING');
+      expect(row?.preAuditStatus).toBe('PENDING');
+      const approvalId = row?.preAuditApprovalId as string;
+      expect(approvalId).toBeTruthy();
+
+      // 模拟房源转店：工单迁到新店，前审实例仍留在原店。
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.repairWorkOrder.update({
+          where: { id },
+          data: { storeId: DEMO_IDS.storeXuhui, version: { increment: 1 } },
+        });
+      });
+
+      // r10 是原门店（浦东）审批人，仍能看到原店实例，但不能决定已迁到徐汇的工单。
+      const approve = await req('POST', `/api/v1/approvals/${approvalId}/decision`, {
+        token: tokens.r10,
+        body: { decision: 'APPROVE', version: row?.preAuditApprovalVersion },
+      });
+      expect(approve.status).toBe(409);
+      expect(approve.json?.error?.message).toContain('前置审核决定已回滚');
+
+      const reject = await req('POST', `/api/v1/approvals/${approvalId}/decision`, {
+        token: tokens.r10,
+        body: { decision: 'REJECT', version: row?.preAuditApprovalVersion },
+      });
+      expect(reject.status).toBe(409);
+      expect(reject.json?.error?.message).toContain('前置审核决定已回滚');
+
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: { storeId: true, orderStatus: true, preAuditStatus: true, version: true },
+        }),
+      );
+      expect(after?.storeId).toBe(DEMO_IDS.storeXuhui);
+      expect(after?.orderStatus).toBe('PRE_AUDIT_PENDING');
+      expect(after?.preAuditStatus).toBe('PENDING');
+      expect(after?.version).toBe((row?.version as number) + 1);
+      const approval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.approvalInstance.findUnique({
+          where: { id: approvalId },
+          select: { storeId: true, auditStatus: true, version: true },
+        }),
+      );
+      expect(approval?.storeId).toBe(DEMO_IDS.storePudong);
+      expect(approval?.auditStatus).toBe('PENDING');
+      expect(approval?.version).toBe(1);
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('单删与入账并发时不会留下有效账单加已软删的 CANCELLED 工单', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 单删入账并发`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: false });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '45.00',
+      });
+      const row = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      const orderNo = row?.orderNo as string;
+      const [deleted, posted] = await Promise.all([
+        req('DELETE', `/api/v1/work-orders/${id}`, { token: adminToken }),
+        req('POST', `/api/v1/work-orders/${id}/post-to-finance`, {
+          token: adminToken,
+          body: { version: row?.version },
+        }),
+      ]);
+      expect([deleted.status === 204, posted.status === 200].filter(Boolean)).toHaveLength(1);
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: {
+            deletedAt: true,
+            orderStatus: true,
+            creditPostStatus: true,
+            financeBillId: true,
+          },
+        }),
+      );
+      const billCount = (await billsForOrder(orderNo)).length;
+      if (posted.status === 200) {
+        expect(deleted.status).toBe(409);
+        expect(after?.deletedAt).toBeNull();
+        expect(after?.orderStatus).toBe('POSTED_TO_FINANCE');
+        expect(after?.creditPostStatus).toBe('POSTED');
+        expect(after?.financeBillId).toBeTruthy();
+        expect(billCount).toBe(1);
+      } else {
+        expect(deleted.status).toBe(204);
+        expect([404, 409]).toContain(posted.status);
+        expect(after?.deletedAt).not.toBeNull();
+        expect(after?.orderStatus).toBe('CANCELLED');
+        expect(after?.financeBillId).toBeNull();
+        expect(billCount).toBe(0);
+      }
+      // 核心不变量：绝不会同时留下有效账单和已软删工单。
+      expect(after?.deletedAt != null && after?.financeBillId != null).toBe(false);
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('批删与入账并发时按实际命中行收结，已入账行不计入删除', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 批删入账并发`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: false });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '46.00',
+      });
+      const row = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      const orderNo = row?.orderNo as string;
+      const [batch, posted] = await Promise.all([
+        req('POST', '/api/v1/work-orders/batch-delete', {
+          token: adminToken,
+          body: { orderIds: [id] },
+        }),
+        req('POST', `/api/v1/work-orders/${id}/post-to-finance`, {
+          token: adminToken,
+          body: { version: row?.version },
+        }),
+      ]);
+      expect(batch.status).toBe(200);
+      const batchData = batch.json?.data as { deletedCount: number; skippedPostedCount: number };
+      expect([batchData.deletedCount === 1, posted.status === 200].filter(Boolean)).toHaveLength(1);
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: {
+            deletedAt: true,
+            orderStatus: true,
+            creditPostStatus: true,
+            financeBillId: true,
+          },
+        }),
+      );
+      const billCount = (await billsForOrder(orderNo)).length;
+      if (posted.status === 200) {
+        expect(batchData.deletedCount).toBe(0);
+        expect(batchData.skippedPostedCount).toBe(1);
+        expect(after?.deletedAt).toBeNull();
+        expect(after?.orderStatus).toBe('POSTED_TO_FINANCE');
+        expect(after?.creditPostStatus).toBe('POSTED');
+        expect(after?.financeBillId).toBeTruthy();
+        expect(billCount).toBe(1);
+      } else {
+        expect(batchData.deletedCount).toBe(1);
+        expect(batchData.skippedPostedCount).toBe(0);
+        expect(after?.deletedAt).not.toBeNull();
+        expect(after?.orderStatus).toBe('CANCELLED');
+        expect(after?.financeBillId).toBeNull();
+        expect(billCount).toBe(0);
+      }
+      expect(after?.deletedAt != null && after?.financeBillId != null).toBe(false);
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('批删跳过已入账行并只对实际删除的待批行收结实例', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 批删混合`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: true });
+      const postedId = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${tag} 已入账`,
+        collectCost: '31.00',
+      });
+      // 先关闭入账审批，让第一单直接出账。
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: false });
+      const posted = await req('POST', `/api/v1/work-orders/${postedId}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(posted.status).toBe(200);
+      const postedNo = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`${tag} 已入账`)}`))[0]
+        ?.orderNo as string;
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: true });
+      const pendingId = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: `${tag} 待批`,
+        collectCost: '32.00',
+      });
+      const applied = await req('POST', `/api/v1/work-orders/${pendingId}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(applied.status).toBe(200);
+      const approvalId = (applied.json?.data as { approvalId: string }).approvalId;
+
+      const batch = await req('POST', '/api/v1/work-orders/batch-delete', {
+        token: adminToken,
+        body: { orderIds: [postedId, pendingId] },
+      });
+      expect(batch.status).toBe(200);
+      const data = batch.json?.data as { deletedCount: number; skippedPostedCount: number };
+      expect(data.deletedCount).toBe(1);
+      expect(data.skippedPostedCount).toBe(1);
+
+      const postedAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id: postedId },
+          select: { deletedAt: true, orderStatus: true, creditPostStatus: true, financeBillId: true },
+        }),
+      );
+      expect(postedAfter?.deletedAt).toBeNull();
+      expect(postedAfter?.orderStatus).toBe('POSTED_TO_FINANCE');
+      expect(postedAfter?.creditPostStatus).toBe('POSTED');
+      expect(await billsForOrder(postedNo)).toHaveLength(1);
+
+      const pendingAfter = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id: pendingId },
+          select: { deletedAt: true, orderStatus: true, creditPostStatus: true, financeBillId: true },
+        }),
+      );
+      expect(pendingAfter?.deletedAt).not.toBeNull();
+      expect(pendingAfter?.orderStatus).toBe('CANCELLED');
+      expect(pendingAfter?.creditPostStatus).toBe('WAIVED');
+      expect(pendingAfter?.financeBillId).toBeNull();
+      const approval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.approvalInstance.findUnique({ where: { id: approvalId }, select: { auditStatus: true } }),
+      );
+      expect(approval?.auditStatus).toBe('CANCELLED');
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('审批列表与详情按工单金额权限投影两项费用，工单页无金额者看不到明文', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 审批金额投影`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: true });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '123.45',
+        partsCost: '6.78',
+      });
+      const applied = await req('POST', `/api/v1/work-orders/${id}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(applied.status).toBe(200);
+      const approvalId = (applied.json?.data as { approvalId: string }).approvalId;
+
+      const maskedList = await req('GET', '/api/v1/approvals?bizScene=REPAIR_CREDIT_POST&pageSize=100', {
+        token: tokens.r10,
+      });
+      expect(maskedList.status).toBe(200);
+      const maskedItem = (maskedList.json?.data as Array<{ id: string; payloadSnapshot: Record<string, unknown> }>).find(
+        (item) => item.id === approvalId,
+      );
+      expect(maskedItem?.payloadSnapshot.collectCost).toBe('***');
+      expect(maskedItem?.payloadSnapshot.partsCost).toBe('***');
+
+      const maskedDetail = await req('GET', `/api/v1/approvals/${approvalId}`, { token: tokens.r10 });
+      expect(maskedDetail.status).toBe(200);
+      const maskedSnapshot = (maskedDetail.json?.data as { payloadSnapshot: Record<string, unknown> }).payloadSnapshot;
+      expect(maskedSnapshot.collectCost).toBe('***');
+      expect(maskedSnapshot.partsCost).toBe('***');
+
+      // 同一名员工在工单列表也只能看到星号，两个出口口径一致。
+      const maskedOrders = rowsOf(await listOrders(tokens.r10, `keyword=${encodeURIComponent(tag)}`));
+      expect(maskedOrders[0]?.collectCost).toBe('***');
+      expect(maskedOrders[0]?.partsCost).toBe('***');
+
+      const adminDetail = await req('GET', `/api/v1/approvals/${approvalId}`, { token: adminToken });
+      expect(adminDetail.status).toBe(200);
+      const adminSnapshot = (adminDetail.json?.data as { payloadSnapshot: Record<string, unknown> }).payloadSnapshot;
+      expect(adminSnapshot.collectCost).toBe('123.45');
+      expect(adminSnapshot.partsCost).toBe('6.78');
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('驳回前审时收结残留入账实例并把 PENDING_POST 清为 WAIVED', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 驳回收结`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: true, repairCreditPost: true });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '27.00',
+      });
+      const row = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      expect(row?.orderStatus).toBe('PRE_AUDIT_PENDING');
+      const staleApprovalId = randomUUID();
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.repairWorkOrder.update({
+          where: { id },
+          data: { creditPostStatus: 'PENDING_POST', creditPostApprovalId: staleApprovalId, version: { increment: 1 } },
+        });
+        await tx.approvalInstance.create({
+          data: {
+            id: staleApprovalId,
+            companyId: DEMO_IDS.companyAlpha,
+            approvalNo: `SP-GDZ-REJ-${stamp}-${randomUUID().slice(0, 3).toUpperCase()}`,
+            bizScene: 'REPAIR_CREDIT_POST',
+            bizEntityType: 'RepairWorkOrder',
+            bizEntityId: id,
+            requiredAuthCode: 'approval:business:decide',
+            storeId: DEMO_IDS.storePudong,
+            applicantMemberId: DEMO_IDS.memberAlphaAdmin,
+            auditStatus: 'PENDING',
+            payloadSnapshot: {
+              orderNo: row?.orderNo,
+              billAmount: '27.00',
+              direction: 'RECEIVABLE',
+              creditPostApprovalId: staleApprovalId,
+            },
+          },
+        });
+      });
+
+      const rejected = await req('POST', `/api/v1/approvals/${row?.preAuditApprovalId}/decision`, {
+        token: adminToken,
+        body: { decision: 'REJECT', version: row?.preAuditApprovalVersion },
+      });
+      expect(rejected.status).toBe(200);
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: {
+            orderStatus: true,
+            preAuditStatus: true,
+            creditPostStatus: true,
+            creditPostApprovalId: true,
+            financeBillId: true,
+          },
+        }),
+      );
+      expect(after?.orderStatus).toBe('CANCELLED');
+      expect(after?.preAuditStatus).toBe('REJECTED');
+      expect(after?.creditPostStatus).toBe('WAIVED');
+      expect(after?.creditPostApprovalId).toBeNull();
+      expect(after?.financeBillId).toBeNull();
+      const stale = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.approvalInstance.findUnique({ where: { id: staleApprovalId }, select: { auditStatus: true } }),
+      );
+      expect(stale?.auditStatus).toBe('CANCELLED');
+      expect(await billsForOrder(row?.orderNo as string)).toHaveLength(0);
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('已入账工单带残留待批入账实例时也不能归档', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 已入账残留归档`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: false });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '29.00',
+      });
+      const posted = await req('POST', `/api/v1/work-orders/${id}/post-to-finance`, {
+        token: adminToken,
+        body: { version: 1 },
+      });
+      expect(posted.status).toBe(200);
+      const row = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      expect(row?.orderStatus).toBe('POSTED_TO_FINANCE');
+      const staleApprovalId = randomUUID();
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.approvalInstance.create({
+          data: {
+            id: staleApprovalId,
+            companyId: DEMO_IDS.companyAlpha,
+            approvalNo: `SP-GDZ-ARC-${stamp}-${randomUUID().slice(0, 3).toUpperCase()}`,
+            bizScene: 'REPAIR_CREDIT_POST',
+            bizEntityType: 'RepairWorkOrder',
+            bizEntityId: id,
+            requiredAuthCode: 'approval:business:decide',
+            storeId: DEMO_IDS.storePudong,
+            applicantMemberId: DEMO_IDS.memberAlphaAdmin,
+            auditStatus: 'PENDING',
+            payloadSnapshot: { orderNo: row?.orderNo, billAmount: '29.00', direction: 'RECEIVABLE' },
+          },
+        });
+      });
+
+      const archived = await req('POST', `/api/v1/work-orders/${id}/transition`, {
+        token: adminToken,
+        body: { nextStatus: 'CLOSED_ARCHIVED', version: row?.version },
+      });
+      expect(archived.status).toBe(409);
+      expect(archived.json?.error?.message).toContain('待入账审批期间不能归档');
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: { orderStatus: true, creditPostStatus: true, financeBillId: true },
+        }),
+      );
+      expect(after?.orderStatus).toBe('POSTED_TO_FINANCE');
+      expect(after?.creditPostStatus).toBe('POSTED');
+      expect(after?.financeBillId).toBeTruthy();
+      expect(await billsForOrder(row?.orderNo as string)).toHaveLength(1);
+      const stale = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.approvalInstance.findUnique({ where: { id: staleApprovalId }, select: { auditStatus: true } }),
+      );
+      expect(stale?.auditStatus).toBe('PENDING');
+    } finally {
+      await putAuditGatePayload(originalGate);
+    }
+  });
+
+  it('显式传 assigneeMemberId: null 时解除指派不被原执行人调店阻断', async () => {
+    const originalGate = await readAuditGatePayload();
+    const tag = `${formTag} 解除指派`;
+    try {
+      await putAuditGatePayload({ ...originalGate, repairPreAudit: false, repairCreditPost: false });
+      const id = await createOrder({
+        roomId: moneyRoomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '15.00',
+        assigneeMemberId: memberIds.r11,
+      });
+      // 原执行人调店后，显式解除指派的合法请求不能再用旧人做校验。
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.companyMember.update({
+          where: { id: memberIds.r11 },
+          data: { storeId: DEMO_IDS.storeXuhui },
+        });
+      });
+      const row = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(tag)}`))[0];
+      expect(row?.assigneeName).toBeTruthy();
+      const moved = await req('POST', `/api/v1/work-orders/${id}/transition`, {
+        token: adminToken,
+        body: { nextStatus: 'IN_PROGRESS', assigneeMemberId: null, version: row?.version },
+      });
+      expect(moved.status).toBe(200);
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUnique({
+          where: { id },
+          select: { orderStatus: true, assigneeMemberId: true },
+        }),
+      );
+      expect(after?.orderStatus).toBe('IN_PROGRESS');
+      expect(after?.assigneeMemberId).toBeNull();
     } finally {
       await putAuditGatePayload(originalGate);
     }

@@ -157,6 +157,26 @@ function normalizeWorkOrderMoney(value: string | undefined, label: string): stri
   return toMoneyStr(trimmed);
 }
 
+/**
+ * 待入账审批期间财务口径锁定：PATCH 编辑与完工流转必须共用同一套判断，
+ * 否则可以从完工表单改费用，却仍绑定旧申请快照，导致批准/驳回全部回滚。
+ */
+function assertPendingFinanceFieldsUnchanged(
+  existing: { creditPostStatus: string },
+  pendingCreditPostApprovals: number,
+  changed: boolean,
+): void {
+  const hasPendingCreditPost =
+    existing.creditPostStatus === 'PENDING_POST' || pendingCreditPostApprovals > 0;
+  if (hasPendingCreditPost && changed) {
+    throw new DomainHttpException(
+      HttpStatus.CONFLICT,
+      ERROR_CODES.STATE_TRANSITION_INVALID,
+      '待入账审批期间不可修改责任方、费用或房间，请先完成或撤回申请',
+    );
+  }
+}
+
 function statMonthRange(statMonth: string): { gte: Date; lt: Date } {
   if (!/^\d{4}-\d{2}$/.test(statMonth)) {
     throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '统计月份格式必须为 YYYY-MM');
@@ -881,13 +901,7 @@ export class OperationsService {
         (nextCollectCost !== undefined && nextCollectCost !== toMoneyStr(existing.collectCost)) ||
         (nextPartsCost !== undefined && nextPartsCost !== toMoneyStr(existing.partsCost)) ||
         (input.roomId !== undefined && input.roomId !== existing.roomId);
-      if (hasPendingCreditPost && financeFieldsChanged) {
-        throw new DomainHttpException(
-          HttpStatus.CONFLICT,
-          ERROR_CODES.STATE_TRANSITION_INVALID,
-          '待入账审批期间不可修改责任方、费用或房间，请先完成或撤回申请',
-        );
-      }
+      assertPendingFinanceFieldsUnchanged(existing, pendingCreditPostApprovals, financeFieldsChanged);
 
       // 人员校验必须在解析出最终人员之后、按最终门店执行，覆盖继承的管家/执行人。
       const finalStoreId = nextStoreId ?? existing.storeId;
@@ -993,17 +1007,40 @@ export class OperationsService {
         );
       }
 
-      await tx.repairWorkOrder.update({
-        where: { id: orderId },
+      // 入账状态、账单与版本都进入最终删除条件：若申请入账在读取与写入之间提交，
+      // 这里不会命中，整笔删除回滚，避免留下有效账单和已软删的 CANCELLED 工单。
+      const removed = await tx.repairWorkOrder.updateMany({
+        where: {
+          id: orderId,
+          version: existing.version,
+          deletedAt: null,
+          creditPostStatus: { not: 'POSTED' },
+          financeBillId: null,
+        },
         data: {
           deletedAt: new Date(),
           orderStatus: 'CANCELLED',
-          // 终结工单必须同时收结待批口径；否则汇总仍把它计为待处理。
-          ...(existing.creditPostStatus === 'PENDING_POST' ? { creditPostStatus: 'WAIVED' } : {}),
-          ...(existing.preAuditStatus === 'PENDING' ? { preAuditStatus: 'REJECTED' } : {}),
           creditPostApprovalId: null,
           version: { increment: 1 },
         },
+      });
+      if (removed.count === 0) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.CONFLICT,
+          '工单状态或入账状态已变化，删除未执行',
+        );
+      }
+
+      // 不按删除前的旧值判断是否收结：并发申请可能已把 UNPOSTED 改成 PENDING_POST，
+      // 这里按实际命中后的当前值统一清为 WAIVED，并收结残留实例。
+      await tx.repairWorkOrder.updateMany({
+        where: { id: orderId, creditPostStatus: 'PENDING_POST' },
+        data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null },
+      });
+      await tx.repairWorkOrder.updateMany({
+        where: { id: orderId, preAuditStatus: 'PENDING' },
+        data: { preAuditStatus: 'REJECTED' },
       });
 
       await tx.approvalInstance.updateMany({
@@ -1027,6 +1064,7 @@ export class OperationsService {
       const scopeWhere = this.buildWorkOrderScopeWhere(tenant);
       const orders = await tx.repairWorkOrder.findMany({
         where: { AND: [scopeWhere, { id: { in: orderIds } }] },
+        select: { id: true, version: true },
       });
       if (!isUnrestrictedScope(tenant)) {
         const rawCount = await tx.repairWorkOrder.count({
@@ -1036,12 +1074,19 @@ export class OperationsService {
           throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '部分或全部工单不存在或超出数据权限范围');
         }
       }
-      const deletableIds = orders.filter((o) => o.creditPostStatus !== 'POSTED').map((o) => o.id);
-      const skippedPostedCount = orders.filter((o) => o.creditPostStatus === 'POSTED').length;
-
-      if (deletableIds.length > 0) {
-        await tx.repairWorkOrder.updateMany({
-          where: { id: { in: deletableIds } },
+      // 逐行带版本、入账状态和账单条件写入：读取后若入账申请抢先提交，
+      // 只有实际命中的行才删除并收结实例，未命中的行不计入删除。
+      const deletedIds: string[] = [];
+      let skippedPostedCount = 0;
+      for (const order of orders) {
+        const removed = await tx.repairWorkOrder.updateMany({
+          where: {
+            id: order.id,
+            version: order.version,
+            deletedAt: null,
+            creditPostStatus: { not: 'POSTED' },
+            financeBillId: null,
+          },
           data: {
             deletedAt: new Date(),
             orderStatus: 'CANCELLED',
@@ -1049,19 +1094,27 @@ export class OperationsService {
             version: { increment: 1 },
           },
         });
-        // 批量终结同样清掉 PENDING_POST / 前审 PENDING，让汇总只计可处理实例。
+        if (removed.count === 1) {
+          deletedIds.push(order.id);
+        } else {
+          skippedPostedCount += 1;
+        }
+      }
+
+      if (deletedIds.length > 0) {
+        // 批量终结同样按实际命中行清掉 PENDING_POST / 前审 PENDING，让汇总只计可处理实例。
         await tx.repairWorkOrder.updateMany({
-          where: { id: { in: deletableIds }, creditPostStatus: 'PENDING_POST' },
-          data: { creditPostStatus: 'WAIVED' },
+          where: { id: { in: deletedIds }, creditPostStatus: 'PENDING_POST' },
+          data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null },
         });
         await tx.repairWorkOrder.updateMany({
-          where: { id: { in: deletableIds }, preAuditStatus: 'PENDING' },
+          where: { id: { in: deletedIds }, preAuditStatus: 'PENDING' },
           data: { preAuditStatus: 'REJECTED' },
         });
         await tx.approvalInstance.updateMany({
           where: {
             bizEntityType: 'RepairWorkOrder',
-            bizEntityId: { in: deletableIds },
+            bizEntityId: { in: deletedIds },
             auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
           },
           data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
@@ -1069,15 +1122,15 @@ export class OperationsService {
         await appendAuditLog(tx, {
           companyId: tenant.companyId,
           entityType: 'RepairWorkOrder',
-          entityId: deletableIds[0],
+          entityId: deletedIds[0],
           actionCode: 'WORK_ORDER_BATCH_DELETED',
           actorMemberId: tenant.memberId,
           requestId: tenant.requestId,
-          afterState: { deletedCount: deletableIds.length, skippedPostedCount },
+          afterState: { deletedCount: deletedIds.length, skippedPostedCount },
         });
       }
 
-      return { deletedCount: deletableIds.length, skippedPostedCount };
+      return { deletedCount: deletedIds.length, skippedPostedCount };
     });
   }
 
@@ -1150,23 +1203,22 @@ export class OperationsService {
       }
 
       if (input.nextStatus === 'CLOSED_ARCHIVED') {
-        if (existing.orderStatus === 'COMPLETED_WAIT_CONFIRM') {
-          const pendingCreditPostApprovals = await tx.approvalInstance.count({
-            where: {
-              bizScene: 'REPAIR_CREDIT_POST',
-              bizEntityType: 'RepairWorkOrder',
-              bizEntityId: existing.id,
-              auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
-            },
-          });
-          // 有待入账申请时直接归档会把实例留在待批队列，此后批准/驳回都只能回滚。
-          if (existing.creditPostStatus === 'PENDING_POST' || pendingCreditPostApprovals > 0) {
-            throw new DomainHttpException(
-              HttpStatus.CONFLICT,
-              ERROR_CODES.STATE_TRANSITION_INVALID,
-              '待入账审批期间不能归档，请先完成或撤回入账申请',
-            );
-          }
+        const pendingCreditPostApprovals = await tx.approvalInstance.count({
+          where: {
+            bizScene: 'REPAIR_CREDIT_POST',
+            bizEntityType: 'RepairWorkOrder',
+            bizEntityId: existing.id,
+            auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+          },
+        });
+        // 无论原状态是待确认还是已入账，只要仍挂待批实例就不允许归档；
+        // 否则实例会留在队列里，此后批准/驳回都只能回滚。
+        if (existing.creditPostStatus === 'PENDING_POST' || pendingCreditPostApprovals > 0) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '待入账审批期间不能归档，请先完成或撤回入账申请',
+          );
         }
         // 已入账工单归档只改状态，禁止借归档改写账单金额或承担方。
         if (
@@ -1181,12 +1233,37 @@ export class OperationsService {
         }
       }
 
+      // 与 PATCH 共用同一套待批财务字段校验；完工交差不能借流转改写申请快照。
+      const pendingCreditPostApprovals = await tx.approvalInstance.count({
+        where: {
+          bizScene: 'REPAIR_CREDIT_POST',
+          bizEntityType: 'RepairWorkOrder',
+          bizEntityId: existing.id,
+          auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+        },
+      });
+      const nextCollectCost = normalizeWorkOrderMoney(input.collectCost, '收租客费');
+      const nextPartsCost = normalizeWorkOrderMoney(input.partsCost, '配件费');
+      const financeFieldsChanged =
+        (input.responsibility !== undefined && input.responsibility !== existing.responsibility) ||
+        (nextCollectCost !== undefined && nextCollectCost !== toMoneyStr(existing.collectCost)) ||
+        (nextPartsCost !== undefined && nextPartsCost !== toMoneyStr(existing.partsCost));
+      assertPendingFinanceFieldsUnchanged(existing, pendingCreditPostApprovals, financeFieldsChanged);
+
       // 派单 / 指派时先解析最终执行人，再按工单门店统一校验：
       // 无原执行人且未指定新人时默认当前操作者，同样不得跨店。
-      const finalAssigneeMemberId =
-        input.assigneeMemberId ??
-        (input.nextStatus === 'DISPATCHED' ? existing.assigneeMemberId ?? tenant.memberId : existing.assigneeMemberId);
-      if (input.assigneeMemberId !== undefined || input.nextStatus === 'DISPATCHED') {
+      // 显式 null 表示解除指派，校验与写入都使用同一个 null，不能回退成原执行人。
+      const explicitAssigneeClear = input.assigneeMemberId === null;
+      const finalAssigneeMemberId = explicitAssigneeClear
+        ? null
+        : input.assigneeMemberId ??
+          (input.nextStatus === 'DISPATCHED'
+            ? existing.assigneeMemberId ?? tenant.memberId
+            : existing.assigneeMemberId);
+      if (
+        !explicitAssigneeClear &&
+        (input.assigneeMemberId !== undefined || input.nextStatus === 'DISPATCHED')
+      ) {
         await assertWorkOrderMemberEligible(
           tx,
           tenant.companyId,
@@ -1201,8 +1278,8 @@ export class OperationsService {
         version: { increment: 1 },
         ...(input.assigneeMemberId !== undefined ? { assigneeMemberId: input.assigneeMemberId } : {}),
         ...(input.responsibility !== undefined ? { responsibility: input.responsibility } : {}),
-        ...(input.collectCost !== undefined ? { collectCost: input.collectCost } : {}),
-        ...(input.partsCost !== undefined ? { partsCost: input.partsCost } : {}),
+        ...(nextCollectCost !== undefined ? { collectCost: nextCollectCost } : {}),
+        ...(nextPartsCost !== undefined ? { partsCost: nextPartsCost } : {}),
         ...(input.intersectionDone !== undefined ? { intersectionDone: input.intersectionDone } : {}),
         ...(input.aiReturnVisitFlag !== undefined ? { aiReturnVisitFlag: input.aiReturnVisitFlag } : {}),
         ...(input.tenantCommentRating !== undefined ? { tenantCommentRating: input.tenantCommentRating } : {}),

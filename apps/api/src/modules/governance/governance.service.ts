@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { ContractStatusSchema, ERROR_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { addMoney, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
+import { addMoney, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, REDACTED_MONEY, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
   isStoreIdInTenantScope,
@@ -11,6 +11,7 @@ import {
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import { workOrderBillAmount, workOrderBillDirection } from '../../common/work-order-finance.helper';
+import { workOrderMoneyVisible } from '../operations/operations.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { finalizeCheckoutInTx, type FinalizeCheckoutParams } from '../contract/checkout-finalizer';
@@ -106,6 +107,25 @@ const DEFAULT_SMS_TEMPLATES: SmsTemplateItem[] = [
 @Injectable()
 export class GovernanceService {
   constructor(private readonly prisma: TenantPrismaService) {}
+
+  /**
+   * 审批快照内部保留真实金额；列表与详情两个读取出口按工单金额权限投影，
+   * 避免只有审批查看权、没有财务账单查看权的员工读到精确费用。
+   */
+  private projectApprovalPayloadSnapshot(
+    tenant: TenantContext,
+    bizScene: string,
+    payloadSnapshot: Prisma.JsonValue | null,
+  ): Prisma.JsonValue | null {
+    if (bizScene !== 'REPAIR_CREDIT_POST' || workOrderMoneyVisible(tenant) || payloadSnapshot === null) {
+      return payloadSnapshot;
+    }
+    if (typeof payloadSnapshot !== 'object' || Array.isArray(payloadSnapshot)) return payloadSnapshot;
+    const snapshot = { ...(payloadSnapshot as Record<string, unknown>) };
+    if ('collectCost' in snapshot) snapshot.collectCost = REDACTED_MONEY;
+    if ('partsCost' in snapshot) snapshot.partsCost = REDACTED_MONEY;
+    return snapshot as Prisma.JsonObject;
+  }
 
   private buildApprovalScopeWhere(tenant: TenantContext): Prisma.ApprovalInstanceWhereInput {
     if (isUnrestrictedScope(tenant)) return {};
@@ -227,7 +247,7 @@ export class GovernanceService {
           requiredAuthCode: a.requiredAuthCode,
           auditStatus: a.auditStatus,
           currentStepNo: a.currentStepNo,
-          payloadSnapshot: a.payloadSnapshot,
+          payloadSnapshot: this.projectApprovalPayloadSnapshot(tenant, a.bizScene, a.payloadSnapshot),
           submittedAt: a.submittedAt.toISOString(),
           version: a.version,
         })),
@@ -271,7 +291,7 @@ export class GovernanceService {
         requiredAuthCode: a.requiredAuthCode,
         auditStatus: a.auditStatus,
         currentStepNo: a.currentStepNo,
-        payloadSnapshot: a.payloadSnapshot,
+        payloadSnapshot: this.projectApprovalPayloadSnapshot(tenant, a.bizScene, a.payloadSnapshot),
         submittedAt: a.submittedAt.toISOString(),
         decidedAt: a.decidedAt?.toISOString() ?? null,
         version: a.version,
@@ -547,11 +567,20 @@ export class GovernanceService {
         }
       } else if (a.bizScene === 'REPAIR_PRE_AUDIT' && a.bizEntityType === 'RepairWorkOrder') {
         // 只回写仍处于待前审、且没有账单的工单；已入账的工单不得被审批倒退状态。
-        const pendingWritebackWhere = {
+        if ((nextStatus === 'APPROVED' || nextStatus === 'REJECTED') && !a.storeId) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '审批实例缺少门店，前置审核决定已回滚',
+          );
+        }
+        const pendingWritebackWhere: Prisma.RepairWorkOrderWhereInput = {
           id: a.bizEntityId,
-          orderStatus: 'PRE_AUDIT_PENDING' as const,
-          preAuditStatus: 'PENDING' as const,
-          creditPostStatus: { not: 'POSTED' as const },
+          // 房源转店会把工单迁到新店，但审批实例留在原店；门店不一致时不得回写。
+          ...(a.storeId ? { storeId: a.storeId } : {}),
+          orderStatus: 'PRE_AUDIT_PENDING',
+          preAuditStatus: 'PENDING',
+          creditPostStatus: { not: 'POSTED' },
           financeBillId: null,
         };
         const writeback = await tx.repairWorkOrder.updateMany({
@@ -560,16 +589,38 @@ export class GovernanceService {
             nextStatus === 'APPROVED'
               ? { preAuditStatus: 'APPROVED', orderStatus: 'SUBMITTED', version: { increment: 1 } }
               : nextStatus === 'REJECTED'
-                ? { preAuditStatus: 'REJECTED', orderStatus: 'CANCELLED', version: { increment: 1 } }
+                ? {
+                    preAuditStatus: 'REJECTED',
+                    orderStatus: 'CANCELLED',
+                    creditPostApprovalId: null,
+                    version: { increment: 1 },
+                  }
                 : {},
         });
         if ((nextStatus === 'APPROVED' || nextStatus === 'REJECTED') && writeback.count === 0) {
-          // 工单已取消/已入账/已流转时不能让审批结果与工单状态相反，整个决定回滚。
+          // 工单已取消/已入账/已流转/已转店时不能让审批结果与工单状态相反，整个决定回滚。
           throw new DomainHttpException(
             HttpStatus.CONFLICT,
             ERROR_CODES.STATE_TRANSITION_INVALID,
-            '工单当前状态已变化，前置审核决定已回滚',
+            '工单当前状态或门店已变化，前置审核决定已回滚',
           );
+        }
+        if (nextStatus === 'REJECTED') {
+          // 驳回前审会把工单终结为 CANCELLED，必须同时收结残留入账实例，
+          // 并把 PENDING_POST 清为 WAIVED；否则队列里会留下永远无法决定的实例。
+          await tx.repairWorkOrder.updateMany({
+            where: { id: a.bizEntityId, creditPostStatus: 'PENDING_POST' },
+            data: { creditPostStatus: 'WAIVED', creditPostApprovalId: null },
+          });
+          await tx.approvalInstance.updateMany({
+            where: {
+              bizScene: 'REPAIR_CREDIT_POST',
+              bizEntityType: 'RepairWorkOrder',
+              bizEntityId: a.bizEntityId,
+              auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
+            },
+            data: { auditStatus: 'CANCELLED', decidedAt: new Date(), version: { increment: 1 } },
+          });
         }
       } else if (a.bizScene === 'REPAIR_CREDIT_POST' && a.bizEntityType === 'RepairWorkOrder') {
         const order = await tx.repairWorkOrder.findUnique({
