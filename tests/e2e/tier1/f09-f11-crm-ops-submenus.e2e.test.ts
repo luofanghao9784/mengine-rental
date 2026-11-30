@@ -59,7 +59,7 @@ describe('Tier 1 — F9: Reserve Housing & Customer CRM Batch Transfer & Convers
     const batchRes = await client.post<Record<string, any>>('/api/v1/crm/reserve-housings/batch-salesman', {
       targetType: 'RESERVE_HOUSING',
       ids: [rh1.id, rh2.id],
-      newSalesmanMemberId: DEMO_IDS.memberAlphaMgr,
+      newSalesmanMemberId: DEMO_IDS.memberAlphaAgent,
     });
     assertApiSuccess(batchRes, [200, 201]);
 
@@ -69,8 +69,8 @@ describe('Tier 1 — F9: Reserve Housing & Customer CRM Batch Transfer & Convers
     );
     const found1 = list.find((r) => r.id === rh1.id);
     const found2 = list.find((r) => r.id === rh2.id);
-    expect(found1?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaMgr);
-    expect(found2?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaMgr);
+    expect(found1?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAgent);
+    expect(found2?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAgent);
   });
 
   it('F9-02: approves reserve housing and converts it to formal Housing + Room', async () => {
@@ -200,7 +200,7 @@ describe('Tier 1 — F9: Reserve Housing & Customer CRM Batch Transfer & Convers
     const batchRes = await client.post<Record<string, any>>('/api/v1/crm/reserve-customers/batch-salesman', {
       targetType: 'RESERVE_CUSTOMER',
       ids: [rc1.id, rc2.id],
-      newSalesmanMemberId: DEMO_IDS.memberAlphaMgr,
+      newSalesmanMemberId: DEMO_IDS.memberAlphaAgent,
     });
     assertApiSuccess(batchRes, [200, 201]);
 
@@ -208,8 +208,8 @@ describe('Tier 1 — F9: Reserve Housing & Customer CRM Batch Transfer & Convers
       await client.get<Array<Record<string, any>>>('/api/v1/crm/reserve-customers', { query: { pageSize: 100 } }),
       200,
     );
-    expect(list.find((c) => c.id === rc1.id)?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaMgr);
-    expect(list.find((c) => c.id === rc2.id)?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaMgr);
+    expect(list.find((c) => c.id === rc1.id)?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAgent);
+    expect(list.find((c) => c.id === rc2.id)?.salesmanMemberId).toBe(DEMO_IDS.memberAlphaAgent);
   });
 
   it('F9-05: reads CRM rankings & public/private pool protect-rules', async () => {
