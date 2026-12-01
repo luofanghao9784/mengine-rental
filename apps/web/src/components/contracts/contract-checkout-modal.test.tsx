@@ -242,6 +242,8 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
    * 分别覆盖「合同自带 lifecycleVersion」和「靠首次试算锁存」两种来源。
    */
   async function expectStaysV2WhilePreviewPending(contract: ContractCheckoutTarget) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-15T08:00:00Z'));
     let v2RequestCount = 0;
     let releasePendingPreview: (() => void) | null = null;
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
@@ -476,6 +478,8 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
   });
 
   it('d. 提交请求体使用用户最后输入的即时值', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-15T08:00:00Z'));
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
       record(path, init);
       if (path.includes('checkout-preview')) return { data: makePreview() };
@@ -579,6 +583,8 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
   });
 
   it('g. 实际退房日、违约金、预存电量各自单独改动：防抖窗口内「确定」禁用，试算返回后启用', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-15T08:00:00Z'));
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
       record(path, init);
       if (path.includes('checkout-preview')) return { data: makePreview() };
@@ -621,6 +627,8 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
   });
 
   it('h. 防抖窗口过后试算请求挂起期间「确定」保持禁用，resolve 后启用', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-15T08:00:00Z'));
     let hangNextPreview = false;
     let releasePendingPreview: (() => void) | null = null;
     apiRequest.mockImplementation(async (path: string, init?: { method?: string; body?: unknown; withIdempotency?: boolean }) => {
