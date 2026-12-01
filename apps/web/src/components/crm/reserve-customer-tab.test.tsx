@@ -1705,3 +1705,10 @@ describe('预算单位格式化', () => {
     expect(formatReserveCustomerMoneyRange('100.00', null, 'BUY')).toBe('100.00- 万元');
   });
 });
+
+describe('编辑客源时粘贴了掩码电话', () => {
+  it.each(['+86138****0000', '138***0000', '1381234*0000'])('阻止提交 %j', (phone) => {
+    const baseline = reserveCustomerRowToQftEditForm(SAMPLE_ROW);
+    expect(() => buildReserveCustomerQftEditBody({ ...baseline, phone }, baseline)).toThrow('请填写完整的联系电话');
+  });
+});

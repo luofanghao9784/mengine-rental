@@ -279,3 +279,11 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
     expect(pageSource.includes('录入求租')).toBe(false);
   });
 });
+
+describe('编辑房源时粘贴了掩码电话', () => {
+  it.each(['+86138****0000', '138***0000', '1381234*0000'])('阻止提交 %j', (ownerPhone) => {
+    expect(() => buildReserveHousingFormBody({
+      form: form({ ownerPhone }), businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit',
+    })).toThrow('请填写完整的业主电话');
+  });
+});

@@ -18,6 +18,7 @@ import {
   formatReserveCustomerRentTypeLabel,
   formatReserveCustomerShanghaiDate,
   formatReserveCustomerSourceLabel,
+  hasContactMaskMarker,
   isReserveCustomerStateAllowedForDemandKind,
   normalizeReserveCustomerStorageCompareValue,
   reserveCustomerCreateHasForbiddenStorage,
@@ -42,7 +43,7 @@ import {
   toMoneyStr,
 } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
-import { assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
+import { assertNoMaskedValue, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
 import {
   isUnrestrictedScope,
   resolveAllowedGroupIds,
@@ -590,6 +591,7 @@ export class CrmService {
     } & ReserveHousingQftFields,
   ) {
     this.assertNoMaskedWriteBack(input);
+    assertNoMaskedValue(input.ownerSurname, '业主姓氏', hasContactMaskMarker);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
       assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
@@ -1212,7 +1214,7 @@ export class CrmService {
     if (clientSurname === '') {
       throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '客户姓名不能只包含空白字符');
     }
-    if (isMaskedPlaceholder(clientSurname)) {
+    if (hasContactMaskMarker(clientSurname)) {
       throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '客户姓名为脱敏占位，不能写回');
     }
   }

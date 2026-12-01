@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo } from 'react';
+import { hasContactMaskMarker } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Plus, X } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
@@ -173,6 +174,7 @@ export function buildReserveHousingFormBody(
   };
 
   if (mode === 'edit') {
+    if (hasContactMaskMarker(form.ownerPhone)) throw new Error('请填写完整的业主电话');
     return {
       ...shared,
       ...(form.ownerPhone.trim() ? { ownerPhone: form.ownerPhone.trim() } : {}),

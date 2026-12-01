@@ -6,6 +6,7 @@ import {
   QFT_ROLE_TEMPLATES,
   buildDefaultCompanyCoreFieldConfig,
   buildDefaultPositionCorePermissions,
+  hasContactMaskMarker,
   normalizeCoreField3BizMatrix,
   syncLegacyFieldMaskingFromCore,
   type CoreField3BizMatrix,
@@ -655,7 +656,8 @@ export class RbacAdminService {
     },
     pendingAssign = false,
   ) {
-    assertNoMaskedValue(input.phone, '联系电话');
+    assertNoMaskedValue(input.phone, '联系电话', hasContactMaskMarker);
+    assertNoMaskedValue(input.realName, '员工姓名', hasContactMaskMarker);
     const cleanPhone = input.phone.trim();
     const phoneHash = hmacBlindIndex(cleanPhone);
 

@@ -633,3 +633,35 @@ describe('储备客源编辑保护历史原号与姓名掩码', () => {
     expect(reserveCustomerUpdateHasForbiddenStorage({ clientSurname })).toBe(true);
   });
 });
+
+describe('客源写入按掩码字符校验', () => {
+  it.each(['****  **** **** 1234', '************1234', '王*明', '王＊明', '王﹡明', '王•明', '王●明'])(
+    '拒绝姓名 %j，服务在访问数据库前返回 400',
+    async (clientSurname) => {
+      const withTenant = vi.fn();
+      const service: CrmService = Object.assign(Object.create(CrmService.prototype), { prisma: { withTenant } });
+      const expected = { status: 400, errorCode: ERROR_CODES.VALIDATION_ERROR, message: '客户姓名为脱敏占位，不能写回' };
+      expect(UpdateReserveCustomerRequestSchema.safeParse({ clientSurname }).success).toBe(false);
+      await expect(service.createReserveCustomer(TENANT, { ...QFT_CREATE_BASE, clientSurname })).rejects.toMatchObject(expected);
+      await expect(service.updateReserveCustomer(TENANT, 'customer-id', { clientSurname })).rejects.toMatchObject(expected);
+      expect(withTenant).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['+86138****0000', '138***0000', '1381234*0000', '138＊0000', '138●0000'])(
+    '创建和编辑均拒绝电话 %j',
+    (phone) => {
+      expect(() => assertWritablePhone(phone)).toThrow('联系电话为脱敏占位');
+      expect(CreateReserveCustomerRequestSchema.safeParse({ ...QFT_CREATE_BASE, phone }).success).toBe(false);
+      expect(UpdateReserveCustomerRequestSchema.safeParse({ phone }).success).toBe(false);
+    },
+  );
+
+  it.each(['王 小明', '阿依古丽·买买提'])('真名 %j 原样通过', (clientSurname) => {
+    expect(UpdateReserveCustomerRequestSchema.parse({ clientSurname })).toEqual({ clientSurname });
+  });
+
+  it('待存电话中仍有掩码时也拒绝写入', () => {
+    expect(() => assertWritablePhone('13812340000', '1381234*0000')).toThrow('联系电话为脱敏占位');
+  });
+});

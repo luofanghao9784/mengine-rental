@@ -14,7 +14,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AUTH_CODES } from '@mengine/contracts';
+import { AUTH_CODES, hasContactMaskMarker } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
@@ -181,6 +181,14 @@ export default function SuppliersPage() {
       setModalError('请填写供应商名称和联系人');
       return;
     }
+    if (hasContactMaskMarker(supplierForm.contactPhone)) {
+      setModalError('请填写完整的负责人电话');
+      return;
+    }
+    if (hasContactMaskMarker(supplierForm.settlementAccount)) {
+      setModalError('请填写完整的收款账号');
+      return;
+    }
     if (!editingSupplier && supplierForm.contactPhone.trim().length < 6) {
       setModalError('请输入有效的联系电话（至少6位）');
       return;
@@ -303,6 +311,10 @@ export default function SuppliersPage() {
     setModalError(null);
     if (!workerForm.workerName.trim()) {
       setModalError('请填写工人姓名');
+      return;
+    }
+    if (hasContactMaskMarker(workerForm.workerPhone)) {
+      setModalError('请填写完整的工人电话');
       return;
     }
     if (!editingWorker && workerForm.workerPhone.trim().length < 6) {

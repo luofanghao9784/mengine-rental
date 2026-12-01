@@ -13,6 +13,11 @@ const UNSUPPORTED_CONTACT_CHARACTER = /[\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ig
 const UNSUPPORTED_CONTACT_CHARACTERS = new RegExp(UNSUPPORTED_CONTACT_CHARACTER.source, 'gu');
 export const UNSUPPORTED_PHONE_UPDATE_MESSAGE = '联系电话含不支持的空白或不可见字符，请重新输入';
 
+/** 联系资料写入时按字符拦截星号及常见圆点掩码，不依赖展示格式。 */
+export function hasContactMaskMarker(value: unknown): boolean {
+  return typeof value === 'string' && /[*＊﹡•●]/u.test(value);
+}
+
 function matchesMaskedPlaceholder(value: string, normalizedPhone: boolean): boolean {
   return (
     PURE_STARS.test(value) ||
@@ -42,7 +47,7 @@ export function hasUnsupportedContactUpdateCharacters(value: string): boolean {
 export function contactNameUpdateError(value: string, fieldName: string): string | undefined {
   const visible = value.replace(UNSUPPORTED_CONTACT_CHARACTERS, '');
   if (visible === '') return `${fieldName}不能只包含空白字符`;
-  if (isMaskedPlaceholder(value) || isMaskedPlaceholder(visible)) return `${fieldName}为脱敏占位，不能写回`;
+  if (hasContactMaskMarker(value)) return `${fieldName}为脱敏占位，不能写回`;
   if (
     value.startsWith(' ') ||
     value.endsWith(' ') ||
@@ -52,11 +57,11 @@ export function contactNameUpdateError(value: string, fieldName: string): string
   }
 }
 
-/** 可见字符仅用于识别空白和掩码。编辑同时检查原串和待写入值，写入规范化由 #116 跟进。 */
+/** 可见字符用于识别纯空白。编辑同时检查原串和待写入值，写入规范化由 #116 跟进。 */
 export function phoneWriteError(value: string, storageValue?: string): string | undefined {
   const visible = value.replace(UNSUPPORTED_CONTACT_CHARACTERS, '');
   if (visible === '') return '联系电话不能只包含空白字符';
-  if (isMaskedPlaceholder(visible, { normalizedPhone: true })) {
+  if (hasContactMaskMarker(value) || hasContactMaskMarker(storageValue)) {
     return '联系电话为脱敏占位，不能写回；请填写完整号码';
   }
   if (
