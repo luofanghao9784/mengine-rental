@@ -4,13 +4,14 @@ import {
   listUserCompaniesViaRlsHelper,
   PrismaClient,
   runInTenantTx,
-  type Prisma,
+  Prisma,
   type TenantTxClient,
 } from '@mengine/database';
 
 @Injectable()
 export class TenantPrismaService implements OnModuleInit, OnModuleDestroy {
   readonly runtime: PrismaClient;
+  private snapshotReader?: PrismaClient;
 
   constructor() {
     this.runtime = createRuntimePrismaClient(process.env.DATABASE_URL);
@@ -21,7 +22,7 @@ export class TenantPrismaService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy(): Promise<void> {
-    await this.runtime.$disconnect();
+    await Promise.all([this.runtime.$disconnect(), this.snapshotReader?.$disconnect()]);
   }
 
   async withTenant<T>(
@@ -30,6 +31,14 @@ export class TenantPrismaService implements OnModuleInit, OnModuleDestroy {
     options?: { isolationLevel: Prisma.TransactionIsolationLevel },
   ): Promise<T> {
     return runInTenantTx(this.runtime, companyId, fn, options);
+  }
+
+  /** 在业务事务持锁时另起只读快照。独立连接池避免所有业务连接都在等锁或等快照连接。 */
+  withTenantSnapshot<T>(companyId: string, read: (tx: TenantTxClient) => Promise<T>): Promise<T> {
+    this.snapshotReader ??= createRuntimePrismaClient(process.env.DATABASE_URL);
+    return runInTenantTx(this.snapshotReader, companyId, read, {
+      isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+    });
   }
 
   async listUserCompanies(userId: string) {
