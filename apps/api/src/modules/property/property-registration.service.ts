@@ -53,7 +53,7 @@ import {
 } from '../../common/zod-validation.pipe';
 import { enqueueContractSignAudit, loadContractAuditGates } from '../contract/contract-audit.helper';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
-import { resolveEarnestRefundableInTx } from './earnest-deposit.helper';
+import { getRoomEarnestDeductionBasisInTx } from './earnest-deposit.helper';
 import { lockRoomDeliveryAssets } from './room-delivery-assets';
 import { parseHostingBillPeriodIndex } from './hosting-bill-term';
 import {
@@ -5769,6 +5769,7 @@ export class PropertyRegistrationService {
         pendingCheckouts,
         pendingApprovals,
         depositBills,
+        earnestDeductionBasis,
         verifyRecord,
         rules,
       ] = await Promise.all([
@@ -5805,6 +5806,8 @@ export class PropertyRegistrationService {
             helperMemberId: true,
           },
         }),
+        // 多笔有效应收时预检不给出抵扣额，表单仍可取消自动抵扣后提交。
+        getRoomEarnestDeductionBasisInTx(tx, room.id, { rejectAmbiguous: false }),
         tx.propertyVerifyRecord.findFirst({
           where: {
             companyId: tenant.companyId,
@@ -5864,22 +5867,16 @@ export class PropertyRegistrationService {
         select: { storeName: true },
       });
 
-      // 预检与创建合同共用同一个剩余可退额口径；已用额不能再看原单实收/应收全额。
-      const availableDeposits = await Promise.all(
-        depositBills.map(async (bill) => {
-          const refundable = await resolveEarnestRefundableInTx(tx, room.id, bill);
-          return {
-            id: bill.id,
-            billCode: bill.billCode,
-            customerName: bill.counterpartyName,
-            amount: toMoneyStr(bill.receivableAmount),
-            paidAmount: toMoneyStr(bill.realAmount),
-            refundableAmount: toMoneyStr(refundable.refundableAmount),
-            billStatus: bill.billStatus,
-            helperMemberId: bill.helperMemberId,
-          };
-        }),
-      );
+      const availableDeposits = depositBills.map((bill) => ({
+        id: bill.id,
+        billCode: bill.billCode,
+        customerName: bill.counterpartyName,
+        amount: toMoneyStr(bill.receivableAmount),
+        paidAmount: toMoneyStr(bill.realAmount),
+        refundableAmount: bill.id === earnestDeductionBasis?.earnestBillId ? earnestDeductionBasis.amount : '0.00',
+        billStatus: bill.billStatus,
+        helperMemberId: bill.helperMemberId,
+      }));
 
       return {
         roomId: room.id,

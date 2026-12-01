@@ -431,7 +431,10 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
     expect(checked).toEqual(['总水表底数']);
   });
 
-  it('不规则分期核对账单按预检剩余可退额抵扣，不再按原单实收/应收全额', async () => {
+  it.each([
+    { label: '签前驳回后抵扣剩余 700 元', billStatus: 'PENDING', paid: '1000.00', deductible: '700.00', due: '300.00' },
+    { label: '未收款定金标记坏账后应收 1000 元', billStatus: 'BAD_DEBT', paid: '0.00', deductible: '0.00', due: '1000.00' },
+  ])('不规则分期核对账单：$label', async ({ billStatus, paid, deductible, due }) => {
     queryState.precheckOverride = {
       ...precheckFixture(),
       pricingAmount: '0.00',
@@ -441,9 +444,9 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
           billCode: 'ZD-DJ-1',
           customerName: '测试-勿用 定金客',
           amount: '1000.00',
-          paidAmount: '1000.00',
-          refundableAmount: '700.00',
-          billStatus: 'PENDING',
+          paidAmount: paid,
+          refundableAmount: deductible,
+          billStatus,
           helperMemberId: null,
         },
       ],
@@ -476,13 +479,14 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
     setNativeValue(amountInput as HTMLInputElement, '1000.00');
 
     await clickButton(container, '核对账单');
-    expect(container.textContent).toContain('定金抵扣：¥700.00');
+    expect(container.textContent).toContain(`定金抵扣：¥${deductible}`);
     const firstStageRow = Array.from(container.querySelectorAll('tbody tr')).find((row) =>
       row.textContent?.includes('第 1 期'),
     );
     const cells = Array.from(firstStageRow?.querySelectorAll('td') ?? []).map((cell) => cell.textContent?.trim());
     expect(cells[3]).toBe('¥1000.00');
-    expect(cells[5]).toBe('-¥700.00');
-    expect(cells[6]).toBe('¥300.00');
+    expect(cells[4]).toBe('¥0.00');
+    expect(cells[5]).toBe(`-¥${deductible}`);
+    expect(cells[6]).toBe(`¥${due}`);
   });
 });

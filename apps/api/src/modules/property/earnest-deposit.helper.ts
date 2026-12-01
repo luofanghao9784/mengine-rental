@@ -4,6 +4,8 @@ import { toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from '../../common/http-envelope';
 
+const DEDUCTIBLE_EARNEST_BILL_STATUSES = new Set(['PENDING', 'PARTIAL', 'SETTLED']);
+
 /**
  * 定金应收（DEPOSIT_EARNEST + RECEIVABLE）的归属必须以账单身份为准。
  *
@@ -30,10 +32,12 @@ export async function findActiveEarnestReceivableBillsInTx(
 export async function resolveCurrentEarnestReceivableInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
+  { rejectAmbiguous = true }: { rejectAmbiguous?: boolean } = {},
 ): Promise<{ id: string; receivableAmount: Prisma.Decimal; billStatus: string } | null> {
   const bills = await findActiveEarnestReceivableBillsInTx(tx, roomId);
   if (bills.length === 0) return null;
   if (bills.length > 1) {
+    if (!rejectAmbiguous) return null;
     throw new DomainHttpException(
       HttpStatus.CONFLICT,
       ERROR_CODES.CONFLICT,
@@ -117,6 +121,22 @@ export async function resolveEarnestRefundableInTx(
   };
 }
 
+export async function getRoomEarnestDeductionBasisInTx(
+  tx: Prisma.TransactionClient,
+  roomId: string,
+  options?: { rejectAmbiguous?: boolean },
+): Promise<{ amount: string; earnestBillId: string } | null> {
+  const room = await tx.room.findFirst({ where: { id: roomId, deletedAt: null }, select: { leaseState: true } });
+  if (room?.leaseState !== 'RESERVED') return null;
+
+  const currentEarnest = await resolveCurrentEarnestReceivableInTx(tx, roomId, options);
+  if (!currentEarnest || !DEDUCTIBLE_EARNEST_BILL_STATUSES.has(currentEarnest.billStatus)) return null;
+
+  const { refundableAmount } = await resolveEarnestRefundableInTx(tx, roomId, currentEarnest);
+  if (!refundableAmount.greaterThan(0)) return null;
+  return { amount: toMoneyStr(refundableAmount), earnestBillId: currentEarnest.id };
+}
+
 export async function assertEarnestRefundWithinRefundableInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
@@ -161,6 +181,7 @@ export async function applyEarnestRefundAccountingInTx(
     });
     const nextDebt = safeReceivable.minus(currentBill?.realAmount ?? toDecimal(0));
     const safeDebt = nextDebt.isNegative() ? toDecimal(0) : nextDebt;
+    const settled = safeReceivable.eq(refundable.usedAmount) || safeDebt.isZero();
     const firstItem = await tx.financeBillItem.findFirst({
       where: { billId: earnestBill.id },
       orderBy: { id: 'asc' },
@@ -178,9 +199,8 @@ export async function applyEarnestRefundAccountingInTx(
       where: { id: earnestBill.id },
       data: {
         receivableAmount: toMoneyStr(safeReceivable),
-        ...(safeReceivable.eq(refundable.usedAmount)
-          ? { debtAmount: '0.00', billStatus: 'SETTLED' }
-          : { debtAmount: toMoneyStr(safeDebt), billStatus: 'PENDING' }),
+        debtAmount: settled ? '0.00' : toMoneyStr(safeDebt),
+        billStatus: settled ? 'SETTLED' : 'PENDING',
         isInvalid: false,
         version: { increment: 1 },
       },

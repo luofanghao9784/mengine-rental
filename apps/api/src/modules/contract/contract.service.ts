@@ -44,13 +44,7 @@ import {
   type TenantBillPreviewInput,
 } from '@mengine/domain-rules';
 import { parseHostingBillPeriodIndex } from '../property/hosting-bill-term';
-import {
-  resolveCurrentEarnestReceivableInTx,
-  resolveEarnestRefundableInTx,
-} from '../property/earnest-deposit.helper';
-
-/** 签约抵扣只允许仍可收回的定金状态，坏账/逾期不得冲减首期租金。 */
-const DEDUCTIBLE_EARNEST_BILL_STATUSES = new Set<string>(['PENDING', 'PARTIAL', 'SETTLED']);
+import { getRoomEarnestDeductionBasisInTx } from '../property/earnest-deposit.helper';
 
 /** 旧英文缴费码换算为月数；英文码复用 domain-rules 的统一映射，仅全额支付 0 为 QFT 专属语义。 */
 function paymentMethodCodeToNumber(code: string | number | null | undefined): number {
@@ -1494,25 +1488,8 @@ export class ContractService {
     });
   }
 
-  private async getRoomEarnestDeductionBasisInTx(
-    tx: Prisma.TransactionClient,
-    roomId: string,
-  ): Promise<{ amount: string; earnestBillId: string } | null> {
-    const room = await tx.room.findFirst({ where: { id: roomId, deletedAt: null }, select: { leaseState: true } });
-    if (!room || room.leaseState !== 'RESERVED') return null;
-    // 只能抵扣当前那笔明确的定金应收；同房多笔时由 helper 拒绝，不按创建时间或金额相加猜测。
-    const currentEarnest = await resolveCurrentEarnestReceivableInTx(tx, roomId);
-    if (!currentEarnest) return null;
-    // 抵扣取额只认仍可收回的定金：坏账、逾期等不可抵扣状态不得冲减首期租金。
-    if (!DEDUCTIBLE_EARNEST_BILL_STATUSES.has(currentEarnest.billStatus)) return null;
-    // 同一笔定金只能抵扣尚未用掉的部分；已抵扣给前一份合同的金额不得再次冲减首期租金。
-    const refundable = await resolveEarnestRefundableInTx(tx, roomId, currentEarnest);
-    if (!refundable.refundableAmount.greaterThan(0)) return null;
-    return { amount: toMoneyStr(refundable.refundableAmount), earnestBillId: currentEarnest.id };
-  }
-
   private async getRoomEarnestDeductionInTx(tx: Prisma.TransactionClient, roomId: string): Promise<string> {
-    const basis = await this.getRoomEarnestDeductionBasisInTx(tx, roomId);
+    const basis = await getRoomEarnestDeductionBasisInTx(tx, roomId);
     return basis?.amount ?? '0.00';
   }
 
@@ -2088,7 +2065,7 @@ export class ContractService {
         roomNumberSnapshot = room.roomNumber;
         insideAreaSqm = room.insideAreaSqm ? toMoneyStr(room.insideAreaSqm) : null;
         if (input.applyEarnestDeduction && room.leaseState === 'RESERVED') {
-          const basis = await this.getRoomEarnestDeductionBasisInTx(tx, room.id);
+          const basis = await getRoomEarnestDeductionBasisInTx(tx, room.id);
           if (basis) {
             earnestDeduction = basis.amount;
             earnestDeductionBillId = basis.earnestBillId;

@@ -458,6 +458,8 @@ export function RegisterTenantModal({
     enabled: open && mode === 'create' && Boolean(activeRoomId),
     queryFn: async () => (await apiRequest<SignPrecheckResp>(`/api/v1/rooms/${activeRoomId}/sign-precheck`)).data,
   });
+  const deductibleDeposit = precheck?.availableDeposits?.find((bill) => Number(bill.refundableAmount) > 0);
+  const displayedDeposit = deductibleDeposit ?? precheck?.availableDeposits?.[0];
 
   const effectiveBizType: 'WHOLE' | 'JOINT' | 'CENTRALIZED' =
     precheck?.businessType || editBusinessType || 'JOINT';
@@ -1033,9 +1035,7 @@ export function RegisterTenantModal({
     const otherDepositSum = otherDeposits
       .filter((d) => d.costName.trim() && Number(d.costMoney) > 0 && d.costMethod !== 0)
       .reduce((acc, d) => acc + Number(normalizeMoneyInput(d.costMoney, '0.00')), 0);
-    const earnestMax = applyEarnestDeduction
-      ? Number(precheck?.availableDeposits?.[0]?.refundableAmount || 0)
-      : 0;
+    const earnestMax = applyEarnestDeduction ? Number(deductibleDeposit?.refundableAmount ?? 0) : 0;
     const couponMax = Number(normalizeMoneyInput(couponAmount, '0.00'));
 
     const feePerStage = irregularPayList.map(() => 0);
@@ -2100,11 +2100,12 @@ export function RegisterTenantModal({
             </div>
           )}
 
-          {precheck?.availableDeposits && precheck.availableDeposits.length > 0 && (
+          {displayedDeposit && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[#f3d9a8] bg-[#fef7ec] px-3.5 py-2.5 text-[12px] text-[#9a5b10]">
               <span>
-                检测到该房间存在有效定金单（{precheck.availableDeposits[0].billCode}，客户「
-                {precheck.availableDeposits[0].customerName}」¥{precheck.availableDeposits[0].amount}），首期账单可自动抵扣。
+                检测到该房间存在有效定金单（{displayedDeposit.billCode}，客户「
+                {displayedDeposit.customerName}」¥{displayedDeposit.amount}）
+                {deductibleDeposit ? '，首期账单可自动抵扣。' : '，当前没有可抵扣余额。'}
               </span>
               <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[#191b2e]">
                 <input
