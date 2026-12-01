@@ -141,6 +141,18 @@ function formalHousingDecoration(renovationState: string | null) {
   }
 }
 
+function parseReserveHousingFloor(floorNo: string | null): number | null {
+  const value = floorNo?.trim();
+  if (!value) return null;
+  const match = /^(-?\d+)[层楼]?$/.exec(value);
+  const floorNumber = match ? Number(match[1]) : NaN;
+  // Housing 和 Room 的楼层列都是 PostgreSQL integer。
+  if (!Number.isInteger(floorNumber) || floorNumber < -2_147_483_648 || floorNumber > 2_147_483_647) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '储备楼层无法转为有效整数，请修改楼层后再转正');
+  }
+  return floorNumber;
+}
+
 /** 旧系统来源码 → batch-E 展示原文；同一展示值可能对应多个旧码（小程序）。 */
 const RESERVE_HOUSING_SOURCE_VARIANTS: Record<string, string[]> = {
   '58同城': ['58'],
@@ -2092,6 +2104,7 @@ export class CrmService {
         { count: reserve.layoutBaths, label: '卫' },
       ];
       const huxing = layoutParts.filter(({ count }) => count !== null).map(({ count, label }) => `${count}${label}`).join('');
+      const floorNumber = parseReserveHousingFloor(reserve.floorNo);
       const houseCode = `FY-CB-${Date.now().toString().slice(-5)}-${randomUUID().slice(0, 3).toUpperCase()}`;
       const housing = await tx.housing.create({
         data: {
@@ -2104,12 +2117,18 @@ export class CrmService {
           building,
           unitName,
           doorNumber: input.doorNumber,
+          floorNumber,
           huxing: huxing || null,
           bedroomCount: reserve.layoutRooms ?? undefined,
           livingRoomCount: reserve.layoutHalls ?? undefined,
           kitchenCount: reserve.layoutKitchens ?? undefined,
           bathroomCount: reserve.layoutBaths ?? undefined,
           ...formalHousingDecoration(reserve.renovationState),
+          ...(reserve.ownerPhoneEncrypted ? {
+            landlordPhoneEncrypted: reserve.ownerPhoneEncrypted,
+            landlordPhoneMasked: reserve.ownerPhoneMasked,
+            landlordPhoneHash: hmacBlindIndex(decryptPii(reserve.ownerPhoneEncrypted)),
+          } : {}),
           ownerFloorPrice: input.ownerFloorPrice ?? reserve.expectedPrice ?? null,
           salesmanMemberId: reserve.salesmanMemberId ?? tenant.memberId,
           butlerMemberId: reserve.followerMemberId ?? null,
@@ -2126,6 +2145,8 @@ export class CrmService {
           businessType: reserve.businessType,
           houseCode,
           roomNumber: input.roomNumber,
+          floorNumber,
+          insideAreaSqm: reserve.innerArea,
           pricingAmount: input.pricingAmount,
           ownerFloorPrice: input.ownerFloorPrice ?? reserve.expectedPrice ?? null,
           salesmanMemberId: reserve.salesmanMemberId ?? tenant.memberId,

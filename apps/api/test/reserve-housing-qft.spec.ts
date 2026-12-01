@@ -8,7 +8,7 @@ import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fa
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { hashPassword } from '@mengine/domain-rules';
+import { hashPassword, hmacBlindIndex } from '@mengine/domain-rules';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 import { CrmService } from '../src/modules/crm/crm.service';
@@ -5305,9 +5305,11 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       }));
     }
 
-    async function listWholeRoomIds(houseCode: string, decorationState?: string) {
-      const query = new URLSearchParams({ businessType: 'WHOLE', keyword: houseCode });
-      if (decorationState) query.set('decorationState', decorationState);
+    async function listWholeRoomIds(houseCode: string, filters: string | Record<string, string> = {}) {
+      const query = new URLSearchParams({
+        businessType: 'WHOLE', keyword: houseCode,
+        ...(typeof filters === 'string' ? { decorationState: filters } : filters),
+      });
       const res = await req('GET', `/api/v1/rooms?${query}`, { token: adminToken });
       expect(res.status).toBe(200);
       return (res.json.data as Array<{ id: string }>).map((row) => row.id);
@@ -5465,6 +5467,67 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expect(await listWholeRoomIds(housing.houseCode)).toEqual([room.id]);
       expect(await listWholeRoomIds(housing.houseCode, 'NEW')).toEqual([]);
       expect(await listWholeRoomIds(housing.houseCode, 'FINE')).toEqual([]);
+    });
+
+    it('转正保留楼层、套内面积和业主电话，整租列表可精确筛选，房东详情显示原掩码', async () => {
+      const ownerPhone = '13800001234';
+      const { id, body } = await createReserveHousing(adminToken, {
+        floorNo: '8', innerArea: '60.00', ownerPhone,
+      });
+      const original = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.findUniqueOrThrow({ where: { id }, select: { ownerPhoneEncrypted: true, ownerPhoneMasked: true } }),
+      );
+      expect(original.ownerPhoneEncrypted).toBeTruthy();
+      expect(original.ownerPhoneEncrypted).not.toBe(ownerPhone);
+      expect(original.ownerPhoneMasked).toBe('138****1234');
+
+      await approve(id);
+      const response = await convert(id, 'CV-FLOOR-AREA-PHONE');
+      const { housing, room, reserve } = await readConversion(id, response);
+      expect(housing.floorNumber).toBe(8);
+      expect(room.floorNumber).toBe(8);
+      expect(room.insideAreaSqm?.toFixed(2)).toBe('60.00');
+      expect(housing.totalAreaSqm).toBeNull();
+      expect(reserve.ownerPhoneEncrypted).toBe(original.ownerPhoneEncrypted);
+      expect(housing.landlordPhoneEncrypted).toBe(reserve.ownerPhoneEncrypted);
+      expect(housing.landlordPhoneMasked).toBe(original.ownerPhoneMasked);
+      expect(housing.landlordPhoneHash).toBe(hmacBlindIndex(ownerPhone));
+      expect(JSON.stringify([housing, room, reserve])).not.toContain(ownerPhone);
+
+      expect(await listWholeRoomIds(housing.houseCode, { minFloor: '8', maxFloor: '8' })).toEqual([room.id]);
+      expect(await listWholeRoomIds(housing.houseCode, { minFloor: '7', maxFloor: '7' })).toEqual([]);
+      expect(await listWholeRoomIds(housing.houseCode, { minArea: '60', maxArea: '60' })).toEqual([room.id]);
+      expect(await listWholeRoomIds(housing.houseCode, { minArea: '61', maxArea: '61' })).toEqual([]);
+
+      const detail = await req('GET', `/api/v1/housings/${housing.id}/landlord-detail`, { token: adminToken });
+      expect(detail.status).toBe(200);
+      expect(detail.json.data.landlordPhoneMasked).toBe('138****1234');
+      const serialized = JSON.stringify([body, response.json, detail.json]);
+      expect(serialized).not.toContain(ownerPhone);
+      expect(serialized).not.toContain(original.ownerPhoneEncrypted!);
+    });
+
+    it.each([
+      ['08', 8], ['6层', 6], ['7楼', 7],
+    ] as const)('储备楼层 %s 转正后房源和房间均为 %i 层', async (floorNo, expected) => {
+      const { id } = await createReserveHousing(adminToken, { floorNo });
+      await approve(id);
+      const { housing, room } = await readConversion(id, await convert(id, `CV-FLOOR-${id.slice(0, 8)}`));
+      expect(housing.floorNumber).toBe(expected);
+      expect(room.floorNumber).toBe(expected);
+    });
+
+    it.each(['8-9层', '2147483648'])('储备楼层 %s 无法转为正式楼层时返回 400，保留储备行', async (floorNo) => {
+      const { id } = await createReserveHousing(adminToken, { floorNo });
+      await approve(id);
+      const door = `CV-INVALID-${id.slice(0, 8)}`;
+      expect((await convert(id, door)).status).toBe(400);
+      await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        const reserve = await tx.reserveHousing.findUniqueOrThrow({ where: { id } });
+        expect(reserve.deletedAt).toBeNull();
+        expect(reserve.floorNo).toBe(floorNo);
+        expect(await tx.housing.count({ where: { doorNumber: `${door}-${tag}` } })).toBe(0);
+      });
     });
   });
 });
