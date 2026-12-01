@@ -486,6 +486,8 @@ describe('防撞单规则读写顺序（第 9 批复审）', () => {
     const tx = {
       $executeRaw: vi.fn(async (strings: TemplateStringsArray) => {
         const sql = String(strings?.raw?.join('') ?? '');
+        // 模拟等待数据库授予事务锁。
+        await Promise.resolve();
         order.push(
           sql.includes('pg_advisory_xact_lock_shared')
             ? 'unexpected-shared-lock'
@@ -495,19 +497,22 @@ describe('防撞单规则读写顺序（第 9 批复审）', () => {
         );
         return 1;
       }),
-      businessRuleConfig: {
-        upsert: vi.fn(async ({ create }: { create: { rulePayload: unknown } }) => {
-          order.push('upsert');
-          return { rulePayload: create.rulePayload };
-        }),
-      },
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        const sql = strings.raw.join('').replace(/\s+/g, ' ').trim();
+        expect(sql).toMatch(/^INSERT INTO "business_rule_configs" /);
+        expect(sql).toMatch(/ ON CONFLICT \([^)]+\) DO UPDATE SET /);
+        expect(sql).toContain('"rule_payload" = "business_rule_configs"."rule_payload" || EXCLUDED."rule_payload"');
+        order.push('raw-upsert');
+        return [{ rulePayload: payload }];
+      }),
     };
     const withTenant = vi.fn((_companyId: string, run: (transaction: typeof tx) => Promise<unknown>) => run(tx));
     const service: CrmService = Object.assign(Object.create(CrmService.prototype), { prisma: { withTenant } });
 
     await service.upsertProtectRuleConfig(TENANT, payload);
 
-    expect(order).toEqual(['policy-lock', 'upsert']);
+    expect(order).toEqual(['policy-lock', 'raw-upsert']);
+    expect(tx.$queryRaw).toHaveBeenCalledOnce();
   });
 
   it('通用 PUT /rules/COMPANY/:scopeId 写同一条防撞单规则时先取同一把排他锁', async () => {
