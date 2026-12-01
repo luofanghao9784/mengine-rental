@@ -1,5 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
+import { toDecimal } from '@mengine/domain-rules';
 import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from '../../common/http-envelope';
 
@@ -40,6 +41,97 @@ export async function resolveCurrentEarnestReceivableInTx(
     );
   }
   return bills[0];
+}
+
+/**
+ * 签约抵扣会在合同里记下被抵扣的定金应收身份，并从首期租金账单的 earnestMoney 得出实际已用额。
+ * 退款、登记驳回都只认这一份关联，不再按金额或创建时间猜是哪一笔定金。
+ */
+export async function getEarnestUsedAmountInTx(
+  tx: Prisma.TransactionClient,
+  roomId: string,
+  earnestBillId: string,
+): Promise<Prisma.Decimal> {
+  const [earnestBill, contracts] = await Promise.all([
+    tx.financeBill.findFirst({
+      where: { id: earnestBillId, roomId, deletedAt: null },
+      select: { createdAt: true },
+    }),
+    tx.contractTreaty.findMany({
+      where: { roomId, deletedAt: null },
+      select: { id: true, contractExtrasJson: true, createdAt: true },
+    }),
+  ]);
+  const contractIds = contracts
+    .filter((contract) => {
+      const extras = contract.contractExtrasJson;
+      const marked =
+        extras !== null &&
+        typeof extras === 'object' &&
+        !Array.isArray(extras) &&
+        (extras as Record<string, unknown>).earnestDeductionBillId === earnestBillId;
+      // 兼容本次改动前已经抵扣、合同里没有新标记的数据：当前定金之后创建的合同
+      // 只可能属于本次预订，仍按账单既有的 earnestMoney 计入已用额。
+      return marked || (Boolean(earnestBill) && contract.createdAt >= earnestBill!.createdAt);
+    })
+    .map((contract) => contract.id);
+  if (contractIds.length === 0) return toDecimal(0);
+
+  const bills = await tx.financeBill.findMany({
+    where: {
+      roomId,
+      contractId: { in: contractIds },
+      sourceType: 'CONTRACT_CYCLE',
+      deletedAt: null,
+      billStatus: { not: 'CANCELLED' },
+    },
+    select: { items: { select: { earnestMoney: true } } },
+  });
+
+  let usedAmount = toDecimal(0);
+  for (const bill of bills) {
+    for (const item of bill.items) {
+      usedAmount = usedAmount.plus(item.earnestMoney);
+    }
+  }
+  return usedAmount;
+}
+
+export interface EarnestRefundableAmount {
+  receivableAmount: Prisma.Decimal;
+  usedAmount: Prisma.Decimal;
+  refundableAmount: Prisma.Decimal;
+}
+
+export async function resolveEarnestRefundableInTx(
+  tx: Prisma.TransactionClient,
+  roomId: string,
+  earnestBill: { id: string; receivableAmount: Prisma.Decimal },
+): Promise<EarnestRefundableAmount> {
+  const usedAmount = await getEarnestUsedAmountInTx(tx, roomId, earnestBill.id);
+  const remaining = earnestBill.receivableAmount.minus(usedAmount);
+  return {
+    receivableAmount: earnestBill.receivableAmount,
+    usedAmount,
+    refundableAmount: remaining.isNegative() ? toDecimal(0) : remaining,
+  };
+}
+
+export async function assertEarnestRefundWithinRefundableInTx(
+  tx: Prisma.TransactionClient,
+  roomId: string,
+  earnestBill: { id: string; receivableAmount: Prisma.Decimal },
+  refundAmount: Prisma.Decimal | string,
+): Promise<EarnestRefundableAmount> {
+  const refundable = await resolveEarnestRefundableInTx(tx, roomId, earnestBill);
+  if (toDecimal(refundAmount).greaterThan(refundable.refundableAmount)) {
+    throw new DomainHttpException(
+      HttpStatus.CONFLICT,
+      ERROR_CODES.CONFLICT,
+      `退款金额不能超过该笔定金当前可退额 ${refundable.refundableAmount.toFixed(2)} 元；已抵扣部分不可再退`,
+    );
+  }
+  return refundable;
 }
 
 export async function assertNoActiveEarnestReceivableInTx(

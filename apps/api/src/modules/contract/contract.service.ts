@@ -1491,15 +1491,23 @@ export class ContractService {
     });
   }
 
-  private async getRoomEarnestDeductionInTx(tx: Prisma.TransactionClient, roomId: string): Promise<string> {
+  private async getRoomEarnestDeductionBasisInTx(
+    tx: Prisma.TransactionClient,
+    roomId: string,
+  ): Promise<{ amount: string; earnestBillId: string } | null> {
     const room = await tx.room.findFirst({ where: { id: roomId, deletedAt: null }, select: { leaseState: true } });
-    if (!room || room.leaseState !== 'RESERVED') return '0.00';
+    if (!room || room.leaseState !== 'RESERVED') return null;
     // 只能抵扣当前那笔明确的定金应收；同房多笔时由 helper 拒绝，不按创建时间或金额相加猜测。
     const currentEarnest = await resolveCurrentEarnestReceivableInTx(tx, roomId);
-    if (!currentEarnest) return '0.00';
+    if (!currentEarnest) return null;
     // 抵扣取额只认仍可收回的定金：坏账、逾期等不可抵扣状态不得冲减首期租金。
-    if (!DEDUCTIBLE_EARNEST_BILL_STATUSES.has(currentEarnest.billStatus)) return '0.00';
-    return toMoneyStr(currentEarnest.receivableAmount);
+    if (!DEDUCTIBLE_EARNEST_BILL_STATUSES.has(currentEarnest.billStatus)) return null;
+    return { amount: toMoneyStr(currentEarnest.receivableAmount), earnestBillId: currentEarnest.id };
+  }
+
+  private async getRoomEarnestDeductionInTx(tx: Prisma.TransactionClient, roomId: string): Promise<string> {
+    const basis = await this.getRoomEarnestDeductionBasisInTx(tx, roomId);
+    return basis?.amount ?? '0.00';
   }
 
   private async redactTenantReceivablePreviewForActor<T extends Record<string, unknown>>(
@@ -2060,6 +2068,7 @@ export class ContractService {
 
       let roomNumberSnapshot: string | null = null;
       let earnestDeduction = '0.00';
+      let earnestDeductionBillId: string | null = null;
       let insideAreaSqm: string | null = null;
       if (input.rentType === 'TENANT_RECEIVABLE' && input.roomId) {
         const scopeRoomWhere = buildPrimaryRoomOperationalScopeWhere(tenant);
@@ -2073,7 +2082,11 @@ export class ContractService {
         roomNumberSnapshot = room.roomNumber;
         insideAreaSqm = room.insideAreaSqm ? toMoneyStr(room.insideAreaSqm) : null;
         if (input.applyEarnestDeduction && room.leaseState === 'RESERVED') {
-          earnestDeduction = await this.getRoomEarnestDeductionInTx(tx, room.id);
+          const basis = await this.getRoomEarnestDeductionBasisInTx(tx, room.id);
+          if (basis) {
+            earnestDeduction = basis.amount;
+            earnestDeductionBillId = basis.earnestBillId;
+          }
         }
       }
 
@@ -2157,6 +2170,8 @@ export class ContractService {
                 }
               : null,
             reservedCustomerId: input.reservedCustomerId,
+            // 待签合同已按这笔定金扣减首期时，退款/驳回用同一身份核对已用额与剩余可退额。
+            earnestDeductionBillId,
             limitYear: preSign.effectiveLimitYear,
             limitMonth: preSign.effectiveLimitMonth,
             limitDay: preSign.effectiveLimitDay,

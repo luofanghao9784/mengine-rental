@@ -19,7 +19,9 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import {
+  assertEarnestRefundWithinRefundableInTx,
   findActiveEarnestReceivableBillsInTx,
+  getEarnestUsedAmountInTx,
   resolveCurrentEarnestReceivableInTx,
 } from '../property/earnest-deposit.helper';
 import { finalizeCheckoutInTx, type FinalizeCheckoutParams } from '../contract/checkout-finalizer';
@@ -492,12 +494,19 @@ export class GovernanceService {
             select: { id: true, billStatus: true },
           });
           if (boundBill && boundBill.billStatus !== 'CANCELLED') {
-            const activeBills = await findActiveEarnestReceivableBillsInTx(tx, a.bizEntityId);
-            canReleaseRoom = activeBills.length === 1 && activeBills[0].id === boundBill.id;
-            await tx.financeBill.update({
-              where: { id: boundBill.id },
-              data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
-            });
+            // 驳回登记只能撤销尚未被抵扣的定金；已抵扣给首期租金的部分不得随驳回再退掉，
+            // 因此继续保留这笔应收和房间占用，等合同侧处理后再走正式退款。
+            const usedAmount = await getEarnestUsedAmountInTx(tx, a.bizEntityId, boundBill.id);
+            if (usedAmount.greaterThan(0)) {
+              canReleaseRoom = false;
+            } else {
+              const activeBills = await findActiveEarnestReceivableBillsInTx(tx, a.bizEntityId);
+              canReleaseRoom = activeBills.length === 1 && activeBills[0].id === boundBill.id;
+              await tx.financeBill.update({
+                where: { id: boundBill.id },
+                data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
+              });
+            }
           }
         } else {
           // 旧审批没有绑定账单身份：只有房间确实没有有效定金时才释放，避免误放后来重订的房间。
@@ -544,6 +553,8 @@ export class GovernanceService {
           );
         }
         const refundAmt = String(snap.refundAmount || '0.00');
+        // 审批通过前重新按真实数据核对可退额：提交后若定金已被签约抵扣，旧申请的金额不能照样付。
+        await assertEarnestRefundWithinRefundableInTx(tx, room.id, currentEarnest, refundAmt);
         const subj =
           (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'earnest' } })) ??
           (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));

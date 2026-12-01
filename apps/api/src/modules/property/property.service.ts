@@ -61,6 +61,7 @@ import {
 } from './property-registration.service';
 import { lockRoomDeliveryAssets } from './room-delivery-assets';
 import {
+  assertEarnestRefundWithinRefundableInTx,
   assertNoActiveEarnestReceivableInTx,
   resolveCurrentEarnestReceivableInTx,
 } from './earnest-deposit.helper';
@@ -3260,6 +3261,9 @@ export class PropertyService {
           '退款申请绑定的定金已不是房间当前定金（房间可能已重新预订），请重新打开退款表单',
         );
       }
+      // 退款金额必须与这笔定金的真实可退额核对：已抵扣给首期租金的部分不可再退，
+      // 不能只信提交金额；校验失败时不得写应付或作废原定金应收。
+      await assertEarnestRefundWithinRefundableInTx(tx, room.id, currentEarnest, input.refundAmount);
 
       const addressSnapshot = `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
       const gateConfig = await tx.businessRuleConfig.findUnique({
