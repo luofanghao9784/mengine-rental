@@ -9,8 +9,8 @@ const scanRoots = ['apps/web/src', 'packages/contracts/src', 'packages/domain-ru
 const sensitiveLabel = /(?:姓名|姓氏|联系人|户名|账户名|商户号|商户名称|电话|手机号码?|银行卡号|证件号码?|身份证号|收款账[户号]|开户行|银行名称)$/u;
 const sensitiveField = /(?:^|[.?])(?:(?:contact|owner|counterparty|landlord|tenant|guest|worker|other|client|customer|employee|recipient)?phone(?:Number)?|mobile|(?:client|owner)surname|(?:real|owner|tenant|landlord|contact|worker|guest|customer|employee|counterparty|legalPerson|operator|recipient|payee|account|settlementAccount)Name|bankCardNo|bankAccountNo|accountNumber|settlementAccount|refundAccountNo|(?:owner|landlord|legalPerson|operator)?idCard(?:Number)?|idNumber|businessLicenseNo|(?:mother|son)MerchantNo)(?:Masked|Snapshot)?$/i;
 const displayConstant = /(?:^|_)(?:REDACTED|MASKED|MASK|PLACEHOLDER|EMPTY)(?:_|$)/i;
-// 只决定是否需要对文件做 AST 重解析，不改变扫描根目录和排除规则。
-const displayScanHint = /(?:姓名|姓氏|联系人|户名|账户名|商户号|商户名称|电话|手机|银行卡号|证件号|身份证号|收款账[户号]|开户行|银行名称|无权查看|脱敏|已遮|已隐藏|已屏蔽|已加密|不可见|暂未|尚未|未配置|未设置|未录入|未绑定|未填|暂无|已清空|emptyText|emptyMessage|Restricted|Hidden|Encrypted|Visible|CanView|(?:^|_)(?:REDACTED|MASKED|MASK|PLACEHOLDER|EMPTY)(?:_|$)|(?:Masked|Redacted)\b|phone|mobile|surname|bankCardNo|bankAccountNo|accountNumber|settlementAccount|refundAccountNo|idCard|idNumber|businessLicenseNo|MerchantNo|mask|redact|-{3,}|[–—]{2,})/iu;
+// 只决定是否需要对文件做 AST 重解析，不改变扫描根目录和排除规则；带引号的单段空值 / 掩码字面量（如 '—'）也要进 AST。
+const displayScanHint = /(?:姓名|姓氏|联系人|户名|账户名|商户号|商户名称|电话|手机|银行卡号|证件号|身份证号|收款账[户号]|开户行|银行名称|无权查看|脱敏|已遮|已隐藏|已屏蔽|已加密|不可见|暂未|尚未|未配置|未设置|未录入|未绑定|未填|暂无|已清空|emptyText|emptyMessage|Restricted|Hidden|Encrypted|Visible|CanView|(?:^|_)(?:REDACTED|MASKED|MASK|PLACEHOLDER|EMPTY)(?:_|$)|(?:Masked|Redacted)\b|phone|mobile|surname|bankCardNo|bankAccountNo|accountNumber|settlementAccount|refundAccountNo|idCard|idNumber|businessLicenseNo|MerchantNo|mask|redact|-{3,}|[–—]{2,}|['"`][ \t]*(?:[–—]+|[*＊﹡•●]+)[ \t]*['"`])/iu;
 const extensionCandidates = ['', '.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'];
 
 function productSources(directory: string): string[] {
