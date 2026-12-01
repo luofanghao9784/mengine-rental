@@ -7,7 +7,7 @@ import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hashPassword } from '@mengine/domain-rules';
+import { hashPassword, maskPersonName, maskPhone } from '@mengine/domain-rules';
 import { AUTH_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
@@ -104,6 +104,8 @@ interface OrderRow {
   visitResultLabel: string;
   visitRatingAt: string | null;
   dispatchedAt: string | null;
+  doorNumber?: string | null;
+  roomLabel?: string | null;
   customerPhone: string | null;
   customerName: string | null;
   customerFeedback: string | null;
@@ -627,6 +629,14 @@ describe('维修保洁对齐全房通', () => {
       dataRange: 'STORE',
       storeId: DEMO_IDS.storePudong,
       authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+    });
+    await createStaff({
+      key: 'r15',
+      roleName: '新店工单',
+      dataRange: 'STORE',
+      storeId: DEMO_IDS.storeXuhui,
+      authCodes: [AUTH_CODES.WORKORDER_REPAIR_MANAGE],
+      viewOn: ['viewTenantsPhone', 'viewTenantsName'],
     });
 
     const moneyHousing = await createHousing(DEMO_IDS.storePudong, `测试-勿用甲${stamp}`);
@@ -4519,6 +4529,181 @@ describe('维修保洁对齐全房通', () => {
       expect(sheet).not.toContain('13800000000');
     } finally {
       await switchScope(adminToken, { mode: 'COMPANY' });
+    }
+  });
+
+  it('转店保留的旧店已归档/已取消历史单不带出新店当前租客，新店当前工单与导出仍可见', async () => {
+    const gatePrefix = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.storeFront.findUniqueOrThrow({ where: { id: DEMO_IDS.storeXuhui }, select: { houseCodePrefix: true } }));
+    const housing = await createHousing(DEMO_IDS.storePudong, `测试-勿用 终态原门牌${stamp}`);
+    const archivedDescription = `${formTag} 终态归档维修`;
+    const cancelledDescription = `${formTag} 终态取消维修`;
+    const cleaningDescription = `${formTag} 终态取消保洁`;
+    const currentDescription = `${formTag} 新店当前维修`;
+    const archivedId = await createOrder({
+      roomId: housing.roomId, storeId: DEMO_IDS.storePudong, description: archivedDescription, collectCost: '1.00',
+    });
+    const cancelledId = await createOrder({
+      roomId: housing.roomId, storeId: DEMO_IDS.storePudong, description: cancelledDescription, collectCost: '1.00',
+    });
+    const cleaningId = await createOrder({
+      roomId: housing.roomId, storeId: DEMO_IDS.storePudong, kind: 'CLEANING',
+      description: cleaningDescription, collectCost: '1.00',
+    });
+    const currentId = await createOrder({
+      roomId: housing.roomId, storeId: DEMO_IDS.storePudong, description: currentDescription, collectCost: '2.00',
+    });
+    const newDoor = `测试-勿用 转店后门牌${stamp}`;
+    const tenantName = '测试-勿用 张三';
+    const plainPhone = '13800000000';
+    const maskedPhone = maskPhone(plainPhone);
+    const maskedName = maskPersonName(tenantName);
+    try {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.storeFront.update({
+          where: { id: DEMO_IDS.storeXuhui }, data: { houseCodePrefix: 'XH' },
+        });
+        await tx.repairWorkOrder.update({ where: { id: archivedId }, data: { orderStatus: 'CLOSED_ARCHIVED' } });
+        await tx.repairWorkOrder.update({ where: { id: cancelledId }, data: { orderStatus: 'CANCELLED' } });
+        await tx.repairWorkOrder.update({ where: { id: cleaningId }, data: { orderStatus: 'CANCELLED' } });
+      });
+      const transferred = await req('POST', '/api/v1/housings/transfer-store', {
+        token: adminToken,
+        body: {
+          transferType: 1,
+          businessType: 'WHOLE',
+          beforeStoreId: DEMO_IDS.storePudong,
+          afterStoreId: DEMO_IDS.storeXuhui,
+          housingIds: [housing.housingId],
+        },
+      });
+      expect(transferred.status).toBe(200);
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.housing.update({ where: { id: housing.housingId }, data: { doorNumber: newDoor } });
+        const moved = await tx.repairWorkOrder.findUniqueOrThrow({ where: { id: currentId } });
+        expect(moved.storeId).toBe(DEMO_IDS.storeXuhui);
+        const kept = await tx.repairWorkOrder.findMany({
+          where: { id: { in: [archivedId, cancelledId, cleaningId] } }, select: { id: true, storeId: true },
+        });
+        expect(kept.map((row) => [row.id, row.storeId]).sort()).toEqual(
+          [
+            [archivedId, DEMO_IDS.storePudong],
+            [cancelledId, DEMO_IDS.storePudong],
+            [cleaningId, DEMO_IDS.storePudong],
+          ].sort(),
+        );
+      });
+      await createContract(housing.housingId, housing.roomId);
+
+      // 旧店范围：终态历史单仍留在旧店，列表不读取迁移后房间的当前租客与门牌。
+      await switchScope(adminToken, { mode: 'STORE', storeId: DEMO_IDS.storePudong });
+      const terminalQuery = `keyword=${encodeURIComponent(`${formTag} 终态`)}`;
+      const expectedTerminalIds = [archivedId, cancelledId, cleaningId].sort();
+      for (const token of [adminToken, tokens.r6]) {
+        const terminalRows = rowsOf(await listOrders(token, terminalQuery));
+        expect(terminalRows.map((row) => row.id).sort()).toEqual(expectedTerminalIds);
+        for (const row of terminalRows) {
+          expect(row).toMatchObject({
+            id: row.id,
+            storeId: DEMO_IDS.storePudong,
+            customerPhone: null,
+            customerName: null,
+            doorNumber: null,
+            roomLabel: null,
+          });
+        }
+      }
+      expect(rowsOf(await listOrders(adminToken, `doorNumber=${encodeURIComponent(newDoor)}`))).toHaveLength(0);
+      expect(rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(currentDescription)}`))).toHaveLength(0);
+
+      // 旧店维修/保洁导出：含终态历史单，但不得带出新店当前租客姓名、电话（明文或掩码）与新门牌。
+      const repairExportQuery = `kind=REPAIR&keyword=${encodeURIComponent(`${formTag} 终态`)}`;
+      const cleaningExportQuery = `kind=CLEANING&keyword=${encodeURIComponent(cleaningDescription)}`;
+      for (const token of [adminToken, tokens.r6]) {
+        const repairExport = await reqBinary(`/api/v1/work-orders/export?${repairExportQuery}`, token);
+        expect(repairExport.status).toBe(200);
+        const repairSheet = XLSX.utils.sheet_to_csv(
+          XLSX.read(repairExport.buffer, { type: 'buffer' }).Sheets['第1页'],
+        );
+        expect(repairSheet).toContain(archivedDescription);
+        expect(repairSheet).toContain(cancelledDescription);
+        expect(repairSheet).not.toContain(newDoor);
+        expect(repairSheet).not.toContain(plainPhone);
+        expect(repairSheet).not.toContain(maskedPhone);
+        expect(repairSheet).not.toContain(tenantName);
+        expect(repairSheet).not.toContain(maskedName);
+
+        const cleaningExport = await reqBinary(`/api/v1/work-orders/export?${cleaningExportQuery}`, token);
+        expect(cleaningExport.status).toBe(200);
+        const cleaningSheet = XLSX.utils.sheet_to_csv(
+          XLSX.read(cleaningExport.buffer, { type: 'buffer' }).Sheets['第1页'],
+        );
+        expect(cleaningSheet).toContain(cleaningDescription);
+        expect(cleaningSheet).not.toContain(newDoor);
+        expect(cleaningSheet).not.toContain(plainPhone);
+        expect(cleaningSheet).not.toContain(maskedPhone);
+        expect(cleaningSheet).not.toContain(tenantName);
+        expect(cleaningSheet).not.toContain(maskedName);
+      }
+
+      // 新店范围：迁移到新店的在途工单仍按本店授权看到当前租客信息。
+      await switchScope(adminToken, { mode: 'STORE', storeId: DEMO_IDS.storeXuhui });
+      const currentQuery = `kind=REPAIR&keyword=${encodeURIComponent(currentDescription)}`;
+      const adminCurrentRow = rowsOf(await listOrders(adminToken, currentQuery)).find((row) => row.id === currentId);
+      expect(adminCurrentRow).toMatchObject({
+        id: currentId,
+        storeId: DEMO_IDS.storeXuhui,
+        customerPhone: plainPhone,
+        customerName: tenantName,
+        doorNumber: newDoor,
+      });
+      expect(adminCurrentRow?.roomLabel).toContain(newDoor);
+      const currentExport = await reqBinary(`/api/v1/work-orders/export?${currentQuery}`, adminToken);
+      expect(currentExport.status).toBe(200);
+      const currentSheet = XLSX.utils.sheet_to_csv(
+        XLSX.read(currentExport.buffer, { type: 'buffer' }).Sheets['第1页'],
+      );
+      expect(currentSheet).toContain(currentDescription);
+      expect(currentSheet).toContain(newDoor);
+      expect(currentSheet).toContain(plainPhone);
+
+      // 新店范围导出看不到旧店终态历史单。
+      const newStoreRepairExport = await reqBinary(
+        `/api/v1/work-orders/export?kind=REPAIR&keyword=${encodeURIComponent(formTag)}`,
+        adminToken,
+      );
+      expect(newStoreRepairExport.status).toBe(200);
+      const newStoreRepairSheet = XLSX.utils.sheet_to_csv(
+        XLSX.read(newStoreRepairExport.buffer, { type: 'buffer' }).Sheets['第1页'],
+      );
+      expect(newStoreRepairSheet).toContain(currentDescription);
+      expect(newStoreRepairSheet).not.toContain(archivedDescription);
+      expect(newStoreRepairSheet).not.toContain(cancelledDescription);
+      expect(newStoreRepairSheet).not.toContain(cleaningDescription);
+      const newStoreCleaningExport = await reqBinary(
+        `/api/v1/work-orders/export?kind=CLEANING&keyword=${encodeURIComponent(formTag)}`,
+        adminToken,
+      );
+      expect(newStoreCleaningExport.status).toBe(200);
+      const newStoreCleaningSheet = XLSX.utils.sheet_to_csv(
+        XLSX.read(newStoreCleaningExport.buffer, { type: 'buffer' }).Sheets['第1页'],
+      );
+      expect(newStoreCleaningSheet).not.toContain(cleaningDescription);
+
+      // 新店普通工单账号：本店当前租客仍按自身字段权限显示掩码电话与姓名。
+      const storeCurrentRow = rowsOf(await listOrders(tokens.r15, currentQuery)).find((row) => row.id === currentId);
+      expect(storeCurrentRow).toMatchObject({
+        id: currentId,
+        storeId: DEMO_IDS.storeXuhui,
+        customerPhone: maskedPhone,
+        customerName: tenantName,
+        doorNumber: newDoor,
+      });
+      expect(rowsOf(await listOrders(tokens.r15, terminalQuery))).toHaveLength(0);
+    } finally {
+      await switchScope(adminToken, { mode: 'COMPANY' });
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.storeFront.update({ where: { id: DEMO_IDS.storeXuhui }, data: { houseCodePrefix: gatePrefix.houseCodePrefix } }));
     }
   });
 
