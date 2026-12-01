@@ -977,8 +977,8 @@ model UserViewPreference {
 
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
-  // 个人视图每「公司 + 成员 + viewCode」只保留一条；公司视图 memberId 为空，不参与此约束。
-  @@unique([companyId, viewCode, scope, memberId])
+  // 迁移中的部分唯一索引 uq_user_view_personal_setting 约束有成员的 PERSONAL 单条设置。
+  // WORKBENCH_VIEW 允许同一成员保存多个视图，在此声明全表 @@unique 会阻止创建第二个视图。
   @@index([companyId, viewCode, scope, memberId])
   @@map("user_view_preferences")
 }
