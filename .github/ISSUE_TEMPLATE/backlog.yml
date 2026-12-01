@@ -14,7 +14,7 @@ body:
     attributes:
       label: 关联 PR
       description: 这些可后补来自哪个已合并的 PR。
-      placeholder: 例如：#123
+      placeholder: "例如：#123"
     validations:
       required: true
   - type: input
@@ -22,7 +22,7 @@ body:
     attributes:
       label: BACKLOG-NEXT.md 中的分组标题
       description: 填写该 PR 在 BACKLOG-NEXT.md 中的分组标题，便于回查。
-      placeholder: 例如：## PR #123
+      placeholder: "例如：## PR #123"
     validations:
       required: true
   - type: textarea
@@ -36,16 +36,9 @@ body:
     id: backlog-items
     attributes:
       label: 可后补条目
-      description: 逐条写来源审核轮次与日期（UTC+8）、问题简述、为何归可后补（不涉及金额 / 权限 / 数据对错）、建议后续处理。
+      description: 逐条写来源审核轮次与日期（UTC+8）、问题简述、为何归可后补（不涉及金额 / 权限 / 数据对错）、建议后续处理。有多条时复制下面的条目骨架继续写。
       value: |
         ### 条目 1
-
-        - 来源审核轮次与日期（UTC+8）：
-        - 问题简述：
-        - 为何归可后补（不涉及金额 / 权限 / 数据对错）：
-        - 建议后续处理：
-
-        ### 条目 2
 
         - 来源审核轮次与日期（UTC+8）：
         - 问题简述：
