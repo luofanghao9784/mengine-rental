@@ -473,10 +473,10 @@ function matchesHousingReceiptFilters(
   memberId: string,
   filters: ReserveHousingBatchTransferFilters,
 ): boolean {
-  return (!filters.salesmanMemberId || record.salesmanMemberId === filters.salesmanMemberId) &&
+  return (!filters.salesmanMemberId || record.salesmanMemberId === filters.salesmanMemberId.toLowerCase()) &&
     (!filters.onlyMine || record.salesmanMemberId === memberId || record.followerMemberId === memberId) &&
-    (!filters.storeId || record.storeId === filters.storeId) &&
-    (!filters.groupId || record.groupId === filters.groupId) &&
+    (!filters.storeId || record.storeId === filters.storeId.toLowerCase()) &&
+    (!filters.groupId || record.groupId === filters.groupId.toLowerCase()) &&
     (!filters.plateType || record.plateType === filters.plateType) &&
     (!filters.businessType || !record.businessType || record.businessType === filters.businessType);
 }
@@ -2877,6 +2877,7 @@ export class CrmService {
     previous: BatchTransferReceipt,
     receipt: { id: string; createdAt: Date },
     originalFilters: ReserveHousingBatchTransferFilters,
+    matchesRequest: boolean,
   ): Promise<{ rowsAuthorized: boolean; fieldRecords: BatchTransferScopeRecord[]; assignmentUnchanged: boolean }> {
     const hasUpdates = previous.ids.length > 0;
     const saved = previous.scopeRecords;
@@ -2887,10 +2888,12 @@ export class CrmService {
       const rowsAuthorized = saved.length ? saved.every(authorized) : previous.updatedCount === 0 && sameWorkScope;
       if (rowsAuthorized || !hasUpdates) return { rowsAuthorized, fieldRecords: saved, assignmentUnchanged: false };
     }
-    const oldSalesman = originalFilters.salesmanMemberId ?? null;
-    // 锁前盘型可能在筛选实际生效前改变，先保留这些候选，逐行与已知的移交盘型比对。
-    const snapshotFilters = previous.filterScopeRecords ? originalFilters : { ...originalFilters, plateType: undefined };
-    const candidates = saved?.filter((record) => matchesHousingReceiptFilters(record, tenant.memberId, snapshotFilters));
+    const oldSalesman = originalFilters.salesmanMemberId?.toLowerCase() ?? null;
+    const lockedCandidates = previous.filterScopeRecords &&
+      saved?.filter((record) => matchesHousingReceiptFilters(record, tenant.memberId, originalFilters));
+    // 旧锁前快照没有行 ID。原请求全部命中时才考虑这组归属，且不能预先排除可能已经变化的候选。
+    const legacyCandidates = !previous.filterScopeRecords && matchesRequest &&
+      uniqueIds.length === previous.ids.length ? saved : undefined;
     const ids = hasUpdates ? previous.ids : uniqueIds;
     const rows = await tx.$queryRaw<Array<BatchTransferScopeRecord & { writtenWithReceipt: boolean }>>`
       SELECT h."store_id" AS "storeId", h."group_id" AS "groupId", h."plate_type" AS "plateType",
@@ -2933,35 +2936,47 @@ export class CrmService {
       if (!hasUpdates) return authorized(row);
       if (writtenWithReceipt && (row.salesmanMemberId !== previous.newSalesmanMemberId ||
         row.followerMemberId !== previous.newFollowerMemberId)) return false;
-      if (candidates) {
-        // 旧快照去重且没有 ID。按实际命中行的同事务版本排除不相容的候选；后续编辑不提供历史证据。
-        const matching = writtenWithReceipt ? candidates.filter((record) =>
+      if (lockedCandidates) {
+        const matching = writtenWithReceipt ? lockedCandidates.filter((record) =>
           record.storeId === row.storeId && record.groupId === row.groupId &&
-          (!previous.filterScopeRecords || record.plateType === row.plateType) &&
+          record.plateType === row.plateType &&
           (!record.businessType || record.businessType === row.businessType) &&
           (record.creatorMemberId === undefined || record.creatorMemberId === row.creatorMemberId),
-        ) : candidates;
-        // 锁前的公私盘可变。同店组内若仍有候选与写入版本冲突，不能借另一条同盘型候选的归属放行。
-        const transferPlate = writtenWithReceipt ? row.plateType : originalFilters.plateType;
-        if (matching.length && (!transferPlate || matching.every((record) => record.plateType === transferPlate))) {
-          fieldRecords.push(...matching.map((record) => ({
-            ...record,
-            businessType: record.businessType ?? (writtenWithReceipt ? row.businessType : originalFilters.businessType),
-            creatorMemberId: record.creatorMemberId ?? (writtenWithReceipt ? row.creatorMemberId : undefined),
-          })));
-          return matching.every(authorized);
-        }
-        // 锁前候选与实际写入冲突时，仅凭写入版本和已命中的条件独立复核。
-        if (!writtenWithReceipt || previous.filterScopeRecords) return false;
+        ) : lockedCandidates;
+        if (!matching.length) return false;
+        fieldRecords.push(...matching.map((record) => ({
+          ...record,
+          businessType: record.businessType ?? (writtenWithReceipt ? row.businessType : originalFilters.businessType),
+          creatorMemberId: record.creatorMemberId ?? (writtenWithReceipt ? row.creatorMemberId : undefined),
+        })));
+        return matching.every(authorized);
       }
       const original: BatchTransferScopeRecord = {
-        storeId: writtenWithReceipt ? row.storeId : originalFilters.storeId ?? row.storeId,
-        groupId: writtenWithReceipt ? row.groupId : originalFilters.groupId ?? row.groupId,
+        storeId: writtenWithReceipt ? row.storeId : originalFilters.storeId?.toLowerCase() ?? row.storeId,
+        groupId: writtenWithReceipt ? row.groupId : originalFilters.groupId?.toLowerCase() ?? row.groupId,
         plateType: writtenWithReceipt ? row.plateType : originalFilters.plateType,
         businessType: writtenWithReceipt ? row.businessType : originalFilters.businessType,
         creatorMemberId: writtenWithReceipt ? row.creatorMemberId : undefined,
         salesmanMemberId: oldSalesman, followerMemberId: null,
       };
+      if (legacyCandidates?.length && legacyCandidates.every((record) =>
+        matchesHousingReceiptFilters(record, tenant.memberId, originalFilters) &&
+        record.storeId === original.storeId && record.groupId === original.groupId &&
+        record.plateType === (original.plateType ?? row.plateType),
+      )) {
+        const related = legacyCandidates.map((record) => ({
+          ...record,
+          // 版本变化后，盘型相同只能排除已知冲突；只有原筛选能证明移交时是公盘。
+          plateType: original.plateType,
+          businessType: original.businessType ?? record.businessType,
+          creatorMemberId: original.creatorMemberId ?? record.creatorMemberId,
+        }));
+        if (related.every(authorized)) {
+          fieldRecords.push(...related);
+          return true;
+        }
+      }
+      // 旧候选与写入版本冲突或无法关联时，按实际命中和原筛选条件独立复核。
       const needsSelfRelation = !isUnrestrictedScope(tenant) && (
         tenant.dataRange === 'SELF' ||
         (tenant.dataRange === 'GROUP'
@@ -3085,7 +3100,7 @@ export class CrmService {
               matchedFilters?.salesmanMemberId,
           };
           const housingScope = target === 'HOUSING'
-            ? await this.loadHousingReceiptScope(tx, tenant, uniqueIds, previous, receipt, originalFilters)
+            ? await this.loadHousingReceiptScope(tx, tenant, uniqueIds, previous, receipt, originalFilters, matchesRequest)
             : undefined;
           const authorized = housingScope?.rowsAuthorized ?? await this.isCustomerBatchReceiptAuthorized(tx, tenant, uniqueIds, previous);
           if (!authorized) {
