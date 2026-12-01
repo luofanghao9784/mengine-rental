@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, normalizeContactStorageValue } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   encryptPii,
@@ -1030,7 +1030,8 @@ export class LeasingSubmenusService {
 
       const phonePatch: Prisma.SupplierUpdateInput = {};
       if (input.contactPhone !== undefined) {
-        const phone = input.contactPhone.trim();
+        // 保留 origin/main 的编辑拒绝规则：原串含不可见字符时直接 400；通过后落库统一用规范化值。
+        const phone = normalizeContactStorageValue(input.contactPhone);
         assertWritablePhone(input.contactPhone, phone);
         phonePatch.contactPhoneEncrypted = encryptPii(phone);
         phonePatch.contactPhoneHash = hmacBlindIndex(phone);
@@ -1203,7 +1204,8 @@ export class LeasingSubmenusService {
 
       const phonePatch: Prisma.SupplierWorkerUpdateInput = {};
       if (input.workerPhone !== undefined) {
-        const phone = input.workerPhone.trim();
+        // 保留 origin/main 的编辑拒绝规则：原串含不可见字符时直接 400；通过后落库统一用规范化值。
+        const phone = normalizeContactStorageValue(input.workerPhone);
         assertWritablePhone(input.workerPhone, phone);
         phonePatch.phoneEncrypted = encryptPii(phone);
         phonePatch.phoneHash = hmacBlindIndex(phone);

@@ -11,7 +11,19 @@ const ID_CARD_MASK = /^.{4}\*{4}.{4}$/;
 const NAME_MASK = /^[^*\s]\*+$/u;
 const UNSUPPORTED_CONTACT_CHARACTER = /[\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 const UNSUPPORTED_CONTACT_CHARACTERS = new RegExp(UNSUPPORTED_CONTACT_CHARACTER.source, 'gu');
+const STORAGE_INVISIBLE_CONTACT_CHARACTERS = /[\p{White_Space}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 export const UNSUPPORTED_PHONE_UPDATE_MESSAGE = '联系电话含不支持的空白或不可见字符，请重新输入';
+
+/**
+ * 联系方式落库、哈希、去重键与必填文本比较共用的规范化。
+ * 去掉 Unicode White_Space（含 U+0085 NEXT LINE 等会被 trim 漏掉的码点）、Format 与默认可忽略码点；
+ * 只保留号码内部的普通空格（如 `+86 21-12345678`），其余空白一律去掉，最后 trim 首尾普通空格。
+ */
+export function normalizeContactStorageValue(value: string): string {
+  return value
+    .replace(STORAGE_INVISIBLE_CONTACT_CHARACTERS, (character) => (character === ' ' ? character : ''))
+    .trim();
+}
 
 export const EMPTY_CONTACT_DISPLAY = '—';
 export const MASKED_WALLET_DISPLAY = '已遮';
@@ -132,7 +144,7 @@ export function contactNameUpdateError(value: string, fieldName: string): string
   }
 }
 
-/** 可见字符用于识别纯空白。编辑同时检查原串和待写入值，写入规范化由 #116 跟进。 */
+/** 可见字符用于识别纯空白。编辑同时检查原串和待写入值；落库统一调用 normalizeContactStorageValue。 */
 export function phoneWriteError(value: string, storageValue?: string): string | undefined {
   const kind = contactDisplayValueKind(value);
   if (kind === 'blank') return '联系电话不能只包含空白字符';

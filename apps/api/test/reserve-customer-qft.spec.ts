@@ -1115,6 +1115,11 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
       { sourceChannelCode: '\u200b' },
       { buyHouseType: ' ' },
       { buyHouseType: '\u200b' },
+      { clientSurname: '\u0085' },
+      { phone: '\u0085' },
+      { seekRentAddress: '\u0085' },
+      { sourceChannelCode: '\u0085' },
+      { buyHouseType: '\u0085' },
     ];
     for (const override of cases) {
       const res = await req('POST', '/api/v1/crm/reserve-customers', {
@@ -1667,6 +1672,23 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     }
   });
 
+  it('9.2 边界 U+0085 / White_Space 号码落库后与可见号码同一密文、哈希和去重键', async () => {
+    const phone = newPhone();
+    const variant = `${phone}\u0085`;
+    const created = await req('POST', '/api/v1/crm/reserve-customers', {
+      token: adminToken,
+      body: qftBody({ phone: variant, clientSurname: `测试-勿用 规范化落库${tag}`, publicOrPrivate: 2 }),
+    });
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    const id = created.json.data.id as string;
+    createdCustomerIds.push(id);
+    const row = await rawRow(id);
+    expect(decryptPii(row.phoneEncrypted!)).toBe(phone);
+    expect(row.phoneHash).toBe(hmacBlindIndex(phone));
+    expect(row.phoneDedupeKey).toBe(hmacBlindIndex(phone));
+    expect(row.phoneMasked).toBe(maskPhone(phone));
+  });
+
   it('9.2 同一号码带尾部零宽 / 全角空白仍按同一去重键冲突', async () => {
     const policy = await req('GET', '/api/v1/crm/protect-rules', { token: adminToken });
     expect(policy.status).toBe(200);
@@ -1680,7 +1702,19 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     });
     const firstRaw = await rawRow(first.id);
 
-    for (const variant of [`${phone}\u200b`, `${phone}\u3000`, `${phone.slice(0, 3)}\u2060${phone.slice(3)}`]) {
+    for (const variant of [
+      `${phone}\u200b`,
+      `${phone}\u3000`,
+      `${phone}\u0085`,
+      `${phone}\u2007`,
+      `${phone}\u2028`,
+      `${phone}\u00a0`,
+      `${phone}\u1680`,
+      `${phone}\u202f`,
+      `${phone}\u205f`,
+      `${phone.slice(0, 3)}\u2060${phone.slice(3)}`,
+      `${phone.slice(0, 3)}\u0085${phone.slice(3)}`,
+    ]) {
       const duplicate = await req('POST', '/api/v1/crm/reserve-customers', {
         token: adminToken,
         body: qftBody({

@@ -8,6 +8,7 @@ import {
   reserveCustomerUpdateForbidsCentralizedTransition,
   reserveCustomerUpdateHasForbiddenStorage,
 } from '@mengine/contracts';
+import { decryptPii } from '@mengine/domain-rules';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
 import type { TenantContext } from '../src/common/tenant.context';
 import { assertWritablePhone } from '../src/common/zod-validation.pipe';
@@ -114,7 +115,12 @@ describe('求购必填字段纯空白（B12）', () => {
     ['求租地址', { seekRentAddress: '\u200b' }],
     ['客户来源', { sourceChannelCode: '\u200b' }],
     ['求购房型', { buyHouseType: '\u200b' }],
-  ])('%s 纯空白（含零宽空格）与缺省 / 空串一样被 schema 拒绝', (_label, override) => {
+    ['客户姓名', { clientSurname: '\u0085' }],
+    ['联系电话', { phone: '\u0085' }],
+    ['求租地址', { seekRentAddress: '\u0085' }],
+    ['客户来源', { sourceChannelCode: '\u0085' }],
+    ['求购房型', { buyHouseType: '\u0085' }],
+  ])('%s 纯空白（含零宽空格 / U+0085）与缺省 / 空串一样被 schema 拒绝', (_label, override) => {
     const parsed = CreateReserveCustomerRequestSchema.safeParse({ ...BUY_BASE, ...override });
     expect(parsed.success).toBe(false);
   });
@@ -130,7 +136,12 @@ describe('求购必填字段纯空白（B12）', () => {
     ['求租地址', { seekRentAddress: '\u200b' }],
     ['客户来源', { sourceChannelCode: '\u200b' }],
     ['求购房型', { buyHouseType: '\u200b' }],
-  ])('%s 纯空白（含零宽空格）时存储守卫同样为 true', (_label, override) => {
+    ['客户姓名', { clientSurname: '\u0085' }],
+    ['联系电话', { phone: '\u0085' }],
+    ['求租地址', { seekRentAddress: '\u0085' }],
+    ['客户来源', { sourceChannelCode: '\u0085' }],
+    ['求购房型', { buyHouseType: '\u0085' }],
+  ])('%s 纯空白（含零宽空格 / U+0085）时存储守卫同样为 true', (_label, override) => {
     expect(
       reserveCustomerCreateHasForbiddenStorage(
         { ...BUY_BASE, ...override } as Parameters<typeof reserveCustomerCreateHasForbiddenStorage>[0],
@@ -251,14 +262,38 @@ describe('客源姓名和电话的写回防护与既有存储规则', () => {
     expect(zeroWidth.phoneDedupeKey).toBe(plain.phoneDedupeKey);
   });
 
-  it('尾部零宽 / 全角空白不改变姓氏规范化结果', async () => {
+  it.each([
+    ['U+0085 尾部', '13900000001\u0085'],
+    ['U+0085 头部', '\u0085' + '13900000001'],
+    ['U+0085 内部', '1390000\u00850001'],
+    ['U+2007 尾部', '13900000001\u2007'],
+    ['U+2028 尾部', '13900000001\u2028'],
+    ['U+00A0 尾部', '13900000001\u00a0'],
+    ['U+1680 头部', '\u1680' + '13900000001'],
+    ['U+202F 尾部', '13900000001\u202f'],
+    ['U+205F 尾部', '13900000001\u205f'],
+  ])('同号带 %s 等 White_Space 时哈希、密文、掩码与去重键仍一致', async (_label, variant) => {
+    const plain = await createWithPhone('13900000001');
+    const normalized = await createWithPhone(variant);
+    expect(normalized.phoneHash).toBe(plain.phoneHash);
+    expect(normalized.phoneDedupeKey).toBe(plain.phoneDedupeKey);
+    expect(normalized.phoneMasked).toBe('139****0001');
+    expect(decryptPii(normalized.phoneEncrypted as string)).toBe('13900000001');
+  });
+
+  it.each(['+86 21-12345678', '010-12345678'])('合法号码 %s 的内部普通空格 / 连字符仍原样落库', async (phone) => {
+    const stored = await createWithPhone(phone);
+    expect(decryptPii(stored.phoneEncrypted as string)).toBe(phone);
+  });
+
+  it('尾部零宽 / 全角空白 / U+0085 不改变姓氏规范化结果', async () => {
     const capture: { data?: Record<string, unknown> } = {};
     const tx = createTx(capture);
     const withTenant = vi.fn((_companyId: string, run: (transaction: typeof tx) => Promise<unknown>) => run(tx));
     const service: CrmService = Object.assign(Object.create(CrmService.prototype), { prisma: { withTenant } });
     await service.createReserveCustomer(TENANT, {
       ...QFT_CREATE_BASE,
-      clientSurname: '测试\u200b\u3000',
+      clientSurname: '测试\u200b\u0085\u3000',
     });
     expect(capture.data?.clientSurname).toBe('测试');
   });

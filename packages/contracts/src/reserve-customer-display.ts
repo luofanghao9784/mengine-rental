@@ -1,3 +1,4 @@
+import { normalizeContactStorageValue } from './masked-placeholder';
 import {
   RESERVE_CUSTOMER_BUY_PURPOSE_OPTIONS,
   RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS,
@@ -104,14 +105,12 @@ export function formatReserveCustomerShanghaiDateTime(value: string | Date | nul
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 }
 
-const RESERVE_CUSTOMER_INVISIBLE_CHARS = /[\p{Cf}\p{Default_Ignorable_Code_Point}\u3000]/gu;
-
 /**
- * 既有客源落库和查询规则：先去零宽字符和全角空白，再 trim（N22）。
- * 电话写回的空白、掩码识别由 phoneWriteError 负责，统一 White_Space 规则由 #116 跟进。
+ * 客源落库和查询规则：去掉 Unicode White_Space、Format 与默认可忽略码点，再 trim 首尾空格（N22 / #116）。
+ * 电话写回的空白、掩码识别由 phoneWriteError 负责，二者共用 normalizeContactStorageValue。
  */
 export function normalizeReserveCustomerStorageCompareValue(value: string): string {
-  return value.replace(RESERVE_CUSTOMER_INVISIBLE_CHARS, '').trim();
+  return normalizeContactStorageValue(value);
 }
 
 /** 展示层占位文案不得写入数据库。 */

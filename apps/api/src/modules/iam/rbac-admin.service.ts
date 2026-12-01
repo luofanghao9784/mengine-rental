@@ -6,6 +6,7 @@ import {
   QFT_ROLE_TEMPLATES,
   buildDefaultCompanyCoreFieldConfig,
   buildDefaultPositionCorePermissions,
+  normalizeContactStorageValue,
   normalizeCoreField3BizMatrix,
   syncLegacyFieldMaskingFromCore,
   type CoreField3BizMatrix,
@@ -753,7 +754,7 @@ export class RbacAdminService {
       pendingAssign?: boolean;
     },
   ) {
-    const cleanPhone = input.phone?.trim();
+    const cleanPhone = input.phone == null ? undefined : normalizeContactStorageValue(input.phone);
     const updatedMember = await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.companyMember.findFirst({
         where: { id: memberId },
@@ -765,6 +766,7 @@ export class RbacAdminService {
       if (existing.position.isSuperManager && input.positionId && input.positionId !== existing.positionId) {
         throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '内置超管员工职位禁止变更为其他角色');
       }
+      // 保留 origin/main 的编辑拒绝规则：原串含不可见字符时直接 400；通过后落库统一用规范化值。
       assertWritablePhone(input.phone, cleanPhone);
       assertNoMaskedValue(input.phone, '联系电话');
       assertNoContactDisplayPlaceholder(input.idCardNumber, '证件号码');

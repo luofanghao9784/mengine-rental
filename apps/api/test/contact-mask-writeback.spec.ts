@@ -6,7 +6,7 @@ import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { decryptPii } from '@mengine/domain-rules';
+import { decryptPii, hmacBlindIndex, maskPhone } from '@mengine/domain-rules';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
@@ -134,6 +134,102 @@ describe('编辑时禁止用含掩码字符的资料覆盖真值', () => {
         });
         await expectMasksRejected(method, `${url}/workers/${id}`, 'workerName', nameMasks, read);
         await expectMasksRejected(method, `${url}/workers/${id}`, 'workerPhone', phoneMasks, read);
+      }
+    } finally {
+      await prisma.withTenant(companyId, async (tx) => {
+        await tx.supplierWorker.deleteMany({ where: { supplierId } });
+        await tx.supplier.delete({ where: { id: supplierId } });
+      });
+    }
+  });
+
+  it('供应商、工人、员工部分更新拒绝边界 White_Space 号码，通过的号码按规范化落库', async () => {
+    const supplierPhone = '13812340000';
+    const supplierId = await create('/api/v1/suppliers', {
+      supplierName: `测试-勿用 ${randomUUID()}`, contactName: name, contactPhone: supplierPhone,
+    });
+    const supplierUrl = `/api/v1/suppliers/${supplierId}`;
+    try {
+      const workerPhone = '13856780000';
+      const workerId = await create(`${supplierUrl}/workers`, {
+        supplierId, workerName: '张 小明', workerPhone,
+      });
+      const readSupplier = () => prisma.withTenant(companyId, (tx) => tx.supplier.findUniqueOrThrow({
+        where: { id: supplierId },
+        select: {
+          contactPhoneEncrypted: true, contactPhoneHash: true, contactPhoneMasked: true,
+          workers: { where: { id: workerId }, select: { phoneEncrypted: true, phoneHash: true, phoneMasked: true } },
+        },
+      }));
+
+      const supplierStoredBeforeBoundary = await readSupplier();
+      for (const value of ['13911110000\u0085', '13911110000\u2060', '\u0085'.repeat(6)]) {
+        const rejected = await app.inject({
+          method: 'PATCH', url: supplierUrl, headers, payload: { contactPhone: value },
+        });
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        expect(await readSupplier()).toStrictEqual(supplierStoredBeforeBoundary);
+      }
+
+      const supplierNext = '13911110000';
+      const supplierPatch = await app.inject({
+        method: 'PATCH', url: supplierUrl, headers, payload: { contactPhone: supplierNext },
+      });
+      expect(supplierPatch.statusCode, supplierPatch.body).toBe(200);
+      let supplierStored = await readSupplier();
+      expect(decryptPii(supplierStored.contactPhoneEncrypted!)).toBe(supplierNext);
+      expect(supplierStored.contactPhoneHash).toBe(hmacBlindIndex(supplierNext));
+      expect(supplierStored.contactPhoneMasked).toBe(maskPhone(supplierNext));
+
+      for (const value of ['13922220000\u0085', '13922220000\u2060', '\u0085'.repeat(6)]) {
+        const rejected = await app.inject({
+          method: 'PATCH', url: `${supplierUrl}/workers/${workerId}`, headers, payload: { workerPhone: value },
+        });
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        expect((await readSupplier()).workers[0]).toStrictEqual(supplierStored.workers[0]);
+      }
+
+      const workerNext = '13922220000';
+      const workerPatch = await app.inject({
+        method: 'PATCH', url: `${supplierUrl}/workers/${workerId}`, headers, payload: { workerPhone: workerNext },
+      });
+      expect(workerPatch.statusCode, workerPatch.body).toBe(200);
+      supplierStored = await readSupplier();
+      expect(decryptPii(supplierStored.workers[0].phoneEncrypted)).toBe(workerNext);
+      expect(supplierStored.workers[0].phoneHash).toBe(hmacBlindIndex(workerNext));
+      expect(supplierStored.workers[0].phoneMasked).toBe(maskPhone(workerNext));
+
+      const employeeUrl = '/api/v1/rbac/employees';
+      const employeeOriginalPhone = `136${randomInt(10000000, 100000000)}`;
+      const employeeId = await create(employeeUrl, {
+        storeId, positionId: DEMO_IDS.posAlphaStoreMgr, phone: employeeOriginalPhone, realName: name,
+      });
+      try {
+        const readEmployee = () => prisma.withTenant(companyId, (tx) => tx.companyMember.findUniqueOrThrow({
+          where: { id: employeeId },
+          select: { user: { select: { phoneEncrypted: true, phoneHash: true, phoneMasked: true } } },
+        }));
+        const employeeNext = `137${randomInt(10000000, 100000000)}`;
+        const employeeStoredBeforeBoundary = await readEmployee();
+        for (const value of [`${employeeNext}\u0085`, `${employeeNext}\u2060`, '\u0085'.repeat(6)]) {
+          const rejected = await app.inject({
+            method: 'PATCH', url: `${employeeUrl}/${employeeId}`, headers, payload: { phone: value },
+          });
+          expect(rejected.statusCode, rejected.body).toBe(400);
+          expect(await readEmployee()).toStrictEqual(employeeStoredBeforeBoundary);
+        }
+
+        const employeePatch = await app.inject({
+          method: 'PATCH', url: `${employeeUrl}/${employeeId}`, headers, payload: { phone: employeeNext },
+        });
+        expect(employeePatch.statusCode, employeePatch.body).toBe(200);
+        const employeeStored = await readEmployee();
+        expect(decryptPii(employeeStored.user.phoneEncrypted)).toBe(employeeNext);
+        expect(employeeStored.user.phoneHash).toBe(hmacBlindIndex(employeeNext));
+        expect(employeeStored.user.phoneMasked).toBe(maskPhone(employeeNext));
+      } finally {
+        const member = await prisma.withTenant(companyId, (tx) => tx.companyMember.delete({ where: { id: employeeId } }));
+        await prisma.runtime.userAccount.delete({ where: { id: member.userId } });
       }
     } finally {
       await prisma.withTenant(companyId, async (tx) => {
