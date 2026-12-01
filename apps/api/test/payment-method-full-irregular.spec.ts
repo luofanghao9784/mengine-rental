@@ -623,7 +623,7 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.financeBill.findMany({
         where: { contractId, deletedAt: null },
-        orderBy: { billPeriodStart: 'asc' },
+        orderBy: [{ billPeriodStart: 'asc' }, { createdAt: 'asc' }],
         include: { flowAllocations: true },
       }),
     );
@@ -868,9 +868,24 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     expect(registered.status, JSON.stringify(registered.json)).toBe(201);
     const bills = await loadBills(registered.json.data?.id as string);
     expect(bills).toHaveLength(4);
-    expect(bills[0]?.billTerm).toBe('押金');
-    expect(toMoneyStr(bills[0]!.receivableAmount)).toBe(IRREGULAR_DEPOSIT);
-    expect(bills.slice(1).map((bill) => toMoneyStr(bill.receivableAmount))).toEqual(['3200.00', '3000.00', '3400.00']);
+    const depositBill = bills.find((bill) => bill.billTerm === '押金');
+    expect(depositBill?.billTerm).toBe('押金');
+    expect(toMoneyStr(depositBill!.receivableAmount)).toBe(IRREGULAR_DEPOSIT);
+    const rentBills = bills
+      .filter((bill) => bill.billTerm !== '押金')
+      .sort((left, right) => left.billPeriodStart!.getTime() - right.billPeriodStart!.getTime());
+    expect(
+      rentBills.map((bill) => [
+        bill.billTerm,
+        bill.billPeriodStart!.toISOString().slice(0, 10),
+        toMoneyStr(bill.receivableAmount),
+      ]),
+    ).toEqual([
+      ['1/3期', '2026-01-01', '3200.00'],
+      ['2/3期', '2026-03-01', '3000.00'],
+      ['3/3期', '2026-05-01', '3400.00'],
+    ]);
+    expect(rentBills.map((bill) => toMoneyStr(bill.receivableAmount))).toEqual(['3200.00', '3000.00', '3400.00']);
     let sum = toDecimal(0);
     for (const bill of bills) sum = sum.plus(toMoneyStr(bill.receivableAmount));
     expect(toMoneyStr(sum)).toBe(IRREGULAR_TOTAL);
