@@ -379,6 +379,12 @@ interface BatchTransferReceipt {
   workScope?: BatchTransferWorkScopeSnapshot;
   scopeRecords?: BatchTransferScopeRecord[];
   filterScopeRecords?: ReserveHousingFilterScopes;
+  /**
+   * 首次提交时实际使用的字段规则指纹（公司核心字段 + 职位核心权限 + 报价/电话开关）。
+   * 职位编辑或批量授权会刷新 positionRole.updatedAt，但可见范围变化不应丢掉字段规则未变的证据；
+   * 反过来，权限事务先开始、时间戳早于回执时，也不能用当前规则解释历史命中。
+   */
+  fieldPolicyHash?: string;
 }
 
 function parseReserveHousingLayoutFilter(
@@ -3340,6 +3346,7 @@ export class CrmService {
    * 即使同店组、同盘型或整批命中，也不能把候选的业务员、跟进人当成命中行的原归属。
    * 每个实际命中先采用原请求已限定的属性。同事务行可补足移交未改的列，归属两列仅能核对承接人。
    * 仅用原请求和已保存的原写范围排除不可能命中的归属。
+   * 字段规则指纹相同才可用当时的报价 / 完整电话筛选进一步排除归属；不能靠时间戳反推历史规则。
    * 剩下的每种可能都须通过当前行权限和字段权限。后续编辑本身不证明移交时的盘型或业态。
    */
   private async loadHousingReceiptScope(
@@ -3348,6 +3355,8 @@ export class CrmService {
     previous: BatchTransferReceipt,
     receiptId: string,
     originalFilters: ReserveHousingBatchTransferFilters,
+    fieldContexts: Partial<Record<ReserveHousingFilterField, ReserveHousingFieldContext>>,
+    fieldRulesProven: boolean,
   ): Promise<{ rowsAuthorized: boolean; fieldRecords: BatchTransferScopeRecord[] }> {
     const saved = previous.scopeRecords;
     const authorized = (record: BatchTransferScopeRecord) => isBatchTargetAuthorizedByTenant(tenant, 'HOUSING', record);
@@ -3379,6 +3388,17 @@ export class CrmService {
     const workStoreIds = workScope?.mode === 'STORE' || workScope?.mode === 'CITY' ? workScope.workStoreIds : null;
     const possibleStoreIds = workStoreIds ??
       (workScope?.canSeeStoreGroupIds?.length === 0 ? workScope.primaryVisibleStoreIds : null) ?? [''];
+    const provenFields = fieldRulesProven ? Object.keys(fieldContexts) as ReserveHousingFilterField[] : [];
+    // 48dc8d6 起的写入范围已把「仅录入人」排除在 SELF 私盘改派之外。该格式保存了工作范围、
+    // 锁前候选和实际更新 ID；SELF 范围不变且单条实际命中时，写入本身即可证明本人是原业务员或跟进人。
+    const selfWriteProvesOwner = Boolean(
+      workScope?.dataRange === 'SELF' &&
+      canProveOriginalScope &&
+      saved?.length &&
+      previous.ids.length === 1 &&
+      previous.updatedCount === 1 &&
+      originalFilters.plateType === 'PRIVATE',
+    );
     const fieldRecords: BatchTransferScopeRecord[] = [];
     const rowsAuthorized = rows.every(({ writtenWithReceipt, ...row }) => {
       if (writtenWithReceipt && (row.salesmanMemberId !== previous.newSalesmanMemberId ||
@@ -3398,9 +3418,11 @@ export class CrmService {
         ? Array.isArray(originalGroups) && (originalGroups.length === 0 ||
           (knownGroupId !== undefined && (knownGroupId === null || !originalGroups.includes(knownGroupId))))
         : workScope?.dataRange !== 'COMPANY' && workScope?.primaryScopeMode === 'SELF_RELATED');
-      // 录入人字段在创建后保持不变。旧写范围允许录入人改派时，按可能仅有录入关系处理。
-      const creatorCouldTransfer = workScope?.dataRange !== 'GROUP' && row.creatorMemberId === tenant.memberId;
-      const owners = storeIds.flatMap((storeId) => plateTypes.flatMap((plateType) => {
+      // 录入人字段在创建后保持不变。旧写范围允许录入人改派时，按可能仅有录入关系处理；
+      // 48dc8d6 起的 SELF 私盘写入已排除仅录入人，上面的单条写入证据不再停用这项证明。
+      const creatorCouldTransfer = workScope?.dataRange !== 'GROUP' && row.creatorMemberId === tenant.memberId &&
+        !selfWriteProvesOwner;
+      let owners = storeIds.flatMap((storeId) => plateTypes.flatMap((plateType) => {
         const scopeRequiresOwner = canProveOriginalScope && needsSelfRelation && !creatorCouldTransfer && plateType === 'PRIVATE';
         const original = {
           storeId, groupId: knownGroupId ?? null, plateType, businessType, salesmanMemberId: oldSalesman, followerMemberId: null,
@@ -3411,10 +3433,42 @@ export class CrmService {
           return selfRelated || (!originalFilters.onlyMine && !scopeRequiresOwner);
         });
       }));
+      // 字段规则与首次提交完全一致时，原请求的报价 / 完整电话筛选同样能排除不可能命中的归属。
+      // 未限定业态时保留「任一业态可能命中」：只要存在一种业态让该归属看到字段即可，
+      // 不再丢掉业态条件后要求它在所有业态都能看价。
+      if (provenFields.length > 0) {
+        const possibleTypes = businessType ? [businessType] : [...RESERVE_HOUSING_BUSINESS_TYPES];
+        owners = owners.flatMap((candidate) => {
+          for (const type of possibleTypes) {
+            const canSeeAll = provenFields.every((field) => {
+              const ctx = fieldContexts[field]!;
+              return this.canUseBatchFilterField(tenant, ctx, field, { ...candidate, businessType: type });
+            });
+            if (canSeeAll) return [{ ...candidate, businessType: candidate.businessType ?? type }];
+          }
+          return [];
+        });
+      }
       fieldRecords.push(...owners);
       return owners.length > 0 && owners.every(authorized);
     });
     return { rowsAuthorized, fieldRecords };
+  }
+
+  /**
+   * 字段规则指纹只覆盖回执会用到的开关与核心字段配置，不包含可见范围 / 数据层级。
+   * 这样正式职位编辑或批量授权只收窄可见范围时，首次提交的报价 / 电话证据仍然成立；
+   * 而权限事务即使更早开始、时间戳早于回执，只要真正改了字段规则，指纹就会不同并失败关闭。
+   */
+  private async housingFieldPolicyHash(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<string> {
+    const coreCtx = await loadCoreFieldAccessContext(tx, tenant.companyId, tenant.positionId);
+    const flags = evaluateFieldPermissions(tenant);
+    return createHash('sha256').update(JSON.stringify({
+      companyCoreConfig: coreCtx.companyCoreConfig,
+      positionCorePerms: coreCtx.positionCorePerms,
+      viewHouseJoePrice: flags.viewHouseJoePrice === true,
+      viewHousePhone: flags.viewHousePhone === true,
+    })).digest('hex');
   }
 
   private async batchFieldVersion(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<string> {
@@ -3464,7 +3518,8 @@ export class CrmService {
       [AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN], async (tx, tenant) => {
         const fieldContexts = await this.loadBatchFilterFieldContexts(tx, tenant, filters);
         const fieldVersionChanged = entryFieldVersion !== undefined && entryFieldVersion !== await this.batchFieldVersion(tx, tenant);
-        return { tenant, fieldContexts, fieldVersionChanged };
+        const fieldPolicyHash = await this.housingFieldPolicyHash(tx, tenant);
+        return { tenant, fieldContexts, fieldVersionChanged, fieldPolicyHash };
       });
   }
 
@@ -3590,9 +3645,9 @@ export class CrmService {
               throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少首次提交的命中行证据');
             }
           }
-          const { tenant, fieldContexts } = target === 'HOUSING'
+          const { tenant, fieldContexts, fieldPolicyHash } = target === 'HOUSING'
             ? await this.loadHousingBatchPermissions(requestTenant, transferFilters)
-            : { tenant: requestTenant, fieldContexts: {} };
+            : { tenant: requestTenant, fieldContexts: {}, fieldPolicyHash: undefined };
           const matchesRequest = compatibleHashes.has(previous.requestHash);
           const matchedFilters = matchesRequest ? transferFilters : undefined;
           const originalFilters = {
@@ -3600,8 +3655,11 @@ export class CrmService {
             salesmanMemberId: previous.oldSalesmanMemberId ?? (matchesRequest ? input.oldSalesmanMemberId : undefined) ??
               matchedFilters?.salesmanMemberId,
           };
+          // 只有首次提交时记录、且当前仍完全相同的字段规则才能解释历史命中。
+          const fieldRulesProven = Boolean(previous.fieldPolicyHash && fieldPolicyHash &&
+            previous.fieldPolicyHash === fieldPolicyHash);
           const housingScope = target === 'HOUSING'
-            ? await this.loadHousingReceiptScope(tx, tenant, previous, receipt.id, originalFilters)
+            ? await this.loadHousingReceiptScope(tx, tenant, previous, receipt.id, originalFilters, fieldContexts, fieldRulesProven)
             : undefined;
           const authorized = housingScope?.rowsAuthorized ?? await this.isCustomerBatchReceiptAuthorized(tx, tenant, uniqueIds, previous);
           if (!authorized) {
@@ -3724,9 +3782,9 @@ export class CrmService {
           `
         : [];
       const property = await this.lockTransferProperty(tx, companyId, transferFilters);
-      const { tenant, fieldContexts, fieldVersionChanged } = target === 'HOUSING'
+      const { tenant, fieldContexts, fieldVersionChanged, fieldPolicyHash } = target === 'HOUSING'
         ? await this.loadHousingBatchPermissions(requestTenant, transferFilters, entryFieldVersion)
-        : { tenant: requestTenant, fieldContexts: {}, fieldVersionChanged: false };
+        : { tenant: requestTenant, fieldContexts: {}, fieldVersionChanged: false, fieldPolicyHash: undefined };
       if (target === 'HOUSING') {
         this.assertAssignableMemberScope(tenant, recipients);
         if (lockedHousing.some((row) => isBatchTargetAuthorizedByTenant(requestTenant, 'HOUSING', row) &&
@@ -3836,7 +3894,7 @@ export class CrmService {
                 workScope: buildBatchWorkScope(tenant),
                 storeIds: Array.from(new Set(scopeRows.map((row) => row.storeId))).sort(),
                 scopeRecords: collapseBatchTransferScopeRecords(target, scopeRows),
-                ...(target === 'HOUSING' ? { filterScopeRecords } : {}),
+                ...(target === 'HOUSING' ? { filterScopeRecords, fieldPolicyHash } : {}),
               }
             : {}),
           // 只记录真正命中原业务员并更新成功的房源；未命中的提交 ID 不得进入日志范围。

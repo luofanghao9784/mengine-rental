@@ -4031,12 +4031,18 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     }));
   }
 
-  async function copyLegacyHousingReceipt(operationId: string, candidates?: Awaited<ReturnType<typeof readLegacyHousingCandidates>>) {
+  async function copyLegacyHousingReceipt(
+    operationId: string,
+    candidates?: Awaited<ReturnType<typeof readLegacyHousingCandidates>>,
+    options?: { dropFieldPolicyHash?: boolean },
+  ) {
     const legacyOperationId = randomUUID();
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const receipt = await tx.financialAuditLog.findFirstOrThrow({ where: { afterState: { path: ['operationId'], equals: operationId } } });
       const afterState: Prisma.JsonObject = { ...(receipt.afterState as Prisma.JsonObject), operationId: legacyOperationId };
       delete afterState.filterScopeRecords;
+      // 缺证旧回执还需要去掉字段规则指纹；需要放行历史字段证据的新用例保留该字段。
+      if (options?.dropFieldPolicyHash) delete afterState.fieldPolicyHash;
       if (candidates) {
         afterState.scopeRecords = candidates;
         afterState.storeIds = [...new Set(candidates.map((row) => row.storeId))].sort();
@@ -4506,6 +4512,123 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(replay.json.data).toEqual(first.json.data);
   });
 
+  it('R32 SELF 私盘单条实际命中时，兼任录入人的原跟进人仍可核验和重放', async () => {
+    const label = 'R32录入人兼跟进人';
+    const token = await createRole({
+      label, account: `test.rh.r32.${tag}@demo.local`, dataRange: 'SELF',
+      storeId: DEMO_IDS.storePudong, departmentId: DEMO_IDS.deptAlphaPudong,
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+    });
+    const actorId = roleMemberIds[label];
+    const oldSalesmanMemberId = DEMO_IDS.memberAlphaAdmin;
+    const newSalesmanMemberId = roleMemberIds['R2财务'];
+    const row = await createReserveHousing(adminToken);
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveHousing.update({
+      where: { id: row.id },
+      data: { creatorMemberId: actorId, salesmanMemberId: oldSalesmanMemberId, followerMemberId: actorId },
+    }));
+    const url = '/api/v1/crm/reserve-housings/batch-salesman';
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [row.id],
+      oldSalesmanMemberId, newSalesmanMemberId, filters: { plateType: 'PRIVATE' },
+    };
+    const candidates = await readLegacyHousingCandidates(body.ids);
+    expect(candidates).toMatchObject([{
+      plateType: 'PRIVATE', salesmanMemberId: oldSalesmanMemberId, followerMemberId: actorId,
+    }]);
+    const first = await req('POST', url, { token, body });
+    expect(first.status).toBe(200);
+    expect(first.json.data.updatedIds).toEqual([row.id]);
+    body.operationId = await copyLegacyHousingReceipt(body.operationId, candidates);
+    const edited = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: r2FinanceToken, body: { followUpNote: '测试-勿用 承接人只改备注' },
+    });
+    expect(edited.status).toBe(200);
+    for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+      const allowed = await req('POST', endpoint, { token, body });
+      expect(allowed.status).toBe(200);
+      expect(allowed.json.data.updatedCount).toBe(1);
+      expect(allowed.json.data.updatedIds).toEqual([row.id]);
+    }
+  });
+
+  it('R33 完整电话筛选与原报价同样用于核验旧回执，不误拒原跟进人', async () => {
+    const label = 'R33完整电话';
+    const token = await createRole({
+      label, account: `test.rh.r33.${tag}@demo.local`, dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong, departmentId: DEMO_IDS.deptAlphaPudong,
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+      fieldMaskingConfig: { viewHouseJoePrice: true, viewHousePhone: true },
+      corePermissions: { WHOLE: CORE_ALL_VISIBLE, JOINT: CORE_PARTIAL_PRICE, CENTRALIZED: CORE_PARTIAL_PRICE },
+    });
+    const actorId = roleMemberIds[label];
+    const oldSalesmanMemberId = DEMO_IDS.memberAlphaAdmin;
+    const row = await createReserveHousing(adminToken, {
+      businessType: 'JOINT', expectedPrice: '1800.00', ownerPhone: '13800000000',
+    });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveHousing.update({
+      where: { id: row.id }, data: { salesmanMemberId: oldSalesmanMemberId, followerMemberId: actorId },
+    }));
+    const url = '/api/v1/crm/reserve-housings/batch-salesman';
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [row.id],
+      oldSalesmanMemberId, newSalesmanMemberId: roleMemberIds['R2财务'],
+      filters: { businessType: 'JOINT', priceMax: '2000', ownerPhone: '13800000000' },
+    };
+    const candidates = await readLegacyHousingCandidates(body.ids);
+    expect(candidates).toMatchObject([{
+      plateType: 'PRIVATE', salesmanMemberId: oldSalesmanMemberId, followerMemberId: actorId,
+    }]);
+    const first = await req('POST', url, { token, body });
+    expect(first.status).toBe(200);
+    expect(first.json.data.updatedIds).toEqual([row.id]);
+    body.operationId = await copyLegacyHousingReceipt(body.operationId, candidates);
+    const edited = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: r2FinanceToken, body: { followUpNote: '测试-勿用 承接人只改备注' },
+    });
+    expect(edited.status).toBe(200);
+    for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+      const allowed = await req('POST', endpoint, { token, body });
+      expect(allowed.status).toBe(200);
+      expect(allowed.json.data.updatedCount).toBe(1);
+      expect(allowed.json.data.updatedIds).toEqual([row.id]);
+    }
+  });
+
+  it('R34 本店私盘旧回执按原业态核验报价，不要求该归属在所有业态都能看价', async () => {
+    const label = 'R34业态报价';
+    const token = await createRole({
+      label, account: `test.rh.r34.${tag}@demo.local`, dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong, departmentId: DEMO_IDS.deptAlphaPudong,
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+      fieldMaskingConfig: { viewHouseJoePrice: true },
+      corePermissions: { WHOLE: CORE_ALL_VISIBLE, JOINT: CORE_PARTIAL_PRICE, CENTRALIZED: CORE_PARTIAL_PRICE },
+    });
+    const row = await createReserveHousing(adminToken, { businessType: 'WHOLE', expectedPrice: '1800.00' });
+    const url = '/api/v1/crm/reserve-housings/batch-salesman';
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [row.id],
+      newSalesmanMemberId: roleMemberIds['R2财务'],
+      filters: { storeId: DEMO_IDS.storePudong, plateType: 'PRIVATE', priceMax: '2000' },
+    };
+    const candidates = await readLegacyHousingCandidates(body.ids);
+    expect(candidates).toMatchObject([{ plateType: 'PRIVATE' }]);
+    const first = await req('POST', url, { token, body });
+    expect(first.status).toBe(200);
+    expect(first.json.data.updatedIds).toEqual([row.id]);
+    body.operationId = await copyLegacyHousingReceipt(body.operationId, candidates);
+    const edited = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+      token: r2FinanceToken, body: { followUpNote: '测试-勿用 承接人只改备注' },
+    });
+    expect(edited.status).toBe(200);
+    for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+      const allowed = await req('POST', endpoint, { token, body });
+      expect(allowed.status).toBe(200);
+      expect(allowed.json.data.updatedCount).toBe(1);
+      expect(allowed.json.data.updatedIds).toEqual([row.id]);
+    }
+  });
+
   it.each(['position', 'batch-scope'] as const)('R31 经 %s 收窄后仅有报价命中证据的旧回执返回 403', async (scopePath) => {
     const label = `R31-${scopePath}`;
     const role = {
@@ -4535,7 +4658,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     const first = await req('POST', url, { token, body });
     expect(first.status).toBe(200);
     expect(first.json.data.updatedIds).toEqual([hit.id]);
-    body.operationId = await copyLegacyHousingReceipt(body.operationId, candidates);
+    body.operationId = await copyLegacyHousingReceipt(body.operationId, candidates, { dropFieldPolicyHash: true });
     const positionId = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       (await tx.companyMember.findUniqueOrThrow({ where: { id: actor } })).positionId!,
     );
@@ -4569,7 +4692,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(updatedPosition.status).toBe(200);
     expect(updatedPosition.json.data.visibleRangePolicy.primaryScopeMode).toBe('SELF_RELATED');
     expect(updatedPosition.json.data.corePermissions).toEqual(originalPosition.json.data.corePermissions);
-    // 正式授权后旧回执的合法放行由 issue #117 交付。
+    // 缺字段规则指纹的存量回执不能按当前报价规则补证，两个入口仍须失败关闭。
     for (const endpoint of [url + '/receipt?includeResult=true', url]) {
       const denied = await req('POST', endpoint, { token, body });
       expect(denied.status).toBe(403);
@@ -4578,6 +4701,83 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expect(JSON.stringify(denied.json)).not.toContain('updatedIds');
     }
   });
+
+  it.each(['position', 'batch-scope'] as const)(
+    '正式收窄可见范围后，移交当时已记录字段规则指纹的回执仍放行两个入口（%s）',
+    async (scopePath) => {
+      const label = `R31-evidence-${scopePath}`;
+      const role = {
+        dataRange: 'STORE' as const,
+        storeId: DEMO_IDS.storePudong, departmentId: DEMO_IDS.deptAlphaPudong,
+        authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'], fieldMaskingConfig: { viewHouseJoePrice: true },
+        corePermissions: {
+          WHOLE: CORE_ALL_VISIBLE, JOINT: { ...CORE_PARTIAL_PRICE, salesmanSelfBypass: false }, CENTRALIZED: CORE_ALL_VISIBLE,
+        },
+      };
+      const token = await createRole({ ...role, label, account: `test.rh.r31.evidence.${scopePath}.${tag}@demo.local` });
+      const hit = await createReserveHousing(adminToken, { businessType: 'JOINT', expectedPrice: '1800.00' });
+      const skipped = await createReserveHousing(adminToken, { businessType: 'JOINT', expectedPrice: '3800.00' });
+      const ids = [hit.id, skipped.id];
+      const actor = roleMemberIds[label];
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveHousing.updateMany({
+        where: { id: { in: ids } }, data: { followerMemberId: actor },
+      }));
+      const candidates = await readLegacyHousingCandidates(ids);
+      expect(candidates).toHaveLength(2);
+      expect(candidates.every((row) => row.plateType === 'PRIVATE' && row.followerMemberId === actor)).toBe(true);
+      const url = '/api/v1/crm/reserve-housings/batch-salesman';
+      const body = {
+        targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids, newSalesmanMemberId: roleMemberIds['R2财务'],
+        filters: { businessType: 'JOINT', priceMax: '2000' },
+      };
+      const first = await req('POST', url, { token, body });
+      expect(first.status).toBe(200);
+      expect(first.json.data.updatedIds).toEqual([hit.id]);
+      // 保留字段规则指纹，只移除 filterScopeRecords 以核验“移交当时字段规则”独立证据路径。
+      body.operationId = await copyLegacyHousingReceipt(body.operationId, candidates);
+      const positionId = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        (await tx.companyMember.findUniqueOrThrow({ where: { id: actor } })).positionId!,
+      );
+      const positionUrl = `/api/v1/rbac/positions/${positionId}`;
+      const originalPosition = await req('GET', positionUrl, { token: adminToken });
+      expect(originalPosition.status).toBe(200);
+      if (scopePath === 'position') {
+        const narrowed = await req('PUT', positionUrl, {
+          token: adminToken,
+          body: { ...originalPosition.json.data, visibleRangePolicy: { ...EMPTY_VISIBLE_RANGE, primaryScopeMode: 'SELF_RELATED' } },
+        });
+        expect(narrowed.status).toBe(200);
+      } else {
+        const source = await req('POST', '/api/v1/rbac/positions', {
+          token: adminToken,
+          body: {
+            ...role, roleCode: `QFT-RH-R31-evidence-source-${tag}-${scopePath}`,
+            roleName: `测试-勿用 储备房源-R31证据源-${tag}-${scopePath}`,
+            visibleRangePolicy: { ...EMPTY_VISIBLE_RANGE, primaryScopeMode: 'SELF_RELATED' },
+          },
+        });
+        expect(source.status).toBe(201);
+        const sourceId = source.json.data.id as string;
+        createdPositionIds.push(sourceId);
+        const narrowed = await req('POST', `/api/v1/rbac/positions/${sourceId}/batch-scope`, {
+          token: adminToken, body: { targetPositionIds: [positionId] },
+        });
+        expect(narrowed.status).toBe(200);
+        expect(narrowed.json.data.updatedCount).toBe(1);
+      }
+      const updatedPosition = await req('GET', positionUrl, { token: adminToken });
+      expect(updatedPosition.status).toBe(200);
+      expect(updatedPosition.json.data.visibleRangePolicy.primaryScopeMode).toBe('SELF_RELATED');
+      expect(updatedPosition.json.data.corePermissions).toEqual(originalPosition.json.data.corePermissions);
+      for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+        const allowed = await req('POST', endpoint, { token, body });
+        expect(allowed.status).toBe(200);
+        expect(allowed.json.data.updatedCount).toBe(1);
+        expect(allowed.json.data.updatedIds).toEqual([hit.id]);
+        expect(JSON.stringify(allowed.json).includes(skipped.id)).toBe(false);
+      }
+    },
+  );
 
   it('并发收窄可见范围和报价权限后，早于回执的职位时间戳不能让两个入口泄露他人私盘', async () => {
     const label = '并发收窄回执';
