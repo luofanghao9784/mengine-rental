@@ -5,12 +5,13 @@ import dotenv from 'dotenv';
 import * as XLSX from 'xlsx';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { hashPassword } from '@mengine/domain-rules';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import { CrmService } from '../src/modules/crm/crm.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -4063,7 +4064,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     }
   });
 
-  it('仅凭全业态报价权限核验零命中的旧回执，撤销报价权限后失权', async () => {
+  it('R24 零命中的旧回执缺少原行范围，具备或失去全业态报价权限均返回 403', async () => {
     const label = 'R24零命中';
     const token = await createRole({
       label,
@@ -4083,14 +4084,17 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     };
     const first = await req('POST', url, { token, body });
     expect(first.status).toBe(200);
+    expect(first.json.data.updatedCount).toBe(0);
     expect(first.json.data.updatedIds).toEqual([]);
     const legacyBody = { ...body, operationId: await copyLegacyHousingReceipt(body.operationId) };
     const received = await req('POST', url + '/receipt?includeResult=true', { token, body: legacyBody });
-    expect(received.status).toBe(200);
-    expect(received.json.data).toEqual({ confirmed: true, updatedCount: 0, updatedIds: [] });
     const replay = await req('POST', url, { token, body: legacyBody });
-    expect(replay.status).toBe(200);
-    expect(replay.json.data).toEqual(first.json.data);
+    for (const result of [received, replay]) {
+      expect(result.status).toBe(403);
+      expect(JSON.stringify(result.json)).not.toContain(whole.id);
+      expect(JSON.stringify(result.json)).not.toContain(joint.id);
+      expect(JSON.stringify(result.json)).not.toContain('updatedIds');
+    }
     await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       const actor = await tx.companyMember.findUniqueOrThrow({ where: { id: roleMemberIds[label] } });
       await tx.positionRole.update({ where: { id: actor.positionId! }, data: { fieldMaskingConfig: { viewHouseJoePrice: false } } });
@@ -4098,9 +4102,65 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     for (const endpoint of [url + '/receipt?includeResult=true', url]) {
       const denied = await req('POST', endpoint, { token, body: legacyBody });
       expect(denied.status).toBe(403);
+      expect(JSON.stringify(denied.json)).not.toContain(whole.id);
+      expect(JSON.stringify(denied.json)).not.toContain(joint.id);
       expect(JSON.stringify(denied.json)).not.toContain('updatedIds');
     }
   });
+
+  it.each(['pre-lock-public', 'later-public'] as const)(
+    '零命中 %s 的回执在收窄为 SELF_RELATED 后，两个入口均无法证明原筛选的行范围',
+    async (format) => {
+      const label = `零命中-${format}`;
+      const token = await createRole({
+        label, account: `test.rh.zero.${format}.${tag}@demo.local`, dataRange: 'STORE',
+        storeId: DEMO_IDS.storePudong, departmentId: DEMO_IDS.deptAlphaPudong,
+        authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'],
+      });
+      const row = await createReserveHousing(adminToken, {
+        plateType: format === 'pre-lock-public' ? 'PUBLIC' : 'PRIVATE',
+        doorNumber: `零命中-${tag}`,
+      });
+      const ids = [row.id];
+      const preLockCandidates = format === 'pre-lock-public' ? await readLegacyHousingCandidates(ids) : undefined;
+      if (preLockCandidates) {
+        expect(preLockCandidates).toMatchObject([{ plateType: 'PUBLIC' }]);
+        const changed = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+          token: adminToken, body: { plateType: 'PRIVATE' },
+        });
+        expect(changed.status).toBe(200);
+      }
+      expect(await readLegacyHousingCandidates(ids)).toMatchObject([{
+        plateType: 'PRIVATE', salesmanMemberId: DEMO_IDS.memberAlphaAdmin, followerMemberId: DEMO_IDS.memberAlphaAdmin,
+      }]);
+      const url = '/api/v1/crm/reserve-housings/batch-salesman';
+      const body = {
+        targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids,
+        newSalesmanMemberId: roleMemberIds['R2财务'], filters: { doorNumber: `无匹配-${tag}` },
+      };
+      const first = await req('POST', url, { token, body });
+      expect(first.status).toBe(200);
+      expect(first.json.data.updatedCount).toBe(0);
+      expect(first.json.data.updatedIds).toEqual([]);
+      const legacyBody = { ...body, operationId: await copyLegacyHousingReceipt(body.operationId, preLockCandidates) };
+      if (format === 'later-public') {
+        const changed = await req('PATCH', `/api/v1/crm/reserve-housings/${row.id}`, {
+          token: adminToken, body: { plateType: 'PUBLIC' },
+        });
+        expect(changed.status).toBe(200);
+        expect(await readLegacyHousingCandidates(ids)).toMatchObject([{ plateType: 'PUBLIC' }]);
+      }
+      await narrowHousingVisibility(roleMemberIds[label]);
+      for (const receiptBody of [legacyBody, body]) {
+        for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+          const denied = await req('POST', endpoint, { token, body: receiptBody });
+          expect(denied.status).toBe(403);
+          expect(JSON.stringify(denied.json)).not.toContain(row.id);
+          expect(JSON.stringify(denied.json)).not.toContain('updatedIds');
+        }
+      }
+    },
+  );
 
   it.each(['STORE', 'COMPANY'] as const)('旧回执按原业务员只命中 A，%s 范围收窄后仍可单独核验和重放 A', async (dataRange) => {
     const label = `R25整批候选-${dataRange}`;
@@ -4481,6 +4541,77 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expect(denied.status).toBe(403);
       expect(JSON.stringify(denied.json)).not.toContain(row.id);
       expect(JSON.stringify(denied.json)).not.toContain('updatedIds');
+    }
+  });
+
+  it('回放通过守卫后编辑职位，两个入口不能组合旧行范围和新合租报价权限', async () => {
+    const label = '回放职位换版';
+    const token = await createRole({
+      label, account: `test.rh.replay-position.${tag}@demo.local`, dataRange: 'STORE',
+      storeId: DEMO_IDS.storePudong, departmentId: DEMO_IDS.deptAlphaPudong,
+      authCodes: ['lease:housing:view', 'reserve_housing_batch_saleman'], fieldMaskingConfig: { viewHouseJoePrice: true },
+    });
+    const actor = roleMemberIds[label];
+    const row = await createReserveHousing(adminToken, { businessType: 'JOINT', expectedPrice: '1800.00' });
+    const ids = [row.id];
+    const candidates = await readLegacyHousingCandidates(ids);
+    expect(candidates).toMatchObject([{
+      plateType: 'PRIVATE', salesmanMemberId: DEMO_IDS.memberAlphaAdmin, followerMemberId: DEMO_IDS.memberAlphaAdmin,
+    }]);
+    const url = '/api/v1/crm/reserve-housings/batch-salesman';
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids,
+      newSalesmanMemberId: roleMemberIds['R2财务'], filters: { businessType: 'JOINT', priceMax: '2000' },
+    };
+    const first = await req('POST', url, { token, body });
+    expect(first.status).toBe(200);
+    expect(first.json.data.updatedIds).toEqual(ids);
+    const legacyWithCandidates = { ...body, operationId: await copyLegacyHousingReceipt(body.operationId, candidates) };
+    const legacyWithoutCandidates = { ...body, operationId: await copyLegacyHousingReceipt(body.operationId) };
+    const positionId = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      (await tx.companyMember.findUniqueOrThrow({ where: { id: actor } })).positionId,
+    );
+    const positionUrl = `/api/v1/rbac/positions/${positionId}`;
+    const originalPosition = await req('GET', positionUrl, { token: adminToken });
+    expect(originalPosition.status).toBe(200);
+
+    const editPosition = async (primaryScopeMode: 'ALL' | 'SELF_RELATED', joint: typeof CORE_ALL_VISIBLE) => {
+      const edited = await req('PUT', positionUrl, {
+        token: adminToken,
+        body: {
+          ...originalPosition.json.data,
+          visibleRangePolicy: { ...EMPTY_VISIBLE_RANGE, primaryScopeMode },
+          corePermissions: { WHOLE: CORE_ALL_VISIBLE, JOINT: joint, CENTRALIZED: CORE_ALL_VISIBLE },
+        },
+      });
+      expect(edited.status).toBe(200);
+    };
+    const crm = app.get(CrmService);
+    const batchTransfer = crm.batchTransferReserveSalesman.bind(crm);
+    for (const receiptBody of [legacyWithCandidates, legacyWithoutCandidates, body]) {
+      for (const endpoint of [url + '/receipt?includeResult=true', url]) {
+        await editPosition('ALL', { ...CORE_PARTIAL_PRICE, salesmanSelfBypass: false, butlerSelfBypass: false });
+        const assertDenied = async () => {
+          const result = await req('POST', endpoint, { token, body: receiptBody });
+          expect(result.status).toBe(403);
+          expect(JSON.stringify(result.json)).not.toContain(row.id);
+          expect(JSON.stringify(result.json)).not.toContain('updatedIds');
+        };
+        await assertDenied();
+        const editAfterGuard = vi.spyOn(crm, 'batchTransferReserveSalesman').mockImplementationOnce(async (...args) => {
+          expect(args[0].memberId).toBe(actor);
+          expect(args[0].visibleRangePolicy.primaryScopeMode).toBe('ALL');
+          await editPosition('SELF_RELATED', CORE_ALL_VISIBLE);
+          return batchTransfer(...args);
+        });
+        try {
+          await assertDenied();
+          expect(editAfterGuard).toHaveBeenCalledTimes(1);
+        } finally {
+          editAfterGuard.mockRestore();
+        }
+        await assertDenied();
+      }
     }
   });
 

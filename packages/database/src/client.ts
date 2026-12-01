@@ -34,6 +34,7 @@ export async function runInTenantTx<T>(
   prisma: PrismaClient,
   companyId: string,
   fn: (tx: TenantTxClient) => Promise<T>,
+  options?: { isolationLevel: Prisma.TransactionIsolationLevel },
 ): Promise<T> {
   if (!companyId) {
     throw new Error('companyId is required for RLS tenant transaction');
@@ -41,7 +42,7 @@ export async function runInTenantTx<T>(
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT set_config('app.current_company_id', ${companyId}, true)`;
     return fn(tx);
-  });
+  }, options);
 }
 
 export interface AuthCompanyChoice {

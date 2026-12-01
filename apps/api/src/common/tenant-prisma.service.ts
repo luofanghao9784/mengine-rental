@@ -4,7 +4,8 @@ import {
   listUserCompaniesViaRlsHelper,
   PrismaClient,
   runInTenantTx,
-  TenantTxClient,
+  type Prisma,
+  type TenantTxClient,
 } from '@mengine/database';
 
 @Injectable()
@@ -23,8 +24,12 @@ export class TenantPrismaService implements OnModuleInit, OnModuleDestroy {
     await this.runtime.$disconnect();
   }
 
-  async withTenant<T>(companyId: string, fn: (tx: TenantTxClient) => Promise<T>): Promise<T> {
-    return runInTenantTx(this.runtime, companyId, fn);
+  async withTenant<T>(
+    companyId: string,
+    fn: (tx: TenantTxClient) => Promise<T>,
+    options?: { isolationLevel: Prisma.TransactionIsolationLevel },
+  ): Promise<T> {
+    return runInTenantTx(this.runtime, companyId, fn, options);
   }
 
   async listUserCompanies(userId: string) {
