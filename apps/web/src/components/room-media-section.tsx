@@ -19,7 +19,7 @@ import {
 import QRCode from 'qrcode';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
-import { apiRequest } from '@/lib/api';
+import { useSessionRequest } from '@/lib/use-session-request';
 import { ROOM_MEDIA_SPACE_TAGS } from '@/lib/labels';
 
 export interface RoomMediaItem {
@@ -87,6 +87,7 @@ export function RoomMediaSection({
 }: RoomMediaSectionProps) {
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const apiRequest = useSessionRequest();
   const docInputRef = useRef<HTMLInputElement | null>(null);
 
   const [uploading, setUploading] = useState(false);
@@ -153,7 +154,7 @@ export function RoomMediaSection({
         error: (err as Error).message || '生成扫码凭证失败',
       }));
     }
-  }, [canWrite, roomId]);
+  }, [apiRequest, canWrite, roomId]);
 
   useEffect(() => {
     void fetchQrSession();
@@ -212,7 +213,7 @@ export function RoomMediaSection({
         setUploading(false);
       }
     },
-    [canWrite, onChanged, photos.length, roomId],
+    [apiRequest, canWrite, onChanged, photos.length, roomId],
   );
 
   // Support Ctrl+V / Cmd+V clipboard image paste while room info tab is open

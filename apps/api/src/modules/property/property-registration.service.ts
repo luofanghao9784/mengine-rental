@@ -53,6 +53,7 @@ import {
 } from '../../common/zod-validation.pipe';
 import { enqueueContractSignAudit, loadContractAuditGates } from '../contract/contract-audit.helper';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
+import { lockRoomDeliveryAssets } from './room-delivery-assets';
 import { parseHostingBillPeriodIndex } from './hosting-bill-term';
 import {
   encryptAdditionalOwnerRows,
@@ -3308,6 +3309,9 @@ export class PropertyRegistrationService {
       }
 
       if (Array.isArray(rawInput.deliveryItems) && rawInput.deliveryItems.length > 0 && createdRooms[0]) {
+        if (finalizeExistingHousingId) {
+          await lockRoomDeliveryAssets(tx, tenant.companyId, createdRooms[0].id);
+        }
         for (const item of rawInput.deliveryItems as Array<Record<string, unknown>>) {
           await tx.roomDeliveryAsset.create({
             data: {

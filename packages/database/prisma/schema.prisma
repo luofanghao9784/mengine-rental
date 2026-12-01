@@ -970,11 +970,15 @@ model UserViewPreference {
   filterConfig Json      @default("{}") @map("filter_config")
   columnConfig Json      @default("[]") @map("column_config")
   sortOrder    Int       @default(0) @map("sort_order")
+  /** 整数版本号：条件更新只比较这个值，避免 TIMESTAMPTZ(6) 微秒精度被 JS Date 截断。 */
+  version      Int       @default(0) @map("version")
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
+  // 迁移中的部分唯一索引 uq_user_view_personal_setting 约束有成员的 PERSONAL 单条设置。
+  // WORKBENCH_VIEW 允许同一成员保存多个视图，在此声明全表 @@unique 会阻止创建第二个视图。
   @@index([companyId, viewCode, scope, memberId])
   @@map("user_view_preferences")
 }

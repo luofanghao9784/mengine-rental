@@ -190,6 +190,34 @@ describe('偏好设置 - 逾期费设置（D24）', () => {
     expect(host.querySelector('[data-testid="overdue-fee-fields"]')).toBeNull();
   });
 
+  it('左侧 14 项按原文顺序展示，且没有自拟「轻托设置」', async () => {
+    await act(async () => {
+      root.render(<PreferenceSettingsModal open companyId="11111111-1111-4111-8111-111111111111" onClose={() => undefined} />);
+    });
+    const expected = [
+      '编号设置',
+      '默认设置',
+      '账单设置',
+      '定价/定金模式',
+      '租赁期限设置',
+      '退房设置',
+      '智能设备',
+      '身份实名认证',
+      '短信设置',
+      '水电管理设置',
+      '必填项设置',
+      '交割单设置',
+      '核心字段设置',
+      '操作记录',
+    ];
+    const sidebarButtons = Array.from(host.querySelectorAll('button'))
+      .map((button) => button.textContent?.trim())
+      .filter((text): text is string => Boolean(text) && expected.includes(text));
+    expect(sidebarButtons).toEqual(expected);
+    expect(host.textContent?.includes('轻托设置')).toBe(false);
+    expect(host.textContent?.includes('轻托管代收代付默认平台管理费率')).toBe(false);
+  });
+
   it('勾选费用类型后可保存，逾期费配置按原文落库', async () => {
     await renderAndOpenBillSettings();
     await act(async () => {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES, type ContractTabStatus } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, type ContractTabStatus } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   addMoney,
@@ -236,6 +236,7 @@ import {
   assertHousingOperationalInScope,
   assertStoreIdInTenantScope,
   buildPrimaryRoomOperationalScopeWhere,
+  buildReserveCustomerScopeWhere,
   isContractOperationalInScope,
   isUnrestrictedScope,
 } from '../../common/data-scope.helper';
@@ -2010,6 +2011,9 @@ export class ContractService {
 
   async createContract(tenant: TenantContext, rawInput: Record<string, unknown>) {
     const input = normalizeTenantCreateInput(rawInput);
+    if (input.rentType === 'TENANT_RECEIVABLE' && input.reservedCustomerId) {
+      assertHasAnyContractPermission(tenant, [AUTH_CODES.LEASE_HOUSING_VIEW], '缺少客源查看权限');
+    }
     const createdId = await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const housing = await tx.housing.findFirst({
         where: { id: input.housingId, deletedAt: null },
@@ -2305,6 +2309,21 @@ export class ContractService {
         requireBeforeAudit,
         stageBillCount: stages.length,
       });
+
+      if (input.rentType === 'TENANT_RECEIVABLE' && input.reservedCustomerId) {
+        const updated = await tx.reserveCustomer.updateMany({
+          where: {
+            ...buildReserveCustomerScopeWhere(tenant),
+            id: input.reservedCustomerId,
+            companyId: tenant.companyId,
+            deletedAt: null,
+          },
+          data: { clientState: 'SIGNED' },
+        });
+        if (updated.count !== 1) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联预定客户不存在或不在当前可见范围内');
+        }
+      }
 
       return contract.id;
     });

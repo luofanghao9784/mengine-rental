@@ -1,36 +1,33 @@
 import React from 'react';
+import { QFT_ROOM_STATUS_LEGEND } from './qft-rent-shell-config';
 
 /**
- * 房态图例结构占位（规格缺口：完整色块图待补采集，本 PR 不做视觉签收）。
+ * 房态图例（batch-A 第 3 节原文）。
+ *
+ * 角标与说明逐项对齐：
+ * 欠 / 支 / 快 / 已 / 收、退 / 转 / 换 / 续、轻托管 / 短租 / 定 / 冻。
+ * 「支」与「收」的说明文字采集原文相同，均为「未来应收房租天数」；
+ * 疑似站点笔误，本任务按原文保留。
  */
 export function QftRoomStatusLegend({ businessType }: { businessType: 'WHOLE' | 'JOINT' | 'CENTRALIZED' }) {
-  const items =
-    businessType === 'CENTRALIZED'
-      ? [
-          { key: 'vacant', label: '空置', note: '粉色边框（待补图）' },
-          { key: 'leased', label: '已租', note: '色块待补' },
-          { key: 'reserved', label: '已定', note: '色块待补' },
-          { key: 'frozen', label: '冻结', note: '色块待补' },
-        ]
-      : [
-          { key: 'vacant', label: '空置', note: '卡片视图' },
-          { key: 'leased', label: '已租', note: '卡片视图' },
-        ];
-
   return (
-    <ul className="flex flex-wrap gap-3" aria-label="房态图例（结构占位）">
-      {items.map((item) => (
-        <li key={item.key} className="inline-flex items-center gap-1.5 text-[var(--mw-ink-2)]">
+    <ul className="flex flex-wrap gap-x-4 gap-y-1.5" aria-label="房态图例">
+      {QFT_ROOM_STATUS_LEGEND.map((item) => (
+        <li
+          key={item.key}
+          data-legend-key={item.key}
+          className="inline-flex items-center gap-1.5 text-[11.5px] text-[#4f5368]"
+        >
           <span
-            className="inline-block h-3 w-3 rounded-sm border border-dashed border-[var(--mw-border)] bg-[var(--mw-surface-muted)]"
-            title={item.note}
-          />
-          <span>{item.label}</span>
-          <span className="text-[10px] text-[var(--mw-ink-3)]">（{item.note}）</span>
+            className={`inline-flex min-w-[24px] items-center justify-center rounded px-1.5 py-0.5 text-[10.5px] font-medium ${item.badgeClassName}`}
+          >
+            {item.badge}
+          </span>
+          <span>{item.note}</span>
         </li>
       ))}
-      <li className="text-[10px] text-[var(--mw-ink-3)]">
-        欠/未/快/已/收、待退/待转/待换/续约/定金/冻结等待补图例
+      <li className="text-[10.5px] text-[#8b8fa3]">
+        {businessType === 'JOINT' ? '合租卡片按房间逐间展示' : '卡片角标与实卡状态按图例对照'}
       </li>
     </ul>
   );

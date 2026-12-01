@@ -15,6 +15,8 @@ import { preAuditMatchesOrder } from '../../common/work-order-pre-audit';
 import { workOrderMoneyVisible } from '../operations/operations.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
+import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import { finalizeCheckoutInTx, type FinalizeCheckoutParams } from '../contract/checkout-finalizer';
 
 export interface SmsTemplateItem {
@@ -342,6 +344,23 @@ export class GovernanceService {
       const nextStatus =
         input.decision === 'APPROVE' ? 'APPROVED' : input.decision === 'REJECT' || input.decision === 'RETURN_FOR_REVISION' ? 'REJECTED' : 'IN_REVIEW';
 
+      // 删除工单也会取消其审批。两个入口均先锁工单，再写审批。
+      if (a.bizEntityType === 'RepairWorkOrder') {
+        await tx.$executeRaw`SELECT id FROM repair_work_orders WHERE id = ${a.bizEntityId}::uuid FOR NO KEY UPDATE`;
+      }
+      const updated = await tx.approvalInstance.updateMany({
+        where: { id: a.id, version: input.version, auditStatus: { in: ['PENDING', 'IN_REVIEW'] } },
+        data: {
+          auditStatus: nextStatus,
+          currentStepNo: { increment: 1 },
+          ...(nextStatus === 'APPROVED' || nextStatus === 'REJECTED' ? { decidedAt: new Date() } : {}),
+          version: { increment: 1 },
+        },
+      });
+      if (updated.count !== 1) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Approval version mismatch');
+      }
+
       await tx.approvalStepRecord.create({
         data: {
           companyId: tenant.companyId,
@@ -352,27 +371,6 @@ export class GovernanceService {
           comment: input.comment ?? null,
         },
       });
-
-      const approvalUpdated = await tx.approvalInstance.updateMany({
-        where: {
-          id: a.id,
-          version: input.version,
-          auditStatus: { in: ['PENDING', 'IN_REVIEW'] },
-        },
-        data: {
-          auditStatus: nextStatus,
-          currentStepNo: { increment: 1 },
-          ...(nextStatus === 'APPROVED' || nextStatus === 'REJECTED' ? { decidedAt: new Date() } : {}),
-          version: { increment: 1 },
-        },
-      });
-      if (approvalUpdated.count === 0) {
-        throw new DomainHttpException(
-          HttpStatus.CONFLICT,
-          ERROR_CODES.VERSION_CONFLICT,
-          'Approval version mismatch or already decided',
-        );
-      }
 
       // Propagate outcome cleanly across all 13 QFT approval scenes
       const snap = (a.payloadSnapshot || {}) as Record<string, unknown>;
@@ -534,15 +532,24 @@ export class GovernanceService {
           });
         }
       } else if (a.bizScene === 'DELIVERY_ORDER' && nextStatus === 'APPROVED') {
-        await tx.roomDeliveryAsset.updateMany({
-          where: { roomId: a.bizEntityId },
+        const assetIds = snap.assetIds;
+        if (!Array.isArray(assetIds) || !assetIds.length || !assetIds.every((id): id is string => typeof id === 'string')) {
+          throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, '缺少提交时的交割清单，请重新提交审批');
+        }
+        await lockRoomDeliveryAssets(tx, tenant.companyId, a.bizEntityId);
+        const verified = await tx.roomDeliveryAsset.updateMany({
+          where: { roomId: a.bizEntityId, id: { in: assetIds } },
           data: { isVerified: true },
         });
+        if (verified.count !== assetIds.length) {
+          throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, '交割清单已被替换，请核对当前清单');
+        }
       } else if (a.bizScene === 'COUPON_GRANT' && nextStatus === 'APPROVED') {
         const billId = snap.billId ? String(snap.billId) : null;
         const snapRoomId = snap.roomId ? String(snap.roomId) : null;
         const couponAmtStr = String(snap.amount || '0.00');
         if (billId && toDecimal(couponAmtStr).greaterThan(0)) {
+          await lockBillBalance(tx, billId);
           const bill = await tx.financeBill.findFirst({
             where: { id: billId, deletedAt: null },
             include: { items: { orderBy: { createdAt: 'asc' } } },
@@ -564,14 +571,10 @@ export class GovernanceService {
                 data: { couponMoney: addMoney(bill.items[0].couponMoney, applied) },
               });
             }
-            await tx.financeBill.update({
-              where: { id: bill.id },
-              data: {
-                receivableAmount: toMoneyStr(nextRecv.isNegative() ? 0 : nextRecv),
-                debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
-                billStatus: nextDebt.lte(0) ? 'SETTLED' : bill.billStatus,
-                version: { increment: 1 },
-              },
+            await updateBillBalance(tx, bill, {
+              receivableAmount: toMoneyStr(nextRecv.isNegative() ? 0 : nextRecv),
+              debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+              billStatus: nextDebt.lte(0) ? 'SETTLED' : bill.billStatus,
             });
           }
         }

@@ -45,6 +45,16 @@ export const DECORATION_STATE_OPTIONS: Array<{ value: string; label: string }> =
   { value: 'NEW', label: '新装待配置' },
 ];
 
+export const DECORATION_STATE_LABELS: Record<string, string> = Object.fromEntries(
+  DECORATION_STATE_OPTIONS.map((option) => [option.value, option.label]),
+);
+
+/** 列表「装修状态」列只展示中文；未知码原样保留，缺失显示「—」。 */
+export function resolveDecorationStateLabel(value: string | null | undefined): string {
+  if (!value) return '—';
+  return DECORATION_STATE_LABELS[value] ?? value;
+}
+
 /**
  * 登记房东弹窗「房屋类型」选项（规格 1.1 / 第二轮 C）。
  * 注意：这是房屋类型，不是「装修状态」；装修状态另见 DECORATION_STATE_OPTIONS。

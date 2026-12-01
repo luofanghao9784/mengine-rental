@@ -38,6 +38,7 @@ import { StoreCitySwitcher } from './store-city-switcher';
 import { WorkspaceFooter } from './workspace/workspace-footer';
 import { WorkspaceNavigation, type WorkspaceModule } from './workspace/workspace-navigation';
 import { canShowLeaseModule, patrolMenuSubItems } from './patrol/patrol-nav';
+import { QFT_HELP_DIRECTORY_URL, QFT_HELP_MENU_ITEMS } from './qft/qft-rent-shell-config';
 
 interface AuditAlertItem {
   id: string;
@@ -52,7 +53,7 @@ interface AuditAlertItem {
 }
 
 function AppShellInner({ children }: { children: React.ReactNode }) {
-  const { profile, loading, switchCompany, logout, hasPermission } = useAuth();
+  const { profile, loading, switchingCompany, switchCompany, logout, loggingOut, logoutError, hasPermission } = useAuth();
   const {
     tabs,
     activeKey,
@@ -69,11 +70,31 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
 
   const [alertDrawerOpen, setAlertDrawerOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [qrSaveNotice, setQrSaveNotice] = useState<string | null>(null);
+  const [walletMenuOpen, setWalletMenuOpen] = useState(false);
+  const [helpMenuOpen, setHelpMenuOpen] = useState(false);
   const [tabActionsOpen, setTabActionsOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const tabStripRef = useRef<HTMLDivElement | null>(null);
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    try {
+      const loggedOut = await logout();
+      if (loggedOut) {
+        router.push('/login');
+      } else {
+        setUserMenuOpen(false);
+      }
+    } catch {
+      // AuthProvider 保存退出错误，顶栏随会话重新挂载后也能显示。
+    }
+  };
+
+  useEffect(() => {
+    if (logoutError) setUserMenuOpen(true);
+  }, [logoutError]);
 
   useEffect(() => {
     const strip = tabStripRef.current;
@@ -93,6 +114,8 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
       setContextMenu(null);
       setTabActionsOpen(false);
       setUserMenuOpen(false);
+      setWalletMenuOpen(false);
+      setHelpMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closePopovers();
@@ -692,13 +715,41 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             </button>
 
             {hasPermission(AUTH_CODES.FINANCE_BILL_VIEW) && (
-              <Link
-                href="/finance?tab=wallets"
-                className="hidden h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5] md:inline-flex"
-              >
-                <Wallet className="h-3.5 w-3.5 text-[#245ce5]" />
-                <span>我的钱包</span>
-              </Link>
+              <div className="relative hidden md:block">
+                <button
+                  type="button"
+                  aria-label="我的钱包"
+                  aria-haspopup="menu"
+                  aria-expanded={walletMenuOpen}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setWalletMenuOpen((value) => !value);
+                    setHelpMenuOpen(false);
+                  }}
+                  className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
+                >
+                  <Wallet className="h-3.5 w-3.5 text-[#245ce5]" />
+                  <span>我的钱包</span>
+                  <ChevronDown className="h-3 w-3 text-[#647189]" />
+                </button>
+                {walletMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="我的钱包"
+                    onClick={(event) => event.stopPropagation()}
+                    className="mw-popover absolute right-0 top-9 z-50 w-64 p-1.5 text-[12px]"
+                  >
+                    <Link
+                      href="/wallet"
+                      onClick={() => setWalletMenuOpen(false)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[#4f5368] hover:bg-[#f3f6fa] hover:text-[#185bb1]"
+                    >
+                      <Wallet className="h-3.5 w-3.5 text-[#245ce5]" />
+                      <span className="truncate">{activeCompany?.companyName || '当前企业'}钱包账户</span>
+                    </Link>
+                  </div>
+                )}
+              </div>
             )}
 
             <Link
@@ -709,16 +760,62 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               <span>首页设置</span>
             </Link>
 
-            <button
-              type="button"
-              onClick={() => setHelpModalOpen(true)}
-              aria-label="帮助中心"
-              title="帮助中心"
-              className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
-            >
-              <HelpCircle className="h-3.5 w-3.5 text-[#245ce5]" />
-              <span className="hidden xl:inline">帮助中心</span>
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setHelpMenuOpen((value) => !value);
+                  setWalletMenuOpen(false);
+                }}
+                aria-label="帮助中心"
+                aria-haspopup="menu"
+                aria-expanded={helpMenuOpen}
+                title="帮助中心"
+                className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
+              >
+                <HelpCircle className="h-3.5 w-3.5 text-[#245ce5]" />
+                <span className="hidden xl:inline">帮助中心</span>
+                <ChevronDown className="h-3 w-3 text-[#647189]" />
+              </button>
+              {helpMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="帮助中心菜单"
+                  onClick={(event) => event.stopPropagation()}
+                  className="mw-popover absolute right-0 top-9 z-50 w-44 p-1.5 text-[12px]"
+                >
+                  {QFT_HELP_MENU_ITEMS.map((item) => {
+                    if (item === '帮助中心') {
+                      return (
+                        <a
+                          key={item}
+                          href={QFT_HELP_DIRECTORY_URL}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={() => setHelpMenuOpen(false)}
+                          className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
+                        >
+                          {item}
+                        </a>
+                      );
+                    }
+                    return (
+                      <button
+                        key={item}
+                        type="button"
+                        title="待采集"
+                        onClick={() => setHelpMenuOpen(false)}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
+                      >
+                        <span>{item}</span>
+                        <span className="text-[10px] text-[#8b8fa3]">待采集</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {canAckAlerts && (
               <button
@@ -738,9 +835,9 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
 
             <button
               type="button"
-              onClick={() => setHelpModalOpen(true)}
               aria-label="客服"
-              title="客服"
+              title="待采集"
+              onClick={() => setHelpMenuOpen(false)}
               className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
             >
               <Headphones className="h-3.5 w-3.5 text-[#245ce5]" />
@@ -785,13 +882,19 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                     </div>
                   </div>
                   <div className="my-1.5 border-t border-[#e8eef5]" />
+                  {logoutError && (
+                    <div role="alert" className="mb-1.5 rounded-lg border border-[#f3c9cb] bg-[#fff6f5] px-2.5 py-1.5 text-[11px] text-[#a43e42]">
+                      {logoutError}
+                    </div>
+                  )}
                   <button
                     type="button"
-                    onClick={() => void logout().then(() => router.push('/login'))}
-                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[#a43e42] transition hover:bg-[#fff6f5]"
+                    disabled={loggingOut}
+                    onClick={() => void handleLogout()}
+                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[#a43e42] transition hover:bg-[#fff6f5] disabled:opacity-50"
                   >
                     <LogOut className="h-3.5 w-3.5" />
-                    退出登录
+                    {loggingOut ? '正在退出...' : '退出登录'}
                   </button>
                 </div>
               )}
@@ -802,6 +905,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             {/* Compact Company Switcher */}
             <MwSelect
               aria-label="切换企业"
+              disabled={switchingCompany}
               size="xs"
               leadingIcon={<Building2 className="h-3.5 w-3.5 text-[#245ce5]" />}
               value={profile.companyId}
@@ -890,18 +994,26 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Online Collection QR Modal */}
+      {/* Online Collection QR Modal（batch-A「公寓专属在线收款码」） */}
       {qrModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <div className="w-full max-w-sm rounded-[20px] border border-[#dce4ec] bg-white p-6 text-center shadow-2xl">
+          <div
+            role="dialog"
+            aria-label="公寓专属在线收款码"
+            className="w-full max-w-sm rounded-[20px] border border-[#dce4ec] bg-white p-6 text-center shadow-2xl"
+          >
             <div className="flex items-center justify-between border-b border-[#f0f4f9] pb-3">
               <div className="text-left">
-                <h3 className="text-[15px] font-semibold text-[#191b2e]">门店在线收款码</h3>
+                <h3 className="text-[15px] font-semibold text-[#191b2e]">公寓专属在线收款码</h3>
                 <p className="text-[11px] text-[#647189]">{activeCompany?.companyName || '当前企业'}</p>
               </div>
               <button
                 type="button"
-                onClick={() => setQrModalOpen(false)}
+                aria-label="关闭收款码"
+                onClick={() => {
+                  setQrSaveNotice(null);
+                  setQrModalOpen(false);
+                }}
                 className="rounded-lg p-1 text-[#8b8fa3] hover:bg-[#f3f6fa]"
               >
                 <X className="h-4 w-4" />
@@ -922,20 +1034,22 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                   />
                 </svg>
               </div>
-              <p className="mt-3 text-[12px] text-[#526077]">租客扫码支付后流水将自动进入“日常账目 → 待平账”核销队列</p>
+              <p className="mt-3 text-[12px] leading-relaxed text-[#526077]">
+                温馨提示：该二维码可提供给租客便捷登录，如您想更换二维码，请联系客服~
+              </p>
+              {qrSaveNotice && (
+                <p role="status" className="mt-2 rounded-[8px] bg-[#fef7ec] px-3 py-1.5 text-[11.5px] text-[#9a5b10]">
+                  {qrSaveNotice}
+                </p>
+              )}
             </div>
-            <div className="flex gap-2">
-              <button type="button" onClick={() => setQrModalOpen(false)} className="mw-btn-secondary flex-1 py-2 text-[12px]">
-                关闭
-              </button>
-              <Link
-                href="/finance?tab=bills"
-                onClick={() => setQrModalOpen(false)}
-                className="mw-btn-primary flex-1 py-2 text-[12px] font-medium"
-              >
-                去核销流水
-              </Link>
-            </div>
+            <button
+              type="button"
+              onClick={() => setQrSaveNotice('待采集：保存至电脑接口尚未采集，本次不发请求')}
+              className="mw-btn-primary w-full py-2 text-[12px] font-medium"
+            >
+              保存至电脑
+            </button>
           </div>
         </div>
       )}
@@ -996,46 +1110,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Help Center Modal */}
-      {helpModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-          <div className="w-full max-w-lg rounded-[20px] border border-[#dce4ec] bg-white p-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#f0f4f9] pb-3">
-              <div>
-                <h3 className="text-[15px] font-semibold text-[#191b2e]">帮助中心与口径指南</h3>
-                <p className="text-[11px] text-[#647189]">全房通对齐工作台 · 高频操作与口径说明</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setHelpModalOpen(false)}
-                className="rounded-lg p-1 text-[#8b8fa3] hover:bg-[#f3f6fa]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="mt-4 space-y-3 text-[12px] leading-relaxed text-[#4f5368]">
-              <div className="rounded-[10px] bg-[#f8fbff] p-3">
-                <div className="font-semibold text-[#191b2e]">1. 房源价格四口径</div>
-                <p className="mt-1">收房价格（业主底价）、底价（最低可租底线）、定价（对外挂牌标准价）、出房价格（实际签约成交月租）。</p>
-              </div>
-              <div className="rounded-[10px] bg-[#f8fbff] p-3">
-                <div className="font-semibold text-[#191b2e]">2. 权限与核心字段隔离</div>
-                <p className="mt-1">可在「系统设置 → 员工授权 → 核心字段设置 / 职位权限」配置不同岗位与业务模式下敏感字段脱敏与跨店可见范围。</p>
-              </div>
-              <div className="rounded-[10px] bg-[#f8fbff] p-3">
-                <div className="font-semibold text-[#191b2e]">3. 多页签工作区快捷操作</div>
-                <p className="mt-1">右键点击顶部任意页签可固定、关闭当前、关闭其他或关闭右侧页签。悬停左侧一级入口可查看二级菜单。</p>
-              </div>
-            </div>
-            <div className="mt-5 flex justify-end">
-              <button type="button" onClick={() => setHelpModalOpen(false)} className="mw-btn-primary px-4 py-1.5 text-[12px] font-medium">
-                我知道了
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+      </div>
   );
 }
 

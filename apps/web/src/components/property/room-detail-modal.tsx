@@ -689,6 +689,7 @@ export function RoomDetailModal({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
   const [editTenantMenuOpen, setEditTenantMenuOpen] = useState(false);
+  const [editingView, setEditingView] = useState<{ id: string; version: number }>();
   const [pendingHiddenTabs, setPendingHiddenTabs] = useState<string[]>([]);
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -741,7 +742,7 @@ export function RoomDetailModal({
     queryFn: async () =>
       (
         await apiRequest<
-          Array<{ id: string; isDefault: boolean; filterConfig?: { hiddenTabs?: string[] } }>
+          Array<{ id: string; version: number; isDefault: boolean; filterConfig?: { hiddenTabs?: string[] } }>
         >('/api/v1/views/ROOM_DETAIL_TABS')
       ).data,
   });
@@ -853,6 +854,7 @@ export function RoomDetailModal({
   };
 
   const openSettings = () => {
+    setEditingView(savedTabViews?.find((v) => v.isDefault) || savedTabViews?.[0]);
     setPendingHiddenTabs([...hiddenTabs]);
     setSettingsOpen(true);
   };
@@ -860,7 +862,6 @@ export function RoomDetailModal({
   const handleSaveTabSettings = async () => {
     setSavingSettings(true);
     try {
-      const existing = savedTabViews?.find((v) => v.isDefault) || savedTabViews?.[0];
       const cleaned = pendingHiddenTabs.filter((k) => k !== 'info');
       const payload = {
         scope: 'PERSONAL' as const,
@@ -870,10 +871,10 @@ export function RoomDetailModal({
         filterConfig: { hiddenTabs: cleaned },
         columnConfig: [],
       };
-      if (existing) {
-        await apiRequest(`/api/v1/views/ROOM_DETAIL_TABS/${existing.id}`, {
+      if (editingView) {
+        await apiRequest(`/api/v1/views/ROOM_DETAIL_TABS/${editingView.id}`, {
           method: 'PUT',
-          body: payload,
+          body: { ...payload, expectedVersion: editingView.version },
         });
       } else {
         await apiRequest('/api/v1/views/ROOM_DETAIL_TABS', {

@@ -182,6 +182,82 @@ export function getQftRoomMoreMenuWidth(leaseState: string): number {
   return leaseState === 'VACANT' ? QFT_ROOM_MORE_VACANT_MENU_WIDTH : QFT_ROOM_MORE_LEASED_MENU_WIDTH;
 }
 
+/** 菜单正文的 CSS 上限 `max-h-[70vh]`；标题与内边距另算。 */
+export const QFT_ROOM_MORE_MENU_BODY_MAX_RATIO = 0.7;
+/** 标题行（含下边距、边框）与容器 p-2 的合计预留高度。 */
+export const QFT_ROOM_MORE_MENU_CHROME_HEIGHT = 46;
+const QFT_ROOM_MORE_GROUP_TITLE_HEIGHT = 24;
+const QFT_ROOM_MORE_ITEM_HEIGHT = 30;
+const QFT_ROOM_MORE_GROUP_GAP = 8;
+
+/**
+ * 菜单在视口里可能达到的真实高度：按分组项数估算正文高度，
+ * 再以 `70vh` 封顶，最后加上标题与内边距。
+ * 短菜单按实际项数算，长菜单按 CSS 上限算，不能再写死 320px。
+ */
+export function resolveQftRoomMoreMenuHeight(
+  groups: ReadonlyArray<QftRoomMoreGroup>,
+  viewportHeight: number,
+): number {
+  const contentHeight = groups.reduce(
+    (total, group) =>
+      total +
+      QFT_ROOM_MORE_GROUP_TITLE_HEIGHT +
+      group.items.length * QFT_ROOM_MORE_ITEM_HEIGHT +
+      QFT_ROOM_MORE_GROUP_GAP,
+    0,
+  );
+  const bodyMax = Math.ceil(viewportHeight * QFT_ROOM_MORE_MENU_BODY_MAX_RATIO);
+  return Math.min(contentHeight, bodyMax) + QFT_ROOM_MORE_MENU_CHROME_HEIGHT;
+}
+
+/**
+ * 「更多 / ⋯」菜单定位。
+ *
+ * 已租菜单实际宽 480px，不能按空置菜单的 220px 去算右边界；
+ * 统一按菜单真实宽度夹在视口内，避免靠右卡片把菜单顶出屏幕。
+ */
+export function resolveQftRoomMoreMenuPosition(
+  anchor: { right: number; bottom: number },
+  options: {
+    menuWidth: number;
+    menuHeight?: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    gutter?: number;
+  },
+): { x: number; y: number } {
+  const gutter = options.gutter ?? 12;
+  const menuHeight = options.menuHeight ?? 420;
+  const maxX = Math.max(gutter, options.viewportWidth - options.menuWidth - gutter);
+  const maxY = Math.max(gutter, options.viewportHeight - menuHeight - gutter);
+  return {
+    x: Math.min(Math.max(gutter, anchor.right - options.menuWidth), maxX),
+    y: Math.min(Math.max(gutter, anchor.bottom + 4), maxY),
+  };
+}
+
+/**
+ * 所有房态卡入口（平铺卡「⋯」、合租/集中卡「操作」、简约列表「更多」）共用的定位：
+ * 宽度按房态取，高度按该房态实际分组项数 + `70vh` 封顶估算，不能再传固定 320/420。
+ */
+export function resolveQftRoomMoreMenuLayout(
+  room: Pick<QftRoomMoreRoom, 'leaseState'>,
+  options: QftRoomMoreOptions,
+  anchor: { right: number; bottom: number },
+  viewport: { width: number; height: number },
+): { x: number; y: number } {
+  return resolveQftRoomMoreMenuPosition(anchor, {
+    menuWidth: getQftRoomMoreMenuWidth(room.leaseState),
+    menuHeight: resolveQftRoomMoreMenuHeight(
+      buildQftRoomMoreGroups(room, options),
+      viewport.height,
+    ),
+    viewportWidth: viewport.width,
+    viewportHeight: viewport.height,
+  });
+}
+
 export type QftRoomDepositColumnTarget = 'view_records' | 'add_deposit';
 
 /**

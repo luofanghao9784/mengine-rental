@@ -42,6 +42,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { lockBillBalance, updateBillBalance } from './bill-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
@@ -1381,6 +1382,7 @@ export class FinanceService {
   ) {
     const billScopeWhere = buildFinanceBillScopeWhere(tenant);
     const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
+    await lockBillBalance(tx, billId);
     const existingFlow = await tx.financeFlowRecord.findFirst({
       where: { idempotencyKey },
     });
@@ -1504,18 +1506,14 @@ export class FinanceService {
     const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
     const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
 
-    await tx.financeBill.update({
-      where: { id: bill.id },
-      data: {
-        realAmount: toMoneyStr(nextReal),
-        debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
-        billStatus: nextStatus,
-        ...(hasServiceFee
-          ? { serviceFeeAmount: addMoney(bill.serviceFeeAmount, serviceFee) }
-          : {}),
-        ...(input.evidencePictureUrls.length > 0 ? { evidencePictures: input.evidencePictureUrls } : {}),
-        version: { increment: 1 },
-      },
+    await updateBillBalance(tx, bill, {
+      realAmount: toMoneyStr(nextReal),
+      debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+      billStatus: nextStatus,
+      ...(hasServiceFee
+        ? { serviceFeeAmount: addMoney(bill.serviceFeeAmount, serviceFee) }
+        : {}),
+      ...(input.evidencePictureUrls.length > 0 ? { evidencePictures: input.evidencePictureUrls } : {}),
     });
 
     await appendAuditLog(tx, {
@@ -1592,6 +1590,7 @@ export class FinanceService {
     billId: string,
     tradeAmount: string,
   ) {
+    await lockBillBalance(tx, billId);
     const bill = await tx.financeBill.findFirst({
       where: { AND: [buildFinanceBillScopeWhere(tenant), { id: billId }] },
       include: { items: { orderBy: { id: 'asc' } } },
@@ -1637,14 +1636,10 @@ export class FinanceService {
     const nextReal = toDecimal(bill.realAmount).plus(payAmt);
     const nextDebt = toDecimal(bill.receivableAmount).minus(nextReal);
     const nextStatus = nextDebt.lte(0) ? 'SETTLED' : 'PARTIAL';
-    await tx.financeBill.update({
-      where: { id: bill.id },
-      data: {
-        realAmount: toMoneyStr(nextReal),
-        debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
-        billStatus: nextStatus,
-        version: { increment: 1 },
-      },
+    await updateBillBalance(tx, bill, {
+      realAmount: toMoneyStr(nextReal),
+      debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+      billStatus: nextStatus,
     });
 
     await appendAuditLog(tx, {
@@ -1680,6 +1675,9 @@ export class FinanceService {
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const billScopeWhere = buildFinanceBillScopeWhere(tenant);
+      for (const id of [...new Set(input.billIds.map((id) => id.toLowerCase()))].sort()) {
+        await lockBillBalance(tx, id);
+      }
       const bills = await tx.financeBill.findMany({
         where: { AND: [billScopeWhere, { id: { in: input.billIds } }] },
         include: { items: { include: { feeSubject: { select: { subjectCode: true } } } }, contract: { select: contractAuditSelect } },
@@ -1716,9 +1714,8 @@ export class FinanceService {
 
         await this.applySettleAllocationsInTx(tx, tenant, bill, flow.id, debt);
 
-        await tx.financeBill.update({
-          where: { id: bill.id },
-          data: { realAmount: bill.receivableAmount, debtAmount: '0.00', billStatus: 'SETTLED', version: { increment: 1 } },
+        await updateBillBalance(tx, bill, {
+          realAmount: bill.receivableAmount, debtAmount: '0.00', billStatus: 'SETTLED',
         });
         generatedFlowIds.push(flow.id);
       }

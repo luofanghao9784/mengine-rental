@@ -18,7 +18,22 @@ const navState = vi.hoisted(() => ({
 }));
 const authState = vi.hoisted(() => ({
   allowed: new Set<string>(),
-  profile: { companyId: 'company-a', memberId: 'member-a', displayName: '测试-勿用 财务' },
+  profile: {
+    companyId: 'company-a',
+    memberId: 'member-a',
+    displayName: '测试-勿用 财务',
+    workContext: {
+      workScopeMode: 'STORE' as 'STORE' | 'CITY' | 'COMPANY',
+      currentWorkCityId: 'city-1' as string | null,
+      currentWorkStoreId: 'store-a' as string | null,
+    } as
+      | {
+          workScopeMode: 'STORE' | 'CITY' | 'COMPANY';
+          currentWorkCityId: string | null;
+          currentWorkStoreId: string | null;
+        }
+      | undefined,
+  },
 }));
 
 vi.mock('@/lib/api', () => ({
@@ -372,9 +387,28 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     navState.searchParams = new URLSearchParams('tab=bills');
     navState.replace.mockReset();
     authState.allowed = new Set<string>(Object.values(AUTH_CODES));
+    authState.profile = {
+      companyId: 'company-a',
+      memberId: 'member-a',
+      displayName: '测试-勿用 财务',
+      workContext: {
+        workScopeMode: 'STORE',
+        currentWorkCityId: 'city-1',
+        currentWorkStoreId: 'store-a',
+      },
+    };
     apiRequest.mockReset();
     apiDownloadFile.mockReset();
     apiRequest.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/finance/bills/import') {
+        return { data: { totalRows: 1, successCount: 1, failedCount: 0, errors: [] } };
+      }
+      if (path === '/api/v1/finance/flows/import-remarks') {
+        return { data: { totalRows: 1, updatedCount: 1, notFoundSerials: [] } };
+      }
+      if (path === '/api/v1/finance/payouts/import') {
+        return { data: { totalRows: 1, successCount: 1, failedCount: 0, errors: [] } };
+      }
       if (isApiPath(path, '/api/v1/finance/bills')) {
         return { data: billCatalog, meta: { pagination: { total: billCatalog.length, page: 1, pageSize: 30 } } };
       }
@@ -491,6 +525,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(apiCallsTo('/api/v1/finance/bills/bill-1')).toHaveLength(1);
     expect(apiRequest.mock.calls.find((call) => String(call[0]) === '/api/v1/finance/bills/bill-1')?.[1]).toEqual({
       method: 'PATCH',
+      sessionEpoch: 0,
       body: {
         receivableAmount: '100.00',
         tradeDate: '2026-11-01',
@@ -514,6 +549,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     const patch = apiRequest.mock.calls.find((call) => String(call[0]) === '/api/v1/finance/bills/bill-1');
     expect(patch?.[1]).toEqual({
       method: 'PATCH',
+      sessionEpoch: 0,
       body: {
         tradeDate: '2026-11-01',
         remark: '测试-勿用 备注',
@@ -592,6 +628,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     const reverseCall = apiRequest.mock.calls.find((call) => String(call[0]) === '/api/v1/finance/flows/flow-1/reverse');
     expect(reverseCall?.[1]).toEqual({
       method: 'POST',
+      sessionEpoch: 0,
       withIdempotency: true,
       body: { reverseReason: '收付方式录入错误，需红冲重核', version: 2 },
     });
@@ -708,7 +745,7 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     const post = apiCallsTo('/api/v1/finance/bills/bill-1/collection-records').find(
       (call) => String(call[0]) === '/api/v1/finance/bills/bill-1/collection-records',
     );
-    expect(post?.[1]).toEqual({ method: 'POST', body: { remark } });
+    expect(post?.[1]).toEqual({ method: 'POST', sessionEpoch: 0, body: { remark } });
     expect(host.querySelector('[role="dialog"][aria-label="催收记录"]')).toBeNull();
   });
 
@@ -872,5 +909,91 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(dialog.textContent?.includes('(实收0.00 待收0.00)')).toBe(true);
     expect(dialog.textContent?.includes('测试-勿用 运营费扣除')).toBe(true);
     expect(apiCallsTo('/api/v1/finance/bills/bill-1/settle')).toHaveLength(0);
+  });
+
+  it('导入账单和流水备注时携带选文件时的工作范围，缺少工作范围时阻止提交（#1）', async () => {
+    class MockFileReader {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL() {
+        setTimeout(() => {
+          this.result = 'data:application/octet-stream;base64,QQ==';
+          this.onload?.();
+        }, 0);
+      }
+    }
+    vi.stubGlobal('FileReader', MockFileReader);
+
+    await mount('bills');
+    await click(buttonByText(host, '批量导入'));
+
+    const billInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    const billFile = new File(['abc'], 'store-a-bills.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    Object.defineProperty(billInput, 'files', { value: [billFile], configurable: true });
+    await act(async () => {
+      billInput.dispatchEvent(new Event('change', { bubbles: true }));
+      // 模拟文件读取完成前工作范围引用变化，仍应携带选文件瞬间的甲店范围。
+      authState.profile.workContext = {
+        workScopeMode: 'STORE',
+        currentWorkCityId: 'city-1',
+        currentWorkStoreId: 'store-b',
+      };
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    await settle();
+
+    const billImportCalls = apiCallsTo('/api/v1/finance/bills/import');
+    expect(billImportCalls).toHaveLength(1);
+    expect(billImportCalls[0]?.[1]).toMatchObject({
+      method: 'POST',
+      body: {
+        fileName: 'store-a-bills.xlsx',
+        expectedWorkContext: {
+          workScopeMode: 'STORE',
+          currentWorkCityId: 'city-1',
+          currentWorkStoreId: 'store-a',
+        },
+      },
+    });
+
+    await mount('flows');
+    await click(buttonByText(host, '导入备注'));
+    const flowInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    const flowFile = new File(['def'], 'store-b-remarks.xlsx');
+    Object.defineProperty(flowInput, 'files', { value: [flowFile], configurable: true });
+    await act(async () => {
+      flowInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    await settle();
+
+    const remarkCalls = apiCallsTo('/api/v1/finance/flows/import-remarks');
+    expect(remarkCalls).toHaveLength(1);
+    expect(remarkCalls[0]?.[1]).toMatchObject({
+      method: 'POST',
+      body: {
+        fileName: 'store-b-remarks.xlsx',
+        expectedWorkContext: {
+          workScopeMode: 'STORE',
+          currentWorkCityId: 'city-1',
+          currentWorkStoreId: 'store-b',
+        },
+      },
+    });
+
+    authState.profile.workContext = undefined;
+    await mount('bills');
+    await click(buttonByText(host, '批量导入'));
+    const blockedInput = host.querySelector('input[type="file"]') as HTMLInputElement;
+    const blockedFile = new File(['ghi'], 'blocked.xlsx');
+    Object.defineProperty(blockedInput, 'files', { value: [blockedFile], configurable: true });
+    await act(async () => {
+      blockedInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    expect(apiCallsTo('/api/v1/finance/bills/import')).toHaveLength(1);
+    expect(host.textContent?.includes('当前工作范围未就绪，请刷新页面后再导入')).toBe(true);
+    vi.unstubAllGlobals();
   });
 });

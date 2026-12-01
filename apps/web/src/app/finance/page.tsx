@@ -33,7 +33,8 @@ import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftPagination } from '@/components/qft-pagination';
 import { QFT_FINANCE_PAGE_SIZE_OPTIONS } from '@/lib/finance-paging';
-import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { useSessionRequest } from '@/lib/use-session-request';
+import { apiDownloadFile } from '@/lib/api';
 import { isMoneyRedacted, normalizeMoneyInput } from '@/lib/format';
 import {
   BILL_STATUS_BADGES,
@@ -300,6 +301,7 @@ function signedBalanceAmount(value: string, negative = false): string {
 }
 
 function FinanceContent() {
+  const apiRequest = useSessionRequest();
   const { profile, hasPermission } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -956,6 +958,11 @@ function FinanceContent() {
 
   const handleImportExcelFile = async (file: File) => {
     if (!importModalKind) return;
+    const expectedWorkContext = profile?.workContext;
+    if (!expectedWorkContext) {
+      setModalError('当前工作范围未就绪，请刷新页面后再导入');
+      return;
+    }
     setModalError(null);
     setImportResult(null);
     setImportUploading(true);
@@ -975,7 +982,7 @@ function FinanceContent() {
           errors: Array<{ rowNo: number; message: string }>;
         }>('/api/v1/finance/bills/import', {
           method: 'POST',
-          body: { fileName: file.name, dataBase64 },
+          body: { fileName: file.name, dataBase64, expectedWorkContext },
         });
         setImportResult({
           summary: `共解析 ${res.data.totalRows} 行：成功导入 ${res.data.successCount} 笔账单，失败 ${res.data.failedCount} 笔`,
@@ -988,7 +995,7 @@ function FinanceContent() {
           notFoundSerials: string[];
         }>('/api/v1/finance/flows/import-remarks', {
           method: 'POST',
-          body: { fileName: file.name, dataBase64 },
+          body: { fileName: file.name, dataBase64, expectedWorkContext },
         });
         setImportResult({
           summary: `共解析 ${res.data.totalRows} 行：成功更新 ${res.data.updatedCount} 笔流水备注，未匹配流水号 ${res.data.notFoundSerials.length} 条`,
@@ -1002,7 +1009,7 @@ function FinanceContent() {
           errors: Array<{ rowNo: number; message: string }>;
         }>('/api/v1/finance/payouts/import', {
           method: 'POST',
-          body: { fileName: file.name, dataBase64 },
+          body: { fileName: file.name, dataBase64, expectedWorkContext },
         });
         setImportResult({
           summary: `共解析 ${res.data.totalRows} 行：成功提交 ${res.data.successCount} 笔代付，失败 ${res.data.failedCount} 笔`,

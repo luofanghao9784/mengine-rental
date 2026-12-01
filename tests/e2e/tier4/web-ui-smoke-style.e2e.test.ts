@@ -89,14 +89,25 @@ describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 
     try {
       // 1. Login via /login UI and verify redirect to /dashboard + localStorage tokens
       await browser.loginWebUi('admin@demo.local', 'DemoPass123!');
-      const loginState = await browser.evaluate(() => ({
-        pathname: window.location.pathname,
-        accessToken: window.localStorage.getItem('mengine_access_token'),
-        refreshToken: window.localStorage.getItem('mengine_refresh_token'),
-      }));
+      const loginState = await browser.evaluate(() => {
+        const head = JSON.parse(window.localStorage.getItem('mengine_auth_session_v2') ?? 'null');
+        const session = JSON.parse(window.localStorage.getItem('mengine_auth_session_v2:tokens:' + head?.sessionId) ?? 'null');
+        return {
+          pathname: window.location.pathname,
+          activeSession: head?.scoped === true && typeof head.sessionId === 'string' && head.sessionId.length > 0
+            && window.localStorage.getItem('mengine_auth_session_v2:revoked:' + head.sessionId) === '0',
+          hasAccessToken: typeof session?.accessToken === 'string' && /^[\w-]+\.[\w-]+\.[\w-]+$/.test(session.accessToken),
+          hasRefreshToken: typeof session?.refreshToken === 'string' && /^[0-9a-f]{96}$/.test(session.refreshToken),
+          legacyAccessIsIsolated: window.localStorage.getItem('mengine_access_token') === 'session-v2-isolated',
+          legacyRefreshIsIsolated: window.localStorage.getItem('mengine_refresh_token') === 'session-v2-isolated',
+        };
+      });
       expect(loginState.pathname).toBe('/dashboard');
-      expect(loginState.accessToken).toBeTruthy();
-      expect(loginState.refreshToken).toBeTruthy();
+      expect(loginState.activeSession).toBe(true);
+      expect(loginState.hasAccessToken).toBe(true);
+      expect(loginState.hasRefreshToken).toBe(true);
+      expect(loginState.legacyAccessIsIsolated).toBe(true);
+      expect(loginState.legacyRefreshIsIsolated).toBe(true);
 
       // 2. 打开租赁管理二级菜单，检查标题和三种房源管理入口
       const leasingMenu = await openLeasingMenu(browser);
@@ -119,7 +130,7 @@ describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 
       await new Promise((r) => setTimeout(r, 250));
       await browser.click('button[title="经典模式"]');
       await new Promise((r) => setTimeout(r, 250));
-      await browser.click('button[title="简约模式（列表）"]');
+      await browser.click('button[title="简约模式"]');
       await browser.waitForSelector('.mw-qft-table', 6000);
 
       // Open <MwSelect aria-label="店面筛选"> -> assert role="listbox" opens & select 全部店面
@@ -213,6 +224,18 @@ describe('Tier 4: Headless Chrome Web UI Smoke & mengine-rental Style Audit (S7 
       expect(centralizedTabCheck, '集中管理必须显示「项目信息」子页签').toBe(true);
       await assertMengineVisualStyle(browser, '/renting/centralized-house');
 
+      // 页面流程完成后，验证浏览器持久化的刷新凭据确实能换取服务端令牌。
+      const refreshStatus = await browser.evaluate(async () => {
+        const head = JSON.parse(window.localStorage.getItem('mengine_auth_session_v2') ?? 'null');
+        const session = JSON.parse(window.localStorage.getItem('mengine_auth_session_v2:tokens:' + head?.sessionId) ?? 'null');
+        const result = await fetch('/api/v1/auth/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: session?.refreshToken }),
+        });
+        return result.status;
+      });
+      expect(refreshStatus).toBe(200);
       expect(browser.getConsoleErrors()).toEqual([]);
       expect(browser.getPageErrors()).toEqual([]);
       expect(browser.getHttp5xxErrors()).toEqual([]);

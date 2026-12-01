@@ -383,6 +383,12 @@ export class CrmController {
     sendExcelReply(reply, `储备客源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
   }
 
+  @Get('reserve-customers/:id')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  getReserveCustomer(@CurrentTenant() tenant: TenantContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.crmService.getReserveCustomer(tenant, id);
+  }
+
   @Get('rankings')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   getRankings(@CurrentTenant() tenant: TenantContext) {

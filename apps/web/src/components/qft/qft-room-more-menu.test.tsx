@@ -4,14 +4,20 @@
 
 import React from 'react';
 import { act } from 'react';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildQftRoomMoreGroups,
   QFT_ROOM_MORE_DELIVERY_APPROVAL_DISABLED_NOTICE,
+  QFT_ROOM_MORE_LEASED_MENU_WIDTH,
   QftRoomMoreMenuGroups,
   resolveQftRoomDepositColumnTarget,
+  resolveQftRoomMoreMenuHeight,
+  resolveQftRoomMoreMenuLayout,
+  resolveQftRoomMoreMenuPosition,
 } from './qft-room-more-menu';
 
 const OPTIONS = { canEditSalesman: true, canDeleteRoom: true };
@@ -225,5 +231,78 @@ describe('房间「更多」菜单分组', () => {
     expect(resolveQftRoomDepositColumnTarget(false)).toBe('add_deposit');
     expect(resolveQftRoomDepositColumnTarget(true)).toBe('view_records');
     expect(labelsOf(buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS))).not.toContain('登记定金');
+  });
+
+  it('已租 480px 菜单靠右卡片不会超出视口', () => {
+    const position = resolveQftRoomMoreMenuPosition(
+      { right: 1020, bottom: 200 },
+      { menuWidth: 480, viewportWidth: 1024, viewportHeight: 768 },
+    );
+    expect(position.x).toBe(532);
+    expect(position.x + 480).toBeLessThanOrEqual(1024 - 12);
+    expect(position.x).toBeGreaterThanOrEqual(12);
+    expect(position.y).toBeGreaterThanOrEqual(12);
+
+    const narrow = resolveQftRoomMoreMenuPosition(
+      { right: 300, bottom: 760 },
+      { menuWidth: 240, menuHeight: 420, viewportWidth: 320, viewportHeight: 768 },
+    );
+    expect(narrow.x).toBeGreaterThanOrEqual(12);
+    expect(narrow.x + 240).toBeLessThanOrEqual(320 - 12);
+    expect(narrow.y + 420).toBeLessThanOrEqual(768 - 12);
+  });
+
+  it('按菜单实际项数/70vh 上限预留高度，底部菜单仍完整落在 768px 视口内', () => {
+    const vacantHeight = resolveQftRoomMoreMenuHeight(
+      buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS),
+      768,
+    );
+    const leasedHeight = resolveQftRoomMoreMenuHeight(
+      buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS),
+      768,
+    );
+    // 已租分组多，正文按 70vh 封顶后还要加上标题与内边距。
+    expect(vacantHeight).toBeGreaterThan(320);
+    expect(vacantHeight).toBeLessThan(leasedHeight);
+    expect(leasedHeight).toBe(Math.ceil(768 * 0.7) + 46);
+
+    const position = resolveQftRoomMoreMenuPosition(
+      { right: 500, bottom: 760 },
+      {
+        menuWidth: QFT_ROOM_MORE_LEASED_MENU_WIDTH,
+        menuHeight: leasedHeight,
+        viewportWidth: 1024,
+        viewportHeight: 768,
+      },
+    );
+    expect(position.y).toBeGreaterThanOrEqual(12);
+    expect(position.y + leasedHeight).toBeLessThanOrEqual(768 - 12);
+    expect(position.y).not.toBe(764);
+  });
+
+  it('平铺卡、合租/集中卡「操作」、简约列表「更多」等实际入口都用动态高度，768px 底部不超出视口', () => {
+    for (const leaseState of ['VACANT', 'LEASED']) {
+      const layout = resolveQftRoomMoreMenuLayout(
+        { leaseState },
+        OPTIONS,
+        { right: 700, bottom: 760 },
+        { width: 1024, height: 768 },
+      );
+      const menuHeight = resolveQftRoomMoreMenuHeight(
+        buildQftRoomMoreGroups({ leaseState }, OPTIONS),
+        768,
+      );
+      expect(layout.y).toBeGreaterThanOrEqual(12);
+      expect(layout.y + menuHeight).toBeLessThanOrEqual(768 - 12);
+    }
+
+    // 实际入口必须共用该布局函数，不能再传固定 320/420。
+    const source = readFileSync(
+      path.join(__dirname, '../../app/property/property-rent-list-inner.tsx'),
+      'utf8',
+    );
+    expect(source.match(/resolveQftRoomMoreMenuLayout\(/g)).toHaveLength(4);
+    expect(source).not.toMatch(/menuHeight: (?:320|420)/);
+    expect(source).not.toMatch(/resolveQftRoomMoreMenuPosition\(/);
   });
 });

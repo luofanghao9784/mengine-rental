@@ -827,7 +827,7 @@ describe('Tier 1 — F8: Room State Views, Panoramic Profiles & Saved Views (5 t
 
   it('F8-05: performs full Saved Views CRUD (/api/v1/views/:viewCode)', async () => {
     const { client } = await clientFor('adminAlpha');
-    const viewCode = 'room_board_whole';
+    const viewCode = uniqueTag('e2e_view');
     const viewName = uniqueTag('E2E视图');
 
     const created = assertApiSuccess(
@@ -841,6 +841,7 @@ describe('Tier 1 — F8: Room State Views, Panoramic Profiles & Saved Views (5 t
       }),
       [200, 201],
     );
+    expect(created.createdNow).toBe(true);
     tracker.trackCustom(`view:${created.id}`, async () => {
       await client.delete(`/api/v1/views/${viewCode}/${created.id}`);
     });
@@ -855,6 +856,7 @@ describe('Tier 1 — F8: Room State Views, Panoramic Profiles & Saved Views (5 t
     const updated = assertApiSuccess(
       await client.put<Record<string, any>>(`/api/v1/views/${viewCode}/${created.id}`, {
         scope: 'PERSONAL',
+        expectedVersion: created.version,
         viewName: updatedName,
         isDefault: false,
         rowHeight: 'RELAXED',

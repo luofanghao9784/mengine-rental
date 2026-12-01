@@ -162,6 +162,14 @@ export const SwitchWorkContextRequestSchema = z.discriminatedUnion('mode', [
 
 export type SwitchWorkContextRequest = z.infer<typeof SwitchWorkContextRequestSchema>;
 
+export const WorkContextSchema = z
+  .object({
+    workScopeMode: z.enum(['STORE', 'CITY', 'COMPANY']),
+    currentWorkCityId: uuidSchema.nullable(),
+    currentWorkStoreId: uuidSchema.nullable(),
+  })
+  .strict();
+
 export interface WorkContextDto {
   workScopeMode: SwitchWorkContextRequest['mode'];
   currentWorkCityId: string | null;
@@ -300,8 +308,16 @@ export const UpsertViewPreferenceRequestSchema = z.object({
   viewName: z.string().min(1).max(100),
   isDefault: z.boolean().default(false),
   rowHeight: z.enum(['COMPACT', 'DEFAULT', 'RELAXED']).default('DEFAULT'),
-  filterConfig: z.record(z.unknown()).default({}),
+  filterConfig: z.record(z.unknown()).optional(),
   columnConfig: z.array(z.record(z.unknown())).default([]),
+  /**
+   * 更新已有视图时携带读取到的整数版本号。服务端只在该版本未变化时落库，
+   * 防止较早的保存晚到后覆盖已经成功保存的最新配置。
+   *
+   * 不再使用 `updatedAt` 做条件：`TIMESTAMPTZ(6)` 的微秒精度会被 API 的
+   * JavaScript `Date` 截成毫秒，刚保存返回的版本也无法与库内值精确相等。
+   */
+  expectedVersion: z.number().int().min(0).optional(),
 });
 
 // Contract DTOs
@@ -576,6 +592,7 @@ export const CreateLedgerEntryRequestSchema = z.object({
 export const ExcelImportPayloadSchema = z.object({
   fileName: z.string().min(1).max(200),
   dataBase64: z.string().min(4),
+  expectedWorkContext: WorkContextSchema.optional(),
 });
 export const SettleBillRequestSchema = z.object({
   walletId: uuidSchema.nullable().optional(),
@@ -697,8 +714,22 @@ export const DeliveryAssetItemInputSchema = z.object({
   remark: z.string().max(255).nullable().optional(),
 });
 export const UpsertDeliveryAssetsRequestSchema = z.object({
+  expectedVersion: z.string().regex(/^[a-f0-9]{64}$/),
   items: z.array(DeliveryAssetItemInputSchema),
 });
+export const SubmitDeliveryApprovalRequestSchema = UpsertDeliveryAssetsRequestSchema
+  .or(z.object({ items: z.undefined() }))
+  .nullish();
+export type UpsertDeliveryAssetsRequest = z.infer<typeof UpsertDeliveryAssetsRequestSchema>;
+export type DeliveryAssetsSnapshot = {
+  version: string;
+  items: Array<UpsertDeliveryAssetsRequest['items'][number] & {
+    id: string;
+    roomId: string;
+    unitValue: string | null;
+    remark: string | null;
+  }>;
+};
 
 // Contract exchange / sublease / blacklist / channels
 export const ExchangeContractRequestSchema = z.object({

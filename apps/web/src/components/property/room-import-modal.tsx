@@ -2,7 +2,8 @@
 
 import React, { useState } from 'react';
 import { Download, FileSpreadsheet, Upload, X } from 'lucide-react';
-import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { useSessionRequest } from '@/lib/use-session-request';
+import { apiDownloadFile } from '@/lib/api';
 
 interface ImportResult {
   importedCount: number;
@@ -30,6 +31,7 @@ export function RoomImportModal({
   onClose: () => void;
   onImported: (result: ImportResult) => Promise<void> | void;
 }) {
+  const apiRequest = useSessionRequest();
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [downloadingTpl, setDownloadingTpl] = useState(false);

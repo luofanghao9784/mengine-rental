@@ -1,5 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { QftFilterDrawer } from './qft-filter-drawer';
 import { QftFormDialog, QftFormSection } from './qft-form-dialog';
@@ -49,6 +51,26 @@ describe('统一列表骨架', () => {
     expect(html).toContain('虚构图例');
     expect(html).toContain('暂无房源');
     expect(html).not.toContain('虚构房间卡片');
+  });
+
+  it('列高小/中/大通过表格容器标记生效，且覆盖固定的 td padding/height', () => {
+    const html = renderToStaticMarkup(
+      <QftListTable rowDensity="RELAXED">
+        <tbody>
+          <tr><td>虚构单元格</td></tr>
+        </tbody>
+      </QftListTable>,
+    );
+    expect(html).toContain('data-qft-row-density="RELAXED"');
+
+    const css = readFileSync(
+      fileURLToPath(new URL('../../app/globals.css', import.meta.url)),
+      'utf8',
+    );
+    for (const density of ['COMPACT', 'DEFAULT', 'RELAXED']) {
+      expect(css).toContain(`[data-qft-row-density='${density}'] .mw-qft-table tbody td`);
+    }
+    expect(css).toMatch(/\[data-qft-row-density='RELAXED'\] \.mw-qft-table tbody td \{[^}]*height: 56px;/);
   });
 });
 
