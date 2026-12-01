@@ -64,7 +64,7 @@ body:
     id: related-pr
     attributes:
       label: 关联（实现 PR）
-      description: 开发前可暂空；开 PR 后在这里补 PR 编号。
-      placeholder: 例如：#123
+      description: 开发前可暂空；开 PR 后在这里补 PR 编号，并须在需求 issue 里留言附上 PR 完整链接。
+      placeholder: "例如：#123"
     validations:
       required: false
