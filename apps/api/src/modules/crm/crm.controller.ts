@@ -1,13 +1,16 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patch, Post, Put, Query, Res } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 import {
   AUTH_CODES,
   BatchTransferCrmSalesmanSchema,
+  BatchTransferReserveCustomerSalesmanSchema,
+  BatchTransferReserveHousingSalesmanSchema,
   ConvertReserveHousingRequestSchema,
   CreateReserveCustomerRequestSchema,
   CreateReserveHousingRequestSchema,
   ERROR_CODES,
   UpdateReserveCustomerRequestSchema,
+  UpdateReserveHousingAuditRuleSchema,
   UpdateReserveHousingRequestSchema,
   UpsertCrmProtectRuleSchema,
   uuidSchema,
@@ -18,10 +21,9 @@ import { CurrentTenant, RequirePermission, type TenantContext } from '../../comm
 import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { CrmService } from './crm.service';
 
-const BatchCrmSalesmanBodySchema = BatchTransferCrmSalesmanSchema.extend({
-  oldSalesmanMemberId: uuidSchema.optional(),
-});
+const PatchCrmProtectRuleSchema = UpsertCrmProtectRuleSchema.partial();
 
+const BatchCrmSalesmanBodySchema = BatchTransferReserveCustomerSalesmanSchema;
 const TransferCandidatesSchema = BatchCrmSalesmanBodySchema.pick({ ids: true, oldSalesmanMemberId: true });
 
 interface ReserveCustomerQuery {
@@ -37,6 +39,35 @@ interface ReserveCustomerQuery {
   salesmanMemberId?: string;
   /** 导出当前列表可见行 ID，逗号分隔；空串表示无可见行。 */
   ids?: string;
+}
+
+interface ReserveHousingQuery {
+  plateType?: string;
+  auditStatus?: string;
+  businessType?: string;
+  doorNumber?: string;
+  onlyMine?: string;
+  renovationState?: string;
+  sourceChannelCode?: string;
+  ownerPhone?: string;
+  areaName?: string;
+  propertyAddress?: string;
+  salesmanMemberId?: string;
+  layout?: string;
+  createdFrom?: string;
+  createdTo?: string;
+  priceMin?: string;
+  priceMax?: string;
+  housingStatus?: string;
+}
+
+interface ReserveHousingOperationLogQuery {
+  storeId?: string;
+  propertyAddress?: string;
+  doorNumber?: string;
+  operatedFrom?: string;
+  operatedTo?: string;
+  action?: string;
 }
 
 function requireScalarQueryString(field: string, value: unknown): string | undefined {
@@ -68,6 +99,50 @@ function parseReserveCustomerExportIds(value: unknown): string[] | undefined {
   return Array.from(new Set(ids));
 }
 
+function parseReserveHousingFilters(
+  query: ReserveHousingQuery,
+  groupId?: string,
+  storeId?: string,
+  memberId?: string,
+  propertyCommunityId?: string,
+) {
+  const q = (value: unknown) => requireScalarQueryString('筛选条件', value)?.trim() || undefined;
+  return {
+    plateType: q(query.plateType),
+    auditStatus: q(query.auditStatus),
+    businessType: q(query.businessType),
+    storeId,
+    groupId,
+    doorNumber: q(query.doorNumber),
+    onlyMine: requireScalarQueryString('onlyMine', query.onlyMine) === 'true',
+    onlyMineMemberId: memberId,
+    renovationState: q(query.renovationState),
+    sourceChannelCode: q(query.sourceChannelCode),
+    ownerPhone: q(query.ownerPhone),
+    areaName: q(query.areaName),
+    propertyCommunityId,
+    propertyAddress: q(query.propertyAddress),
+    salesmanMemberId: q(query.salesmanMemberId),
+    layout: q(query.layout),
+    createdFrom: q(query.createdFrom),
+    createdTo: q(query.createdTo),
+    priceMin: q(query.priceMin),
+    priceMax: q(query.priceMax),
+    housingStatus: q(query.housingStatus),
+  };
+}
+
+function parseReserveHousingOperationLogFilters(query: ReserveHousingOperationLogQuery, storeId?: string) {
+  const q = (value: unknown) => requireScalarQueryString('筛选条件', value)?.trim() || undefined;
+  return {
+    storeId,
+    propertyAddress: q(query.propertyAddress),
+    doorNumber: q(query.doorNumber),
+    operatedFrom: q(query.operatedFrom),
+    operatedTo: q(query.operatedTo),
+    action: q(query.action),
+  };
+}
 function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: string, storeId?: string) {
   const demandKind = requireScalarQueryString('demandKind', query.demandKind)?.trim().toUpperCase();
   if (demandKind && demandKind !== 'RENT' && demandKind !== 'BUY') {
@@ -100,16 +175,14 @@ export class CrmController {
   constructor(private readonly crmService: CrmService) {}
 
   @Get('reserve-housings')
+  @Header('Cache-Control', 'no-store')
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   async listReserveHousings(
     @CurrentTenant() tenant: TenantContext,
-    @Query('plateType') plateType?: string,
-    @Query('auditStatus') auditStatus?: string,
-    @Query('businessType') businessType?: string,
+    @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
-    @Query('doorNumber') doorNumber?: string,
-    @Query('onlyMine') onlyMine?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('propertyCommunityId', new ParseOptionalUuidPipe('propertyCommunityId')) propertyCommunityId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
@@ -117,7 +190,7 @@ export class CrmController {
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
     const { items, total } = await this.crmService.listReserveHousings(
       tenant,
-      { plateType, auditStatus, businessType, storeId, groupId, doorNumber, onlyMine: onlyMine === 'true' },
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId, propertyCommunityId),
       page,
       pageSize,
     );
@@ -130,24 +203,59 @@ export class CrmController {
   async exportReserveHousings(
     @CurrentTenant() tenant: TenantContext,
     @Res() reply: FastifyReply,
-    @Query('plateType') plateType?: string,
-    @Query('auditStatus') auditStatus?: string,
-    @Query('businessType') businessType?: string,
+    @Query() query: ReserveHousingQuery,
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
-    @Query('doorNumber') doorNumber?: string,
-    @Query('onlyMine') onlyMine?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('propertyCommunityId', new ParseOptionalUuidPipe('propertyCommunityId')) propertyCommunityId?: string,
   ) {
-    const buffer = await this.crmService.exportReserveHousingsXlsx(tenant, {
-      plateType,
-      auditStatus,
-      businessType,
-      storeId,
-      groupId,
-      doorNumber,
-      onlyMine: onlyMine === 'true',
-    });
+    const buffer = await this.crmService.exportReserveHousingsXlsx(
+      tenant,
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId, propertyCommunityId),
+    );
     sendExcelReply(reply, `储备房源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
+  }
+
+  /** 业务员下拉：只要求房源查看权限，不依赖需组织管理权限的员工接口。 */
+  @Get('reserve-housings/salesmen')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  listReserveHousingSalesmen(@CurrentTenant() tenant: TenantContext) {
+    return this.crmService.listReserveHousingSalesmen(tenant);
+  }
+
+  /** 区域筛选候选：按当前工作范围返回全部区域，独立于列表分页。 */
+  @Get('reserve-housings/area-options')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  listReserveHousingAreaOptions(@CurrentTenant() tenant: TenantContext) {
+    return this.crmService.listReserveHousingAreaOptions(tenant);
+  }
+
+  /** 批量改派候选 / 页脚分项：与列表同筛选，但不受分页限制。 */
+  @Get('reserve-housings/filter-summary')
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  summarizeReserveHousings(
+    @CurrentTenant() tenant: TenantContext,
+    @Query() query: ReserveHousingQuery,
+    @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('propertyCommunityId', new ParseOptionalUuidPipe('propertyCommunityId')) propertyCommunityId?: string,
+  ) {
+    return this.crmService.summarizeReserveHousings(
+      tenant,
+      parseReserveHousingFilters(query, groupId, storeId, tenant.memberId, propertyCommunityId),
+    );
+  }
+
+  @Post('reserve-housings/filter-summary')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  verifyReserveHousingTransferCandidates(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(BatchTransferReserveHousingSalesmanSchema.pick({ ids: true, filters: true, oldSalesmanMemberId: true })))
+    body: Pick<ReturnType<typeof BatchTransferReserveHousingSalesmanSchema.parse>, 'ids' | 'filters' | 'oldSalesmanMemberId'>,
+  ) {
+    return this.crmService.verifyReserveHousingTransferCandidates(tenant, body);
   }
 
   /** 操作日志：只读本模块实体的审计流水。 */
@@ -155,12 +263,19 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
   async listReserveHousingOperationLogs(
     @CurrentTenant() tenant: TenantContext,
+    @Query() query: ReserveHousingOperationLogQuery,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('page') pageStr?: string,
     @Query('pageSize') pageSizeStr?: string,
   ) {
     const page = Math.max(1, Number(pageStr || 1));
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
-    const { items, total } = await this.crmService.listReserveHousingOperationLogs(tenant, page, pageSize);
+    const { items, total } = await this.crmService.listReserveHousingOperationLogs(
+      tenant,
+      parseReserveHousingOperationLogFilters(query, storeId),
+      page,
+      pageSize,
+    );
     return paginated(items, page, pageSize, total);
   }
 
@@ -173,11 +288,11 @@ export class CrmController {
 
   @Post('reserve-housings/batch-salesman')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission(AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
   batchTransferReserveHousingSalesman(
     @CurrentTenant() tenant: TenantContext,
-    @Body(new ZodValidationPipe(BatchCrmSalesmanBodySchema))
-    body: ReturnType<typeof BatchCrmSalesmanBodySchema.parse>,
+    @Body(new ZodValidationPipe(BatchTransferCrmSalesmanSchema))
+    body: ReturnType<typeof BatchTransferCrmSalesmanSchema.parse>,
   ) {
     if (body.targetType !== 'RESERVE_HOUSING') {
       throw new DomainHttpException(
@@ -186,13 +301,24 @@ export class CrmController {
         'targetType 必须为 RESERVE_HOUSING',
       );
     }
-    return this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', {
-      targetType: body.targetType,
-      ids: body.ids,
-      newSalesmanMemberId: body.newSalesmanMemberId,
-      newFollowerMemberId: body.newFollowerMemberId,
-      oldSalesmanMemberId: body.oldSalesmanMemberId,
-    });
+    return this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', body);
+  }
+
+  @Post('reserve-housings/batch-salesman/receipt')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_HOUSING_BATCH_SALEMAN)
+  async verifyReserveHousingTransferReceipt(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(BatchTransferReserveHousingSalesmanSchema))
+    body: ReturnType<typeof BatchTransferReserveHousingSalesmanSchema.parse>,
+    @Query('includeResult') includeResult?: string,
+  ) {
+    const receipt = await this.crmService.batchTransferReserveSalesman(tenant, 'HOUSING', body, true);
+    if (receipt && includeResult === 'true') {
+      return { confirmed: true, updatedCount: receipt.updatedCount, updatedIds: receipt.updatedIds };
+    }
+    return { confirmed: receipt !== null };
   }
 
   @Post('reserve-housings')
@@ -298,6 +424,26 @@ export class CrmController {
     return this.crmService.getProtectRuleConfig(tenant.companyId);
   }
 
+  /** 只更新拿房审核开关：服务端 jsonb_set 按键合并，不整包覆盖其他保护规则。 */
+  @Put('protect-rules/reserve-housing-audit')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  updateReserveHousingAuditRule(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(UpdateReserveHousingAuditRuleSchema))
+    body: ReturnType<typeof UpdateReserveHousingAuditRuleSchema.parse>,
+  ) {
+    return this.crmService.updateReserveHousingAuditRule(tenant, body);
+  }
+
+  @Patch('protect-rules')
+  @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
+  patchProtectRules(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(PatchCrmProtectRuleSchema)) body: ReturnType<typeof PatchCrmProtectRuleSchema.parse>,
+  ) {
+    return this.crmService.upsertProtectRuleConfig(tenant, body);
+  }
+
   @Put('protect-rules')
   @RequirePermission(AUTH_CODES.SYSTEM_RULES_MANAGE)
   upsertProtectRules(
@@ -323,8 +469,8 @@ export class CrmController {
   @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW, AUTH_CODES.RESERVE_BACTH_EDITSALESMAN)
   batchTransferReserveCustomerSalesman(
     @CurrentTenant() tenant: TenantContext,
-    @Body(new ZodValidationPipe(BatchCrmSalesmanBodySchema))
-    body: ReturnType<typeof BatchCrmSalesmanBodySchema.parse>,
+    @Body(new ZodValidationPipe(BatchTransferCrmSalesmanSchema))
+    body: ReturnType<typeof BatchTransferCrmSalesmanSchema.parse>,
   ) {
     if (body.targetType !== 'RESERVE_CUSTOMER') {
       throw new DomainHttpException(
@@ -333,13 +479,7 @@ export class CrmController {
         'targetType 必须为 RESERVE_CUSTOMER',
       );
     }
-    return this.crmService.batchTransferReserveSalesman(tenant, 'CUSTOMER', {
-      targetType: body.targetType,
-      ids: body.ids,
-      newSalesmanMemberId: body.newSalesmanMemberId,
-      newFollowerMemberId: body.newFollowerMemberId,
-      oldSalesmanMemberId: body.oldSalesmanMemberId,
-    });
+    return this.crmService.batchTransferReserveSalesman(tenant, 'CUSTOMER', body);
   }
 
   @Post('reserve-customers')

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, it } from 'vitest';
 import { assertApiError, assertApiSuccess } from '../lib/api-client.js';
 import { clientFor } from '../lib/auth.js';
@@ -120,6 +121,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
       assertApiError(invalidTargetTypeRes, 400, 'VALIDATION_ERROR');
 
       const badSalesmanUuidRes = await adminAlpha.post('/api/v1/crm/reserve-housings/batch-salesman', {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [EXT_IDS.reserveH1],
         newSalesmanMemberId: 'not-a-valid-uuid',
@@ -127,6 +129,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
       assertApiError(badSalesmanUuidRes, 400, 'VALIDATION_ERROR');
 
       const missingSalesmanRes = await adminAlpha.post('/api/v1/crm/reserve-housings/batch-salesman', {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [EXT_IDS.reserveH1],
         newSalesmanMemberId: '99999999-9999-4999-8999-999999999999',

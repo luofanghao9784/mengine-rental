@@ -1004,6 +1004,7 @@ model PropertyCommunity {
   company  Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
   city     CompanyCity @relation(fields: [cityId], references: [id])
   housings Housing[]
+  reserveHousings ReserveHousing[]
 
   @@index([companyId, cityId, areaCode])
   @@map("property_communities")
@@ -1222,6 +1223,7 @@ model ReserveHousing {
   plateType        String          @default("PRIVATE") @map("plate_type") @db.VarChar(16)
   auditStatus      AuditGateStatus @default(PENDING) @map("audit_status")
   propertyAddress  String          @map("property_address") @db.VarChar(255)
+  propertyCommunityId String?      @map("property_community_id") @db.Uuid
   areaName         String?         @map("area_name") @db.VarChar(120)
   businessAreaName String?         @map("business_area_name") @db.VarChar(120)
   doorNumber       String?         @map("door_number") @db.VarChar(64)
@@ -1239,6 +1241,10 @@ model ReserveHousing {
   entrustType      String?         @map("entrust_type") @db.VarChar(32)
   keyNote          String?         @map("key_note") @db.VarChar(255)
   detailInfo       Json?           @map("detail_info")
+  ownerSalutation  String?         @map("owner_salutation") @db.VarChar(24)
+  trusteeshipInfo  Json?           @map("trusteeship_info")
+  remark           String?         @map("remark") @db.VarChar(2000)
+  housingStatus    String?         @map("housing_status") @db.VarChar(32)
   ownerSurname     String?         @map("owner_surname") @db.VarChar(64)
   ownerPhoneEncrypted String?      @map("owner_phone_encrypted") @db.VarChar(512)
   ownerPhoneMasked String?         @map("owner_phone_masked") @db.VarChar(32)
@@ -1257,6 +1263,7 @@ model ReserveHousing {
   company Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
   store   StoreFront  @relation(fields: [storeId], references: [id])
   group   StoreGroup? @relation(fields: [groupId], references: [id])
+  propertyCommunity PropertyCommunity? @relation(fields: [propertyCommunityId], references: [id], onDelete: SetNull)
 
   @@index([companyId, storeId, auditStatus, plateType])
   @@map("reserve_housings")

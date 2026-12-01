@@ -2599,7 +2599,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
       const result = await new CrmService(transactionalPrisma).batchTransferReserveSalesman(tenant, 'CUSTOMER', {
         ids: [customer.id], newSalesmanMemberId: recipients[0], newFollowerMemberId: recipients[1],
       });
-      expect(result.updatedCount).toBe(1);
+      expect(result!.updatedCount).toBe(1);
       for (const id of recipients) {
         const disable = prisma.withTenant(tenant.companyId, async (other) => {
           await other.$executeRaw`SET LOCAL lock_timeout = '100ms'`;
@@ -2630,7 +2630,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
         const result = await new CrmService(transactionalPrisma).batchTransferReserveSalesman(actor, 'CUSTOMER', {
           ids: [customer.id], newSalesmanMemberId: recipient.memberId,
         });
-        expect(result.updatedCount).toBe(1);
+        expect(result!.updatedCount).toBe(1);
         const deleteGroup = prisma.withTenant(actor.companyId, async (otherTx) => {
           await otherTx.$executeRaw`SET LOCAL lock_timeout = '100ms'`;
           return otherTx.$executeRaw`UPDATE store_groups SET deleted_at = now() WHERE id = ${group.id}::uuid`;
@@ -2789,7 +2789,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
         ids: [customer.id],
         newSalesmanMemberId: DEMO_IDS.memberAlphaAdmin,
       });
-      expect(result.updatedCount).toBe(1);
+      expect(result!.updatedCount).toBe(1);
 
       deletePromise = req('DELETE', `/api/v1/crm/reserve-customers/${customer.id}`, { token: r4SelfToken });
       for (let step = 0; step < 60; step += 1) {

@@ -76,16 +76,17 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       storeId: STORE_ID,
       businessType: 'JOINT',
       plateType: 'PRIVATE',
+      salesmanMemberId: MEMBER_ID,
       propertyAddress: '测试-勿用 小区A 1栋101',
       ownerSurname: '测试-勿用 张三',
-      sourceChannelCode: 'walk_in',
+      sourceChannelCode: null,
       renovationState: '精装',
       expectedPrice: '1800',
       doorNumber: null,
-      layoutRooms: null,
-      layoutHalls: null,
-      layoutBaths: null,
-      layoutKitchens: null,
+      layoutRooms: 1,
+      layoutHalls: 0,
+      layoutBaths: 0,
+      layoutKitchens: 0,
       buildingArea: null,
       innerArea: null,
       buildingNo: null,
@@ -95,9 +96,41 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       expectedPayment: null,
       entrustType: 'NON_EXCLUSIVE',
       keyNote: null,
+      ownerSalutation: null,
       detailInfo: null,
+      trusteeshipInfo: null,
+      remark: null,
       ownerPhone: '13800000000',
     });
+  });
+
+  it('新建默认非独家；编辑历史空值仍可保留为空', () => {
+    const created = buildReserveHousingFormBody({
+      form: form(),
+      businessType: 'JOINT',
+      plateType: 'PRIVATE',
+      mode: 'create',
+    });
+    expect(created.entrustType).toBe('NON_EXCLUSIVE');
+
+    const edited = buildReserveHousingFormBody({
+      form: form({ entrustType: '' }),
+      businessType: 'JOINT',
+      plateType: 'PRIVATE',
+      mode: 'edit',
+    });
+    expect(edited.entrustType).toBeNull();
+  });
+
+  it('报价筛选只提交完整金额，逐字输入中间态不进入查询串', () => {
+    const base = { plateType: '', storeId: '', businessType: '', auditStatus: '' };
+    expect(buildReserveHousingListQuery({ ...base, priceMin: '.' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMax: '12.' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMin: '1..2' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMin: 'abc' })).toBe('pageSize=100');
+    expect(buildReserveHousingListQuery({ ...base, priceMin: '1200', priceMax: '0.5' })).toBe(
+      'pageSize=100&priceMin=1200&priceMax=0.5',
+    );
   });
 
   it('录入请求体把空串折成 null', () => {
@@ -136,6 +169,7 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     expect(Object.keys(body)).toEqual([
       'businessType',
       'plateType',
+      'salesmanMemberId',
       'propertyAddress',
       'ownerSurname',
       'sourceChannelCode',
@@ -155,7 +189,10 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
       'expectedPayment',
       'entrustType',
       'keyNote',
+      'ownerSalutation',
+      'remark',
       'detailInfo',
+      'trusteeshipInfo',
     ]);
   });
 
@@ -177,11 +214,10 @@ describe('储备房源搬家等价性：请求逐字相同', () => {
     }
   });
 
-  it('转房请求体：挂牌金额归一、收房底价留空为 null（社区回退到列表第一个）', () => {
+  it('转房请求体：保留已选物业、挂牌金额归一、收房底价留空为 null', () => {
     expect(
       buildReserveHousingConvertBody(
-        { communityId: '', doorNumber: '608室', roomNumber: '整套', pricingAmount: '1800', ownerFloorPrice: '' },
-        '11111111-0005-4000-8000-000000000001',
+        { communityId: '11111111-0005-4000-8000-000000000001', doorNumber: '608室', roomNumber: '整套', pricingAmount: '1800', ownerFloorPrice: '' },
       ),
     ).toEqual({
       communityId: '11111111-0005-4000-8000-000000000001',
@@ -266,8 +302,16 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
 
   it('page.tsx 不再内联储备房源的表格与录入弹窗', () => {
     expect(pageSource.includes('录入收房储备线索')).toBe(false);
-    expect(pageSource.includes('/api/v1/crm/reserve-housings')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings?')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings/export')).toBe(false);
+    expect(pageSource.includes('/api/v1/crm/reserve-housings/salesmen')).toBe(true);
+    expect(pageSource.includes('/api/v1/org/members')).toBe(false);
     expect(pageSource.includes('RESERVE_HOUSING_COLUMN_LABELS')).toBe(false);
+    // /salesmen 是唯一例外：page.tsx 不得再出现裸列表 / 详情 PATCH / 导出等路径。
+    const reserveHousingUrls = pageSource.match(/\/api\/v1\/crm\/reserve-housings[^\s'"`]*/g) ?? [];
+    // /salesmen 是唯一例外：page.tsx 只能出现这一个储备房源 URL，裸路径 / 详情 PATCH 都不允许。
+    expect(reserveHousingUrls).toEqual(['/api/v1/crm/reserve-housings/salesmen']);
+    expect(reserveHousingUrls.every((url) => url === '/api/v1/crm/reserve-housings/salesmen')).toBe(true);
   });
 
   it('page.tsx 用抽出的储备房源/客源组件接线', () => {
@@ -277,6 +321,30 @@ describe('储备房源搬家等价性：page.tsx 只保留页签与共享弹窗'
     expect(pageSource.includes("from '@/components/crm/reserve-housing-tab'")).toBe(true);
     expect(pageSource.includes("from '@/components/crm/reserve-customer-tab'")).toBe(true);
     expect(pageSource.includes('录入求租')).toBe(false);
+  });
+
+  it('page.tsx 客源保护规则保存不整包回写拿房审核，规则未加载时禁止保存', () => {
+    const start = pageSource.indexOf('const handleSaveCustomerProtectRules');
+    const end = pageSource.indexOf('const refreshCrm');
+    const saveBlock = pageSource.slice(start, end);
+    expect(saveBlock.includes('if (!protectRuleData || !initial)')).toBe(true);
+    expect(saveBlock.includes('value !== initial[key as keyof typeof initial]')).toBe(true);
+    expect(saveBlock.match(/await apiRequest\(/g)).toEqual(['await apiRequest(']);
+    expect(saveBlock.includes("'/api/v1/crm/protect-rules', { method: 'PATCH', body: changes }")).toBe(true);
+    expect(saveBlock.includes('/api/v1/crm/protect-rules/reserve-housing-audit')).toBe(false);
+    // 不能把整包 customerProtectForm（含拿房审核）直接 PUT 回去。
+    expect(saveBlock.includes('...customerProtectForm')).toBe(false);
+    expect(saveBlock.includes('disabled={!protectRuleData}')).toBe(false);
+    expect(pageSource.includes('disabled={!protectRuleData}')).toBe(true);
+  });
+
+  it('page.tsx 写入成功后同时刷新 reserve-housing-filter-summary', () => {
+    const start = pageSource.indexOf('const refreshCrm');
+    const end = pageSource.indexOf('const switchTab');
+    const refreshBlock = pageSource.slice(start, end);
+    // 页脚分项与下一次按业务员移交依赖独立摘要，不能只刷新 reserve-housings。
+    expect(refreshBlock.includes("['reserve-housing-filter-summary']")).toBe(true);
+    expect(refreshBlock.includes("['reserve-housings']")).toBe(true);
   });
 });
 

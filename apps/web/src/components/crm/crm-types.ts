@@ -17,6 +17,7 @@ export interface ReserveHousingRow {
   plateType: 'PRIVATE' | 'PUBLIC';
   auditStatus: string;
   propertyAddress: string;
+  propertyCommunityId?: string | null;
   areaName?: string | null;
   businessAreaName?: string | null;
   doorNumber?: string | null;
@@ -33,7 +34,11 @@ export interface ReserveHousingRow {
   expectedPayment?: string | null;
   entrustType?: string | null;
   keyNote?: string | null;
-  detailInfo?: Record<string, string | null> | null;
+  ownerSalutation?: string | null;
+  detailInfo?: Record<string, unknown> | null;
+  trusteeshipInfo?: Record<string, string | null> | null;
+  remark?: string | null;
+  housingStatus?: string | null;
   ownerSurname: string | null;
   ownerPhoneMasked: string | null;
   sourceChannelCode: string | null;

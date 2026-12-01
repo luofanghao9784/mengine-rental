@@ -8,9 +8,10 @@ dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 /**
  * 储备房源补列迁移：新列全部可空、旧行读出不变。
- * 迁移目录 `20261129030000_reserve_housing_qft_fields`。
+ * 迁移目录 `20261129030000_reserve_housing_qft_fields`（下半截补列见
+ * `20261130090000_reserve_housing_detail_trusteeship_fields`）。
  */
-describe('储备房源补列迁移（第3批 PR16）', () => {
+describe('储备房源补列迁移（第3批 PR16 / 第9批 9.1）', () => {
   const runtimePrisma = createRuntimePrismaClient(process.env.DATABASE_URL);
 
   beforeAll(async () => {
@@ -33,12 +34,13 @@ describe('储备房源补列迁移（第3批 PR16）', () => {
           'layout_rooms','layout_halls','layout_baths','layout_kitchens',
           'building_area','inner_area','building_no','floor_no','unit_no',
           'suitable_types','expected_payment','entrust_type','key_note',
-          'detail_info','creator_member_id'
+          'detail_info','creator_member_id',
+          'owner_salutation','trusteeship_info','remark','housing_status'
         )
       ORDER BY column_name;
     `;
 
-    expect(columns).toHaveLength(18);
+    expect(columns).toHaveLength(22);
     for (const column of columns) {
       expect(column.is_nullable, `${column.column_name} 必须可空`).toBe('YES');
       expect(column.column_default, `${column.column_name} 不应带默认值`).toBeNull();
@@ -49,6 +51,10 @@ describe('储备房源补列迁移（第3批 PR16）', () => {
     expect(types.get('building_area')).toBe('numeric');
     expect(types.get('suitable_types')).toBe('jsonb');
     expect(types.get('detail_info')).toBe('jsonb');
+    expect(types.get('trusteeship_info')).toBe('jsonb');
+    expect(types.get('owner_salutation')).toBe('character varying');
+    expect(types.get('remark')).toBe('character varying');
+    expect(types.get('housing_status')).toBe('character varying');
     expect(types.get('creator_member_id')).toBe('uuid');
   });
 
@@ -84,6 +90,10 @@ describe('储备房源补列迁移（第3批 PR16）', () => {
       expect(inserted.entrustType).toBeNull();
       expect(inserted.keyNote).toBeNull();
       expect(inserted.detailInfo).toBeNull();
+      expect(inserted.ownerSalutation).toBeNull();
+      expect(inserted.trusteeshipInfo).toBeNull();
+      expect(inserted.remark).toBeNull();
+      expect(inserted.housingStatus).toBeNull();
       expect(inserted.creatorMemberId).toBeNull();
       expect(inserted.expectedPrice?.toString()).toBe('1800');
       expect(inserted.auditStatus).toBe('PENDING');

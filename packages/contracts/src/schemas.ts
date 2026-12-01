@@ -1894,7 +1894,11 @@ export const UpsertCrmProtectRuleSchema = z.object({
   privateProtectDays: z.number().int().min(1).max(365).default(15),
   autoReleasePublicDays: z.number().int().min(1).max(365).default(30),
   maxPrivateCustomersPerStaff: z.number().int().min(1).max(1000).default(50),
-  reserveHousingRequireAudit: z.boolean().default(true),
+  /**
+   * 拿房审核开关可省略：服务端按键合并保留原值。这样「客源入口」保存其它四项时
+   * 不会把另一位管理员刚改的拿房审核整包回滚。
+   */
+  reserveHousingRequireAudit: z.boolean().optional(),
   preventDuplicatePhone: z.boolean().default(true),
 });
 
@@ -1962,12 +1966,71 @@ export const TransferStoreGroupSchema = z
     message: '请选择目标门店或目标分组',
   });
 
-export const BatchTransferCrmSalesmanSchema = z.object({
-  targetType: z.enum(['RESERVE_CUSTOMER', 'RESERVE_HOUSING']),
+export const RESERVE_HOUSING_LAYOUT_FILTER_PATTERN = /^(0*(?:20|1[0-9]|[0-9]))室(0*(?:20|1[0-9]|[0-9]))厅$/;
+
+export const ReserveHousingBatchTransferFiltersSchema = z
+  .object({
+    plateType: z.enum(['PRIVATE', 'PUBLIC']).optional(),
+    auditStatus: z.enum(['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED']).optional(),
+    businessType: BusinessTypeSchema.optional(),
+    storeId: uuidSchema.optional(),
+    groupId: uuidSchema.optional(),
+    doorNumber: z.string().trim().min(1).max(64).optional(),
+    onlyMine: z.boolean().optional(),
+    renovationState: z.string().trim().min(1).max(64).optional(),
+    sourceChannelCode: z.string().trim().min(1).max(64).optional(),
+    ownerPhone: z.string().trim().min(1).max(32).optional(),
+    areaName: z.string().trim().min(1).max(120).optional(),
+    propertyCommunityId: uuidSchema.optional(),
+    propertyAddress: z.string().trim().min(1).max(255).optional(),
+    salesmanMemberId: uuidSchema.optional(),
+    layout: z
+      .string()
+      .trim()
+      .regex(RESERVE_HOUSING_LAYOUT_FILTER_PATTERN, '户型筛选请使用“N室N厅”（例如 2室1厅），室数和厅数须在 0–20 之间')
+      .optional(),
+    createdFrom: z.string().trim().min(1).max(32).optional(),
+    createdTo: z.string().trim().min(1).max(32).optional(),
+    priceMin: z.string().trim().min(1).max(32).optional(),
+    priceMax: z.string().trim().min(1).max(32).optional(),
+    housingStatus: z.string().trim().min(1).max(32).optional(),
+  })
+  .strict();
+
+export type ReserveHousingBatchTransferFilters = z.infer<typeof ReserveHousingBatchTransferFiltersSchema>;
+
+export const BatchTransferReserveHousingSalesmanSchema = z.object({
+  operationId: z
+    .string()
+    .min(16)
+    .max(128)
+    .refine((value) => value.trim().length > 0, 'operationId 不能为空白'),
+  targetType: z.literal('RESERVE_HOUSING'),
   ids: z.array(uuidSchema).min(1).max(200),
   newSalesmanMemberId: uuidSchema,
   newFollowerMemberId: uuidSchema.nullable().optional(),
+  oldSalesmanMemberId: uuidSchema.optional(),
+  filters: ReserveHousingBatchTransferFiltersSchema.optional(),
 });
+
+export const BatchTransferReserveCustomerSalesmanSchema = z.object({
+  operationId: z
+    .string()
+    .min(16)
+    .max(128)
+    .refine((value) => value.trim().length > 0, 'operationId 不能为空白')
+    .optional(),
+  targetType: z.literal('RESERVE_CUSTOMER'),
+  ids: z.array(uuidSchema).min(1).max(200),
+  newSalesmanMemberId: uuidSchema,
+  newFollowerMemberId: uuidSchema.nullable().optional(),
+  oldSalesmanMemberId: uuidSchema.optional(),
+});
+
+export const BatchTransferCrmSalesmanSchema = z.discriminatedUnion('targetType', [
+  BatchTransferReserveHousingSalesmanSchema,
+  BatchTransferReserveCustomerSalesmanSchema,
+]);
 
 // Shared Registration Sub-Schemas (Landlord & Tenant 1:1)
 export const TrustTypeSchema = z.enum(['LEASED_FROM_LANDLORD', 'SELF_OWNED']).default('LEASED_FROM_LANDLORD');

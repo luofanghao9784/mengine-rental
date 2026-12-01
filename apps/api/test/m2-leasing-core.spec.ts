@@ -3238,6 +3238,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
     const rhBatch = await req('POST', '/api/v1/crm/reserve-housings/batch-salesman', {
       token: adminToken,
       body: {
+        operationId: randomUUID(),
         targetType: 'RESERVE_HOUSING',
         ids: [rhRes.json.data.id],
         newSalesmanMemberId: DEMO_IDS.memberAlphaMgr,
@@ -6958,5 +6959,258 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
       accountNumberMasked: '**** **** **** 8901',
       transferBank: landlordBankName,
     });
+  });
+});
+
+describe('储备房源批量改派的历史分组授权与等锁撤权', () => {
+  type Tx = import('@mengine/database').TenantTxClient;
+  type JsonObject = import('@mengine/database').Prisma.JsonObject;
+  const companyId = DEMO_IDS.companyAlpha;
+  const actor = randomUUID();
+  const userId = randomUUID();
+  const positionId = randomUUID();
+  const groupId = DEMO_IDS.groupPudongB;
+  const url = '/api/v1/crm/reserve-housings/batch-salesman';
+  const receiptUrl = url + '/receipt?includeResult=true';
+  const actionCode = 'CRM_RESERVE_HOUSING_BATCH_SALESMAN';
+  const ids: string[] = [];
+  let app: NestFastifyApplication;
+  let db: TenantPrismaService;
+  let token: string;
+
+  const corePrice = (allowed: boolean) => ({ WHOLE: { landlordFields: { purchasePrice: allowed } } });
+  const transfer = (endpoint: string, body: object, method: 'POST' | 'PATCH' = 'POST') => app.inject({
+    method, url: endpoint, headers: { authorization: 'Bearer ' + token }, payload: body,
+  }).then((response) => ({ status: response.statusCode, body: response.json(), raw: response.body }));
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    db = app.get(TenantPrismaService);
+    const password = randomUUID();
+    const username = 'rh.' + userId + '@demo.local';
+    await db.withTenant(companyId, async (tx) => {
+      const grants = await tx.platformPermissionCatalog.findMany({
+        where: { authCode: { in: ['lease:housing:view', 'lease:housing:write', 'reserve_housing_batch_saleman'] } },
+        select: { id: true, authCode: true },
+      });
+      expect(grants).toHaveLength(3);
+      await tx.positionRole.create({ data: {
+        id: positionId, companyId, roleCode: 'RH-' + positionId, roleName: '测试-勿用 等锁撤权', dataRange: 'GROUP',
+        fieldMaskingConfig: { viewHouseJoePrice: true }, corePermissions: corePrice(true),
+        visibleRangePolicy: { create: { companyId, canSeeStoreGroupIds: [groupId] } },
+        permissions: { create: grants.map((g) => ({ companyId, permissionId: g.id, authCode: g.authCode })) },
+      } });
+      await tx.userAccount.create({ data: {
+        id: userId, username, realName: '测试-勿用 改派', phoneEncrypted: 'enc-' + userId, phoneHash: 'hash-' + userId,
+        phoneMasked: '138****0000', passwordHash: hashPassword(password),
+      } });
+      await tx.companyMember.create({ data: {
+        id: actor, companyId, userId, positionId, storeId: DEMO_IDS.storePudong, groupId: DEMO_IDS.groupPudongA,
+        departmentId: DEMO_IDS.deptAlphaPudong, userNumber: actor, displayName: '测试-勿用 改派',
+      } });
+    });
+    const loggedIn = await app.inject({
+      method: 'POST', url: '/api/v1/auth/login', payload: { account: username, password, companyId },
+    });
+    expect(loggedIn.statusCode).toBe(200);
+    token = loggedIn.json().data.tokens.accessToken;
+  });
+
+  afterAll(async () => {
+    try {
+      if (db) await db.withTenant(companyId, async (tx) => {
+        await tx.domainOutboxEvent.deleteMany({ where: { aggregateId: actor, eventType: 'crm.batch_salesman_transferred' } });
+        await tx.reserveHousing.deleteMany({ where: { id: { in: ids } } });
+        await tx.companyMember.deleteMany({ where: { id: actor } });
+        await tx.userAccount.deleteMany({ where: { id: userId } });
+        await tx.positionRole.deleteMany({ where: { id: positionId } });
+      });
+    } finally {
+      await app?.close();
+    }
+  });
+
+  async function privateHousing() {
+    const row = await db.withTenant(companyId, (tx) => tx.reserveHousing.create({ data: {
+      companyId, storeId: DEMO_IDS.storePudong, groupId, businessType: 'WHOLE', plateType: 'PRIVATE',
+      propertyAddress: '测试-勿用 改派 ' + randomUUID(), expectedPrice: '1800',
+      creatorMemberId: DEMO_IDS.memberAlphaAdmin, salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+      followerMemberId: DEMO_IDS.memberAlphaAdmin,
+    } }));
+    ids.push(row.id);
+    return row.id;
+  }
+
+  function assertDenied(result: Awaited<ReturnType<typeof transfer>>, id: string) {
+    expect(result.status, result.raw).toBe(403);
+    expect(result.raw).not.toContain(id);
+    expect(result.raw).not.toContain('updatedIds');
+  }
+
+  it('11391e6 的 GROUP 回执缺少原授权组集合，两个入口在撤权前后均拒绝归属无证的私盘', async () => {
+    const id = await privateHousing();
+    const body = {
+      targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [id], newSalesmanMemberId: actor,
+      filters: { plateType: 'PRIVATE' },
+    };
+    const first = await transfer(url, body);
+    expect(first.status).toBe(200);
+    expect(first.body.data.updatedIds).toEqual([id]);
+    const legacy = { ...body, operationId: randomUUID() };
+    await db.withTenant(companyId, async (tx) => {
+      const receipt = await tx.financialAuditLog.findFirstOrThrow({ where: { afterState: { path: ['operationId'], equals: body.operationId } } });
+      const saved = receipt.afterState as JsonObject;
+      const scope = saved.workScope as JsonObject;
+      expect(scope.allowedGroupIds).toEqual([DEMO_IDS.groupPudongA, groupId]);
+      // 保留 11391e6 实际存储的七个范围字段，并让行和回执拥有同一事务版本。
+      const { mode, cityId, storeId, dataRange, groupId: employeeGroup, isSuperManager, allowedStoreIds } = scope;
+      const workScope = { mode, cityId, storeId, dataRange, groupId: employeeGroup, isSuperManager, allowedStoreIds };
+      const afterState: JsonObject = { ...saved, operationId: legacy.operationId, workScope };
+      delete afterState.filterScopeRecords;
+      delete afterState.scopeRecords;
+      await tx.financialAuditLog.create({ data: {
+        companyId, actionCode, entityType: 'ReserveHousing', entityId: actor, actorMemberId: actor, afterState,
+      } });
+      await tx.reserveHousing.update({ where: { id }, data: { salesmanMemberId: actor, followerMemberId: actor } });
+    });
+    for (const endpoint of [receiptUrl, url]) assertDenied(await transfer(endpoint, legacy), id);
+    try {
+      await db.withTenant(companyId, (tx) => tx.visibleRangePolicy.update({
+        where: { positionId }, data: { canSeeStoreGroupIds: [] },
+      }));
+      for (const endpoint of [receiptUrl, url]) assertDenied(await transfer(endpoint, legacy), id);
+    } finally {
+      await db.withTenant(companyId, (tx) => tx.visibleRangePolicy.update({
+        where: { positionId }, data: { canSeeStoreGroupIds: [groupId] },
+      }));
+    }
+  });
+
+  it('回执计数与命中 ID 不符时，两个入口在取得房源行锁之前即拒绝', async () => {
+    const id = await privateHousing();
+    const body = { targetType: 'RESERVE_HOUSING', ids: [id], operationId: randomUUID(), newSalesmanMemberId: actor };
+    const first = await transfer(url, body);
+    expect(first.status).toBe(200);
+    expect(first.body.data.updatedIds).toEqual([id]);
+    const invalid = { ...body, operationId: randomUUID() };
+    await db.withTenant(companyId, async (tx) => {
+      const receipt = await tx.financialAuditLog.findFirstOrThrow({
+        where: { actorMemberId: actor, afterState: { path: ['operationId'], equals: body.operationId } },
+      });
+      await tx.financialAuditLog.create({ data: {
+        companyId, actionCode, entityType: receipt.entityType, entityId: actor, actorMemberId: actor,
+        afterState: { ...(receipt.afterState as JsonObject), operationId: invalid.operationId, updatedCount: 0 },
+      } });
+    });
+    await db.withTenant(companyId, async (holder) => {
+      await holder.$queryRaw`SELECT id FROM reserve_housings WHERE id = ${id}::uuid FOR UPDATE`;
+      for (const endpoint of [receiptUrl, url]) assertDenied(await transfer(endpoint, invalid), id);
+    });
+  });
+
+  async function waitForBlockedRequest(pid: number) {
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      const [entry] = await db.runtime.$queryRaw<Array<{ waiting: boolean }>>`
+        SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))) AS waiting
+      `;
+      if (entry.waiting) return;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error('请求没有进入指定锁的等待队列');
+  }
+
+  it.each([
+    { entry: '首次改派', lock: '操作锁' }, { entry: '首次改派', lock: '房源行锁' },
+    { entry: '核验回执', lock: '操作锁' }, { entry: '核验回执', lock: '房源行锁' },
+    { entry: '重放改派', lock: '操作锁' }, { entry: '重放改派', lock: '房源行锁' },
+  ])('$entry 等待$lock期间撤销报价授权，返回 403 且不写入', async ({ entry, lock }) => {
+    const id = await privateHousing();
+    const body = { targetType: 'RESERVE_HOUSING', operationId: randomUUID(), ids: [id],
+      newSalesmanMemberId: actor, filters: { priceMax: '2000' } };
+    const replay = entry !== '首次改派';
+    const endpoint = entry === '核验回执' ? receiptUrl : url;
+    const auditWhere = { actorMemberId: actor, actionCode, afterState: { path: ['operationId'], equals: body.operationId } };
+    const outboxWhere = { aggregateId: actor, eventType: 'crm.batch_salesman_transferred' };
+    const snapshot = (tx: Tx) => Promise.all([
+      tx.reserveHousing.findUniqueOrThrow({ where: { id }, select: { salesmanMemberId: true, followerMemberId: true, updatedAt: true } }),
+      tx.domainOutboxEvent.count({ where: outboxWhere }),
+    ]);
+    if (replay) {
+      const first = await transfer(url, body);
+      expect(first.status).toBe(200);
+      expect(first.body.data.updatedIds).toEqual([id]);
+      // 模拟回执在操作锁持有者提交时才首次对等待的请求可见。
+      if (lock === '操作锁') body.operationId = randomUUID();
+    }
+    const before = await db.withTenant(companyId, snapshot);
+    let pending: ReturnType<typeof transfer> | undefined;
+    try {
+      await db.withTenant(companyId, async (holder) => {
+        if (lock === '操作锁') {
+          const key = [companyId, actor, actionCode, body.operationId].join('/');
+          await holder.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+          if (replay) {
+            const source = await holder.financialAuditLog.findFirstOrThrow({
+              where: { actorMemberId: actor, actionCode, afterState: { path: ['ids'], equals: [id] } },
+            });
+            await holder.financialAuditLog.create({ data: {
+              companyId, actionCode, entityType: source.entityType, entityId: source.entityId, actorMemberId: actor,
+              afterState: { ...(source.afterState as JsonObject), operationId: body.operationId },
+            } });
+          }
+        } else {
+          await holder.$queryRaw`SELECT id FROM reserve_housings WHERE id = ${id}::uuid FOR UPDATE`;
+        }
+        const [{ pid }] = await holder.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+        pending = transfer(endpoint, body);
+        await waitForBlockedRequest(pid);
+        await db.withTenant(companyId, (tx) => tx.positionRole.update({ where: { id: positionId },
+          data: lock === '操作锁' ? { fieldMaskingConfig: { viewHouseJoePrice: false } } : { corePermissions: corePrice(false) },
+        }));
+      });
+      assertDenied(await pending!, id);
+      expect(await db.withTenant(companyId, snapshot)).toEqual(before);
+      expect(await db.withTenant(companyId, (tx) => tx.financialAuditLog.count({ where: auditWhere }))).toBe(replay ? 1 : 0);
+    } finally {
+      await pending;
+      await db.withTenant(companyId, (tx) => tx.positionRole.update({ where: { id: positionId },
+        data: { fieldMaskingConfig: { viewHouseJoePrice: true }, corePermissions: corePrice(true) },
+      }));
+    }
+  });
+
+  it.each(['编辑报价', '转正自带底价'] as const)('%s 等待物业行锁期间撤权时返回 403', async (operation) => {
+    const id = await privateHousing();
+    await db.withTenant(companyId, (tx) => tx.reserveHousing.update({ where: { id }, data: { auditStatus: 'APPROVED' } }));
+    const communityId = DEMO_IDS.communityAlpha1;
+    const rowUrl = '/api/v1/crm/reserve-housings/' + id;
+    let pending: ReturnType<typeof transfer> | undefined;
+    try {
+      await db.withTenant(companyId, async (holder) => {
+        await holder.$queryRaw`SELECT id FROM property_communities WHERE id = ${communityId}::uuid FOR UPDATE`;
+        const [{ pid }] = await holder.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+        pending = operation === '编辑报价'
+          ? transfer(rowUrl, { expectedPrice: '2000', propertyCommunityId: communityId }, 'PATCH')
+          : transfer(rowUrl + '/convert', {
+              communityId, doorNumber: '测试-勿用 ' + id, roomNumber: '整套', pricingAmount: '2000', ownerFloorPrice: '2000',
+            });
+        await waitForBlockedRequest(pid);
+        await db.withTenant(companyId, (tx) => tx.positionRole.update({
+          where: { id: positionId }, data: { fieldMaskingConfig: { viewHouseJoePrice: false } },
+        }));
+      });
+      assertDenied(await pending!, id);
+      const row = await db.withTenant(companyId, (tx) => tx.reserveHousing.findUniqueOrThrow({ where: { id } }));
+      expect(row.deletedAt).toBeNull();
+      expect(row.expectedPrice?.toString()).toBe('1800');
+    } finally {
+      await pending;
+      await db.withTenant(companyId, (tx) => tx.positionRole.update({
+        where: { id: positionId }, data: { fieldMaskingConfig: { viewHouseJoePrice: true } },
+      }));
+    }
   });
 });

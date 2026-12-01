@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Building2, Trophy, Users, X } from 'lucide-react';
@@ -10,6 +10,7 @@ import { useAuth } from '@/components/auth-provider';
 import { ReserveHousingTab } from '@/components/crm/reserve-housing-tab';
 import { ReserveCustomerTab } from '@/components/crm/reserve-customer-tab';
 import { buildCrmMemberOptions } from '@/components/crm/crm-member-options';
+import { ReserveHousingPreferenceModal } from '@/components/crm/reserve-preference-settings-modal';
 import type { OrgTreeNode } from '@/components/property/property-labels';
 import { apiRequest } from '@/lib/api';
 
@@ -28,16 +29,16 @@ function CrmContent() {
 
   const [rankingModalOpen, setRankingModalOpen] = useState(false);
   const [protectModalOpen, setProtectModalOpen] = useState(false);
-  const [protectForm, setProtectForm] = useState({
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // 储备客源仍沿用旧的私客 / 私盘保护规则表单，9.1 只替换储备房源的偏好设置。
+  const [customerProtectForm, setCustomerProtectForm] = useState({
     privateProtectDays: 15,
     autoReleasePublicDays: 30,
     maxPrivateCustomersPerStaff: 50,
     reserveHousingRequireAudit: true,
     preventDuplicatePhone: true,
   });
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [modalError, setModalError] = useState<string | null>(null);
 
   const { data: rankingsData } = useQuery({
     queryKey: ['crm-rankings', profile?.companyId],
@@ -96,6 +97,16 @@ function CrmContent() {
     queryFn: async () => (await apiRequest<OrgTreeNode[]>('/api/v1/org/tree')).data,
   });
 
+  /** 储备房源业务员下拉沿用 9.1 的专用接口；客源侧仍从 org/tree 组装候选。 */
+  const { data: housingMembers } = useQuery<Array<{ id: string; displayName: string; storeName?: string }>>({
+    queryKey: ['crm-reserve-housing-salesmen', profile?.companyId],
+    enabled: Boolean(profile),
+    queryFn: async () =>
+      (await apiRequest<Array<{ id: string; displayName: string; storeName?: string }>>(
+        '/api/v1/crm/reserve-housings/salesmen',
+      )).data,
+  });
+
   const members = useMemo(
     () => buildCrmMemberOptions(orgTree, { id: profile?.memberId, displayName: profile?.displayName, storeId: profile?.storeId }),
     [orgTree, profile?.memberId, profile?.displayName, profile?.storeId],
@@ -107,40 +118,73 @@ function CrmContent() {
     return m;
   }, [members]);
 
+  const housingMemberMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const mem of housingMembers ?? []) m.set(mem.id, mem.displayName);
+    return m;
+  }, [housingMembers]);
+
+  const initialCustomerRules = useRef<typeof customerProtectForm | null>(null);
+  const customerProtectSessionRef = useRef(0);
+  const customerProtectVisibleRef = useRef(false);
+  const customerProtectVisible = tab === 'customers' && protectModalOpen;
   useEffect(() => {
-    if (protectRuleData) setProtectForm(protectRuleData);
-  }, [protectRuleData]);
+    if (customerProtectVisible !== customerProtectVisibleRef.current) {
+      // 每次真正打开 / 关闭客源弹窗都是一个新会话：
+      // 关闭时让在途旧请求失效，打开时重置本次草稿的审核初值。
+      customerProtectSessionRef.current += 1;
+      if (customerProtectVisible) {
+        initialCustomerRules.current = null;
+      }
+    }
+    customerProtectVisibleRef.current = customerProtectVisible;
+    if (!customerProtectVisible) {
+      initialCustomerRules.current = null;
+      return;
+    }
+    // 只在本次打开后第一次拿到规则时回填；后台刷新不得重置正在编辑的草稿。
+    if (!protectRuleData || initialCustomerRules.current) return;
+    setCustomerProtectForm({ ...protectRuleData });
+    initialCustomerRules.current = { ...protectRuleData };
+  }, [customerProtectVisible, protectRuleData]);
+
+  const handleSaveCustomerProtectRules = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    const initial = initialCustomerRules.current;
+    if (!protectRuleData || !initial) {
+      // 规则没加载时表单还是默认值，禁止整包保存覆盖别人刚改的规则。
+      setErrorMsg('企业保护规则尚未加载，暂不能保存');
+      return;
+    }
+    const session = customerProtectSessionRef.current;
+    try {
+      const changes = Object.fromEntries(
+        Object.entries(customerProtectForm).filter(([key, value]) => value !== initial[key as keyof typeof initial]),
+      );
+      if (Object.keys(changes).length > 0) {
+        await apiRequest('/api/v1/crm/protect-rules', { method: 'PATCH', body: changes });
+        await queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
+      }
+      // 保存期间关闭再打开的是新草稿，旧请求成功不得把它关掉。
+      if (customerProtectSessionRef.current !== session) return;
+      setProtectModalOpen(false);
+      setStatusNotice('已保存企业私客/私盘自动掉公保护规则');
+    } catch (err) {
+      if (customerProtectSessionRef.current === session) setErrorMsg((err as Error).message);
+    }
+  };
 
   const refreshCrm = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['reserve-housings'] }),
+      // 页脚盘源 / 审核小计与下一次按业务员移交都读这个独立摘要，写入成功后必须一起刷新。
+      queryClient.invalidateQueries({ queryKey: ['reserve-housing-filter-summary'] }),
       queryClient.invalidateQueries({ queryKey: ['reserve-customers'] }),
       queryClient.invalidateQueries({ queryKey: ['crm-rankings'] }),
       queryClient.invalidateQueries({ queryKey: ['approvals'] }),
       queryClient.invalidateQueries({ queryKey: ['rooms'] }),
     ]);
-  };
-
-  const handleSaveProtectRules = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setModalError(null);
-    try {
-      await apiRequest('/api/v1/crm/protect-rules', {
-        method: 'PUT',
-        body: {
-          privateProtectDays: Number(protectForm.privateProtectDays),
-          autoReleasePublicDays: Number(protectForm.autoReleasePublicDays),
-          maxPrivateCustomersPerStaff: Number(protectForm.maxPrivateCustomersPerStaff),
-          reserveHousingRequireAudit: protectForm.reserveHousingRequireAudit,
-          preventDuplicatePhone: protectForm.preventDuplicatePhone,
-        },
-      });
-      await queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
-      setProtectModalOpen(false);
-      setStatusNotice('已保存企业私客/私盘自动掉公保护规则');
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
   };
 
   const switchTab = (next: 'housings' | 'customers') => {
@@ -192,21 +236,33 @@ function CrmContent() {
             <ReserveHousingTab
               tabButtons={tabButtons}
               canBatchSalesman={canBatchHousingSalesman}
-              onOpenProtectSettings={() => {
-                setModalError(null);
-                setProtectModalOpen(true);
-              }}
+              onOpenProtectSettings={() => setProtectModalOpen(true)}
               onOpenRankings={() => setRankingModalOpen(true)}
               onRefresh={refreshCrm}
               onNotice={setStatusNotice}
               onError={setErrorMsg}
               errorMessage={errorMsg}
               statusNotice={statusNotice}
-              memberMap={memberMap}
-              members={members ?? []}
+              memberMap={housingMemberMap}
+              members={housingMembers ?? []}
               profileCompanyId={profile?.companyId}
               profileDisplayName={profile?.displayName}
               profileMemberId={profile?.memberId}
+              profileWorkContext={profile?.workContext}
+              profilePermissionScope={
+                profile
+                  ? {
+                      dataRange: profile.dataRange,
+                      groupId: profile.groupId,
+                      storeId: profile.storeId,
+                      isSuperManager: profile.isSuperManager,
+                      positionId: profile.positionId,
+                      authCodes: profile.authCodes,
+                      fieldMaskingConfig: profile.fieldMaskingConfig,
+                      visibleRangePolicy: profile.visibleRangePolicy,
+                    }
+                  : null
+              }
               rankings={rankingsData}
             />
           ) : (
@@ -214,10 +270,7 @@ function CrmContent() {
               orgTree={orgTree}
               tabButtons={tabButtons}
               canBatchSalesman={canBatchCustomerSalesman}
-              onOpenProtectSettings={() => {
-                setModalError(null);
-                setProtectModalOpen(true);
-              }}
+              onOpenProtectSettings={() => setProtectModalOpen(true)}
               onOpenRankings={() => setRankingModalOpen(true)}
               onRefresh={refreshCrm}
               onNotice={setStatusNotice}
@@ -233,16 +286,27 @@ function CrmContent() {
             />
           )}
 
-          {protectModalOpen && (
+          <ReserveHousingPreferenceModal
+            open={tab === 'housings' && protectModalOpen}
+            protectRules={protectRuleData}
+            onClose={() => setProtectModalOpen(false)}
+            onSaved={(message) => {
+              setStatusNotice(message);
+              void queryClient.invalidateQueries({ queryKey: ['crm-protect-rules'] });
+            }}
+            onError={setErrorMsg}
+          />
+
+          {tab === 'customers' && protectModalOpen && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
               <form
-                onSubmit={(e) => void handleSaveProtectRules(e)}
-                className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 shadow-2xl text-[12.5px]"
+                onSubmit={(e) => void handleSaveCustomerProtectRules(e)}
+                className="w-full max-w-md space-y-3 rounded-[20px] bg-white p-6 text-[12.5px] shadow-2xl"
               >
                 <h3 className="text-[15.5px] font-semibold text-[#191b2e]">偏好设置</h3>
-                {modalError && (
+                {errorMsg && (
                   <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
-                    {modalError}
+                    {errorMsg}
                   </div>
                 )}
                 <div className="grid grid-cols-2 gap-3">
@@ -251,8 +315,13 @@ function CrmContent() {
                     <input
                       type="number"
                       min={1}
-                      value={protectForm.privateProtectDays}
-                      onChange={(e) => setProtectForm({ ...protectForm, privateProtectDays: Number(e.target.value || 15) })}
+                      value={customerProtectForm.privateProtectDays}
+                      onChange={(e) =>
+                        setCustomerProtectForm({
+                          ...customerProtectForm,
+                          privateProtectDays: Number(e.target.value || 15),
+                        })
+                      }
                       className="h-[34px] w-full rounded border border-[#dce4ec] px-2.5 font-mono"
                     />
                   </label>
@@ -261,9 +330,12 @@ function CrmContent() {
                     <input
                       type="number"
                       min={1}
-                      value={protectForm.autoReleasePublicDays}
+                      value={customerProtectForm.autoReleasePublicDays}
                       onChange={(e) =>
-                        setProtectForm({ ...protectForm, autoReleasePublicDays: Number(e.target.value || 30) })
+                        setCustomerProtectForm({
+                          ...customerProtectForm,
+                          autoReleasePublicDays: Number(e.target.value || 30),
+                        })
                       }
                       className="h-[34px] w-full rounded border border-[#dce4ec] px-2.5 font-mono"
                     />
@@ -274,9 +346,12 @@ function CrmContent() {
                   <input
                     type="number"
                     min={1}
-                    value={protectForm.maxPrivateCustomersPerStaff}
+                    value={customerProtectForm.maxPrivateCustomersPerStaff}
                     onChange={(e) =>
-                      setProtectForm({ ...protectForm, maxPrivateCustomersPerStaff: Number(e.target.value || 50) })
+                      setCustomerProtectForm({
+                        ...customerProtectForm,
+                        maxPrivateCustomersPerStaff: Number(e.target.value || 50),
+                      })
                     }
                     className="h-[34px] w-full rounded border border-[#dce4ec] px-2.5 font-mono"
                   />
@@ -284,16 +359,26 @@ function CrmContent() {
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
-                    checked={protectForm.reserveHousingRequireAudit}
-                    onChange={(e) => setProtectForm({ ...protectForm, reserveHousingRequireAudit: e.target.checked })}
+                    checked={customerProtectForm.reserveHousingRequireAudit}
+                    onChange={(e) => {
+                      setCustomerProtectForm({
+                        ...customerProtectForm,
+                        reserveHousingRequireAudit: e.target.checked,
+                      });
+                    }}
                   />
                   <span>储备房源转正式房源前强制走拿房审批流</span>
                 </label>
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
-                    checked={protectForm.preventDuplicatePhone}
-                    onChange={(e) => setProtectForm({ ...protectForm, preventDuplicatePhone: e.target.checked })}
+                    checked={customerProtectForm.preventDuplicatePhone}
+                    onChange={(e) =>
+                      setCustomerProtectForm({
+                        ...customerProtectForm,
+                        preventDuplicatePhone: e.target.checked,
+                      })
+                    }
                   />
                   <span>启用手机号盲索引跨门店撞单查重提醒</span>
                 </label>
@@ -301,7 +386,11 @@ function CrmContent() {
                   <button type="button" onClick={() => setProtectModalOpen(false)} className="mw-btn-secondary px-3.5 py-2">
                     取消
                   </button>
-                  <button type="submit" className="mw-btn-primary px-4 py-2 font-medium">
+                  <button
+                    type="submit"
+                    disabled={!protectRuleData}
+                    className="mw-btn-primary px-4 py-2 font-medium disabled:opacity-50"
+                  >
                     保存规则
                   </button>
                 </div>
