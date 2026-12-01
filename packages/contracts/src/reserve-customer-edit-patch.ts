@@ -149,8 +149,8 @@ export function buildReserveCustomerEditPatch(
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {};
 
-  if (form.clientSurname.trim() !== baseline.clientSurname.trim()) {
-    body.clientSurname = form.clientSurname.trim();
+  if (form.clientSurname !== baseline.clientSurname) {
+    body.clientSurname = form.clientSurname;
   }
   const salutation = form.salutation.trim() || null;
   const baseSalutation = baseline.salutation.trim() || null;
@@ -212,8 +212,7 @@ export function buildReserveCustomerEditPatch(
     body.remark = form.remark.trim() ? form.remark.trim() : null;
   }
 
-  const phone = form.phone.trim();
-  if (phone) body.phone = phone;
+  if (form.phone) body.phone = form.phone;
 
   return body;
 }

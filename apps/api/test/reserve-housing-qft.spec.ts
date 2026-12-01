@@ -1205,3 +1205,74 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(raw.expectedPrice?.toString()).toBe('1800');
   });
 });
+
+describe('储备房源编辑业主姓名中的普通空格', () => {
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let token: string;
+  const url = '/api/v1/crm/reserve-housings';
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    token = login.json().data.tokens.accessToken;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('中间的普通空格原样入库，非法姓名返回 400 且保留已保存的姓名', async () => {
+    const headers = { authorization: `Bearer ${token}` };
+    const created = await app.inject({
+      method: 'POST',
+      url,
+      headers,
+      payload: {
+        storeId: DEMO_IDS.storePudong,
+        businessType: 'WHOLE',
+        propertyAddress: `测试-勿用 姓名编辑 ${randomUUID()}`,
+        ownerSurname: '李明',
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json().data as { id: string };
+    try {
+      const readName = () => prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.findUniqueOrThrow({ where: { id }, select: { ownerSurname: true } }),
+      );
+      const patchName = (ownerSurname: string) => app.inject({
+        method: 'PATCH', url: `${url}/${id}`, headers, payload: { ownerSurname },
+      });
+      const ownerSurname = '测试-勿用 张三';
+      const updated = await patchName(ownerSurname);
+      expect(updated.statusCode, updated.body).toBe(200);
+      expect(await readName()).toEqual({ ownerSurname });
+
+      for (const invalidName of [
+        ` ${ownerSurname}`,
+        `${ownerSurname} `,
+        '测试-勿用\u00a0张三',
+        '测试-勿用\u3000张三',
+        '张\u007f三',
+        '张\u0001三',
+        '张\u2060三',
+        '王* *',
+      ]) {
+        const rejected = await patchName(invalidName);
+        expect(rejected.statusCode, JSON.stringify(invalidName)).toBe(400);
+        expect(await readName()).toEqual({ ownerSurname });
+      }
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveHousing.delete({ where: { id } }));
+    }
+  });
+});

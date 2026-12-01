@@ -21,7 +21,7 @@ import {
 } from '../../common/data-scope.helper';
 import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
-import { assertWritablePhone } from '../../common/zod-validation.pipe';
+import { assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import type { TenantContext } from '../../common/tenant.context';
@@ -1003,6 +1003,7 @@ export class LeasingSubmenusService {
       remark?: string | null;
     },
   ) {
+    assertWritableContactName(input.contactName, '联系人姓名');
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.supplier.findFirst({ where: { id, deletedAt: null } });
       if (!existing) {
@@ -1181,6 +1182,7 @@ export class LeasingSubmenusService {
       remark?: string | null;
     },
   ) {
+    assertWritableContactName(input.workerName, '工人姓名');
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.supplierWorker.findFirst({
         where: { id: workerId, supplierId, deletedAt: null },

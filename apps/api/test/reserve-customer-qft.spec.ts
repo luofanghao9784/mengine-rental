@@ -2998,3 +2998,87 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
   });
 
 });
+
+describe('储备客源编辑拒绝控制字符和拆开的掩码', () => {
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let token: string;
+  let customerId: string | undefined;
+  const url = '/api/v1/crm/reserve-customers';
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.statusCode).toBe(200);
+    token = login.json().data.tokens.accessToken;
+  });
+
+  afterAll(async () => {
+    try {
+      if (customerId) {
+        await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.reserveCustomer.deleteMany({ where: { id: customerId } }),
+        );
+      }
+    } finally {
+      await app?.close();
+    }
+  });
+
+  it('非法电话或姓名返回 400，每次都保留原姓名、密文、哈希、去重键和掩码', async () => {
+    const phone = `139${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+    const created = await app.inject({
+      method: 'POST',
+      url,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { storeId: DEMO_IDS.storePudong, clientSurname: '王明', phone },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id = created.json().data.id as string;
+    customerId = id;
+    const readContact = () => prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.reserveCustomer.findUniqueOrThrow({
+        where: { id },
+        select: { clientSurname: true, phoneEncrypted: true, phoneHash: true, phoneDedupeKey: true, phoneMasked: true },
+      }),
+    );
+    const before = await readContact();
+    expect(decryptPii(before.phoneEncrypted!)).toBe(phone);
+    expect(before.phoneHash).toBe(hmacBlindIndex(phone));
+
+    const invalidContacts = [
+      ...['\u007f', '\u0001', '\u009f'].flatMap((character) => [
+        { phone: character },
+        { phone: `${phone}${character}` },
+        { clientSurname: character },
+        { clientSurname: `李${character}明` },
+      ]),
+      { phone: `\t${phone}` },
+      { phone: `${phone}\u2060` },
+      { phone: `\u3000${phone}` },
+      { phone: `${phone.slice(0, 3)} ${phone.slice(3)}` },
+      { clientSurname: '\t李明' },
+      { clientSurname: '李\u2060明' },
+      { clientSurname: '李\u3000明' },
+      { clientSurname: '王* *' },
+      { phone: before.phoneMasked!.replace('****', '**\u007f**') },
+    ];
+    for (const payload of invalidContacts) {
+      const rejected = await app.inject({
+        method: 'PATCH',
+        url: `${url}/${id}`,
+        headers: { authorization: `Bearer ${token}` },
+        payload,
+      });
+      expect(rejected.statusCode, JSON.stringify(payload)).toBe(400);
+      expect(await readContact()).toStrictEqual(before);
+    }
+  });
+});

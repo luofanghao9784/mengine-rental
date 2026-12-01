@@ -4,7 +4,7 @@ import {
   isReserveCustomerForbiddenStorageValue,
   normalizeReserveCustomerStorageCompareValue,
 } from './reserve-customer-display';
-import { reserveCustomerSurnameUpdateError } from './reserve-customer-storage-guard';
+import { reserveCustomerPhoneUpdateError, reserveCustomerSurnameUpdateError } from './reserve-customer-storage-guard';
 import { BusinessTypeSchema, nonNegativeMoneySchema, uuidSchema } from './schemas';
 
 /**
@@ -426,12 +426,12 @@ export type CreateReserveCustomerRequest = z.infer<typeof CreateReserveCustomerR
 export const UpdateReserveCustomerRequestSchema = z
   .object({
     clientSurname: z.string().max(64).superRefine((raw, ctx) => {
-      const message = reserveCustomerSurnameUpdateError(normalizeReserveCustomerStorageCompareValue(raw));
+      const message = reserveCustomerSurnameUpdateError(raw);
       if (message) ctx.addIssue({ code: z.ZodIssueCode.custom, message });
     }).optional(),
     salutation: z.string().max(24).nullable().optional(),
     phone: z.string().max(64).superRefine((raw, ctx) => {
-      const message = phoneWriteError(raw, normalizeReserveCustomerStorageCompareValue(raw));
+      const message = reserveCustomerPhoneUpdateError(raw);
       if (message) ctx.addIssue({ code: z.ZodIssueCode.custom, message });
     }).optional(),
     seekRentAddress: z.string().max(255).nullable().optional(),

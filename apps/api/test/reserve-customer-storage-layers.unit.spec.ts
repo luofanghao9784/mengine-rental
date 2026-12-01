@@ -583,3 +583,31 @@ describe('占位文案 trim / 零宽（N22）', () => {
     expect(parsed.success).toBe(false);
   });
 });
+
+describe('储备客源编辑姓名中的普通空格', () => {
+  it.each(['测试-勿用 张三', '测试-勿用  张三'])('保留姓名中间的普通空格 %j', (clientSurname) => {
+    expect(UpdateReserveCustomerRequestSchema.parse({ clientSurname }).clientSurname).toBe(clientSurname);
+    expect(reserveCustomerUpdateHasForbiddenStorage({ clientSurname })).toBe(false);
+  });
+
+  it.each([
+    ' 张三',
+    '张三 ',
+    '张\u00a0三',
+    '张\u3000三',
+    '张\u007f三',
+    '张\u0001三',
+    '张\u2060三',
+    '王* *',
+  ])('拒绝姓名 %j，服务不进入写入事务', async (clientSurname) => {
+    const withTenant = vi.fn();
+    const service: CrmService = Object.assign(Object.create(CrmService.prototype), { prisma: { withTenant } });
+    expect(UpdateReserveCustomerRequestSchema.safeParse({ clientSurname }).success).toBe(false);
+    expect(reserveCustomerUpdateHasForbiddenStorage({ clientSurname })).toBe(true);
+    await expect(service.updateReserveCustomer(TENANT, 'customer-id', { clientSurname })).rejects.toMatchObject({
+      status: 400,
+      errorCode: ERROR_CODES.VALIDATION_ERROR,
+    });
+    expect(withTenant).not.toHaveBeenCalled();
+  });
+});

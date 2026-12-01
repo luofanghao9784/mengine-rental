@@ -193,8 +193,8 @@ export default function SuppliersPage() {
           body: {
             supplierName: supplierForm.supplierName.trim(),
             supplierType: supplierForm.supplierType,
-            contactName: supplierForm.contactName.trim(),
-            ...(supplierForm.contactPhone.trim() ? { contactPhone: supplierForm.contactPhone.trim() } : {}),
+            ...(supplierForm.contactName !== editingSupplier.contactName ? { contactName: supplierForm.contactName } : {}),
+            ...(supplierForm.contactPhone ? { contactPhone: supplierForm.contactPhone } : {}),
             address: supplierForm.address.trim() || null,
             settlementBankName: supplierForm.settlementBankName.trim() || null,
             settlementAccountName: supplierForm.settlementAccountName.trim() || null,
@@ -320,8 +320,8 @@ export default function SuppliersPage() {
         await apiRequest(`/api/v1/suppliers/${detailSupplierId}/workers/${editingWorker.id}`, {
           method: 'PATCH',
           body: {
-            workerName: workerForm.workerName.trim(),
-            ...(workerForm.workerPhone.trim() ? { workerPhone: workerForm.workerPhone.trim() } : {}),
+            ...(workerForm.workerName !== editingWorker.workerName ? { workerName: workerForm.workerName } : {}),
+            ...(workerForm.workerPhone ? { workerPhone: workerForm.workerPhone } : {}),
             skillTags,
             isEnabled: workerForm.isEnabled,
             remark: workerForm.remark.trim() || null,

@@ -1,19 +1,44 @@
-import { hasUnsupportedContactUpdateCharacters, isMaskedPlaceholder, phoneWriteError } from './masked-placeholder';
+import {
+  contactNameUpdateError,
+  hasUnsupportedContactUpdateCharacters,
+  phoneWriteError,
+  UNSUPPORTED_PHONE_UPDATE_MESSAGE,
+} from './masked-placeholder';
 import {
   findForbiddenReserveCustomerStorageFields,
   normalizeReserveCustomerStorageCompareValue,
 } from './reserve-customer-display';
 import type { CreateReserveCustomerRequest, UpdateReserveCustomerRequest } from './schemas-reserve-customer';
 
+const INTERNATIONAL_LANDLINE = /^\+\d{1,3} \d{1,4}-\d+$/;
+const UNSUPPORTED_RESERVE_CUSTOMER_PHONE_CHARACTER = /[\p{Cc}\p{White_Space}]/u;
+
 /** 与 schema 必填校验同一口径：去零宽字符并 trim 后为空即视为纯空白。 */
 function isBlankReserveCustomerRequiredValue(value: string | null | undefined): boolean {
   return typeof value === 'string' && normalizeReserveCustomerStorageCompareValue(value) === '';
 }
 
-export function reserveCustomerSurnameUpdateError(storageValue: string): string | undefined {
-  if (storageValue === '') return '客户姓名不能只包含空白字符';
-  if (hasUnsupportedContactUpdateCharacters(storageValue)) return '客户姓名含不支持的空白或不可见字符，请重新输入';
-  if (isMaskedPlaceholder(storageValue)) return '客户姓名为脱敏占位，不能写回';
+export function reserveCustomerSurnameUpdateError(value: string): string | undefined {
+  return contactNameUpdateError(value, '客户姓名');
+}
+
+/**
+ * 旧国际座机格式允许国家码后有一个普通空格。原串含首尾空格或会被去掉的格式字符时，
+ * 服务层还需检查历史原号及防撞单，不能直接当作新号写入。
+ */
+export function reserveCustomerPhoneUpdateError(
+  value: string,
+  storageValue = normalizeReserveCustomerStorageCompareValue(value),
+): string | undefined {
+  const message = phoneWriteError(value);
+  if (message) return message;
+  const storageValueToCheck = INTERNATIONAL_LANDLINE.test(storageValue) ? storageValue.replace(' ', '') : storageValue;
+  if (
+    UNSUPPORTED_RESERVE_CUSTOMER_PHONE_CHARACTER.test(value.replaceAll(' ', '')) ||
+    hasUnsupportedContactUpdateCharacters(storageValueToCheck)
+  ) {
+    return UNSUPPORTED_PHONE_UPDATE_MESSAGE;
+  }
 }
 
 /** 与 crm.service 一致的录入字段占位校验（service 层单测入口，N21）。 */
@@ -48,7 +73,8 @@ export function reserveCustomerCreateHasForbiddenStorage(input: CreateReserveCus
 /** 与 crm.service 一致的编辑字段占位校验（service 层单测入口，N21）。 */
 export function reserveCustomerUpdateHasForbiddenStorage(input: UpdateReserveCustomerRequest): boolean {
   return (
-    (input.phone !== undefined && phoneWriteError(input.phone) !== undefined) ||
+    (input.phone !== undefined && reserveCustomerPhoneUpdateError(input.phone) !== undefined) ||
+    (input.clientSurname !== undefined && reserveCustomerSurnameUpdateError(input.clientSurname) !== undefined) ||
     findForbiddenReserveCustomerStorageFields([
       { path: 'purposeCode', value: input.purposeCode },
       { path: 'sourceChannelCode', value: input.sourceChannelCode },
