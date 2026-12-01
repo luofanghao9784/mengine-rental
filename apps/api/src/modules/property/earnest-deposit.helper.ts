@@ -1,10 +1,16 @@
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
 import { toDecimal, toMoneyStr } from '@mengine/domain-rules';
-import type { Prisma } from '@mengine/database';
+import type { FinanceBill, Prisma } from '@mengine/database';
 import { DomainHttpException } from '../../common/http-envelope';
+import { updateBillBalance } from '../finance/bill-balance';
 
 const DEDUCTIBLE_EARNEST_BILL_STATUSES = new Set(['PENDING', 'PARTIAL', 'SETTLED']);
+
+type EarnestReceivable = Pick<
+  FinanceBill,
+  'id' | 'receivableAmount' | 'realAmount' | 'billStatus' | 'isBadDebt' | 'version'
+>;
 
 /**
  * 定金应收（DEPOSIT_EARNEST + RECEIVABLE）的归属必须以账单身份为准。
@@ -15,7 +21,7 @@ const DEDUCTIBLE_EARNEST_BILL_STATUSES = new Set(['PENDING', 'PARTIAL', 'SETTLED
 export async function findActiveEarnestReceivableBillsInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
-): Promise<Array<{ id: string; receivableAmount: Prisma.Decimal; billStatus: string }>> {
+): Promise<EarnestReceivable[]> {
   return tx.financeBill.findMany({
     where: {
       roomId,
@@ -24,7 +30,7 @@ export async function findActiveEarnestReceivableBillsInTx(
       tradeDirection: 'RECEIVABLE',
       billStatus: { not: 'CANCELLED' },
     },
-    select: { id: true, receivableAmount: true, billStatus: true },
+    select: { id: true, receivableAmount: true, realAmount: true, billStatus: true, isBadDebt: true, version: true },
     orderBy: { id: 'asc' },
   });
 }
@@ -33,7 +39,7 @@ export async function resolveCurrentEarnestReceivableInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
   { rejectAmbiguous = true }: { rejectAmbiguous?: boolean } = {},
-): Promise<{ id: string; receivableAmount: Prisma.Decimal; billStatus: string } | null> {
+): Promise<EarnestReceivable | null> {
   const bills = await findActiveEarnestReceivableBillsInTx(tx, roomId);
   if (bills.length === 0) return null;
   if (bills.length > 1) {
@@ -158,14 +164,14 @@ export async function assertEarnestRefundWithinRefundableInTx(
 /**
  * 退款成功后的定金应收处理：
  * - 已用额 > 0：只按本次实际退款额扣减原应收和明细应收，保留尚未抵扣/尚未退还的余额，
- *   不改写原单实收（原收款流水仍应与原实收一致）；已用部分继续留在原应收上作为核销依据。
+ *   已用部分继续留在原应收上，欠款按退款后应收减去原单实收计算。
  *   房间仍有在途抵扣合同时不释放。
  * - 已用额 = 0：沿用原行为整单作废，并仅在房间仍为 RESERVED 时释放为空房。
  */
 export async function applyEarnestRefundAccountingInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
-  earnestBill: { id: string; receivableAmount: Prisma.Decimal },
+  earnestBill: EarnestReceivable,
   refundable: EarnestRefundableAmount,
   refundAmount: Prisma.Decimal | string,
 ): Promise<'RETAINED' | 'CANCELLED'> {
@@ -175,13 +181,14 @@ export async function applyEarnestRefundAccountingInTx(
 
     const nextReceivable = refundable.receivableAmount.minus(requested);
     const safeReceivable = nextReceivable.isNegative() ? toDecimal(0) : nextReceivable;
-    const currentBill = await tx.financeBill.findFirst({
-      where: { id: earnestBill.id },
-      select: { realAmount: true },
-    });
-    const nextDebt = safeReceivable.minus(currentBill?.realAmount ?? toDecimal(0));
+    const nextDebt = safeReceivable.minus(earnestBill.realAmount);
     const safeDebt = nextDebt.isNegative() ? toDecimal(0) : nextDebt;
-    const settled = safeReceivable.eq(refundable.usedAmount) || safeDebt.isZero();
+    let billStatus = earnestBill.billStatus;
+    if (earnestBill.isBadDebt) {
+      billStatus = 'BAD_DEBT';
+    } else if (DEDUCTIBLE_EARNEST_BILL_STATUSES.has(billStatus)) {
+      billStatus = safeDebt.isZero() ? 'SETTLED' : earnestBill.realAmount.gt(0) ? 'PARTIAL' : 'PENDING';
+    }
     const firstItem = await tx.financeBillItem.findFirst({
       where: { billId: earnestBill.id },
       orderBy: { id: 'asc' },
@@ -195,15 +202,11 @@ export async function applyEarnestRefundAccountingInTx(
       });
     }
     // 只减本次退款额；原单实收保持原收款流水口径，不退足剩余额时未退余额仍可继续退。
-    await tx.financeBill.update({
-      where: { id: earnestBill.id },
-      data: {
-        receivableAmount: toMoneyStr(safeReceivable),
-        debtAmount: settled ? '0.00' : toMoneyStr(safeDebt),
-        billStatus: settled ? 'SETTLED' : 'PENDING',
-        isInvalid: false,
-        version: { increment: 1 },
-      },
+    await updateBillBalance(tx, earnestBill, {
+      receivableAmount: toMoneyStr(safeReceivable),
+      debtAmount: toMoneyStr(safeDebt),
+      billStatus,
+      isInvalid: false,
     });
     return 'RETAINED';
   }
