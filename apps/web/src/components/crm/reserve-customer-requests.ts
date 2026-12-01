@@ -156,7 +156,7 @@ export const RESERVE_CUSTOMER_REQUIRED_FIELDS: Array<{
 }> = [
   { label: '店面', isFilled: (f) => Boolean(f.storeId) },
   { label: '业务员', isFilled: (f) => Boolean(f.salesmanMemberId) },
-  { label: '客户姓氏', isFilled: (f) => hasReserveCustomerText(f.clientSurname) },
+  { label: '客户姓氏', isFilled: (f) => hasReserveCustomerText(f.clientSurname) && !isContactDisplayPlaceholder(f.clientSurname) },
   { label: '电话号码', isFilled: (f) => Boolean(f.phone) && !isContactDisplayPlaceholder(f.phone) },
   { label: '求租类型', isFilled: (f) => Boolean(f.rentScope) },
   { label: '需求户型', isFilled: (f) => Boolean(f.layoutRooms) },
@@ -176,7 +176,7 @@ export const RESERVE_CUSTOMER_BUY_REQUIRED_FIELDS: Array<{
 }> = [
   { label: '店面', isFilled: (f) => Boolean(f.storeId) },
   { label: '业务员', isFilled: (f) => Boolean(f.salesmanMemberId) },
-  { label: '客户姓氏', isFilled: (f) => hasReserveCustomerText(f.clientSurname) },
+  { label: '客户姓氏', isFilled: (f) => hasReserveCustomerText(f.clientSurname) && !isContactDisplayPlaceholder(f.clientSurname) },
   { label: '联系电话', isFilled: (f) => Boolean(f.phone) && !isContactDisplayPlaceholder(f.phone) },
   { label: '客户来源', isFilled: (f) => Boolean(f.sourceChannelCode && f.sourceChannelCode !== RESERVE_CUSTOMER_SOURCE_FORM_DEFAULT && hasReserveCustomerText(f.sourceChannelCode)) },
   { label: '求购房型', isFilled: (f) => hasReserveCustomerText(f.buyHouseType) },

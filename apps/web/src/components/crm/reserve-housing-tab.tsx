@@ -360,7 +360,7 @@ export function ReserveHousingTab({
           plateType: formPlateType,
           mode: formMode,
         },
-        { expectedPriceUnchanged },
+        { expectedPriceUnchanged, originalOwnerSurname: editTarget?.ownerSurname },
       );
       if (formMode === 'edit' && editTarget) {
         const { ownerSurname, ownerPhone } = formState;

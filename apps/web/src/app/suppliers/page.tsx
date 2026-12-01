@@ -181,6 +181,20 @@ export default function SuppliersPage() {
       setModalError('请填写供应商名称和联系人');
       return;
     }
+    const contactNameChanged = supplierForm.contactName !== editingSupplier?.contactName;
+    const bankNameChanged = supplierForm.settlementBankName !== (editingSupplier?.settlementBankName ?? '');
+    const accountNameChanged = supplierForm.settlementAccountName !== (editingSupplier?.settlementAccountName ?? '');
+    if (contactNameChanged && isContactDisplayPlaceholder(supplierForm.contactName)) {
+      setModalError('请填写完整的联系人姓名');
+      return;
+    }
+    if (
+      (bankNameChanged && isContactDisplayPlaceholder(supplierForm.settlementBankName)) ||
+      (accountNameChanged && isContactDisplayPlaceholder(supplierForm.settlementAccountName))
+    ) {
+      setModalError('请填写完整的收款户名和开户行');
+      return;
+    }
     if (isContactDisplayPlaceholder(supplierForm.contactPhone)) {
       setModalError('请填写完整的负责人电话');
       return;
@@ -201,11 +215,11 @@ export default function SuppliersPage() {
           body: {
             supplierName: supplierForm.supplierName.trim(),
             supplierType: supplierForm.supplierType,
-            ...(supplierForm.contactName !== editingSupplier.contactName ? { contactName: supplierForm.contactName } : {}),
+            ...(contactNameChanged ? { contactName: supplierForm.contactName } : {}),
             ...(supplierForm.contactPhone ? { contactPhone: supplierForm.contactPhone } : {}),
             address: supplierForm.address.trim() || null,
-            settlementBankName: supplierForm.settlementBankName.trim() || null,
-            settlementAccountName: supplierForm.settlementAccountName.trim() || null,
+            ...(bankNameChanged ? { settlementBankName: supplierForm.settlementBankName.trim() || null } : {}),
+            ...(accountNameChanged ? { settlementAccountName: supplierForm.settlementAccountName.trim() || null } : {}),
             ...(supplierForm.settlementAccount.trim()
               ? { settlementAccount: supplierForm.settlementAccount.trim() }
               : {}),
@@ -313,6 +327,11 @@ export default function SuppliersPage() {
       setModalError('请填写工人姓名');
       return;
     }
+    const workerNameChanged = workerForm.workerName !== editingWorker?.workerName;
+    if (workerNameChanged && isContactDisplayPlaceholder(workerForm.workerName)) {
+      setModalError('请填写完整的工人姓名');
+      return;
+    }
     if (isContactDisplayPlaceholder(workerForm.workerPhone)) {
       setModalError('请填写完整的工人电话');
       return;
@@ -332,7 +351,7 @@ export default function SuppliersPage() {
         await apiRequest(`/api/v1/suppliers/${detailSupplierId}/workers/${editingWorker.id}`, {
           method: 'PATCH',
           body: {
-            ...(workerForm.workerName !== editingWorker.workerName ? { workerName: workerForm.workerName } : {}),
+            ...(workerNameChanged ? { workerName: workerForm.workerName } : {}),
             ...(workerForm.workerPhone ? { workerPhone: workerForm.workerPhone } : {}),
             skillTags,
             isEnabled: workerForm.isEnabled,

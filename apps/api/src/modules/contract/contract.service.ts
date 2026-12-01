@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { AUTH_CODES, ERROR_CODES, type ContractTabStatus } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, isContactDisplayPlaceholder, type ContractTabStatus } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   addMoney,
@@ -109,6 +109,37 @@ function sumOtherDeposits(rows: Array<{ costMethod?: number; costMoney?: string 
     total = total.plus(toDecimal(row.costMoney ?? '0'));
   }
   return toMoneyStr(total);
+}
+
+function assertTenantPiiWritable(rawInput: Partial<Record<
+  'name' | 'counterpartyName' | 'phone' | 'counterpartyPhone' | 'otherPhone' | 'idCard' | 'counterpartyIdNumber' |
+  'idAddress' | 'refundAccount' | 'refundBank' | 'enterpriseInfo', unknown
+>>): void {
+  assertNoMaskedValue(rawInput.name ?? rawInput.counterpartyName, '租客姓名/名称');
+  assertNoMaskedValue(rawInput.phone ?? rawInput.counterpartyPhone, '联系电话');
+  assertNoMaskedValue(rawInput.otherPhone, '备用电话');
+  assertNoMaskedValue(rawInput.idCard ?? rawInput.counterpartyIdNumber, '证件号码');
+  assertNoMaskedValue(rawInput.idAddress, '证件地址');
+  assertNoMaskedValue(rawInput.refundAccount, '退费账号');
+  if (typeof rawInput.refundBank === 'string') {
+    assertNoMaskedValue(rawInput.refundBank, '退费开户行');
+  }
+  if (rawInput.refundBank && typeof rawInput.refundBank === 'object') {
+    const rb = rawInput.refundBank as Record<string, unknown>;
+    assertNoMaskedValue(rb.transferAccounts, '收款/退费户名');
+    assertNoMaskedValue(rb.accountName, '收款/退费户名');
+    assertNoMaskedValue(rb.accountNumber, '银行卡号');
+    assertNoMaskedValue(rb.transferBank, '开户银行');
+  }
+  if (rawInput.enterpriseInfo && typeof rawInput.enterpriseInfo === 'object') {
+    const ei = rawInput.enterpriseInfo as Record<string, unknown>;
+    assertNoMaskedValue(ei.companyName, '企业名称');
+    assertNoMaskedValue(ei.businessLicenseNo, '营业执照号');
+    assertNoMaskedValue(ei.legalPersonName, '法人姓名');
+    assertNoMaskedValue(ei.legalPersonIdCard, '法人证件号');
+    assertNoMaskedValue(ei.operatorName, '经办人姓名');
+    assertNoMaskedValue(ei.operatorIdCard, '经办人证件号');
+  }
 }
 
 function maskIdCard(val: string): string {
@@ -2011,6 +2042,12 @@ export class ContractService {
 
   async createContract(tenant: TenantContext, rawInput: Record<string, unknown>) {
     const input = normalizeTenantCreateInput(rawInput);
+    assertTenantPiiWritable(input);
+    for (const row of input.cohabitants) {
+      assertNoMaskedValue(row.name, '同住人姓名');
+      assertNoMaskedValue(row.phone, '同住人电话');
+      assertNoMaskedValue(row.idNumber, '同住人证件号');
+    }
     if (input.rentType === 'TENANT_RECEIVABLE' && input.reservedCustomerId) {
       assertHasAnyContractPermission(tenant, [AUTH_CODES.LEASE_HOUSING_VIEW], '缺少客源查看权限');
     }
@@ -2393,31 +2430,7 @@ export class ContractService {
       const nextStart = rawInput.leaseStarttime ?? rawInput.contractStart;
       const nextEnd = rawInput.leaseEndtime ?? rawInput.contractEnd;
 
-      // GAP-02: Reject masked placeholder values ('*' / '***') so masked views never overwrite real PII
-      assertNoMaskedValue(nextName, '租客姓名/名称');
-      assertNoMaskedValue(nextPhone, '联系电话');
-      assertNoMaskedValue(rawInput.otherPhone, '备用电话');
-      assertNoMaskedValue(nextIdCard, '证件号码');
-      assertNoMaskedValue(rawInput.refundAccount, '退费账号');
-      if (typeof rawInput.refundBank === 'string') {
-        assertNoMaskedValue(rawInput.refundBank, '退费开户行');
-      }
-      if (rawInput.refundBank && typeof rawInput.refundBank === 'object') {
-        const rb = rawInput.refundBank as Record<string, unknown>;
-        assertNoMaskedValue(rb.transferAccounts, '收款/退费户名');
-        assertNoMaskedValue(rb.accountName, '收款/退费户名');
-        assertNoMaskedValue(rb.accountNumber, '银行卡号');
-        assertNoMaskedValue(rb.transferBank, '开户银行');
-      }
-      if (rawInput.enterpriseInfo && typeof rawInput.enterpriseInfo === 'object') {
-        const ei = rawInput.enterpriseInfo as Record<string, unknown>;
-        assertNoMaskedValue(ei.companyName, '企业名称');
-        assertNoMaskedValue(ei.businessLicenseNo, '营业执照号');
-        assertNoMaskedValue(ei.legalPersonName, '法人姓名');
-        assertNoMaskedValue(ei.legalPersonIdCard, '法人证件号');
-        assertNoMaskedValue(ei.operatorName, '经办人姓名');
-        assertNoMaskedValue(ei.operatorIdCard, '经办人证件号');
-      }
+      assertTenantPiiWritable(rawInput);
       if (rawInput.salesmanMemberId !== undefined) {
         assertOptionalUuid(rawInput.salesmanMemberId, 'salesmanMemberId');
       }
@@ -2747,7 +2760,7 @@ export class ContractService {
               '同住人姓名不能为空',
             );
           }
-          assertNoMaskedValue(name, '同住人姓名');
+          assertNoMaskedValue(c.name, '同住人姓名');
 
           let phoneMasked: string | null;
           if (
@@ -2758,7 +2771,7 @@ export class ContractService {
             phoneMasked = null;
           } else if (typeof c.phone === 'string') {
             const trimmedPhone = c.phone.trim();
-            if (trimmedPhone.includes('*')) {
+            if (isContactDisplayPlaceholder(c.phone)) {
               if (prev && typeof prev.phoneMasked === 'string' && trimmedPhone === prev.phoneMasked) {
                 phoneMasked = prev.phoneMasked;
               } else {
@@ -2790,7 +2803,7 @@ export class ContractService {
             idNumberMasked = null;
           } else if (typeof c.idNumber === 'string') {
             const trimmedId = c.idNumber.trim();
-            if (trimmedId.includes('*')) {
+            if (isContactDisplayPlaceholder(c.idNumber)) {
               if (prev && typeof prev.idNumberMasked === 'string' && trimmedId === prev.idNumberMasked) {
                 idNumberMasked = prev.idNumberMasked;
               } else {

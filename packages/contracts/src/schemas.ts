@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import { isContactDisplayPlaceholder } from './masked-placeholder';
+
+/** 为接收明文的写入 DTO 保留原有长度和可空规则。 */
+export function writablePii(schema: z.ZodString) {
+  return schema.refine((value) => !isContactDisplayPlaceholder(value), '不能写回展示或脱敏占位');
+}
 
 export const uuidSchema = z.string().uuid();
 const DECIMAL_MONEY_ERROR = '金额格式不正确，请输入有效数字（最多保留两位小数，如 1888 或 1888.00）';
@@ -210,8 +216,8 @@ export const CreateStoreGroupRequestSchema = z.object({
   groupName: z.string().min(1).max(120),
 });
 export const CreateMemberRequestSchema = z.object({
-  phone: z.string().min(6).max(32),
-  realName: z.string().min(1).max(80),
+  phone: writablePii(z.string().min(6).max(32)),
+  realName: writablePii(z.string().min(1).max(80)),
   storeId: uuidSchema,
   groupId: uuidSchema.nullable().optional(),
   positionId: uuidSchema,
@@ -471,9 +477,9 @@ export const CheckoutPreviewQuerySchema = z.object({
 export const ExecuteCheckoutRequestSchema = z.object({
   actualCheckoutDate: dateStringSchema,
   checkoutTypeCode: z.string().min(1).max(64),
-  refundAccountName: z.string().max(120).nullable().optional(),
-  refundBankName: z.string().max(120).nullable().optional(),
-  refundAccountNo: z.string().max(64).nullable().optional(),
+  refundAccountName: writablePii(z.string().max(120)).nullable().optional(),
+  refundBankName: writablePii(z.string().max(120)).nullable().optional(),
+  refundAccountNo: writablePii(z.string().max(64)).nullable().optional(),
   adjustments: z
     .array(
       z.object({
@@ -508,14 +514,14 @@ export const CreateContractTemplateRequestSchema = z.object({
   legalSubjectId: uuidSchema.nullable().optional(),
 });
 export const CreateEnterpriseContractRequestSchema = z.object({
-  enterpriseName: z.string().min(1).max(200),
+  enterpriseName: writablePii(z.string().min(1).max(200)),
   bundleCount: z.number().int().min(1),
   rentPricePerPeriod: decimalMoneySchema,
   depositMoney: decimalMoneySchema.default('0.00'),
   contractStart: dateStringSchema,
   contractEnd: dateStringSchema,
-  contactName: z.string().min(1).max(80),
-  contactPhone: z.string().max(32).optional(),
+  contactName: writablePii(z.string().min(1).max(80)),
+  contactPhone: writablePii(z.string().max(32)).optional(),
 });
 
 // Finance DTOs
@@ -573,13 +579,13 @@ export const CreateLedgerEntryRequestSchema = z.object({
   businessType: z.enum(['WHOLE', 'JOINT', 'CENTRALIZED', 'OTHER']).optional(),
   counterpartyType: z.enum(['TENANT', 'LANDLORD', 'STAFF', 'STORE', 'OTHER']),
   propertyAddress: z.string().min(1).max(255),
-  counterpartyName: z.string().min(1).max(120),
+  counterpartyName: writablePii(z.string().min(1).max(120)),
   storeId: uuidSchema.optional(),
-  phone: z.string().max(32).optional(),
+  phone: writablePii(z.string().max(32)).optional(),
   billPeriodStart: dateStringSchema.nullable().optional(),
   billPeriodEnd: dateStringSchema.nullable().optional(),
-  bankCardNo: z.string().max(64).nullable().optional(),
-  bankName: z.string().max(120).nullable().optional(),
+  bankCardNo: writablePii(z.string().max(64)).nullable().optional(),
+  bankName: writablePii(z.string().max(120)).nullable().optional(),
   settled: z.boolean(),
   tradeDate: dateStringSchema,
   entryDate: dateStringSchema.optional(),
@@ -638,14 +644,14 @@ export const CreateEntrustPayoutRequestSchema = z.object({
 export const CreateWalletRequestSchema = z.object({
   legalSubjectId: uuidSchema,
   walletName: z.string().min(1).max(120),
-  motherMerchantNo: z.string().max(64).nullable().optional(),
-  sonMerchantNo: z.string().max(64).nullable().optional(),
+  motherMerchantNo: writablePii(z.string().max(64)).nullable().optional(),
+  sonMerchantNo: writablePii(z.string().max(64)).nullable().optional(),
   isLedgerEnabled: z.boolean().default(false),
 });
 export const CreateInvoiceRequestSchema = z.object({
   billId: uuidSchema.nullable().optional(),
-  buyerTitle: z.string().min(1).max(200),
-  buyerTaxNo: z.string().min(5).max(64),
+  buyerTitle: writablePii(z.string().min(1).max(200)),
+  buyerTaxNo: writablePii(z.string().min(5).max(64)),
   invoiceType: z.string().min(1).max(32),
   invoiceAmount: decimalMoneySchema,
 });
@@ -697,8 +703,8 @@ export const WorkOrderStatusSchema = z.enum([
 
 // Room actions & delivery assets
 export const RegisterDepositRequestSchema = z.object({
-  counterpartyName: z.string().min(1).max(80),
-  counterpartyPhone: z.string().min(6).max(32),
+  counterpartyName: writablePii(z.string().min(1).max(80)),
+  counterpartyPhone: writablePii(z.string().min(6).max(32)),
   depositAmount: decimalMoneySchema,
   expectedMoveInDate: dateStringSchema,
   helperMemberId: uuidSchema.nullable().optional(),
@@ -744,19 +750,19 @@ export const ExchangeContractRequestSchema = z.object({
 });
 export const SubleaseContractRequestSchema = z.object({
   subleaseDate: dateStringSchema,
-  newTenantName: z.string().min(1).max(80).optional(),
-  newTenantPhone: z.string().min(6).max(32).optional(),
-  newTenantIdNumber: z.string().max(64).nullable().optional(),
+  newTenantName: writablePii(z.string().min(1).max(80)).optional(),
+  newTenantPhone: writablePii(z.string().min(6).max(32)).optional(),
+  newTenantIdNumber: writablePii(z.string().max(64)).nullable().optional(),
   newRentPrice: decimalMoneySchema.optional(),
   newDepositMoney: decimalMoneySchema.optional(),
   markOnly: z.boolean().default(false),
   version: z.number().int().min(1),
 });
 export const CreateBlacklistRequestSchema = z.object({
-  personName: z.string().min(1).max(80),
-  phone: z.string().min(6).max(32),
+  personName: writablePii(z.string().min(1).max(80)),
+  phone: writablePii(z.string().min(6).max(32)),
   idType: z.string().min(1).max(32).default('ID_CARD'),
-  idNumber: z.string().max(64).nullable().optional(),
+  idNumber: writablePii(z.string().max(64)).nullable().optional(),
   gender: z.string().max(16).nullable().optional(),
   reason: z.string().min(2).max(500),
 });
@@ -791,7 +797,7 @@ export const ConvertReserveHousingRequestSchema = z.object({
 export const CreateIotVendorAccountRequestSchema = z.object({
   brandNo: z.string().min(1).max(32),
   accountAlias: z.string().min(1).max(120),
-  credentialPlaceholder: z.string().min(1).max(255).default('clean-room-oauth-token'),
+  credentialPlaceholder: writablePii(z.string().min(1).max(255)).default('clean-room-oauth-token'),
   applicableStoreIds: z.array(uuidSchema).default([]),
 });
 export const CreateSmartDeviceRequestSchema = z.object({
@@ -825,10 +831,10 @@ export const DispatchIotCommandRequestSchema = z
     }
   });
 export const IssueLockPasswordRequestSchema = z.object({
-  holderName: z.string().min(1).max(80),
+  holderName: writablePii(z.string().min(1).max(80)),
   authMode: z.number().int().min(1).max(5).default(1),
   passwordType: z.number().int().min(1).max(3).default(3),
-  passcodePlain: z.string().min(4).max(16).optional(),
+  passcodePlain: writablePii(z.string().min(4).max(16)).optional(),
   contractId: uuidSchema.nullable().optional(),
   validStartAt: z.string().datetime(),
   validEndAt: z.string().datetime(),
@@ -907,7 +913,7 @@ export const PostWorkOrderToFinanceRequestSchema = z.object({
 export const CreateWeChatComplainRequestSchema = z.object({
   roomId: uuidSchema.nullable().optional(),
   complainKind: z.enum(['COMPLAIN', 'SUGGESTION']).default('COMPLAIN'),
-  submitterName: z.string().min(1).max(80),
+  submitterName: writablePii(z.string().min(1).max(80)),
   content: z.string().min(2).max(2000),
 });
 export const HandleWeChatComplainRequestSchema = z.object({
@@ -919,8 +925,8 @@ export const CloseWeChatComplainRequestSchema = z.object({
 export const CreateViewingRequestSchema = z.object({
   roomId: uuidSchema,
   agentMemberId: uuidSchema.nullable().optional(),
-  visitorName: z.string().min(1).max(80),
-  visitorPhone: z.string().min(6).max(32),
+  visitorName: writablePii(z.string().min(1).max(80)),
+  visitorPhone: writablePii(z.string().min(6).max(32)),
   lookingTime: z.string().datetime(),
   timeSlot: z.string().max(32).nullable().optional(),
   allowDirectEnter: z.boolean().default(false),
@@ -935,10 +941,10 @@ export const CreateCheckoutSubleaseRequestSchema = z.object({
   requestType: z.enum(['CHECKOUT', 'SUBLEASE']),
   expectedDate: dateStringSchema,
   reason: z.string().max(500).nullable().optional(),
-  refundAccountName: z.string().max(120).nullable().optional(),
-  refundBankName: z.string().max(120).nullable().optional(),
-  refundBranchName: z.string().max(160).nullable().optional(),
-  refundAccountNo: z.string().max(64).nullable().optional(),
+  refundAccountName: writablePii(z.string().max(120)).nullable().optional(),
+  refundBankName: writablePii(z.string().max(120)).nullable().optional(),
+  refundBranchName: writablePii(z.string().max(160)).nullable().optional(),
+  refundAccountNo: writablePii(z.string().max(64)).nullable().optional(),
 });
 export const ProcessCheckoutSubleaseRequestSchema = z.object({
   status: z.enum(['IN_PROGRESS', 'APPROVED', 'REJECTED']),
@@ -976,9 +982,9 @@ export const AuditPayrollBatchRequestSchema = z.object({
 export const RefundDepositRequestSchema = z.object({
   refundAmount: nonNegativeMoneySchema,
   reason: z.string().min(2).max(255),
-  refundAccountName: z.string().max(120).nullable().optional(),
-  refundBankName: z.string().max(120).nullable().optional(),
-  refundAccountNo: z.string().max(64).nullable().optional(),
+  refundAccountName: writablePii(z.string().max(120)).nullable().optional(),
+  refundBankName: writablePii(z.string().max(120)).nullable().optional(),
+  refundAccountNo: writablePii(z.string().max(64)).nullable().optional(),
 });
 
 export const ExtendContractRequestSchema = z.object({
@@ -1048,7 +1054,7 @@ export const UpsertSmsTemplateRequestSchema = z.object({
 
 export const SimulateSmsRequestSchema = z.object({
   templateCode: z.string().min(1).max(80),
-  recipientPhone: z.string().min(6).max(32),
+  recipientPhone: writablePii(z.string().min(6).max(32)),
   variables: z.record(z.string()).default({}),
 });
 
@@ -1070,8 +1076,8 @@ export const UpsertWechatConfigRequestSchema = z.object({
 export const CreateLandlordFeedbackRequestSchema = z.object({
   housingId: uuidSchema.nullable().optional(),
   storeId: uuidSchema.nullable().optional(),
-  landlordName: z.string().min(1).max(80),
-  landlordPhone: z.string().min(6).max(32),
+  landlordName: writablePii(z.string().min(1).max(80)),
+  landlordPhone: writablePii(z.string().min(6).max(32)),
   category: z.enum(['SETTLEMENT', 'MAINTENANCE', 'CONTRACT', 'SERVICE', 'OTHER']).default('OTHER'),
   content: z.string().min(2).max(2000),
 });
@@ -1280,11 +1286,11 @@ export const CreateRoomDepositRecordRequestSchema = z
     depositAt: z.string().datetime(),
     validUntil: dateStringSchema,
     paymentMode: z.enum(['ONLINE', 'OFFLINE']).default('OFFLINE'),
-    customerName: z.string().min(1).max(80),
+    customerName: writablePii(z.string().min(1).max(80)),
     idType: depositIdTypeSchema,
-    idNumber: z.string().min(1).max(64),
+    idNumber: writablePii(z.string().min(1).max(64)),
     contractStart: dateStringSchema,
-    customerPhone: z.string().min(6).max(32),
+    customerPhone: writablePii(z.string().min(6).max(32)),
     leaseTermCode: depositLeaseTermSchema,
     agreedRent: decimalMoneySchema,
     paymentMethodCode: depositPaymentMethodSchema,
@@ -1312,9 +1318,9 @@ export const CreateRoomQuickAccountingRequestSchema = z.object({
   businessType: z.enum(['WHOLE', 'JOINT', 'CENTRALIZED', 'OTHER']),
   counterpartyType: z.enum(['TENANT', 'LANDLORD', 'STAFF', 'STORE', 'OTHER']),
   propertyAddress: z.string().max(255).optional(),
-  counterpartyName: z.string().min(1).max(120),
+  counterpartyName: writablePii(z.string().min(1).max(120)),
   storeId: uuidSchema,
-  phone: z.string().max(32).optional(),
+  phone: writablePii(z.string().max(32)).optional(),
   billPeriod: z.string().max(32).optional(),
   settled: z.boolean(),
   tradeDate: dateStringSchema,
@@ -1388,7 +1394,7 @@ export const CreateRbacEmployeeRequestSchema = z.object({
   phone: z.string().min(6).max(32),
   idCardNumber: z.string().max(32).nullable().optional(),
   departmentId: uuidSchema.nullable().optional(),
-  infoCardNo: z.string().max(64).nullable().optional(),
+  infoCardNo: writablePii(z.string().max(64)).nullable().optional(),
   positionId: uuidSchema,
   storeId: uuidSchema,
   groupId: uuidSchema.nullable().optional(),
@@ -1403,7 +1409,7 @@ export const UpdateRbacEmployeeRequestSchema = z.object({
   phone: z.string().min(6).max(32).optional(),
   idCardNumber: z.string().max(32).nullable().optional(),
   departmentId: uuidSchema.nullable().optional(),
-  infoCardNo: z.string().max(64).nullable().optional(),
+  infoCardNo: writablePii(z.string().max(64)).nullable().optional(),
   positionId: uuidSchema.optional(),
   storeId: uuidSchema.optional(),
   groupId: uuidSchema.nullable().optional(),
@@ -1451,7 +1457,7 @@ export const BatchImportEmployeesRequestSchema = z.object({
         departmentName: z.string().max(120).optional(),
         positionName: z.string().max(120).optional(),
         storeName: z.string().max(120).optional(),
-        infoCardNo: z.string().max(64).nullable().optional(),
+        infoCardNo: writablePii(z.string().max(64)).nullable().optional(),
         appLoginEnabled: z.boolean().optional(),
       }),
     )
@@ -1538,7 +1544,7 @@ export const UpsertHrDutySchema = z.object({
 
 export const ExecuteHrDutySchema = z.object({
   type: z.enum(['REWARD', 'PENALTY']),
-  memberName: z.string().min(1).max(80),
+  memberName: writablePii(z.string().min(1).max(80)),
   amount: decimalMoneySchema.optional(),
   remark: z.string().max(300).optional(),
 });
@@ -1563,7 +1569,7 @@ export const UpsertHrWarehouseSchema = z.object({
   warehouseCode: z.string().min(1).max(48).optional(),
   warehouseName: z.string().min(1).max(120),
   storeId: uuidSchema.nullable().optional(),
-  managerName: z.string().max(80).nullable().optional(),
+  managerName: writablePii(z.string().max(80)).nullable().optional(),
   address: z.string().max(240).nullable().optional(),
   isActive: z.boolean().default(true),
 });
@@ -1588,7 +1594,7 @@ export const CreateHrWarehouseTxSchema = z.object({
   quantity: z.number().int().positive(),
   targetWarehouseId: uuidSchema.nullable().optional(),
   relatedRoomLabel: z.string().max(160).nullable().optional(),
-  handlerName: z.string().min(1).max(80),
+  handlerName: writablePii(z.string().min(1).max(80)),
   remark: z.string().max(300).nullable().optional(),
 });
 
@@ -1602,8 +1608,8 @@ export const UpsertWechatAnnouncementSchema = z.object({
 });
 
 export const CreateWechatLandlordJoinSchema = z.object({
-  landlordName: z.string().min(1).max(80),
-  phone: z.string().min(6).max(32),
+  landlordName: writablePii(z.string().min(1).max(80)),
+  phone: writablePii(z.string().min(6).max(32)),
   cityName: z.string().max(64).nullable().optional(),
   areaName: z.string().max(80).nullable().optional(),
   communityName: z.string().min(1).max(160),
@@ -1626,7 +1632,7 @@ export const CreateWechatReviewSchema = z.object({
   roomId: uuidSchema.nullable().optional(),
   roomAddress: z.string().min(1).max(200),
   storeId: uuidSchema.nullable().optional(),
-  tenantName: z.string().min(1).max(80),
+  tenantName: writablePii(z.string().min(1).max(80)),
   tenantPhoneMasked: z.string().min(4).max(32).default('138****0000'),
   sceneType: z.enum(['SIGN', 'CHECKIN', 'REPAIR', 'CLEANING', 'CHECKOUT', 'BUTLER']).default('BUTLER'),
   overallScore: z.number().int().min(1).max(5),
@@ -1635,7 +1641,7 @@ export const CreateWechatReviewSchema = z.object({
   professionalScore: z.number().int().min(1).max(5).default(5),
   tags: z.array(z.string().max(40)).default([]),
   comment: z.string().min(1).max(1000),
-  butlerName: z.string().max(80).nullable().optional(),
+  butlerName: writablePii(z.string().max(80)).nullable().optional(),
 });
 
 export const FollowUpWechatReviewSchema = z.object({
@@ -1678,8 +1684,8 @@ export const UpdateCouponCampaignSchema = z.object({
 
 export const IssueCouponSchema = z.object({
   campaignId: uuidSchema,
-  recipientName: z.string().min(1).max(80),
-  recipientPhone: z.string().min(6).max(32),
+  recipientName: writablePii(z.string().min(1).max(80)),
+  recipientPhone: writablePii(z.string().min(6).max(32)),
   storeId: uuidSchema.nullable().optional(),
   roomId: uuidSchema.nullable().optional(),
   roomAddress: z.string().min(1).max(200),
@@ -1702,7 +1708,7 @@ export const PromotionChannelCodeSchema = z.enum([
 ]);
 
 export const UpsertPromotionChannelSchema = z.object({
-  accountName: z.string().min(1).max(120),
+  accountName: writablePii(z.string().min(1).max(120)),
   appKeyMasked: z.string().max(128).nullable().optional(),
   authStatus: z.enum(['UNBOUND', 'AUTHORIZED', 'EXPIRED', 'SANDBOX']).default('SANDBOX'),
   autoSyncPrice: z.boolean().default(true),
@@ -1730,8 +1736,8 @@ export const CreateTenant58OrderSchema = z.object({
   storeId: uuidSchema.nullable().optional(),
   roomId: uuidSchema.nullable().optional(),
   roomAddress: z.string().min(1).max(200),
-  tenantName: z.string().min(1).max(80),
-  tenantPhone: z.string().min(6).max(32),
+  tenantName: writablePii(z.string().min(1).max(80)),
+  tenantPhone: writablePii(z.string().min(6).max(32)),
   monthlyRent: decimalMoneySchema,
   leaseMonths: z.number().int().min(1).max(120).default(12),
   moveInDate: dateStringSchema.nullable().optional(),
@@ -1753,7 +1759,7 @@ export const CreateCapitalSupervisionSchema = z.object({
   contractId: uuidSchema.nullable().optional(),
   contractNo: z.string().max(64).nullable().optional(),
   roomAddress: z.string().min(1).max(200),
-  tenantName: z.string().min(1).max(80),
+  tenantName: writablePii(z.string().min(1).max(80)),
   supervisedAmount: decimalMoneySchema,
   remark: z.string().max(500).nullable().optional(),
 });
@@ -1807,7 +1813,7 @@ export const UpsertPatrolRuleSchema = z.object({
       }),
     )
     .default([]),
-  assigneeName: z.string().min(1).max(80),
+  assigneeName: writablePii(z.string().min(1).max(80)),
   isActive: z.boolean().default(true),
 });
 
@@ -1824,7 +1830,7 @@ export const CreatePatrolTaskSchema = z.object({
   storeId: uuidSchema.nullable().optional(),
   butlerMemberId: uuidSchema.nullable().optional(),
   triggerMode: z.enum(['MANUAL', 'RULE']).optional(),
-  inspectorName: z.string().min(1).max(80),
+  inspectorName: writablePii(z.string().min(1).max(80)),
   scheduledDate: dateStringSchema,
   remark: z.string().max(500).nullable().optional(),
 });
@@ -1862,8 +1868,8 @@ export const CreateHotelOrderSchema = z.object({
   roomAddress: z.string().min(1).max(200),
   storeId: uuidSchema.nullable().optional(),
   channelSource: z.enum(['DIRECT', 'MEITUAN', 'CTRIP', 'WECHAT', 'FLIGGY']).default('DIRECT'),
-  guestName: z.string().min(1).max(80),
-  guestPhone: z.string().min(6).max(32),
+  guestName: writablePii(z.string().min(1).max(80)),
+  guestPhone: writablePii(z.string().min(6).max(32)),
   guestIdCardMasked: z.string().max(32).nullable().optional(),
   checkInDate: dateStringSchema,
   checkOutDate: dateStringSchema,
@@ -1875,7 +1881,7 @@ export const CreateHotelOrderSchema = z.object({
 
 export const TransitionHotelOrderSchema = z.object({
   action: z.enum(['CHECK_IN', 'CHECK_OUT', 'CANCEL']),
-  doorPasswordCode: z.string().max(32).optional(),
+  doorPasswordCode: writablePii(z.string().max(32)).optional(),
   postToFinance: z.boolean().default(false),
   remark: z.string().max(500).nullable().optional(),
 });
@@ -2439,7 +2445,7 @@ const CreateDecorateReportBaseSchema = z.object({
   houseCode: z.string().max(64).nullable().optional(),
   roomAddress: z.string().min(1).max(255),
   decorateStatus: DecorateStatusSchema.default('NO_DECORATION_PENDING'),
-  foremanName: z.string().max(80).nullable().optional(),
+  foremanName: writablePii(z.string().max(80)).nullable().optional(),
   supplierId: uuidSchema.nullable().optional(),
   startDate: dateStringSchema.nullable().optional(),
   endDate: dateStringSchema.nullable().optional(),
@@ -2546,7 +2552,7 @@ export const CreateGoodsWorkOrderSchema = z.object({
   quantity: z.number().int().min(1).default(1),
   unitPrice: nonNegativeMoneySchema.default('0.00'),
   handlerMemberId: uuidSchema.nullable().optional(),
-  handlerName: z.string().max(80).nullable().optional(),
+  handlerName: writablePii(z.string().max(80)).nullable().optional(),
   remark: z.string().max(500).nullable().optional(),
 });
 

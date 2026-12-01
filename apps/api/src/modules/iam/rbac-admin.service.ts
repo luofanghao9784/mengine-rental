@@ -657,6 +657,7 @@ export class RbacAdminService {
   ) {
     assertNoContactDisplayPlaceholder(input.phone, '联系电话');
     assertNoContactDisplayPlaceholder(input.realName, '员工姓名');
+    assertNoContactDisplayPlaceholder(input.idCardNumber, '证件号码');
     const cleanPhone = input.phone.trim();
     const phoneHash = hmacBlindIndex(cleanPhone);
 
@@ -766,6 +767,7 @@ export class RbacAdminService {
       }
       assertWritablePhone(input.phone, cleanPhone);
       assertNoMaskedValue(input.phone, '联系电话');
+      assertNoContactDisplayPlaceholder(input.idCardNumber, '证件号码');
       assertWritableContactName(input.realName, '员工姓名');
 
       const next = await tx.companyMember.update({

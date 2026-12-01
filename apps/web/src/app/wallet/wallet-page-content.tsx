@@ -1,5 +1,6 @@
 'use client';
 
+import { MASKED_WALLET_DISPLAY } from '@mengine/contracts';
 import React, { useState } from 'react';
 import { AppShell } from '@/components/app-shell';
 import {
@@ -120,9 +121,9 @@ export function WalletPageContent() {
                   ['商户名称', '—'],
                   ['账户状态', '正常'],
                   ['银行名称', '—'],
-                  ['银行账户名', '已遮'],
-                  ['银行卡号', '已遮'],
-                  ['提现手机号', '已遮'],
+                  ['银行账户名', MASKED_WALLET_DISPLAY],
+                  ['银行卡号', MASKED_WALLET_DISPLAY],
+                  ['提现手机号', MASKED_WALLET_DISPLAY],
                 ].map(([label, value]) => (
                   <div key={label}>
                     <dt className="text-[#647189]">{label}</dt>

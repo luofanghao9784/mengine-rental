@@ -121,6 +121,7 @@ export interface ReserveHousingFormBodyOptions {
    * 只有回显值来自脱敏占位（`'***'`）时才会是 true；有权看价的人清空输入框不算「没改」。
    */
   expectedPriceUnchanged?: boolean;
+  originalOwnerSurname?: string;
 }
 
 /** 储备房源页复用金额遮蔽占位，与列表接口口径一致。 */
@@ -173,6 +174,10 @@ export function buildReserveHousingFormBody(
     ...qftFields,
   };
 
+  const submittedSurname = mode === 'create' ? shared.ownerSurname : form.ownerSurname;
+  if ((mode === 'create' || submittedSurname !== options.originalOwnerSurname) && isContactDisplayPlaceholder(submittedSurname)) {
+    throw new Error('请填写完整的业主姓氏');
+  }
   if (isContactDisplayPlaceholder(form.ownerPhone)) throw new Error('请填写完整的业主电话');
   if (mode === 'edit') {
     return {

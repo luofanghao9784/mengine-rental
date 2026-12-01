@@ -943,6 +943,8 @@ export class LeasingSubmenusService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, `供应商编码 ${code} 已存在`);
       }
 
+      assertNoContactDisplayPlaceholder(input.settlementAccountName, '收款户名');
+      assertNoContactDisplayPlaceholder(input.settlementBankName, '开户行');
       assertNoContactDisplayPlaceholder(input.contactName, '联系人姓名');
       assertNoContactDisplayPlaceholder(input.contactPhone, '负责人电话');
       assertNoContactDisplayPlaceholder(input.settlementAccount, '收款账号');
@@ -1006,6 +1008,8 @@ export class LeasingSubmenusService {
       remark?: string | null;
     },
   ) {
+    assertNoContactDisplayPlaceholder(input.settlementAccountName, '收款户名');
+    assertNoContactDisplayPlaceholder(input.settlementBankName, '开户行');
     assertWritableContactName(input.contactName, '联系人姓名');
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const existing = await tx.supplier.findFirst({ where: { id, deletedAt: null } });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
+import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
 import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
@@ -1028,6 +1029,7 @@ export class FinanceService {
   }
 
   async createBill(tenant: TenantContext, input: CreateBillInput) {
+    assertNoContactDisplayPlaceholder(input.counterpartyName, '收付款人');
     const bill = await this.prisma.withTenant(tenant.companyId, (tx) =>
       this.createBillInTx(tx, tenant, input),
     );
@@ -2410,6 +2412,10 @@ export class FinanceService {
     const storeId = input.storeId ?? defaultWorkStoreId(tenant);
     workStoreWhere(tenant, storeId);
     assertWorkStoreWritable(tenant, storeId);
+
+    assertNoContactDisplayPlaceholder(input.payeeName, '收款户名');
+    assertNoContactDisplayPlaceholder(input.bankName, '收款银行');
+    assertNoContactDisplayPlaceholder(input.bankAccountNo, '收款账号');
 
     let fourStage;
     try {

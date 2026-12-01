@@ -64,9 +64,10 @@ export function assertNoMaskedValue(value: unknown, fieldName: string, additiona
       `${fieldName} 包含脱敏掩码字符（*），无法提交脱敏占位符`,
     );
   }
+  assertNoContactDisplayPlaceholder(value, fieldName);
 }
 
-export function assertNoContactDisplayPlaceholder(value: string | null | undefined, fieldName: string): void {
+export function assertNoContactDisplayPlaceholder(value: unknown, fieldName: string): void {
   if (isContactDisplayPlaceholder(value)) {
     throw new DomainHttpException(
       HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${fieldName}为展示或脱敏占位，不能写回`,

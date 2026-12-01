@@ -3,6 +3,7 @@ import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
   AUTH_CODES,
+  writablePii,
   BatchVerifyPropertiesSchema,
   CompletePatrolTaskSchema,
   CreateHotelOrderSchema,
@@ -20,7 +21,7 @@ import { QftLeaseExtensionsService } from './qft-lease-extensions.service';
 
 const ChangePatrolUserSchema = z.object({
   butlerMemberId: z.string().uuid(),
-  inspectorName: z.string().min(1).max(80).optional(),
+  inspectorName: writablePii(z.string().min(1).max(80)).optional(),
   remark: z.string().max(500).nullable().optional(),
 });
 

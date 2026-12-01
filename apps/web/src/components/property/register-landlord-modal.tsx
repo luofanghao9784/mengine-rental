@@ -1,5 +1,6 @@
 'use client';
 
+import { isContactDisplayPlaceholder } from '@mengine/contracts';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '@/components/auth-provider';
 import { useWorkStores } from '@/lib/work-stores';
@@ -1160,11 +1161,8 @@ export function RegisterLandlordModal({
       .map((s) => s.trim())
       .filter(Boolean);
 
-  const sanitizeOwnershipText = (value: string) => {
-    const trimmed = value.trim();
-    if (trimmed.includes('*')) return undefined;
-    return trimmed || null;
-  };
+  const sanitizeOwnershipText = (value: string) =>
+    isContactDisplayPlaceholder(value) ? undefined : value.trim() || null;
 
   const hasOwnershipData = () =>
     Boolean(
@@ -1190,19 +1188,19 @@ export function RegisterLandlordModal({
     certName: ownershipInfo.certName.trim() || null,
     certNo: ownershipInfo.certNo.trim() || null,
     parcelRightNo: ownershipInfo.parcelRightNo.trim() || null,
-    houseSaleContract: sanitizeOwnershipText(ownershipInfo.houseSaleContract),
-    otherProofDocs: sanitizeOwnershipText(ownershipInfo.otherProofDocs),
+    houseSaleContract: ownershipInfo.houseSaleContract.includes('*') ? undefined : ownershipInfo.houseSaleContract.trim() || null,
+    otherProofDocs: ownershipInfo.otherProofDocs.includes('*') ? undefined : ownershipInfo.otherProofDocs.trim() || null,
     certPhotoUrls: splitOwnershipUrls(ownershipInfo.certPhotoUrlsText),
     entrustDocUrls: splitOwnershipUrls(ownershipInfo.entrustDocUrlsText),
     additionalOwners: ownershipInfo.additionalOwners
+      .filter((row) => row.ownerName.trim() || row.ownerPhone.trim() || row.ownerIdCard.trim())
       .map((row) => ({
         rowKey: row.rowKey.trim() || undefined,
         ownerName: row.ownerName.trim() || null,
         ownerIdType: row.ownerIdType.trim() || null,
         ownerIdCard: sanitizeOwnershipText(row.ownerIdCard),
         ownerPhone: sanitizeOwnershipText(row.ownerPhone),
-      }))
-      .filter((row) => row.ownerName || row.ownerPhone || row.ownerIdCard),
+      })),
   });
 
   const buildPayload = (opts?: { includeRoomTypes?: boolean }) => {
@@ -1230,7 +1228,7 @@ export function RegisterLandlordModal({
 
     if (continueCentralizedProject) {
       const contPayload: Record<string, unknown> = { roomTypes: mappedCentralizedRoomTypes };
-      if (landlordPhone.trim() && !landlordPhone.includes('*')) {
+      if (landlordPhone.trim() && !isContactDisplayPlaceholder(landlordPhone)) {
         contPayload.landlordPhone = landlordPhone.trim();
       }
       if (trustType === 'LEASED_FROM_LANDLORD') {
@@ -1318,7 +1316,7 @@ export function RegisterLandlordModal({
       payload.landlordName =
         landlordNature === 'ENTERPRISE'
           ? enterpriseInfo.companyName.trim() || landlordName.trim()
-          : landlordName.trim() || '业主方';
+          : landlordName.trim() || null;
       payload.landlordIdType = landlordIdType;
       if (landlordIdCard.trim()) payload.landlordIdCard = landlordIdCard.trim();
       payload.contactType = contactType;
@@ -1543,39 +1541,39 @@ export function RegisterLandlordModal({
       if (
         !isNameRestricted &&
         nextDisplayName &&
-        !nextDisplayName.includes('*') &&
+        !isContactDisplayPlaceholder(nextDisplayName) &&
         nextDisplayName !== (snap?.landlordName ?? '')
       ) {
         payload.landlordName = nextDisplayName;
       }
-      if (!isIdCardRestricted && landlordIdCard.trim() && !landlordIdCard.includes('*')) {
+      if (!isIdCardRestricted && landlordIdCard.trim() && !isContactDisplayPlaceholder(landlordIdCard)) {
         payload.landlordIdType = landlordIdType;
         payload.landlordIdCard = landlordIdCard.trim();
       }
-      if (!isPhoneRestricted && landlordPhone.trim() && !landlordPhone.includes('*')) {
+      if (!isPhoneRestricted && landlordPhone.trim() && !isContactDisplayPlaceholder(landlordPhone)) {
         payload.contactType = contactType;
         payload.landlordPhone = landlordPhone.trim();
       }
       if (!isNameRestricted && landlordNature === 'ENTERPRISE' && enterpriseDirty) {
         payload.enterpriseInfo = {
-          ...(enterpriseInfo.companyName.trim() && !enterpriseInfo.companyName.includes('*')
+          ...(enterpriseInfo.companyName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.companyName)
             ? { companyName: enterpriseInfo.companyName.trim() }
             : {}),
-          ...(enterpriseInfo.businessLicenseNo.trim() && !enterpriseInfo.businessLicenseNo.includes('*')
+          ...(enterpriseInfo.businessLicenseNo.trim() && !isContactDisplayPlaceholder(enterpriseInfo.businessLicenseNo)
             ? { businessLicenseNo: enterpriseInfo.businessLicenseNo.trim() }
             : {}),
-          ...(enterpriseInfo.legalPersonName.trim() && !enterpriseInfo.legalPersonName.includes('*')
+          ...(enterpriseInfo.legalPersonName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.legalPersonName)
             ? { legalPersonName: enterpriseInfo.legalPersonName.trim() }
-            : { legalPersonName: null }),
+            : {}),
           legalPersonIdType: enterpriseInfo.legalPersonIdType,
-          ...(enterpriseInfo.legalPersonIdCard.trim() && !enterpriseInfo.legalPersonIdCard.includes('*')
+          ...(enterpriseInfo.legalPersonIdCard.trim() && !isContactDisplayPlaceholder(enterpriseInfo.legalPersonIdCard)
             ? { legalPersonIdCard: enterpriseInfo.legalPersonIdCard.trim() }
             : {}),
-          ...(enterpriseInfo.operatorName.trim() && !enterpriseInfo.operatorName.includes('*')
+          ...(enterpriseInfo.operatorName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.operatorName)
             ? { operatorName: enterpriseInfo.operatorName.trim() }
-            : { operatorName: null }),
+            : {}),
           operatorIdType: enterpriseInfo.operatorIdType,
-          ...(enterpriseInfo.operatorIdCard.trim() && !enterpriseInfo.operatorIdCard.includes('*')
+          ...(enterpriseInfo.operatorIdCard.trim() && !isContactDisplayPlaceholder(enterpriseInfo.operatorIdCard)
             ? { operatorIdCard: enterpriseInfo.operatorIdCard.trim() }
             : {}),
         };
@@ -1585,12 +1583,12 @@ export function RegisterLandlordModal({
       }
       const payeeAccountsChanged =
         !isPayeeAccountRestricted &&
-        !payeeAccount.transferAccounts.includes('*') &&
+        !isContactDisplayPlaceholder(payeeAccount.transferAccounts) &&
         payeeAccount.transferAccounts.trim() !== (snap?.transferAccounts ?? '').trim();
       const payeeAcctNoChanged =
         !isPayeeCardRestricted &&
         Boolean(payeeAccount.accountNumber.trim()) &&
-        !payeeAccount.accountNumber.includes('*');
+        !isContactDisplayPlaceholder(payeeAccount.accountNumber);
       const payeeBankChanged =
         !isPayeeBankRestricted &&
         payeeBankDirty &&

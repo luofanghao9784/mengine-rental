@@ -30,7 +30,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { AUTH_CODES, type DeliveryAssetsSnapshot } from '@mengine/contracts';
+import { AUTH_CODES, isContactDisplayPlaceholder, type DeliveryAssetsSnapshot } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -1764,7 +1764,7 @@ export function PropertyContent() {
         setRefundDepositForm({
           refundAmount: candidateAmt,
           reason: '租客协商退定释放房源',
-          refundAccountName: targetRoom.activeTenantNameMasked && !String(targetRoom.activeTenantNameMasked).includes('*')
+          refundAccountName: targetRoom.activeTenantNameMasked && !isContactDisplayPlaceholder(targetRoom.activeTenantNameMasked)
             ? targetRoom.activeTenantNameMasked
             : '',
           refundBankName: '中国工商银行',

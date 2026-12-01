@@ -151,6 +151,7 @@ export function buildReserveCustomerEditPatch(
   const body: Record<string, unknown> = {};
 
   if (form.clientSurname !== baseline.clientSurname) {
+    if (isContactDisplayPlaceholder(form.clientSurname)) throw new Error('请填写完整的客户姓氏');
     body.clientSurname = form.clientSurname;
   }
   const salutation = form.salutation.trim() || null;

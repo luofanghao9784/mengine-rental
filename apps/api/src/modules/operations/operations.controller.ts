@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   AuditPayrollBatchRequestSchema,
   AUTH_CODES,
+  writablePii,
   BatchDeleteWorkOrdersSchema,
   ClockAttendanceRequestSchema,
   CloseWeChatComplainRequestSchema,
@@ -161,7 +162,7 @@ const CLEANING_EXPORT_COLUMNS: Array<[string, string]> = [
 
 const UpsertShiftPlanSchema = z.object({
   memberId: z.string().uuid().nullable().optional(),
-  staffName: z.string().min(1).max(80),
+  staffName: writablePii(z.string().min(1).max(80)),
   storeId: z.string().uuid().nullable().optional(),
   shiftDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD').optional(),
   shiftType: z.enum(['MORNING', 'AFTERNOON', 'NIGHT', 'FULL_DAY']).default('FULL_DAY'),

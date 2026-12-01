@@ -1,5 +1,6 @@
 'use client';
 
+import { isContactDisplayPlaceholder } from '@mengine/contracts';
 import React, { useEffect, useMemo, useState } from 'react';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
@@ -1006,10 +1007,10 @@ export function RegisterTenantModal({
       if (!c.name.trim() && (c.phone.trim() || c.idNumber.trim() || c.checkTime || c.moveTime)) {
         return '同住人姓名不能为空';
       }
-      if (c.phone.trim().includes('*')) {
+      if (isContactDisplayPlaceholder(c.phone.trim())) {
         return `同住人「${c.name || '未命名'}」手机号不能包含脱敏掩码 *`;
       }
-      if (c.idNumber.trim().includes('*')) {
+      if (isContactDisplayPlaceholder(c.idNumber.trim())) {
         return `同住人「${c.name || '未命名'}」证件号不能包含脱敏掩码 *`;
       }
       if (c.checkTime && !isValidCalendarDate(c.checkTime)) {
@@ -1369,13 +1370,13 @@ export function RegisterTenantModal({
           const trimmedPhone = c.phone.trim();
           if (c.clearPhone) {
             item.clearPhone = true;
-          } else if (trimmedPhone && !trimmedPhone.includes('*')) {
+          } else if (trimmedPhone && !isContactDisplayPlaceholder(trimmedPhone)) {
             item.phone = trimmedPhone;
           }
           const trimmedId = c.idNumber.trim();
           if (c.clearIdNumber) {
             item.clearIdNumber = true;
-          } else if (trimmedId && !trimmedId.includes('*')) {
+          } else if (trimmedId && !isContactDisplayPlaceholder(trimmedId)) {
             item.idNumber = trimmedId;
           }
           return item;
@@ -1383,12 +1384,12 @@ export function RegisterTenantModal({
     }
     const accountsChanged =
       !isRefundAccountRestricted &&
-      !refundBank.transferAccounts.includes('*') &&
+      !isContactDisplayPlaceholder(refundBank.transferAccounts) &&
       refundBank.transferAccounts.trim() !== (snap?.refundAccounts ?? '').trim();
     const acctNoChanged =
       !isRefundCardRestricted &&
       Boolean(refundBank.accountNumber.trim()) &&
-      !refundBank.accountNumber.includes('*');
+      !isContactDisplayPlaceholder(refundBank.accountNumber);
     const bankChanged =
       !isRefundBankRestricted && refundBankDirty && refundBank.transferBank !== (snap?.refundBank ?? '');
     if (accountsChanged || acctNoChanged || bankChanged) {
@@ -1421,24 +1422,24 @@ export function RegisterTenantModal({
     }
     if (!isNameRestricted && tenantNature === 'ENTERPRISE' && enterpriseDirty) {
       payload.enterpriseInfo = {
-        ...(enterpriseInfo.companyName.trim() && !enterpriseInfo.companyName.includes('*')
+        ...(enterpriseInfo.companyName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.companyName)
           ? { companyName: enterpriseInfo.companyName.trim() }
           : {}),
-        ...(enterpriseInfo.businessLicenseNo.trim() && !enterpriseInfo.businessLicenseNo.includes('*')
+        ...(enterpriseInfo.businessLicenseNo.trim() && !isContactDisplayPlaceholder(enterpriseInfo.businessLicenseNo)
           ? { businessLicenseNo: enterpriseInfo.businessLicenseNo.trim() }
           : {}),
-        ...(enterpriseInfo.legalPersonName.trim() && !enterpriseInfo.legalPersonName.includes('*')
+        ...(enterpriseInfo.legalPersonName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.legalPersonName)
           ? { legalPersonName: enterpriseInfo.legalPersonName.trim() }
-          : { legalPersonName: null }),
+          : {}),
         legalPersonIdType: enterpriseInfo.legalPersonIdType,
-        ...(enterpriseInfo.legalPersonIdCard.trim() && !enterpriseInfo.legalPersonIdCard.includes('*')
+        ...(enterpriseInfo.legalPersonIdCard.trim() && !isContactDisplayPlaceholder(enterpriseInfo.legalPersonIdCard)
           ? { legalPersonIdCard: enterpriseInfo.legalPersonIdCard.trim() }
           : {}),
-        ...(enterpriseInfo.operatorName.trim() && !enterpriseInfo.operatorName.includes('*')
+        ...(enterpriseInfo.operatorName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.operatorName)
           ? { operatorName: enterpriseInfo.operatorName.trim() }
-          : { operatorName: null }),
+          : {}),
         operatorIdType: enterpriseInfo.operatorIdType,
-        ...(enterpriseInfo.operatorIdCard.trim() && !enterpriseInfo.operatorIdCard.includes('*')
+        ...(enterpriseInfo.operatorIdCard.trim() && !isContactDisplayPlaceholder(enterpriseInfo.operatorIdCard)
           ? { operatorIdCard: enterpriseInfo.operatorIdCard.trim() }
           : {}),
       };

@@ -389,6 +389,47 @@ function parsePaymentMethodFromBody(rawInput: Record<string, unknown>): number {
     : 1;
 }
 
+function assertOwnerPiiWritable(owner: Record<string, unknown>, label: string): void {
+  assertNoMaskedValue(owner.ownerName, `${label}姓名`);
+  assertNoMaskedValue(owner.ownerPhone, `${label}电话`);
+  assertNoMaskedValue(owner.ownerIdCard, `${label}证件号`);
+  assertNoMaskedValue(owner.ownerPhoneEncrypted, `${label}电话密文`);
+  assertNoMaskedValue(owner.ownerIdCardEncrypted, `${label}证件号密文`);
+}
+
+function assertLandlordPiiWritable(rawInput: Record<string, unknown>): void {
+  assertNoMaskedValue(rawInput.landlordName, '房东姓名/名称');
+  assertNoMaskedValue(rawInput.landlordPhone, '房东电话');
+  assertNoMaskedValue(rawInput.landlordIdCard, '房东证件号');
+  if (rawInput.payeeAccount && typeof rawInput.payeeAccount === 'object') {
+    const pa = rawInput.payeeAccount as Record<string, unknown>;
+    assertNoMaskedValue(pa.transferAccounts, '收款户名');
+    assertNoMaskedValue(pa.accountNumber, '收款银行卡号');
+    assertNoMaskedValue(pa.transferBank, '收款开户行');
+  }
+  if (rawInput.enterpriseInfo && typeof rawInput.enterpriseInfo === 'object') {
+    const ei = rawInput.enterpriseInfo as Record<string, unknown>;
+    assertNoMaskedValue(ei.companyName, '企业名称');
+    assertNoMaskedValue(ei.businessLicenseNo, '营业执照号');
+    assertNoMaskedValue(ei.legalPersonName, '法人姓名');
+    assertNoMaskedValue(ei.legalPersonIdCard, '法人证件号');
+    assertNoMaskedValue(ei.operatorName, '经办人姓名');
+    assertNoMaskedValue(ei.operatorIdCard, '经办人证件号');
+  }
+  if (rawInput.ownershipInfo && typeof rawInput.ownershipInfo === 'object') {
+    const oi = rawInput.ownershipInfo as Record<string, unknown>;
+    assertOwnerPiiWritable(oi, '产权人');
+    assertNoMaskedValue(oi.certNo, '产权证件号');
+    assertNoMaskedValue(oi.parcelRightNo, '产权权利号');
+    if (Array.isArray(oi.additionalOwners)) {
+      oi.additionalOwners.forEach((row, idx) => {
+        if (!row || typeof row !== 'object') return;
+        assertOwnerPiiWritable(row, `其他产权人${idx + 1}`);
+      });
+    }
+  }
+}
+
 export function assertRegistrationBodyHasNoMaskedPlaceholders(
   rawInput: Record<string, unknown>,
   phase: string,
@@ -400,6 +441,7 @@ export function assertRegistrationBodyHasNoMaskedPlaceholders(
       `${phase}请求体包含脱敏掩码字符（*），不可提交脱敏占位符`,
     );
   }
+  assertLandlordPiiWritable(rawInput);
 }
 
 export function stripUntrustedRegistrationBodyFlags(rawInput: Record<string, unknown>): Record<string, unknown> {
@@ -3799,40 +3841,7 @@ export class PropertyRegistrationService {
       }
       await assertHousingOperationalInScope(tx as unknown as Prisma.TransactionClient, tenant, existing.id);
 
-      // GAP-02: Reject masked placeholder values ('*' / '***') so masked views never overwrite real PII
-      assertNoMaskedValue(rawInput.landlordName, '房东姓名/名称');
-      assertNoMaskedValue(rawInput.landlordPhone, '房东电话');
-      assertNoMaskedValue(rawInput.landlordIdCard, '房东证件号');
-      if (rawInput.payeeAccount && typeof rawInput.payeeAccount === 'object') {
-        const pa = rawInput.payeeAccount as Record<string, unknown>;
-        assertNoMaskedValue(pa.transferAccounts, '收款户名');
-        assertNoMaskedValue(pa.accountNumber, '收款银行卡号');
-        assertNoMaskedValue(pa.transferBank, '收款开户行');
-      }
-      if (rawInput.enterpriseInfo && typeof rawInput.enterpriseInfo === 'object') {
-        const ei = rawInput.enterpriseInfo as Record<string, unknown>;
-        assertNoMaskedValue(ei.companyName, '企业名称');
-        assertNoMaskedValue(ei.businessLicenseNo, '营业执照号');
-        assertNoMaskedValue(ei.legalPersonName, '法人姓名');
-        assertNoMaskedValue(ei.legalPersonIdCard, '法人证件号');
-        assertNoMaskedValue(ei.operatorName, '经办人姓名');
-        assertNoMaskedValue(ei.operatorIdCard, '经办人证件号');
-      }
-      if (rawInput.ownershipInfo && typeof rawInput.ownershipInfo === 'object') {
-        const oi = rawInput.ownershipInfo as Record<string, unknown>;
-        assertNoMaskedValue(oi.ownerName, '产权人姓名');
-        assertNoMaskedValue(oi.ownerIdCard, '产权人证件号');
-        assertNoMaskedValue(oi.ownerPhone, '产权人电话');
-        if (Array.isArray(oi.additionalOwners)) {
-          oi.additionalOwners.forEach((row, idx) => {
-            if (!row || typeof row !== 'object') return;
-            const item = row as Record<string, unknown>;
-            assertNoMaskedValue(item.ownerName, `其他产权人${idx + 1}姓名`);
-            assertNoMaskedValue(item.ownerIdCard, `其他产权人${idx + 1}证件号`);
-            assertNoMaskedValue(item.ownerPhone, `其他产权人${idx + 1}电话`);
-          });
-        }
-      }
+      assertLandlordPiiWritable(rawInput);
       if (rawInput.partners !== undefined) assertNoMaskedValue(rawInput.partners, '合伙人(partners)');
       if (rawInput.withdraw !== undefined) assertNoMaskedValue(rawInput.withdraw, '房东扣款(withdraw)');
       if (rawInput.coverWithdraw !== undefined) assertNoMaskedValue(rawInput.coverWithdraw, '包扣项(coverWithdraw)');

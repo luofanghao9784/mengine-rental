@@ -75,3 +75,39 @@ describe('供应商收款账号编辑', () => {
     }
   });
 });
+
+describe('从企业钱包复制收款信息到供应商编辑框', () => {
+  it('粘贴银行卡号回显后提示补全，供应商更新请求未发送', async () => {
+    const { WalletPageContent } = await import('../wallet/wallet-page-content');
+    vi.mocked(apiRequest).mockClear();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<WalletPageContent />));
+      const card = Array.from(host.querySelectorAll('dt')).find((dt) => dt.textContent === '银行卡号');
+      const copied = card!.nextElementSibling!.textContent!;
+      expect(copied).toBe('已遮');
+
+      await act(async () => root.render(<SuppliersPage />));
+      const row = Array.from(host.querySelectorAll('tr')).find((tr) => tr.textContent?.includes('供应商乙'))!;
+      act(() => Array.from(row.querySelectorAll('button')).find((btn) => btn.textContent === '编辑')!.click());
+      const input = host.querySelector<HTMLInputElement>('[placeholder="请输入收款账号"]')!;
+      const form = input.closest('form')!;
+      for (const value of [copied, ` \u200b${copied}\u007f `]) {
+        act(() => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+          input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: value }));
+        });
+        await act(async () => { form.requestSubmit(); });
+        expect(form.textContent).toContain('请填写完整的收款账号');
+        expect(apiRequest).not.toHaveBeenCalled();
+      }
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+});
