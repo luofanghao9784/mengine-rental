@@ -1,4 +1,4 @@
-import { hasContactMaskMarker } from './masked-placeholder';
+import { isContactDisplayPlaceholder } from './masked-placeholder';
 import {
   formatReserveCustomerLayoutLabel,
   isLegacyDemandTypeCode,
@@ -213,7 +213,7 @@ export function buildReserveCustomerEditPatch(
     body.remark = form.remark.trim() ? form.remark.trim() : null;
   }
 
-  if (hasContactMaskMarker(form.phone)) throw new Error('请填写完整的联系电话');
+  if (isContactDisplayPlaceholder(form.phone)) throw new Error('请填写完整的联系电话');
   if (form.phone) body.phone = form.phone;
 
   return body;

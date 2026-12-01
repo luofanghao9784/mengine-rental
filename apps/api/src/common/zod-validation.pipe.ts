@@ -1,5 +1,5 @@
 import { ArgumentMetadata, HttpStatus, PipeTransform } from '@nestjs/common';
-import { contactNameUpdateError, ERROR_CODES, phoneWriteError } from '@mengine/contracts';
+import { contactNameUpdateError, ERROR_CODES, isContactDisplayPlaceholder, phoneWriteError } from '@mengine/contracts';
 import type { ZodSchema } from 'zod';
 import { DomainHttpException } from './http-envelope';
 
@@ -62,6 +62,14 @@ export function assertNoMaskedValue(value: unknown, fieldName: string, additiona
       HttpStatus.BAD_REQUEST,
       ERROR_CODES.VALIDATION_ERROR,
       `${fieldName} 包含脱敏掩码字符（*），无法提交脱敏占位符`,
+    );
+  }
+}
+
+export function assertNoContactDisplayPlaceholder(value: string | null | undefined, fieldName: string): void {
+  if (isContactDisplayPlaceholder(value)) {
+    throw new DomainHttpException(
+      HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `${fieldName}为展示或脱敏占位，不能写回`,
     );
   }
 }

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { isContactDisplayPlaceholder } from '@mengine/contracts';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
@@ -244,6 +245,10 @@ export function RbacEmployeesTab({
   const handleCreateEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddError(null);
+    if (isContactDisplayPlaceholder(addForm.phone)) {
+      setAddError('请填写完整的联系电话');
+      return;
+    }
     setAddSaving(true);
     try {
       await apiRequest('/api/v1/rbac/employees', {
@@ -282,7 +287,7 @@ export function RbacEmployeesTab({
         method: 'PATCH',
         body: {
           ...(editForm.realName !== editDetail?.displayName ? { realName: editForm.realName } : {}),
-          ...(editForm.phone && !editForm.phone.includes('*') && editForm.phone !== editDetail?.phone
+          ...(editForm.phone && !isContactDisplayPlaceholder(editForm.phone) && editForm.phone !== editDetail?.phone
             ? { phone: editForm.phone }
             : {}),
           ...(editForm.idCardNumber.trim() ? { idCardNumber: editForm.idCardNumber.trim() } : {}),

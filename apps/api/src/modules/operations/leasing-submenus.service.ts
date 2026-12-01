@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES, hasContactMaskMarker } from '@mengine/contracts';
+import { ERROR_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   encryptPii,
@@ -21,7 +21,7 @@ import {
 } from '../../common/data-scope.helper';
 import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
-import { assertNoMaskedValue, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
+import { assertNoContactDisplayPlaceholder, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import type { TenantContext } from '../../common/tenant.context';
@@ -943,9 +943,9 @@ export class LeasingSubmenusService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, `供应商编码 ${code} 已存在`);
       }
 
-      assertNoMaskedValue(input.contactName, '联系人姓名', hasContactMaskMarker);
-      assertNoMaskedValue(input.contactPhone, '负责人电话', hasContactMaskMarker);
-      assertNoMaskedValue(input.settlementAccount, '收款账号', hasContactMaskMarker);
+      assertNoContactDisplayPlaceholder(input.contactName, '联系人姓名');
+      assertNoContactDisplayPlaceholder(input.contactPhone, '负责人电话');
+      assertNoContactDisplayPlaceholder(input.settlementAccount, '收款账号');
       const phone = input.contactPhone.trim();
       const acct = input.settlementAccount?.trim() || null;
 
@@ -1034,8 +1034,8 @@ export class LeasingSubmenusService {
       }
 
       const acctPatch: Prisma.SupplierUpdateInput = {};
-      if (input.settlementAccount !== undefined) {
-        assertNoMaskedValue(input.settlementAccount, '收款账号', hasContactMaskMarker);
+      if (input.settlementAccount !== undefined && input.settlementAccount !== '') {
+        assertNoContactDisplayPlaceholder(input.settlementAccount, '收款账号');
         const acct = input.settlementAccount?.trim() || null;
         acctPatch.settlementAccountEncrypted = acct ? encryptPii(acct) : null;
         acctPatch.settlementAccountMasked = acct ? maskBankAccount(acct) : null;
@@ -1145,8 +1145,8 @@ export class LeasingSubmenusService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '供应商不存在');
       }
 
-      assertNoMaskedValue(input.workerName, '工人姓名', hasContactMaskMarker);
-      assertNoMaskedValue(input.workerPhone, '工人电话', hasContactMaskMarker);
+      assertNoContactDisplayPlaceholder(input.workerName, '工人姓名');
+      assertNoContactDisplayPlaceholder(input.workerPhone, '工人电话');
       const phone = input.workerPhone.trim();
       const created = await tx.supplierWorker.create({
         data: {

@@ -4,7 +4,11 @@ import {
   isReserveCustomerForbiddenStorageValue,
   normalizeReserveCustomerStorageCompareValue,
 } from './reserve-customer-display';
-import { reserveCustomerPhoneUpdateError, reserveCustomerSurnameUpdateError } from './reserve-customer-storage-guard';
+import {
+  reserveCustomerPhoneUpdateError,
+  reserveCustomerSurnameCreateError,
+  reserveCustomerSurnameUpdateError,
+} from './reserve-customer-storage-guard';
 import { BusinessTypeSchema, nonNegativeMoneySchema, uuidSchema } from './schemas';
 
 /**
@@ -25,6 +29,10 @@ function validatePhoneWrite(raw: string, ctx: z.RefinementCtx): void {
 }
 
 const reserveCustomerPhoneSchema = z.string().max(64).superRefine(validatePhoneWrite);
+const reserveCustomerCreateSurnameSchema = z.string().min(1).max(64).superRefine((value, ctx) => {
+  const message = reserveCustomerSurnameCreateError(value);
+  if (message) ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+});
 
 function rejectForbiddenReserveCustomerStorage(
   entries: ReadonlyArray<readonly [string, string | null | undefined]>,
@@ -270,7 +278,7 @@ const positiveAreaSchema = z
 const legacyCreateReserveCustomerSchema = z.object({
   storeId: uuidSchema.optional(),
   groupId: uuidSchema.nullable().optional(),
-  clientSurname: requiredReserveCustomerText(64, '客户姓名不能只包含空白字符'),
+  clientSurname: reserveCustomerCreateSurnameSchema,
   salutation: z.string().max(24).nullable().optional(),
   // 保留原串供服务端匹配旧哈希，长度按实际保存的号码计算。
   phone: z.string().superRefine(validatePhoneWrite).refine((raw) => {
@@ -312,7 +320,7 @@ const qftCreateReserveCustomerSchema = z
     contactType: ReserveCustomerContactTypeSchema.default('PHONE'),
     dataSource: z.string().max(64).nullable().optional(),
     salesmanMemberId: uuidSchema.optional(),
-    clientSurname: requiredReserveCustomerText(64, '客户姓名不能只包含空白字符'),
+    clientSurname: reserveCustomerCreateSurnameSchema,
     salutation: z.string().max(24).nullable().optional(),
     phone: reserveCustomerPhoneSchema,
     seekRentAddress: requiredReserveCustomerText(255, '求租地址不能只包含空白字符'),
@@ -366,7 +374,7 @@ const qftBuyCreateReserveCustomerSchema = z
     demandKind: z.literal('BUY'),
     contactType: ReserveCustomerContactTypeSchema.default('PHONE'),
     salesmanMemberId: uuidSchema.optional(),
-    clientSurname: requiredReserveCustomerText(64, '客户姓名不能只包含空白字符'),
+    clientSurname: reserveCustomerCreateSurnameSchema,
     salutation: z.string().max(24).nullable().optional(),
     phone: reserveCustomerPhoneSchema,
     seekRentAddress: requiredReserveCustomerText(255, '求租地址不能只包含空白字符'),

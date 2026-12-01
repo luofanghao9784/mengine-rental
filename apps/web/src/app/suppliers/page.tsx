@@ -14,7 +14,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AUTH_CODES, hasContactMaskMarker } from '@mengine/contracts';
+import { AUTH_CODES, EMPTY_CONTACT_DISPLAY, isContactDisplayPlaceholder } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useAuth } from '@/components/auth-provider';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
@@ -181,11 +181,11 @@ export default function SuppliersPage() {
       setModalError('请填写供应商名称和联系人');
       return;
     }
-    if (hasContactMaskMarker(supplierForm.contactPhone)) {
+    if (isContactDisplayPlaceholder(supplierForm.contactPhone)) {
       setModalError('请填写完整的负责人电话');
       return;
     }
-    if (hasContactMaskMarker(supplierForm.settlementAccount)) {
+    if (isContactDisplayPlaceholder(supplierForm.settlementAccount)) {
       setModalError('请填写完整的收款账号');
       return;
     }
@@ -313,7 +313,7 @@ export default function SuppliersPage() {
       setModalError('请填写工人姓名');
       return;
     }
-    if (hasContactMaskMarker(workerForm.workerPhone)) {
+    if (isContactDisplayPlaceholder(workerForm.workerPhone)) {
       setModalError('请填写完整的工人电话');
       return;
     }
@@ -524,7 +524,7 @@ export default function SuppliersPage() {
                     </td>
                     <td className="whitespace-nowrap text-[#191b2e]">{s.contactName}</td>
                     <td className="whitespace-nowrap font-mono text-[#647189] tabular-nums">
-                      {s.contactPhoneMasked || '—'}
+                      {s.contactPhoneMasked || EMPTY_CONTACT_DISPLAY}
                     </td>
                     <td className="whitespace-nowrap tabular-nums">
                       <button
@@ -740,7 +740,7 @@ export default function SuppliersPage() {
         <QftDetailModal
           open={Boolean(detailSupplierId)}
           title={`供应商 · ${detailData?.supplierName || ''}`}
-          subtitle={detailData ? `负责人：${detailData.contactName} · ${detailData.contactPhoneMasked || '—'}` : ''}
+          subtitle={detailData ? `负责人：${detailData.contactName} · ${detailData.contactPhoneMasked || EMPTY_CONTACT_DISPLAY}` : ''}
           badges={
             detailData
               ? [
@@ -801,7 +801,7 @@ export default function SuppliersPage() {
               </div>
               <div>
                 <span className="text-[#647189]">负责人电话：</span>
-                <span className="font-mono text-[#191b2e]">{detailData.contactPhoneMasked || '—'}</span>
+                <span className="font-mono text-[#191b2e]">{detailData.contactPhoneMasked || EMPTY_CONTACT_DISPLAY}</span>
               </div>
               <div>
                 <span className="text-[#647189]">收付款账号类型：</span>
@@ -809,7 +809,7 @@ export default function SuppliersPage() {
               </div>
               <div>
                 <span className="text-[#647189]">收款账号：</span>
-                <span className="font-mono text-[#191b2e]">{detailData.settlementAccountMasked || '—'}</span>
+                <span className="font-mono text-[#191b2e]">{detailData.settlementAccountMasked || EMPTY_CONTACT_DISPLAY}</span>
               </div>
               <div className="col-span-2">
                 <span className="text-[#647189]">备注：</span>
@@ -856,7 +856,7 @@ export default function SuppliersPage() {
                       detailData.workers.map((w) => (
                         <tr key={w.id}>
                           <td className="font-medium text-[#191b2e]">{w.workerName}</td>
-                          <td className="font-mono text-[#647189] tabular-nums">{w.phoneMasked || '—'}</td>
+                          <td className="font-mono text-[#647189] tabular-nums">{w.phoneMasked || EMPTY_CONTACT_DISPLAY}</td>
                           <td>
                             <span
                               className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] ${

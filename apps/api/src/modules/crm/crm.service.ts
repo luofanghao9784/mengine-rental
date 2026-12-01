@@ -18,11 +18,11 @@ import {
   formatReserveCustomerRentTypeLabel,
   formatReserveCustomerShanghaiDate,
   formatReserveCustomerSourceLabel,
-  hasContactMaskMarker,
   isReserveCustomerStateAllowedForDemandKind,
   normalizeReserveCustomerStorageCompareValue,
   reserveCustomerCreateHasForbiddenStorage,
   reserveCustomerPhoneUpdateError,
+  reserveCustomerSurnameCreateError,
   reserveCustomerSurnameUpdateError,
   reserveCustomerUpdateForbidsCentralizedTransition,
   reserveCustomerUpdateHasForbiddenStorage,
@@ -43,7 +43,7 @@ import {
   toMoneyStr,
 } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
-import { assertNoMaskedValue, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
+import { assertNoContactDisplayPlaceholder, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
 import {
   isUnrestrictedScope,
   resolveAllowedGroupIds,
@@ -591,7 +591,7 @@ export class CrmService {
     } & ReserveHousingQftFields,
   ) {
     this.assertNoMaskedWriteBack(input);
-    assertNoMaskedValue(input.ownerSurname, '业主姓氏', hasContactMaskMarker);
+    assertNoContactDisplayPlaceholder(input.ownerSurname, '业主姓氏');
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const storeId = input.storeId ?? defaultWorkStoreId(tenant);
       assertWorkStoreWritable(tenant, storeId, '所属门店不存在或超出数据权限范围');
@@ -1232,15 +1232,6 @@ export class CrmService {
     }
   }
 
-  private assertReserveCustomerSurnameWritable(clientSurname: string | undefined): void {
-    if (clientSurname === '') {
-      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '客户姓名不能只包含空白字符');
-    }
-    if (hasContactMaskMarker(clientSurname)) {
-      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '客户姓名为脱敏占位，不能写回');
-    }
-  }
-
   /** 新式求租创建的户型必须是已采七个档位；旧格式创建继续走兼容分支。 */
   private assertReserveCustomerRentLayoutRooms(layoutRooms: string): void {
     if ((RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS as readonly string[]).includes(layoutRooms) === false) {
@@ -1365,8 +1356,9 @@ export class CrmService {
   }
 
   async createReserveCustomer(tenant: TenantContext, input: CreateReserveCustomerRequest) {
+    const surnameError = reserveCustomerSurnameCreateError(input.clientSurname);
+    if (surnameError) throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, surnameError);
     const clientSurname = normalizeReserveCustomerStorageCompareValue(input.clientSurname);
-    this.assertReserveCustomerSurnameWritable(clientSurname);
     assertWritablePhone(input.phone);
     const phone = reserveCustomerPhone(input.phone);
     const qftRent = 'rentScope' in input ? input : null;

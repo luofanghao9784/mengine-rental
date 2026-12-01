@@ -13,9 +13,36 @@ const UNSUPPORTED_CONTACT_CHARACTER = /[\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ig
 const UNSUPPORTED_CONTACT_CHARACTERS = new RegExp(UNSUPPORTED_CONTACT_CHARACTER.source, 'gu');
 export const UNSUPPORTED_PHONE_UPDATE_MESSAGE = '联系电话含不支持的空白或不可见字符，请重新输入';
 
+export const EMPTY_CONTACT_DISPLAY = '—';
+const CONTACT_DISPLAY_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  // 供应商与 CRM 详情、formatCnDateTime、payeeServiceFeeText、房东详情及列表空态。
+  EMPTY_CONTACT_DISPLAY, '-', '--', '无', '暂无', '暂无数据',
+  // 客源来源、求租范围的缺省展示，意向租客、业主及经办人员缺失时的回退。
+  '全部', '不限', '待采集', '待核', '待完善', '未命名', '业主', '未分配', '暂未分配', '待指派', '已清空',
+  // 房间、房东详情与入住人资料的空值回显。
+  '未设置', '暂未录入', '未登记',
+  // 登记页姓名、电话和收款信息的受限展示。
+  '无权查看', '无权查看明文', '无权查看或修改电话', '无权查看或修改银行卡号',
+  '脱敏姓名（无权查看明文）', '脱敏企业（无权查看明文）', '脱敏户名（无权查看明文）',
+  // maskPersonName、maskPhone 和 maskBankAccount 对短值的固定输出。
+  '*', '****',
+]);
+
 /** 联系资料写入时按字符拦截星号及常见圆点掩码，不依赖展示格式。 */
 export function hasContactMaskMarker(value: unknown): boolean {
   return typeof value === 'string' && /[*＊﹡•●]/u.test(value);
+}
+
+function contactDisplayValueKind(value: unknown): 'blank' | 'placeholder' | undefined {
+  if (typeof value !== 'string') return;
+  const visible = value.replace(UNSUPPORTED_CONTACT_CHARACTERS, '');
+  if (visible === '') return 'blank';
+  if (CONTACT_DISPLAY_PLACEHOLDERS.has(visible) || hasContactMaskMarker(visible)) return 'placeholder';
+}
+
+/** 只规范化用于比较的副本。编辑框留空时由调用方保留原值。 */
+export function isContactDisplayPlaceholder(value: unknown): boolean {
+  return value !== '' && contactDisplayValueKind(value) !== undefined;
 }
 
 function matchesMaskedPlaceholder(value: string, normalizedPhone: boolean): boolean {
@@ -45,9 +72,9 @@ export function hasUnsupportedContactUpdateCharacters(value: string): boolean {
 }
 
 export function contactNameUpdateError(value: string, fieldName: string): string | undefined {
-  const visible = value.replace(UNSUPPORTED_CONTACT_CHARACTERS, '');
-  if (visible === '') return `${fieldName}不能只包含空白字符`;
-  if (hasContactMaskMarker(value)) return `${fieldName}为脱敏占位，不能写回`;
+  const kind = contactDisplayValueKind(value);
+  if (kind === 'blank') return `${fieldName}不能只包含空白字符`;
+  if (kind === 'placeholder') return `${fieldName}为脱敏占位，不能写回`;
   if (
     value.startsWith(' ') ||
     value.endsWith(' ') ||
@@ -59,9 +86,9 @@ export function contactNameUpdateError(value: string, fieldName: string): string
 
 /** 可见字符用于识别纯空白。编辑同时检查原串和待写入值，写入规范化由 #116 跟进。 */
 export function phoneWriteError(value: string, storageValue?: string): string | undefined {
-  const visible = value.replace(UNSUPPORTED_CONTACT_CHARACTERS, '');
-  if (visible === '') return '联系电话不能只包含空白字符';
-  if (hasContactMaskMarker(value) || hasContactMaskMarker(storageValue)) {
+  const kind = contactDisplayValueKind(value);
+  if (kind === 'blank') return '联系电话不能只包含空白字符';
+  if (kind === 'placeholder' || isContactDisplayPlaceholder(storageValue)) {
     return '联系电话为脱敏占位，不能写回；请填写完整号码';
   }
   if (

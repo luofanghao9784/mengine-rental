@@ -6,7 +6,6 @@ import {
   QFT_ROLE_TEMPLATES,
   buildDefaultCompanyCoreFieldConfig,
   buildDefaultPositionCorePermissions,
-  hasContactMaskMarker,
   normalizeCoreField3BizMatrix,
   syncLegacyFieldMaskingFromCore,
   type CoreField3BizMatrix,
@@ -23,7 +22,7 @@ import {
 } from '@mengine/domain-rules';
 import * as XLSX from 'xlsx';
 import { DomainHttpException } from '../../common/http-envelope';
-import { assertNoMaskedValue, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
+import { assertNoContactDisplayPlaceholder, assertNoMaskedValue, assertWritableContactName, assertWritablePhone } from '../../common/zod-validation.pipe';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
@@ -656,8 +655,8 @@ export class RbacAdminService {
     },
     pendingAssign = false,
   ) {
-    assertNoMaskedValue(input.phone, '联系电话', hasContactMaskMarker);
-    assertNoMaskedValue(input.realName, '员工姓名', hasContactMaskMarker);
+    assertNoContactDisplayPlaceholder(input.phone, '联系电话');
+    assertNoContactDisplayPlaceholder(input.realName, '员工姓名');
     const cleanPhone = input.phone.trim();
     const phoneHash = hmacBlindIndex(cleanPhone);
 

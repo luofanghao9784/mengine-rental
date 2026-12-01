@@ -1,6 +1,7 @@
 import {
   contactNameUpdateError,
   hasUnsupportedContactUpdateCharacters,
+  isContactDisplayPlaceholder,
   phoneWriteError,
   UNSUPPORTED_PHONE_UPDATE_MESSAGE,
 } from './masked-placeholder';
@@ -16,6 +17,11 @@ const UNSUPPORTED_RESERVE_CUSTOMER_PHONE_CHARACTER = /[\p{Cc}\p{White_Space}]/u;
 /** 与 schema 必填校验同一口径：去零宽字符并 trim 后为空即视为纯空白。 */
 function isBlankReserveCustomerRequiredValue(value: string | null | undefined): boolean {
   return typeof value === 'string' && normalizeReserveCustomerStorageCompareValue(value) === '';
+}
+
+export function reserveCustomerSurnameCreateError(value: string): string | undefined {
+  if (isBlankReserveCustomerRequiredValue(value)) return '客户姓名不能只包含空白字符';
+  if (isContactDisplayPlaceholder(value)) return '客户姓名为脱敏占位，不能写回';
 }
 
 export function reserveCustomerSurnameUpdateError(value: string): string | undefined {
@@ -53,7 +59,7 @@ export function reserveCustomerCreateHasForbiddenStorage(input: CreateReserveCus
       isBlankReserveCustomerRequiredValue,
     );
   return (
-    isBlankReserveCustomerRequiredValue(input.clientSurname) ||
+    reserveCustomerSurnameCreateError(input.clientSurname) !== undefined ||
     phoneWriteError(input.phone) !== undefined ||
     blankBuyRequired ||
     findForbiddenReserveCustomerStorageFields([
