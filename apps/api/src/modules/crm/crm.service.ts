@@ -129,6 +129,18 @@ const RESERVE_HOUSING_RENOVATION_DISPLAY_BY_LEGACY = Object.fromEntries(
   ),
 ) as Record<string, string>;
 
+function formalHousingDecoration(renovationState: string | null) {
+  const housingType = RESERVE_HOUSING_RENOVATION_DISPLAY_BY_LEGACY[renovationState ?? ''] ?? renovationState;
+  switch (housingType) {
+    case '精装房': return { housingType, decorationStateCode: 'FINE' };
+    case '简装房': return { housingType, decorationStateCode: 'SIMPLE' };
+    case '毛坯房': return { housingType, decorationStateCode: 'ROUGH' };
+    // 正式侧只有「改装房」房屋类型，装修状态 NEW 表示「新装待配置」。
+    case '改装房': return { housingType, decorationStateCode: null };
+    default: return { housingType: null, decorationStateCode: null };
+  }
+}
+
 /** 旧系统来源码 → batch-E 展示原文；同一展示值可能对应多个旧码（小程序）。 */
 const RESERVE_HOUSING_SOURCE_VARIANTS: Record<string, string[]> = {
   '58同城': ['58'],
@@ -2097,7 +2109,7 @@ export class CrmService {
           livingRoomCount: reserve.layoutHalls ?? undefined,
           kitchenCount: reserve.layoutKitchens ?? undefined,
           bathroomCount: reserve.layoutBaths ?? undefined,
-          decorationStateCode: reserve.renovationState,
+          ...formalHousingDecoration(reserve.renovationState),
           ownerFloorPrice: input.ownerFloorPrice ?? reserve.expectedPrice ?? null,
           salesmanMemberId: reserve.salesmanMemberId ?? tenant.memberId,
           butlerMemberId: reserve.followerMemberId ?? null,

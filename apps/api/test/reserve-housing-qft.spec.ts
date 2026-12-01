@@ -5305,6 +5305,14 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       }));
     }
 
+    async function listWholeRoomIds(houseCode: string, decorationState?: string) {
+      const query = new URLSearchParams({ businessType: 'WHOLE', keyword: houseCode });
+      if (decorationState) query.set('decorationState', decorationState);
+      const res = await req('GET', `/api/v1/rooms?${query}`, { token: adminToken });
+      expect(res.status).toBe(200);
+      return (res.json.data as Array<{ id: string }>).map((row) => row.id);
+    }
+
     async function adminConversionCount() {
       const res = await req('GET', '/api/v1/crm/rankings', { token: adminToken });
       expect(res.status).toBe(200);
@@ -5392,7 +5400,7 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       const beforeCount = await adminConversionCount();
       const { id } = await createReserveHousing(adminToken, {
         buildingNo: '3栋', unitNo: '2单元', doorNumber: '原门牌',
-        layoutRooms: 3, layoutHalls: 2, layoutKitchens: 0, layoutBaths: 2, renovationState: '精装',
+        layoutRooms: 3, layoutHalls: 2, layoutKitchens: 0, layoutBaths: 2, renovationState: '精装房',
       });
       await approve(id);
       const { housing, room, reserve } = await readConversion(id, await convert(id, 'CV-DETAIL', {
@@ -5402,13 +5410,15 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       expect(housing).toMatchObject({
         building: '3栋', unitName: '2单元', doorNumber: `CV-DETAIL-${tag}`,
         huxing: '3室2厅0厨2卫', bedroomCount: 3, livingRoomCount: 2, kitchenCount: 0, bathroomCount: 2,
-        decorationStateCode: '精装',
+        housingType: '精装房', decorationStateCode: 'FINE',
       });
       expect(housing.ownerFloorPrice?.toFixed(2)).toBe('2345.00');
       expect(room.roomNumber).toBe('主卧');
       expect(room.pricingAmount.toFixed(2)).toBe('3456.00');
       expect(reserve.deletedAt).toBeInstanceOf(Date);
-      expect(reserve.renovationState).toBe('精装');
+      expect(reserve.renovationState).toBe('精装房');
+      expect(await listWholeRoomIds(housing.houseCode, 'FINE')).toEqual([room.id]);
+      expect(await listWholeRoomIds(housing.houseCode, 'SIMPLE')).toEqual([]);
       expect(await adminConversionCount()).toBe(beforeCount + 1);
 
       const ordinary = await createReserveHousing(adminToken, { renovationState: '已转正式房源' });
@@ -5433,6 +5443,28 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
         building: '5栋', unitName: '4单元',
       }));
       expect(housing).toMatchObject({ building: '5栋', unitName: '4单元' });
+    });
+
+    it.each([
+      ['简装房', 'SIMPLE'],
+      ['毛坯房', 'ROUGH'],
+    ])('%s 转正后保留房屋类型，装修状态为 %s', async (renovationState, decorationStateCode) => {
+      const { id } = await createReserveHousing(adminToken, { renovationState });
+      await approve(id);
+      const { housing, reserve } = await readConversion(id, await convert(id, `CV-DECOR-${id.slice(0, 8)}`));
+      expect(housing).toMatchObject({ housingType: renovationState, decorationStateCode });
+      expect(reserve.renovationState).toBe(renovationState);
+    });
+
+    it('改装房转正保留房屋类型，装修状态为空，按新装待配置或精装筛选均不命中', async () => {
+      const { id } = await createReserveHousing(adminToken, { renovationState: '改装房' });
+      await approve(id);
+      const { housing, room, reserve } = await readConversion(id, await convert(id, 'CV-REMODELED'));
+      expect(housing).toMatchObject({ housingType: '改装房', decorationStateCode: null });
+      expect(reserve.renovationState).toBe('改装房');
+      expect(await listWholeRoomIds(housing.houseCode)).toEqual([room.id]);
+      expect(await listWholeRoomIds(housing.houseCode, 'NEW')).toEqual([]);
+      expect(await listWholeRoomIds(housing.houseCode, 'FINE')).toEqual([]);
     });
   });
 });
