@@ -1037,6 +1037,28 @@ export class CrmService {
     return { AND: conditions };
   }
 
+  async getReserveCustomer(tenant: TenantContext, id: string) {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const customer = await tx.reserveCustomer.findFirst({
+        where: {
+          AND: [
+            buildReserveCustomerScopeWhere(tenant),
+            { id, companyId: tenant.companyId, deletedAt: null },
+          ],
+        },
+        include: { store: { select: { storeName: true } } },
+      });
+      if (!customer) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Reserve customer not found');
+      }
+      const memberName = await this.loadMemberNames(tx, [
+        customer.createdByMemberId,
+        customer.salesmanMemberId,
+      ]);
+      return this.serializeReserveCustomerRow(customer, memberName);
+    });
+  }
+
   async listReserveCustomers(tenant: TenantContext, filters: ReserveCustomerListFilters, page = 1, pageSize = 20) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const where = await this.buildReserveCustomerWhere(tx, tenant, filters);

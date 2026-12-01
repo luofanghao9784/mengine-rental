@@ -29,6 +29,7 @@ import {
   CreateStoreGroupRequestSchema,
   CreateStoreRequestSchema,
   FaceVerifyConfigSchema,
+  ERROR_CODES,
   InviteRegisterEmployeeRequestSchema,
   LoginRequestSchema,
   MergePositionsRequestSchema,
@@ -45,7 +46,7 @@ import {
   UpsertPositionRequestSchema,
 } from '@mengine/contracts';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { paginated } from '../../common/http-envelope';
+import { DomainHttpException, paginated } from '../../common/http-envelope';
 import { CurrentTenant, Public, RequirePermission, type TenantContext } from '../../common/tenant.context';
 import { ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { IamService } from './iam.service';
@@ -89,7 +90,13 @@ export class IamController {
   @Post('auth/logout')
   @HttpCode(HttpStatus.NO_CONTENT)
   async logout(@CurrentTenant() tenant: TenantContext) {
-    await this.iamService.logout(tenant.sessionId);
+    const result = await this.iamService.logout(tenant);
+    if (result === 'replaced') {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.SESSION_REPLACED, '当前会话已切换企业');
+    }
+    if (result === 'inactive') {
+      throw new DomainHttpException(HttpStatus.GONE, ERROR_CODES.SESSION_INACTIVE, '原会话已失效，请重新验证登录身份');
+    }
   }
 
   @Get('auth/me')

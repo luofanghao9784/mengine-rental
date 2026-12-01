@@ -3,7 +3,7 @@
 import React, { useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { ImagePlus, Mic, RefreshCw, Trash2, Upload } from 'lucide-react';
-import { apiRequest } from '@/lib/api';
+import { useSessionRequest } from '@/lib/use-session-request';
 
 export interface QftAttachmentValue {
   url: string;
@@ -55,6 +55,7 @@ export function QftAttachmentUploader({
   enableQr = false,
   disabled = false,
 }: QftAttachmentUploaderProps) {
+  const apiRequest = useSessionRequest();
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);

@@ -818,6 +818,7 @@ describe('QFT PR27 房间列表服务端分页与聚合', () => {
     const stats = await req('GET', `/api/v1/rooms/statistics?${scenarioQuery()}`, { token: adminToken });
     expect(stats.status).toBe(200);
     expect(stats.json.data.totalRooms).toBe(SEEDED_TOTAL_ROOMS);
+    expect(stats.json.data.totalSuites).toBe(1);
     expect(stats.json.data.unleasedRooms).toBe(SEEDED_VACANT_ROOMS);
     expect(stats.json.data.leasedRooms).toBe(SEEDED_LEASED_ROOMS);
     expect(stats.json.data.totalTenantRent).toBe(EXPECTED_TOTAL_TENANT_RENT);

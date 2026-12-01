@@ -27,6 +27,9 @@ export function resolveTabForRoute(pathname: string, sp: URLSearchParams): Works
   if (pathname === '/dashboard') {
     return HOME_TAB;
   }
+  if (pathname === '/wallet') {
+    return { key: '/wallet', title: '钱包账户', href: '/wallet' };
+  }
   if (pathname.startsWith('/renting/exclusive-house')) {
     return { key: '/renting/exclusive-house', title: '整租管理', href: '/renting/exclusive-house' };
   }

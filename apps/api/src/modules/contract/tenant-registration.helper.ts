@@ -658,6 +658,7 @@ export async function loadSignableReserveCustomerInTx(
   tx: TenantTxClient,
   tenant: TenantContext,
   reservedCustomerId: string,
+  notFoundMessage = '关联预定客户不存在',
 ): Promise<SignableReserveCustomer> {
   const canViewReserveCustomer =
     tenant.isSuperManager || tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_VIEW);
@@ -668,7 +669,7 @@ export async function loadSignableReserveCustomerInTx(
     select: { id: true, demandKind: true, salesmanMemberId: true, sourceChannelCode: true },
   });
   if (!rc || !canViewReserveCustomer) {
-    throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联预定客户不存在');
+    throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, notFoundMessage);
   }
   if (rc.demandKind === 'BUY') {
     throw new DomainHttpException(
@@ -731,7 +732,12 @@ export async function validateAndEnrichTenantPreSignInTx(
     input.housekeeperMemberId !== undefined ? input.housekeeperMemberId : tenant.memberId;
 
   if (input.reservedCustomerId) {
-    const rc = await loadSignableReserveCustomerInTx(tx, tenant, input.reservedCustomerId);
+    const rc = await loadSignableReserveCustomerInTx(
+      tx,
+      tenant,
+      input.reservedCustomerId,
+      '关联预定客户不存在或不在当前可见范围内',
+    );
     if (!resolvedChannelDicId && rc.sourceChannelCode) {
       resolvedChannelDicId = rc.sourceChannelCode;
     }

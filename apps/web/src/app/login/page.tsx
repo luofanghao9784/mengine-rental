@@ -10,12 +10,12 @@ import { demoLoginPrefill } from '@/lib/demo-credentials';
 const showDemoLogin = process.env.NODE_ENV !== 'production';
 
 export default function LoginPage() {
-  const { login } = useAuth();
+  const { login, logoutError } = useAuth();
   const router = useRouter();
   const [account, setAccount] = useState(showDemoLogin ? demoLoginPrefill.account : '');
   const [password, setPassword] = useState(showDemoLogin ? demoLoginPrefill.password : '');
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(logoutError);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -23,8 +23,12 @@ export default function LoginPage() {
     setError(null);
     setSubmitting(true);
     try {
-      await login(account, password);
-      router.push('/dashboard');
+      const committed = await login(account, password);
+      if (committed) {
+        router.push('/dashboard');
+      } else {
+        setError('当前浏览器已在其他页面完成登录，本次登录未生效，请刷新后确认当前账号');
+      }
     } catch (err) {
       setError((err as Error).message || '用户名或密码不正确');
     } finally {
@@ -90,7 +94,7 @@ export default function LoginPage() {
           </div>
 
           {error && (
-            <div className="rounded-[12px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
+            <div role="alert" className="rounded-[12px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
               {error}
             </div>
           )}

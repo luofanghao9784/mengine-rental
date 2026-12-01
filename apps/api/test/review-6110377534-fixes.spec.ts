@@ -1,0 +1,1148 @@
+import 'reflect-metadata';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import * as XLSX from 'xlsx';
+import { AUTH_CODES, type SwitchWorkContextRequest, type WorkContextOptionsDto } from '@mengine/contracts';
+import type { Prisma } from '@mengine/database';
+import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import { encryptPii, hashPassword, hmacBlindIndex } from '@mengine/domain-rules';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AppModule } from '../src/app.module';
+import { resolveTenantFromBearer } from '../src/common/resolve-tenant-bearer';
+import { FinanceService } from '../src/modules/finance/finance.service';
+import { IamController } from '../src/modules/iam/iam.controller';
+import { IamService } from '../src/modules/iam/iam.service';
+import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+function makeValidIdCard(prefix14 = '11010119900101', seq = '001'): string {
+  const body17 = `${prefix14}${seq}`;
+  const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  const codes = '10X98765432';
+  let sum = 0;
+  for (let i = 0; i < 17; i += 1) {
+    sum += Number(body17[i]) * weights[i];
+  }
+  return `${body17}${codes[sum % 11]}`;
+}
+
+function buildBillsExcelBase64(partyName: string, houseCode = ''): string {
+  const sheet = XLSX.utils.aoa_to_sheet([
+    ['房源编号', '收付款人', '收付标记', '应收付日', '应收付金额'],
+    [houseCode, partyName, '应收', '2032-05-01', 123.45],
+  ]);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, sheet, '第1页');
+  return XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }) as string;
+}
+
+describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () => {
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let adminToken: string;
+  let staffAToken: string;
+  let storeA: string;
+  let storeB: string;
+  let housingA: string;
+  let roomA: string;
+  let roomASign: string;
+  let roomADelivery: string;
+  let housingB: string;
+  let roomB: string;
+  let staffAMemberId: string;
+  let staffBMemberId: string;
+  const companyId = DEMO_IDS.companyAlpha;
+  const tag = `rv611-${randomUUID().slice(0, 8)}`;
+
+  async function request(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    route: string,
+    payload?: Record<string, unknown>,
+    token = adminToken,
+  ) {
+    const response = await app.inject({
+      method,
+      url: `/api/v1${route}`,
+      headers: {
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        'idempotency-key': randomUUID(),
+      },
+      payload,
+    });
+    return {
+      status: response.statusCode,
+      body: response.body ? response.json() : undefined,
+    };
+  }
+
+  async function selectWorkContext(selection: SwitchWorkContextRequest, token = adminToken) {
+    const res = await request('PUT', '/auth/work-context', selection, token);
+    expect(res.status).toBe(200);
+    return res.body.data as WorkContextOptionsDto;
+  }
+
+  async function expectConcurrentApprovalDecision(approvalId: string, competingDecision: 'APPROVE' | 'REJECT') {
+    const route = `/approvals/${approvalId}`;
+    const decide = (decision: 'APPROVE' | 'REJECT') => request('POST', `${route}/decision`, { decision, version: 1 });
+    const withTenant = prisma.withTenant.bind(prisma);
+    let notifyFirstRead!: () => void;
+    let releaseFirstDecision!: () => void;
+    const firstRead = new Promise<void>((resolve) => { notifyFirstRead = resolve; });
+    const secondRead = new Promise<void>((resolve) => { releaseFirstDecision = resolve; });
+    let reads = 0;
+
+    // 两笔事务都从 PostgreSQL 读到旧版本，再让通过请求先提交。
+    const observer = vi.spyOn(prisma, 'withTenant').mockImplementation((id, work) =>
+      withTenant(id, (tx) => {
+        const approvals = new Proxy(tx.approvalInstance, {
+          get(delegate, method, receiver) {
+            if (method !== 'findUnique') return Reflect.get(delegate, method, receiver);
+            return async (args: Prisma.ApprovalInstanceFindUniqueArgs) => {
+              const approval = await delegate.findUnique(args);
+              if (args.where.id === approvalId && !args.include && approval?.version === 1) {
+                reads += 1;
+                if (reads === 1) {
+                  notifyFirstRead();
+                  await secondRead;
+                } else {
+                  releaseFirstDecision();
+                  await firstDecision;
+                }
+              }
+              return approval;
+            };
+          },
+        });
+        return work(new Proxy(tx, {
+          get(target, key, receiver) {
+            return key === 'approvalInstance' ? approvals : Reflect.get(target, key, receiver);
+          },
+        }));
+      }),
+    );
+
+    const firstDecision = decide('APPROVE');
+    try {
+      await Promise.race([firstRead, firstDecision]);
+      expect(reads).toBe(1);
+      const secondDecision = decide(competingDecision).finally(releaseFirstDecision);
+      const [approved, conflicted] = await Promise.all([firstDecision, secondDecision]);
+      expect(reads).toBe(2);
+      expect(approved.status).toBe(200);
+      expect(conflicted.status).toBe(409);
+      expect(conflicted.body.error.code).toBe('VERSION_CONFLICT');
+    } finally {
+      observer.mockRestore();
+    }
+
+    const detail = await request('GET', route);
+    expect(detail.status).toBe(200);
+    expect(detail.body.data).toMatchObject({
+      auditStatus: 'APPROVED', currentStepNo: 2, version: 2,
+      steps: [{ stepNo: 1, decision: 'APPROVE' }],
+    });
+    const events = await prisma.withTenant(companyId, (tx) => tx.domainOutboxEvent.count({
+      where: { aggregateType: 'ApprovalInstance', aggregateId: approvalId, eventType: 'approval.decided' },
+    }));
+    expect(events).toBe(1);
+  }
+
+  function buildRegisterTenantPayload(params: {
+    housingId: string;
+    roomId: string;
+    reservedCustomerId: string;
+    name: string;
+  }) {
+    return {
+      housingId: params.housingId,
+      roomId: params.roomId,
+      businessType: 'WHOLE',
+      contractType: 'PAPER_ARCHIVE',
+      registrationType: 'NEW_SIGN',
+      tenantNature: 'PERSONAL',
+      name: params.name,
+      phone: '13800138099',
+      identityType: 'ID_CARD',
+      idCard: makeValidIdCard(),
+      leaseStarttime: '2032-06-01',
+      leaseEndtime: '2033-05-31',
+      limitYear: 1,
+      limitMonth: 0,
+      limitDay: 0,
+      leasePrice: '2800.00',
+      depositMoney: '2800.00',
+      paymentMethod: 1,
+      beforePostpone: 'ADVANCE',
+      advanceDay: 15,
+      reservedCustomerId: params.reservedCustomerId,
+    };
+  }
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+
+    const password = 'TestReview611Pass123!';
+    const staffAAccount = `${tag}-a@example.invalid`;
+    const staffBAccount = `${tag}-b@example.invalid`;
+
+    const [userA, userB] = await Promise.all([
+      prisma.runtime.userAccount.create({
+        data: {
+          username: staffAAccount,
+          realName: '测试业务员甲',
+          phoneEncrypted: encryptPii('13800001001'),
+          phoneHash: hmacBlindIndex(staffAAccount),
+          phoneMasked: '138****1001',
+          passwordHash: hashPassword(password),
+        },
+      }),
+      prisma.runtime.userAccount.create({
+        data: {
+          username: staffBAccount,
+          realName: '测试业务员乙',
+          phoneEncrypted: encryptPii('13800001002'),
+          phoneHash: hmacBlindIndex(staffBAccount),
+          phoneMasked: '138****1002',
+          passwordHash: hashPassword(password),
+        },
+      }),
+    ]);
+
+    await prisma.withTenant(companyId, async (tx) => {
+      const city = await tx.companyCity.create({
+        data: { companyId, cityCode: tag, cityName: '审核验证市' },
+      });
+      const community = await tx.propertyCommunity.create({
+        data: { companyId, cityId: city.id, communityName: '审核验证小区', address: '审核验证路1号' },
+      });
+      const sA = await tx.storeFront.create({
+        data: { companyId, cityId: city.id, storeCode: `${tag}-A`, storeName: '审核甲店' },
+      });
+      const sB = await tx.storeFront.create({
+        data: { companyId, cityId: city.id, storeCode: `${tag}-B`, storeName: '审核乙店' },
+      });
+      storeA = sA.id;
+      storeB = sB.id;
+
+      const selfPos = await tx.positionRole.create({
+        data: { companyId, roleCode: `${tag}-self`, roleName: '审核私海职位', dataRange: 'SELF' },
+      });
+      const requiredCodes = [
+        AUTH_CODES.LEASE_HOUSING_VIEW,
+        AUTH_CODES.CONTRACT_TREATY_CREATE,
+      ];
+      const perms = await tx.platformPermissionCatalog.findMany({
+        where: { authCode: { in: requiredCodes } },
+      });
+      expect(perms).toHaveLength(requiredCodes.length);
+      await tx.positionPermission.createMany({
+        data: perms.map((p) => ({
+          companyId,
+          positionId: selfPos.id,
+          permissionId: p.id,
+          authCode: p.authCode,
+        })),
+        skipDuplicates: true,
+      });
+
+      const memA = await tx.companyMember.create({
+        data: {
+          companyId,
+          userId: userA.id,
+          positionId: selfPos.id,
+          storeId: storeA,
+          userNumber: `${tag}-MA`,
+          displayName: '测试业务员甲',
+        },
+      });
+      const memB = await tx.companyMember.create({
+        data: {
+          companyId,
+          userId: userB.id,
+          positionId: selfPos.id,
+          storeId: storeA,
+          userNumber: `${tag}-MB`,
+          displayName: '测试业务员乙',
+        },
+      });
+      staffAMemberId = memA.id;
+      staffBMemberId = memB.id;
+
+      const hA = await tx.housing.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          communityId: community.id,
+          businessType: 'WHOLE',
+          houseCode: `${tag}-HA`,
+          doorNumber: '1栋101',
+          salesmanMemberId: staffAMemberId,
+          creatorMemberId: staffAMemberId,
+        },
+      });
+      housingA = hA.id;
+
+      const rA = await tx.room.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          housingId: housingA,
+          businessType: 'WHOLE',
+          houseCode: `${tag}-RA`,
+          roomNumber: '101A',
+          pricingAmount: '2800.00',
+          leaseState: 'VACANT',
+          salesmanMemberId: staffAMemberId,
+          creatorMemberId: staffAMemberId,
+        },
+      });
+      roomA = rA.id;
+
+      const rASign = await tx.room.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          housingId: housingA,
+          businessType: 'WHOLE',
+          houseCode: `${tag}-RS`,
+          roomNumber: '102A',
+          pricingAmount: '2800.00',
+          leaseState: 'VACANT',
+        },
+      });
+      roomASign = rASign.id;
+
+      const rADeliv = await tx.room.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          housingId: housingA,
+          businessType: 'WHOLE',
+          houseCode: `${tag}-RD`,
+          roomNumber: '103A',
+          pricingAmount: '2800.00',
+          leaseState: 'VACANT',
+        },
+      });
+      roomADelivery = rADeliv.id;
+
+      const hB = await tx.housing.create({
+        data: {
+          companyId,
+          storeId: storeB,
+          communityId: community.id,
+          businessType: 'WHOLE',
+          houseCode: `${tag}-HB`,
+          doorNumber: '2栋201',
+        },
+      });
+      housingB = hB.id;
+
+      const rB = await tx.room.create({
+        data: {
+          companyId,
+          storeId: storeB,
+          housingId: housingB,
+          businessType: 'WHOLE',
+          houseCode: `${tag}-RB`,
+          roomNumber: '201B',
+          pricingAmount: '2900.00',
+          leaseState: 'VACANT',
+        },
+      });
+      roomB = rB.id;
+    });
+
+    const adminLogin = await request(
+      'POST',
+      '/auth/login',
+      { account: 'admin@demo.local', password: 'DemoPass123!', companyId },
+      '',
+    );
+    expect(adminLogin.status).toBe(200);
+    adminToken = adminLogin.body.data.tokens.accessToken;
+
+    const staffLogin = await request(
+      'POST',
+      '/auth/login',
+      { account: staffAAccount, password, companyId },
+      '',
+    );
+    expect(staffLogin.status).toBe(200);
+    staffAToken = staffLogin.body.data.tokens.accessToken;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('#1 同企业跨店切换后，携带原甲店工作范围导入无房源编号账单被 409 拒绝且零落库；携带当前乙店范围才记入乙店', async () => {
+    const optA = await selectWorkContext({ mode: 'STORE', storeId: storeA });
+    const optB = await selectWorkContext({ mode: 'STORE', storeId: storeB });
+
+    const staleParty = `跨店拦截客户-${tag}`;
+    const staleRes = await request('POST', '/finance/bills/import', {
+      fileName: 'store-a-bills.xlsx',
+      dataBase64: buildBillsExcelBase64(staleParty),
+      expectedWorkContext: optA.context,
+    });
+    expect(staleRes.status).toBe(409);
+    expect(staleRes.body.error.code).toBe('CONFLICT');
+
+    const [countInA, countInB] = await prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.financeBill.count({ where: { storeId: storeA, counterpartyName: staleParty } }),
+        tx.financeBill.count({ where: { storeId: storeB, counterpartyName: staleParty } }),
+      ]),
+    );
+    expect(countInA).toBe(0);
+    expect(countInB).toBe(0);
+
+    const freshParty = `乙店有效客户-${tag}`;
+    const okRes = await request('POST', '/finance/bills/import', {
+      fileName: 'store-b-bills.xlsx',
+      dataBase64: buildBillsExcelBase64(freshParty),
+      expectedWorkContext: optB.context,
+    });
+    expect(okRes.status).toBe(201);
+    expect(okRes.body.data.successCount).toBe(1);
+    expect(okRes.body.data.failedCount).toBe(0);
+
+    const saved = await prisma.withTenant(companyId, (tx) =>
+      tx.financeBill.findFirstOrThrow({ where: { counterpartyName: freshParty } }),
+    );
+    expect(saved.storeId).toBe(storeB);
+  });
+
+  it('#3 跨店切换或私海失权后，客源详情、签约前校验与正式签约均按当前身份范围返回 404', async () => {
+    const rcStoreA = await prisma.withTenant(companyId, (tx) =>
+      tx.reserveCustomer.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          publicOrPrivate: 1,
+          clientSurname: '跨店客源甲',
+          clientState: 'FOLLOWING',
+        },
+      }),
+    );
+
+    await selectWorkContext({ mode: 'STORE', storeId: storeA });
+    const inStoreA = await request('GET', `/crm/reserve-customers/${rcStoreA.id}`);
+    expect(inStoreA.status).toBe(200);
+    expect(inStoreA.body.data.id).toBe(rcStoreA.id);
+
+    await selectWorkContext({ mode: 'STORE', storeId: storeB });
+    const crossStoreDetail = await request('GET', `/crm/reserve-customers/${rcStoreA.id}`);
+    expect(crossStoreDetail.status).toBe(404);
+
+    const crossPayload = buildRegisterTenantPayload({
+      housingId: housingB,
+      roomId: roomB,
+      reservedCustomerId: rcStoreA.id,
+      name: '跨店签约客户',
+    });
+    const crossCheck = await request('POST', '/contracts/register-tenant/check', crossPayload);
+    expect(crossCheck.status).toBe(404);
+    expect(crossCheck.body.error.message).toBe('关联预定客户不存在或不在当前可见范围内');
+
+    const crossSign = await request('POST', '/contracts/register-tenant', crossPayload);
+    expect(crossSign.status).toBe(404);
+    expect(crossSign.body.error.message).toBe('关联预定客户不存在或不在当前可见范围内');
+
+    // SELF 权限员工私海客源：本人在私海内时可查可校验，转给他人失权后三接口均 404
+    const rcSelf = await prisma.withTenant(companyId, (tx) =>
+      tx.reserveCustomer.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          publicOrPrivate: 1,
+          clientSurname: '私海客户甲',
+          clientState: 'FOLLOWING',
+          createdByMemberId: staffAMemberId,
+          salesmanMemberId: staffAMemberId,
+          followerMemberId: staffAMemberId,
+        },
+      }),
+    );
+
+    const selfBeforeDetail = await request('GET', `/crm/reserve-customers/${rcSelf.id}`, undefined, staffAToken);
+    expect(selfBeforeDetail.status).toBe(200);
+    expect(selfBeforeDetail.body.data.id).toBe(rcSelf.id);
+
+    const selfPayload = buildRegisterTenantPayload({
+      housingId: housingA,
+      roomId: roomA,
+      reservedCustomerId: rcSelf.id,
+      name: '私海签约客户',
+    });
+    const selfBeforeCheck = await request('POST', '/contracts/register-tenant/check', selfPayload, staffAToken);
+    expect(selfBeforeCheck.status).toBe(200);
+
+    await prisma.withTenant(companyId, (tx) =>
+      tx.reserveCustomer.update({
+        where: { id: rcSelf.id },
+        data: {
+          salesmanMemberId: staffBMemberId,
+          followerMemberId: staffBMemberId,
+        },
+      }),
+    );
+
+    const selfAfterDetail = await request('GET', `/crm/reserve-customers/${rcSelf.id}`, undefined, staffAToken);
+    expect(selfAfterDetail.status).toBe(404);
+
+    const selfAfterCheck = await request('POST', '/contracts/register-tenant/check', selfPayload, staffAToken);
+    expect(selfAfterCheck.status).toBe(404);
+    expect(selfAfterCheck.body.error.message).toBe('关联预定客户不存在或不在当前可见范围内');
+
+    const selfAfterSign = await request('POST', '/contracts/register-tenant', selfPayload, staffAToken);
+    expect(selfAfterSign.status).toBe(404);
+    expect(selfAfterSign.body.error.message).toBe('关联预定客户不存在或不在当前可见范围内');
+  });
+
+  it('#4 签约单事务同步标记客源 SIGNED，交割审批单事务落库物品与审批单且空列表 400 不清空旧物品', async () => {
+    await selectWorkContext({ mode: 'STORE', storeId: storeA });
+
+    const rcSign = await prisma.withTenant(companyId, (tx) =>
+      tx.reserveCustomer.create({
+        data: {
+          companyId,
+          storeId: storeA,
+          publicOrPrivate: 1,
+          clientSurname: '单事务签约客户',
+          clientState: 'FOLLOWING',
+        },
+      }),
+    );
+
+    const signRes = await request(
+      'POST',
+      '/contracts/register-tenant',
+      buildRegisterTenantPayload({
+        housingId: housingA,
+        roomId: roomASign,
+        reservedCustomerId: rcSign.id,
+        name: '单事务签约租客',
+      }),
+    );
+    expect(signRes.status).toBe(201);
+
+    const [createdContract, updatedCustomer] = await prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.contractTreaty.findUniqueOrThrow({ where: { id: signRes.body.data.id } }),
+        tx.reserveCustomer.findUniqueOrThrow({ where: { id: rcSign.id } }),
+      ]),
+    );
+    expect((createdContract.contractExtrasJson as Record<string, unknown>).reservedCustomerId).toBe(rcSign.id);
+    expect(updatedCustomer.clientState).toBe('SIGNED');
+
+    // 单笔保存交割物品并提交交割单审批
+    const deliveryRoute = `/rooms/${roomADelivery}`;
+    const initialDelivery = await request('GET', `${deliveryRoute}/delivery-assets`);
+    const delivRes = await request('POST', `${deliveryRoute}/submit-delivery-approval`, {
+      expectedVersion: initialDelivery.body.data.version,
+      items: [
+        {
+          itemCode: 'AC_TEST',
+          itemName: '测试空调',
+          quantity: 1,
+          unitValue: '1800.00',
+          condition: 'GOOD',
+          isVerified: true,
+        },
+      ],
+    });
+    expect(delivRes.status).toBe(200);
+
+    const [savedAssets, savedApprovals] = await prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.roomDeliveryAsset.findMany({ where: { roomId: roomADelivery } }),
+        tx.approvalInstance.findMany({
+          where: {
+            bizScene: 'DELIVERY_ORDER',
+            bizEntityType: 'Room',
+            bizEntityId: roomADelivery,
+          },
+        }),
+      ]),
+    );
+    expect(savedAssets).toHaveLength(1);
+    expect(savedAssets[0]?.itemCode).toBe('AC_TEST');
+    expect(savedAssets[0]?.itemName).toBe('测试空调');
+    expect(savedAssets[0]?.isVerified).toBe(false);
+    expect(savedApprovals).toHaveLength(1);
+    expect(savedApprovals[0]?.auditStatus).toBe('PENDING');
+
+    // 传入空 items 数组必须返回 400 且不得删除已有交割物品
+    const updatedDelivery = await request('GET', `${deliveryRoute}/delivery-assets`);
+    const emptyDelivRes = await request('POST', `${deliveryRoute}/submit-delivery-approval`, {
+      expectedVersion: updatedDelivery.body.data.version,
+      items: [],
+    });
+    expect(emptyDelivRes.status).toBe(400);
+
+    const remainingAssets = await prisma.withTenant(companyId, (tx) =>
+      tx.roomDeliveryAsset.findMany({ where: { roomId: roomADelivery } }),
+    );
+    expect(remainingAssets).toHaveLength(1);
+    expect(remainingAssets[0]?.itemName).toBe('测试空调');
+  });
+  it('仅有合同创建权限的员工不能通过两个签约入口修改客源', async () => {
+    const permission = await prisma.withTenant(companyId, async (tx) => {
+      const member = await tx.companyMember.findUniqueOrThrow({ where: { id: staffAMemberId } });
+      const view = await tx.positionPermission.findFirstOrThrow({
+        where: { positionId: member.positionId, authCode: AUTH_CODES.LEASE_HOUSING_VIEW },
+      });
+      await tx.positionPermission.delete({ where: { id: view.id } });
+      return view;
+    });
+    try {
+      const payload = buildRegisterTenantPayload({
+        housingId: housingA, roomId: roomA, reservedCustomerId: randomUUID(), name: '客源权限验证',
+      });
+      for (const route of ['/contracts', '/contracts/register-tenant']) {
+        const denied = await request('POST', route, payload, staffAToken);
+        expect(denied.status).toBe(403);
+        expect(denied.body.error.message).toBe('缺少客源查看权限');
+      }
+    } finally {
+      await prisma.withTenant(companyId, (tx) => tx.positionPermission.create({ data: permission }));
+    }
+  });
+
+  it('旧企业已鉴权的退出晚于切企到达时，新企业仍可刷新并退出', async () => {
+    const login = await request('POST', '/auth/login', { account: 'admin@demo.local', password: 'DemoPass123!', companyId }, '');
+    expect(login.status).toBe(200);
+    const token = login.body.data.tokens.accessToken;
+    const originalTenant = await resolveTenantFromBearer(prisma, `Bearer ${token}`, randomUUID());
+    expect(originalTenant?.companyId).toBe(companyId);
+    const iam = app.get(IamService);
+    const logout = iam.logout.bind(iam);
+    let enterLogout!: () => void;
+    let finishLogout!: () => void;
+    const entered = new Promise<void>((resolve) => { enterLogout = resolve; });
+    const canFinish = new Promise<void>((resolve) => { finishLogout = resolve; });
+    const logoutSpy = vi.spyOn(iam, 'logout').mockImplementationOnce(async (tenant) => {
+      enterLogout();
+      await canFinish;
+      return logout(tenant);
+    });
+    const lateLogout = request('POST', '/auth/logout', undefined, token);
+    await entered;
+    const switched = await request('POST', '/auth/switch-company', { companyId: DEMO_IDS.companyBeta }, token)
+      .finally(finishLogout);
+    const replaced = await lateLogout;
+    logoutSpy.mockRestore();
+    expect(switched.status).toBe(200);
+    expect(replaced.status).toBe(409);
+    expect(replaced.body.error.code).toBe('SESSION_REPLACED');
+    const refreshed = await request('POST', '/auth/refresh', { refreshToken: switched.body.data.refreshToken }, '');
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.data.activeCompanyId).toBe(DEMO_IDS.companyBeta);
+    const newToken = refreshed.body.data.accessToken;
+    const currentTenant = await resolveTenantFromBearer(prisma, `Bearer ${newToken}`, randomUUID());
+    expect(currentTenant?.companyId).toBe(DEMO_IDS.companyBeta);
+    expect((await request('POST', '/auth/logout', undefined, newToken)).status).toBe(204);
+    await expect(app.get(IamController).logout(currentTenant!)).rejects.toMatchObject({
+      status: 410, errorCode: 'SESSION_INACTIVE',
+    });
+    expect((await request('POST', '/auth/refresh', { refreshToken: refreshed.body.data.refreshToken }, '')).status).toBe(401);
+  });
+
+  it('同版本并发提交只有一笔成功，旧审批不能核验新物品，估值保留到分', async () => {
+    await selectWorkContext({ mode: 'STORE', storeId: storeA });
+    const route = `/rooms/${roomADelivery}`;
+    const read = () => request('GET', `${route}/delivery-assets`);
+    const initial = await read();
+    const empty = await request('PUT', `${route}/delivery-assets`, {
+      expectedVersion: initial.body.data.version, items: [],
+    });
+    expect(empty.status).toBe(200);
+    const submit = (code: string, expectedVersion: string) => request('POST', `${route}/submit-delivery-approval`, {
+      expectedVersion,
+      items: [{ itemCode: code, itemName: code, unitValue: '999999999999.99', quantity: 999 }],
+    });
+    const racing = await Promise.all(['A', 'B'].map((code) => submit(code, empty.body.data.version)));
+    expect(racing.map((result) => result.status).sort()).toEqual([200, 409]);
+    const winnerIndex = racing.findIndex((result) => result.status === 200);
+    expect(racing[1 - winnerIndex]!.body.error.code).toBe('VERSION_CONFLICT');
+    const first = await read();
+    const submissions = [...racing];
+    submissions[1 - winnerIndex] = await submit(winnerIndex === 0 ? 'B' : 'A', first.body.data.version);
+    expect(submissions.map((result) => result.status)).toEqual([200, 200]);
+    const assets = await read();
+    expect(assets.body.data.items).toHaveLength(1);
+    const [current] = assets.body.data.items;
+    const approvals = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findMany({
+      where: { id: { in: submissions.map((result) => result.body.data.approvalId) } },
+    }));
+    expect(approvals).toHaveLength(2);
+    for (const approval of approvals) {
+      expect(approval.payloadSnapshot).toMatchObject({ totalValue: '998999999999990.01' });
+    }
+    const currentIndex = current.itemCode === 'A' ? 0 : 1;
+    const supersededId = submissions[1 - currentIndex]!.body.data.approvalId;
+    const decide = (id: string) => request('POST', `/approvals/${id}/decision`, { version: 1, decision: 'APPROVE' });
+    expect((await decide(supersededId)).status).toBe(409);
+    const stale = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findUniqueOrThrow({ where: { id: supersededId } }));
+    expect(stale.auditStatus).toBe('PENDING');
+    expect((await read()).body.data.items[0].isVerified).toBe(false);
+    expect((await decide(submissions[currentIndex]!.body.data.approvalId)).status).toBe(200);
+    expect((await read()).body.data.items[0].isVerified).toBe(true);
+  });
+
+  it('过期或缺少版本的清单不能覆盖新物品，两个保存入口保留空单价', async () => {
+    await selectWorkContext({ mode: 'STORE', storeId: storeA });
+    const roomRoute = `/rooms/${roomADelivery}`;
+    const assetsRoute = `${roomRoute}/delivery-assets`;
+    const approvalRoute = `${roomRoute}/submit-delivery-approval`;
+    const initial = await request('GET', assetsRoute);
+    const original = { itemCode: 'CHAIR', itemName: '椅子', quantity: 1, unitValue: null };
+    const created = await request('PUT', assetsRoute, { expectedVersion: initial.body.data.version, items: [original] });
+    expect(created.status).toBe(200);
+    const oldVersion = created.body.data.version;
+    const added = { itemCode: 'TABLE', itemName: '桌子', quantity: 1, unitValue: '0.00' };
+    const saved = await request('PUT', assetsRoute, { expectedVersion: oldVersion, items: [original, added] });
+    expect(saved.status).toBe(200);
+    expect(saved.body.data.items).toMatchObject([original, added]);
+
+    const staleItems = [{ ...original, quantity: 2 }];
+    for (const [method, route] of [['PUT', assetsRoute], ['POST', approvalRoute]] as const) {
+      const stale = await request(method, route, { expectedVersion: oldVersion, items: staleItems });
+      expect(stale.status).toBe(409);
+      expect(stale.body.error.code).toBe('VERSION_CONFLICT');
+      expect((await request(method, route, { items: staleItems })).status).toBe(400);
+    }
+    expect((await request('GET', assetsRoute)).body.data).toEqual(saved.body.data);
+
+    const submitted = await request('POST', approvalRoute, {
+      expectedVersion: saved.body.data.version,
+      items: [{ ...original, quantity: 2 }, added],
+    });
+    expect(submitted.status).toBe(200);
+    expect((await request('GET', assetsRoute)).body.data.items).toMatchObject([
+      { ...original, quantity: 2, isVerified: false },
+      { ...added, isVerified: false },
+    ]);
+  });
+
+  it('同版本并发通过退定金审批只生成一张 100 元应付账单', async () => {
+    await selectWorkContext({ mode: 'STORE', storeId: storeA });
+    const approval = await prisma.withTenant(companyId, async (tx) => {
+      const room = await tx.room.create({
+        data: {
+          companyId, storeId: storeA, housingId: housingA, businessType: 'WHOLE',
+          houseCode: `${tag}-REFUND`, roomNumber: '104A', pricingAmount: '2800.00', leaseState: 'RESERVED',
+        },
+      });
+      return tx.approvalInstance.create({
+        data: {
+          companyId, storeId: storeA, approvalNo: `${tag}-REFUND`, bizScene: 'EARNEST_REFUND',
+          bizEntityType: 'Room', bizEntityId: room.id, requiredAuthCode: AUTH_CODES.APPROVAL_BUSINESS_DECIDE,
+          applicantMemberId: DEMO_IDS.memberAlphaAdmin,
+          payloadSnapshot: { refundAmount: '100.00', reason: '测试-勿用退定金' },
+        },
+      });
+    });
+
+    await expectConcurrentApprovalDecision(approval.id, 'APPROVE');
+
+    const bills = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
+      where: { roomId: approval.bizEntityId, sourceType: 'DEPOSIT_EARNEST' },
+      include: { items: true },
+    }));
+    expect(bills).toHaveLength(1);
+    const [bill] = bills;
+    expect(bill.tradeDirection).toBe('PAYABLE');
+    expect(bill.receivableAmount.toFixed(2)).toBe('100.00');
+    expect(bill.debtAmount.toFixed(2)).toBe('100.00');
+    expect(bill.items).toHaveLength(1);
+    expect(bill.items[0].amount.toFixed(2)).toBe('100.00');
+  });
+
+  it('交割单通过提交后，已读到同一旧版本的驳回返回 409，原物品保持已核验', async () => {
+    await selectWorkContext({ mode: 'STORE', storeId: storeA });
+    const route = `/rooms/${roomADelivery}`;
+    const read = () => request('GET', `${route}/delivery-assets`);
+    const initial = await read();
+    expect(initial.status).toBe(200);
+    const submitted = await request('POST', `${route}/submit-delivery-approval`, {
+      expectedVersion: initial.body.data.version,
+      items: [{ itemCode: 'DESK', itemName: '测试-勿用书桌', quantity: 1 }],
+    });
+    expect(submitted.status).toBe(200);
+    const before = await read();
+    expect(before.status).toBe(200);
+    expect(before.body.data.items).toMatchObject([{ itemCode: 'DESK', isVerified: false }]);
+    const [asset] = before.body.data.items;
+
+    await expectConcurrentApprovalDecision(submitted.body.data.approvalId, 'REJECT');
+
+    const after = await read();
+    expect(after.status).toBe(200);
+    expect(after.body.data.items).toMatchObject([{ id: asset.id, itemCode: 'DESK', isVerified: true }]);
+  });
+
+  describe('不同审批单对同一业务的财务写入', () => {
+    const gateWhere = {
+      companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+        companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'AUDIT_GATE', ruleKey: 'contract_gates',
+      },
+    } satisfies Prisma.BusinessRuleConfigWhereUniqueInput;
+    let originalGates: Prisma.JsonValue;
+
+    beforeAll(async () => {
+      await selectWorkContext({ mode: 'STORE', storeId: storeA });
+      await prisma.withTenant(companyId, async (tx) => {
+        const config = await tx.businessRuleConfig.findUniqueOrThrow({ where: gateWhere });
+        originalGates = config.rulePayload;
+        await tx.businessRuleConfig.update({
+          where: gateWhere,
+          data: { rulePayload: { ...(originalGates as Prisma.JsonObject), earnestRegister: true, earnestRefund: true, repairCreditPost: true } },
+        });
+      });
+    });
+
+    afterAll(async () => {
+      if (originalGates !== undefined) {
+        await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
+          where: gateWhere, data: { rulePayload: originalGates as Prisma.InputJsonValue },
+        }));
+      }
+    });
+
+    function createRoom(code: string, leaseState: 'RESERVED' | 'VACANT' = 'VACANT') {
+      return prisma.withTenant(companyId, (tx) => tx.room.create({
+        data: { companyId, storeId: storeA, housingId: housingA, businessType: 'WHOLE',
+          houseCode: `${tag}-${code}`, roomNumber: code, pricingAmount: '2800.00', leaseState },
+      }));
+    }
+
+    function createLegacyDuplicate(approvalId: string) {
+      return prisma.withTenant(companyId, async (tx) => {
+        const approval = await tx.approvalInstance.findUniqueOrThrow({ where: { id: approvalId } });
+        return tx.approvalInstance.create({
+          data: {
+            companyId, storeId: storeA, approvalNo: `${tag}-legacy-${approval.bizScene}-${randomUUID().slice(0, 8)}`,
+            bizScene: approval.bizScene, bizEntityType: approval.bizEntityType, bizEntityId: approval.bizEntityId,
+            requiredAuthCode: approval.requiredAuthCode, applicantMemberId: approval.applicantMemberId,
+            payloadSnapshot: approval.payloadSnapshot as Prisma.InputJsonValue,
+          },
+        });
+      });
+    }
+
+    function decide(approvalId: string, decision: 'APPROVE' | 'REJECT' = 'APPROVE') {
+      return request('POST', `/approvals/${approvalId}/decision`, { version: 1, decision });
+    }
+
+    it('同一账单的两张 10 元券并发通过，欠款从 100 元减到 80 元', async () => {
+      const room = await createRoom('COUPON-DUP');
+      const bill = await prisma.withTenant(companyId, async (tx) => {
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'earnest' } });
+        const tradeDate = new Date('2032-05-01');
+        return tx.financeBill.create({
+          data: {
+            companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-COUPON`,
+            sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT',
+            counterpartyName: '测试-勿用代金券', tradeDate, receivableAmount: '100.00', debtAmount: '100.00',
+            items: { create: {
+              companyId, billItemCode: `${tag}-COUPON-1`, feeSubjectId: subject.id, level1Code: subject.groupCode,
+              level2Code: subject.subjectCode, tradeDirection: 'RECEIVABLE', itemTradeDate: tradeDate, amount: '100.00',
+            } },
+          },
+        });
+      });
+      const first = await request('POST', `/rooms/${room.id}/coupons`, {
+        billId: bill.id, couponName: '测试-勿用代金券一', couponType: 'CASH', amount: '10.00',
+      });
+      const second = await request('POST', `/rooms/${room.id}/coupons`, {
+        billId: bill.id, couponName: '测试-勿用代金券二', couponType: 'CASH', amount: '10.00',
+      });
+      expect([first.status, second.status]).toEqual([200, 200]);
+      expect(first.body.data.approvalId).not.toBe(second.body.data.approvalId);
+
+      let notifyRead!: () => void;
+      let releaseFirst!: () => void;
+      const firstRead = new Promise<void>((resolve) => { notifyRead = resolve; });
+      const competingWrite = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      let billReads = 0;
+      let lockAttempts = 0;
+      const withTenant = prisma.withTenant.bind(prisma);
+      // 第一笔读到余额后先停住，等第二笔抵扣开始争用账单。旧实现会在此读到同一个旧余额。
+      const observer = vi.spyOn(prisma, 'withTenant').mockImplementation((id, work) => withTenant(id, (tx) => {
+        const bills = new Proxy(tx.financeBill, {
+          get(delegate, key, receiver) {
+            if (key !== 'findFirst') return Reflect.get(delegate, key, receiver);
+            return async (args: Prisma.FinanceBillFindFirstArgs) => {
+              const row = await delegate.findFirst(args);
+              if (args.where?.id === bill.id && args.include?.items) {
+                billReads += 1;
+                if (billReads === 1) {
+                  notifyRead();
+                  await competingWrite;
+                } else {
+                  releaseFirst();
+                }
+              }
+              return row;
+            };
+          },
+        });
+        return work(new Proxy(tx, {
+          get(target, key, receiver) {
+            if (key === 'financeBill') return bills;
+            if (key === '$executeRaw') {
+              return (sql: TemplateStringsArray, ...values: unknown[]) => {
+                if (sql.join('').includes('pg_advisory_xact_lock') && values[0] === bill.id && ++lockAttempts === 2) {
+                  releaseFirst();
+                }
+                return target.$executeRaw(sql, ...values);
+              };
+            }
+            return Reflect.get(target, key, receiver);
+          },
+        }));
+      }));
+
+      const firstDecision = decide(first.body.data.approvalId);
+      try {
+        await Promise.race([firstRead, firstDecision]);
+        expect(billReads).toBe(1);
+        const secondDecision = decide(second.body.data.approvalId).finally(releaseFirst);
+        const decisions = await Promise.all([firstDecision, secondDecision]);
+        expect(decisions.map((res) => res.status)).toEqual([200, 200]);
+        expect(decisions.map((res) => res.body.data.auditStatus)).toEqual(['APPROVED', 'APPROVED']);
+        expect(billReads).toBe(2);
+      } finally {
+        releaseFirst();
+        observer.mockRestore();
+      }
+
+      const bills = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
+        where: { roomId: room.id }, include: { items: true },
+      }));
+      expect(bills.map(({ id }) => id)).toEqual([bill.id]);
+      expect(bills[0].receivableAmount.toFixed(2)).toBe('80.00');
+      expect(bills[0].debtAmount.toFixed(2)).toBe('80.00');
+      expect(bills[0].items).toHaveLength(1);
+      expect(bills[0].items[0].couponMoney.toFixed(2)).toBe('20.00');
+    });
+
+    function createOrder(roomId: string) {
+      return prisma.withTenant(companyId, (tx) => tx.repairWorkOrder.create({
+        data: { companyId, storeId: storeA, roomId, orderNo: `${tag}-${randomUUID().slice(0, 8)}`,
+          description: '测试-勿用挂账', responsibility: 'TENANT', collectCost: '100.00' },
+      }));
+    }
+
+    async function submitPosting(orderId: string, version: number) {
+      const res = await request('POST', `/work-orders/${orderId}/post-to-finance`, { version });
+      expect(res.status).toBe(200);
+      return res.body.data.approvalId as string;
+    }
+
+    function latch() {
+      let open!: () => void;
+      const promise = new Promise<void>((resolve) => { open = resolve; });
+      return { open, promise };
+    }
+
+    async function createCouponBill(code: string) {
+      const room = await createRoom(code);
+      const bill = await prisma.withTenant(companyId, async (tx) => {
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
+        const tradeDate = new Date('2032-06-01');
+        return tx.financeBill.create({ data: {
+          companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-${code}`,
+          sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyName: '收款测试', counterpartyType: 'TENANT',
+          tradeDate, receivableAmount: '100.00', debtAmount: '100.00',
+          items: { create: {
+            companyId, billItemCode: `${tag}-${code}-1`, feeSubjectId: subject.id, level1Code: subject.groupCode,
+            level2Code: subject.subjectCode, tradeDirection: 'RECEIVABLE', itemTradeDate: tradeDate, amount: '100.00',
+          } },
+        } });
+      });
+      const coupon = await request('POST', `/rooms/${room.id}/coupons`, {
+        billId: bill.id, couponName: '十元券', couponType: 'CASH', amount: '10.00',
+      });
+      expect(coupon.status).toBe(200);
+      return { bill, couponId: coupon.body.data.approvalId as string };
+    }
+
+    // 第一笔事务读到余额后暂停。第二笔争到同一把锁，或在没有锁的旧实现中写完，才放行第一笔。
+    async function overlapBillWrites<T, U>(billId: string, first: () => Promise<T>, second: () => Promise<U>) {
+      const read = latch();
+      const resume = latch();
+      let paused = false;
+      let lockAttempts = 0;
+      const withTenant = prisma.withTenant.bind(prisma);
+      const spy = vi.spyOn(prisma, 'withTenant').mockImplementation((id, work) => withTenant(id, (tx) => {
+        const bills = new Proxy(tx.financeBill, {
+          get(target, key, receiver) {
+            if (key !== 'findFirst') return Reflect.get(target, key, receiver);
+            return async (args: Prisma.FinanceBillFindFirstArgs) => {
+              const bill = await target.findFirst(args);
+              if (!paused && bill?.id === billId && args.include?.items) {
+                paused = true;
+                read.open();
+                await resume.promise;
+              }
+              return bill;
+            };
+          },
+        });
+        return work(new Proxy(tx, {
+          get(target, key, receiver) {
+            if (key === 'financeBill') return bills;
+            if (key !== '$executeRaw') return Reflect.get(target, key, receiver);
+            return (sql: TemplateStringsArray, ...values: unknown[]) => {
+              if (sql.join('').includes('pg_advisory_xact_lock') && values[0] === billId && ++lockAttempts === 2) resume.open();
+              return target.$executeRaw(sql, ...values);
+            };
+          },
+        }));
+      }));
+      try {
+        const started = first();
+        await Promise.race([read.promise, started]);
+        expect(paused).toBe(true);
+        return await Promise.all([started, second().finally(resume.open)]);
+      } finally {
+        resume.open();
+        spy.mockRestore();
+      }
+    }
+
+    const payment = {
+      tradeAmount: '30.00', paymentMethodCode: 'cash', evidencePictureUrls: ['https://example.invalid/receipt'],
+      transactionAt: '2032-06-01T12:00:00.000Z',
+    };
+
+    it.each(['settle', 'no-flow', 'batch'] as const)('10 元券与 %s 并发不会覆盖账单余额和明细', async (entry) => {
+      const { bill, couponId } = await createCouponBill(`C-${entry}`);
+      const coupon = () => decide(couponId);
+      const tenant = await resolveTenantFromBearer(prisma, `Bearer ${adminToken}`, randomUUID());
+      expect(tenant?.companyId).toBe(companyId);
+      if (entry === 'settle') {
+        const [settled, approved] = await overlapBillWrites(bill.id, () => request('POST', `/finance/bills/${bill.id}/settle`, {
+          ...payment, version: bill.version,
+        }), coupon);
+        expect([settled.status, approved.status]).toEqual([200, 200]);
+      } else if (entry === 'no-flow') {
+        const [approved, settled] = await overlapBillWrites(bill.id, coupon,
+          () => app.get(FinanceService).markBillReceivedWithoutFlow(tenant!, bill.id, '30.00'));
+        expect(approved.status).toBe(200);
+        expect(settled.debtAmount).toBe('60.00');
+      } else {
+        const [approved, settled] = await overlapBillWrites(bill.id, coupon, () => request('POST', '/finance/bills/batch-settle', {
+          billIds: [bill.id], paymentMethodCode: payment.paymentMethodCode, transactionAt: payment.transactionAt,
+        }));
+        expect([approved.status, settled.status]).toEqual([200, 200]);
+        expect(settled.body.data.settledCount).toBe(1);
+      }
+      const saved = await prisma.withTenant(companyId, (tx) => tx.financeBill.findUniqueOrThrow({
+        where: { id: bill.id }, include: { items: true, flowAllocations: { include: { flow: true } } },
+      }));
+      const received = entry === 'batch' ? '90.00' : '30.00';
+      expect(saved.receivableAmount.toFixed(2)).toBe('90.00');
+      expect(saved.realAmount.toFixed(2)).toBe(received);
+      expect(saved.debtAmount.toFixed(2)).toBe(entry === 'batch' ? '0.00' : '60.00');
+      expect(saved.items.map((item) => [item.couponMoney.toFixed(2), item.realAmount.toFixed(2)])).toEqual([['10.00', received]]);
+      expect(saved.flowAllocations.map((al) => [al.allocatedAmount.toFixed(2), al.flow.tradeAmount.toFixed(2)]))
+        .toEqual(entry === 'no-flow' ? [] : [[received, received]]);
+    });
+
+    it('收款写回遇到账单版本冲突时，已写的流水、分摊和明细整笔回滚', async () => {
+      const { bill } = await createCouponBill('C-CONFLICT');
+      const key = randomUUID();
+      const tenant = await resolveTenantFromBearer(prisma, `Bearer ${adminToken}`, randomUUID());
+      const [result] = await overlapBillWrites(bill.id, () => app.get(FinanceService)
+        .settleBill(tenant!, bill.id, key, { ...payment, version: bill.version })
+        .catch((error) => error.getResponse()), () => prisma.withTenant(companyId, (tx) => tx.financeBill.update({
+          where: { id: bill.id }, data: { version: { increment: 1 } },
+        })));
+      expect(result).toMatchObject({ code: 'VERSION_CONFLICT' });
+      const saved = await prisma.withTenant(companyId, async (tx) => ({
+        bill: await tx.financeBill.findUniqueOrThrow({ where: { id: bill.id }, include: { items: true, flowAllocations: true } }),
+        flows: await tx.financeFlowRecord.count({ where: { idempotencyKey: key } }),
+      }));
+      expect(saved.flows).toBe(0);
+      expect(saved.bill.flowAllocations).toHaveLength(0);
+      expect(saved.bill.items.map((item) => item.realAmount.toFixed(2))).toEqual(['0.00']);
+      expect(saved.bill.realAmount.toFixed(2)).toBe('0.00');
+      expect(saved.bill.debtAmount.toFixed(2)).toBe('100.00');
+    });
+
+    it.each(['single', 'batch'] as const)('%s 删除先读待挂账工单，审批随后入账，实际删除保留已关联的工单', async (mode) => {
+      const room = await createRoom(`DELETE-${mode}`);
+      const order = await createOrder(room.id);
+      const approvalId = await submitPosting(order.id, order.version);
+      const duplicate = await createLegacyDuplicate(approvalId);
+      const other = await createOrder(room.id);
+      const otherApproval = await submitPosting(other.id, other.version);
+      const read = latch();
+      const resume = latch();
+      let paused = false;
+      const withTenant = prisma.withTenant.bind(prisma);
+      const spy = vi.spyOn(prisma, 'withTenant').mockImplementation((id, work) => withTenant(id, (tx) => {
+        const orders = new Proxy(tx.repairWorkOrder, {
+          get(target, key, receiver) {
+            const method = Reflect.get(target, key, receiver);
+            if (key !== (mode === 'single' ? 'findFirst' : 'findMany')) return method;
+            return async (...args: unknown[]) => {
+              const result = await Reflect.apply(method, target, args);
+              if (!paused) {
+                paused = true;
+                read.open();
+                await resume.promise;
+              }
+              return result;
+            };
+          },
+        });
+        return work(new Proxy(tx, {
+          get: (target, key, receiver) => key === 'repairWorkOrder' ? orders : Reflect.get(target, key, receiver),
+        }));
+      }));
+      try {
+        const deleting = mode === 'single' ? request('DELETE', `/work-orders/${order.id}`)
+          : request('POST', '/work-orders/batch-delete', { orderIds: [order.id, other.id] });
+        await Promise.race([deleting, read.promise]);
+        expect(paused).toBe(true);
+        const approved = await decide(approvalId);
+        expect(approved.status).toBe(200);
+        resume.open();
+        const deleted = await deleting;
+        expect(deleted.status).toBe(mode === 'single' ? 409 : 200);
+        if (mode === 'batch') expect(deleted.body.data).toEqual({ deletedCount: 1, skippedPostedCount: 1 });
+      } finally {
+        resume.open();
+        spy.mockRestore();
+      }
+      const saved = await prisma.withTenant(companyId, async (tx) => ({
+        order: await tx.repairWorkOrder.findUniqueOrThrow({ where: { id: order.id } }),
+        bills: await tx.financeBill.findMany({ where: { roomId: room.id, sourceType: 'WORK_ORDER' } }),
+        duplicate: await tx.approvalInstance.findUniqueOrThrow({ where: { id: duplicate.id } }),
+        other: await tx.approvalInstance.findUniqueOrThrow({ where: { id: otherApproval } }),
+      }));
+      expect(saved.bills).toHaveLength(1);
+      expect(saved.bills[0].workOrderId).toBe(order.id);
+      expect(saved.bills[0].receivableAmount.toFixed(2)).toBe('100.00');
+      expect(saved.order).toMatchObject({
+        deletedAt: null, creditPostStatus: 'POSTED', orderStatus: 'POSTED_TO_FINANCE', financeBillId: saved.bills[0].id,
+      });
+      expect(saved.duplicate.auditStatus).toBe('PENDING');
+      expect(saved.other.auditStatus).toBe(mode === 'single' ? 'PENDING' : 'CANCELLED');
+    });
+  });
+
+});

@@ -604,3 +604,38 @@ export async function assertContractOperationalInScope(
   if (await isContractOperationalInScope(tx, tenant, contractId)) return;
   throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, notFoundMessage);
 }
+
+export function buildReserveCustomerScopeWhere(tenant: TenantContext): Prisma.ReserveCustomerWhereInput {
+  return { AND: [workStoreWhere(tenant), buildReserveCustomerScopeConditions(tenant)] };
+}
+
+function buildReserveCustomerScopeConditions(tenant: TenantContext): Prisma.ReserveCustomerWhereInput {
+  if (isUnrestrictedScope(tenant)) return { deletedAt: null };
+  const allowedStores = tenant.primaryVisibleStoreIds ?? resolveAllowedStoreIds(tenant)!;
+  const storeFilter: Prisma.StringFilter<'ReserveCustomer'> =
+    allowedStores.length === 1 ? { equals: allowedStores[0] } : { in: allowedStores };
+  const visibleGroups = tenant.primaryVisibleStoreIds ? tenant.visibleRangePolicy.canSeeStoreGroupIds : [];
+  const storeScope =
+    visibleGroups.length > 0
+      ? { OR: [{ storeId: storeFilter }, { groupId: { in: visibleGroups } }] }
+      : { storeId: storeFilter };
+  const selfOr: Prisma.ReserveCustomerWhereInput[] = [
+    { publicOrPrivate: 2 },
+    { salesmanMemberId: tenant.memberId },
+    { followerMemberId: tenant.memberId },
+  ];
+  if (tenant.dataRange === 'SELF') {
+    return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
+  }
+  if (tenant.dataRange === 'GROUP') {
+    const allowedGroups = resolveAllowedGroupIds(tenant);
+    return {
+      deletedAt: null,
+      AND: [storeScope, { OR: [...(allowedGroups.length > 0 ? [{ groupId: { in: allowedGroups } }] : []), ...selfOr] }],
+    };
+  }
+  if (tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED') {
+    return { deletedAt: null, AND: [storeScope, { OR: selfOr }] };
+  }
+  return { deletedAt: null, ...storeScope };
+}

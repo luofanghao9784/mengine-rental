@@ -136,6 +136,23 @@ body {
 .mw-qft-table tbody tr:hover td {
   background: #f5f9ff;
 }
+/*
+ * 列高 小 / 中 / 大：只作用于列表页自己的表格容器。
+ * `.mw-qft-table tbody td` 固定了 padding 与 height，必须用更高优先级覆盖，
+ * 否则切三档看不出任何行高变化。
+ */
+[data-qft-row-density='COMPACT'] .mw-qft-table tbody td {
+  padding: 3px 10px;
+  height: 30px;
+}
+[data-qft-row-density='DEFAULT'] .mw-qft-table tbody td {
+  padding: 8px 10px;
+  height: 42px;
+}
+[data-qft-row-density='RELAXED'] .mw-qft-table tbody td {
+  padding: 14px 10px;
+  height: 56px;
+}
 .mw-qft-table th.mw-qft-sticky-right,
 .mw-qft-table td.mw-qft-sticky-right {
   position: sticky;

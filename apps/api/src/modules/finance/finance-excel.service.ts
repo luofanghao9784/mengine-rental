@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, type WorkContextDto } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { toDecimal, toMoneyStr, REDACTED_MONEY } from '@mengine/domain-rules';
 import {
@@ -224,6 +224,23 @@ export class FinanceExcelService {
     private readonly prisma: TenantPrismaService,
     private readonly financeService: FinanceService,
   ) {}
+
+  private assertExpectedWorkContext(tenant: TenantContext, expected?: WorkContextDto): void {
+    if (!expected) return;
+    const current = tenant.workContextOptions?.context;
+    if (
+      !current ||
+      current.workScopeMode !== expected.workScopeMode ||
+      current.currentWorkCityId !== expected.currentWorkCityId ||
+      current.currentWorkStoreId !== expected.currentWorkStoreId
+    ) {
+      throw new DomainHttpException(
+        HttpStatus.CONFLICT,
+        ERROR_CODES.CONFLICT,
+        '当前工作范围已切换，请刷新页面确认目标门店后再导入',
+      );
+    }
+  }
 
   async exportBillsExcel(
     tenant: TenantContext,
@@ -727,7 +744,11 @@ export class FinanceExcelService {
     };
   }
 
-  async importBillsFromExcel(tenant: TenantContext, input: { fileName: string; dataBase64: string }) {
+  async importBillsFromExcel(
+    tenant: TenantContext,
+    input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
+  ) {
+    this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
     const { rows } = parseUploadedExcelRows(input.dataBase64, 1000);
     const { subjects, rooms } = await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const [subjects, rooms] = await Promise.all([
@@ -800,8 +821,12 @@ export class FinanceExcelService {
       const paymentMethodCode = payMethodMap[payRaw] || 'wechat_pay';
 
       try {
+        const expectedStoreId =
+          input.expectedWorkContext?.workScopeMode === 'STORE'
+            ? (input.expectedWorkContext.currentWorkStoreId ?? undefined)
+            : undefined;
         const created = await this.financeService.createBill(tenant, {
-          storeId: matchedRoom?.storeId,
+          storeId: matchedRoom?.storeId ?? expectedStoreId,
           housingId: matchedRoom?.housingId ?? null,
           roomId: matchedRoom?.id ?? null,
           tradeDirection,
@@ -853,7 +878,11 @@ export class FinanceExcelService {
     };
   }
 
-  async importFlowRemarksFromExcel(tenant: TenantContext, input: { fileName: string; dataBase64: string }) {
+  async importFlowRemarksFromExcel(
+    tenant: TenantContext,
+    input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
+  ) {
+    this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
     const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
@@ -913,7 +942,11 @@ export class FinanceExcelService {
     };
   }
 
-  async importPayoutsFromExcel(tenant: TenantContext, input: { fileName: string; dataBase64: string }) {
+  async importPayoutsFromExcel(
+    tenant: TenantContext,
+    input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
+  ) {
+    this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
     const { rows } = parseUploadedExcelRows(input.dataBase64, 1000);
     const { flows, wallets } = await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const [fl, wl] = await Promise.all([

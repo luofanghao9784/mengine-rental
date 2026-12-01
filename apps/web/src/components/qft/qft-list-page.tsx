@@ -103,14 +103,15 @@ export function QftFilterBar({
 }
 
 export function QftListTable({
-  children, pagination, beforeTable,
+  children, pagination, beforeTable, rowDensity,
 }: {
   children: ReactNode;
   pagination?: ComponentProps<typeof QftPagination>;
   beforeTable?: ReactNode;
+  rowDensity?: 'COMPACT' | 'DEFAULT' | 'RELAXED';
 }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col" data-qft-row-density={rowDensity}>
       {beforeTable}
       <div className="mw-saas-sheet-body">
         <table className="mw-qft-table">{children}</table>

@@ -90,6 +90,7 @@ export async function writeWorkOrderBill(
       storeId: order.storeId,
       housingId: order.room.housingId,
       roomId: order.roomId,
+      workOrderId: order.id,
       sourceType: 'WORK_ORDER',
       tradeDirection: direction,
       counterpartyType: order.responsibility,

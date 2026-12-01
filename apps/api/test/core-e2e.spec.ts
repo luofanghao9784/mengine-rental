@@ -415,7 +415,7 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
       token: adminAlphaToken,
     });
     expect(assetsGet.status).toBe(200);
-    expect(assetsGet.json.data.length).toBeGreaterThanOrEqual(2);
+    expect(assetsGet.json.data.items.length).toBeGreaterThanOrEqual(2);
 
     const statsRes = await req('GET', '/api/v1/rooms/statistics', { token: adminAlphaToken });
     expect(statsRes.status).toBe(200);
@@ -740,9 +740,12 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
       expect(roomAfterRefund.json.data.leaseState).toBe('VACANT');
 
       // 3. Delivery assets save + delivery approval submission + coupon grant
+      const delivery = await req('GET', `/api/v1/rooms/${room.id}/delivery-assets`, { token: adminAlphaToken });
+      expect(delivery.status).toBe(200);
       const saveDel = await req('PUT', `/api/v1/rooms/${room.id}/delivery-assets`, {
         token: adminAlphaToken,
         body: {
+          expectedVersion: delivery.json.data.version,
           items: [{ itemCode: 'AC_01', itemName: '格力空调', quantity: 1, unitValue: '2200.00', condition: 'GOOD', isVerified: true }],
         },
       });

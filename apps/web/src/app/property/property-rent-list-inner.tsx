@@ -25,13 +25,12 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
-  Upload,
   UserCog,
   Users,
   Wrench,
   X,
 } from 'lucide-react';
-import { AUTH_CODES } from '@mengine/contracts';
+import { AUTH_CODES, type DeliveryAssetsSnapshot } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -51,6 +50,7 @@ import {
   getQftRoomMoreMenuWidth,
   QftRoomMoreMenuGroups,
   resolveQftRoomDepositColumnTarget,
+  resolveQftRoomMoreMenuLayout,
 } from '@/components/qft/qft-room-more-menu';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
 import { QftAddDepositDialog } from '@/components/qft/qft-add-deposit-dialog';
@@ -60,16 +60,47 @@ import { QftQuickAccountingDialog } from '@/components/qft/qft-quick-accounting-
 import { CleaningRegisterDialog, VacantRepairDialog } from '@/components/work-orders/work-order-create-forms';
 import { buildExtendFormFromContract, buildRenewFormFromContract } from '@/lib/room-contract-renew-form';
 import {
-  mergeSavedColumnConfig,
   resolveQftRentColumns,
   type QftRentColumnDef,
 } from '@/components/qft/qft-rent-columns';
+import {
+  QftColumnSettingsModal,
+  type QftColumnSettingsDraft,
+} from '@/components/qft/qft-column-settings-modal';
+import {
+  applyPersonalColumnViewIfCurrent,
+  buildPersonalColumnViewSavedNotice,
+  canOpenQftColumnSettings,
+  captureQftColumnViewSaveBinding,
+  clearQftPersonalViewSaveSession,
+  createQftPersonalViewSaveSession,
+  isQftColumnViewIdentityCurrent,
+  qftColumnViewIdentityKey,
+  QftViewCreateConflict,
+  resolveQftColumnViewsForIdentity,
+  resolveQftColumnViewLayout,
+  savePersonalColumnViewForIdentity,
+  synchronizeQftPersonalViewSaveSession,
+  type QftColumnViewIdentityScope,
+  type QftColumnViewSaveBinding,
+  type QftSavedViewLike,
+} from '@/components/qft/qft-saved-view';
 import { useQftRentListRoute } from '@/components/qft/qft-rent-list-context';
 import { useQftRoomDetail } from '@/components/qft/qft-room-detail-provider';
 import type { QftRoomDetailTabKey } from '@/components/qft/qft-room-detail-tabs';
 import { QftRoomGrid } from '@/components/qft/qft-room-grid';
 import { QftRoomStatusLegend } from '@/components/qft/qft-room-status-legend';
 import { buildUrlWithoutOpenQftRoomId } from '@/components/qft/use-open-qft-room-from-query';
+import {
+  formatJointRoomListMeta,
+  formatJointRoomListSummary,
+  QFT_BATCH_MENU_ITEMS,
+  QFT_QR_REGISTER_COPY,
+  QFT_VIEW_MENU_ITEMS,
+  QFT_VIEW_MODE_TIPS,
+  resolveQftRoomCardAppearance,
+  resolveQftRoomPillCount,
+} from '@/components/qft/qft-rent-shell-config';
 import {
   BatchTransferSalesmanModal,
   SingleStaffEditModal,
@@ -93,7 +124,7 @@ import {
   flattenOrgTree,
   type OrgTreeNode,
   PAYMENT_PERIOD_CODE_LABELS,
-  ROW_DENSITY_LABELS,
+  resolveDecorationStateLabel,
   STAFF_ROLE_FILTER_LABELS,
 } from '@/components/property/property-labels';
 import { RegisterLandlordModal } from '@/components/property/register-landlord-modal';
@@ -102,7 +133,8 @@ import { type DetailTabKey } from '@/components/property/room-detail-modal';
 import { RoomImportModal } from '@/components/property/room-import-modal';
 import { SearchableMemberSelect, type SearchableOption } from '@/components/property/searchable-member-select';
 import { TransferStoreModal } from '@/components/property/transfer-store-modal';
-import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { useSessionRequest } from '@/lib/use-session-request';
+import { apiDownloadFile, getAuthSessionEpoch, isStoredAuthSessionCurrent } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
   appendRoomListPaging,
@@ -200,6 +232,22 @@ interface RoomRow {
   version: number;
 }
 
+interface DeliveryDraftItem {
+  itemCode: string;
+  itemName: string;
+  quantity: number;
+  unitValue: string | null;
+  condition: string;
+  isVerified: boolean;
+  remark?: string | null;
+}
+
+interface RoomDeliveryDraft {
+  roomId: string;
+  version: string;
+  items: DeliveryDraftItem[];
+}
+
 interface RoomStats {
   totalRooms: number;
   vacantRooms: number;
@@ -214,6 +262,8 @@ interface RoomStats {
   treatSubleaseRooms?: number;
   /** 底栏「未租」= 未租 + 已定（全房通「未租含已定、含冻结」）。 */
   unleasedRooms: number;
+  /** 完整筛选结果中 housingId 的去重套数；合租底栏「共 N 套」只读它。 */
+  totalSuites: number;
   /** 在租租客合同月租合计；对本角色有不可见行时是 `'***'`。 */
   totalTenantRent: string;
   /** 在租租客合同押金合计；对本角色有不可见行时是 `'***'`。 */
@@ -223,8 +273,9 @@ interface RoomStats {
   /**
    * 药丸计数：后端固定去掉 `leaseState` / `subState` 再统计，
    * 否则点「可租」后「全部」会变成可租数、「已定」「已租」会变成 0。
+   * 部分统计响应可能整块缺失，页面读取时按缺失安全兜底。
    */
-  pillCounts: {
+  pillCounts?: {
     totalRooms: number;
     vacantRooms: number;
     reservedRooms: number;
@@ -259,25 +310,10 @@ function formatQftLeaseDuration(start?: string | null, end?: string | null): str
   return parts.length > 0 ? parts.join('') : '1天';
 }
 
-function qftRentPathForBusinessType(biz: string): string {
-  if (biz === 'WHOLE') return '/renting/exclusive-house';
-  if (biz === 'CENTRALIZED') return '/renting/centralized-house';
-  return '/renting/shared-house';
-}
-
 function toQftRoomDetailTab(tab?: DetailTabKey): QftRoomDetailTabKey | undefined {
   if (!tab) return undefined;
   if (tab === 'patrols' || tab === 'assets') return 'info';
   return tab as QftRoomDetailTabKey;
-}
-
-function buildRentListFilterQuery(leaseState: string, opFilter: string, viewId?: string): string {
-  const params = new URLSearchParams();
-  if (leaseState) params.set('ls', leaseState);
-  if (opFilter && opFilter !== 'ALL') params.set('op', opFilter);
-  if (viewId) params.set('view', viewId);
-  const qs = params.toString();
-  return qs ? `?${qs}` : '';
 }
 
 function formatDoorNumberCell(r: RoomRow, businessType: string): string {
@@ -287,12 +323,37 @@ function formatDoorNumberCell(r: RoomRow, businessType: string): string {
   return r.doorNumber || '—';
 }
 
+/**
+ * 分页 / 切换 tab 时可以复用上一页数据，但只能复用同一「企业 + 成员 + 业态」
+ * 身份的结果。跨企业复用会让 B 的请求返回前短暂显示 A 的房号、租客与金额。
+ */
+export function resolveQftPlaceholderDataForIdentity<T>(
+  previous: T | undefined,
+  previousIdentityKey: unknown,
+  currentIdentityKey: string,
+): T | undefined {
+  return previous !== undefined && previousIdentityKey === currentIdentityKey
+    ? previous
+    : undefined;
+}
+
 export function PropertyRentListContent() {
-  return <PropertyContent />;
+  const { profile } = useAuth();
+  // 企业 / 成员变化时整页重建：列草案、冻结数、行高、保存队列、筛选和选中行
+  // 都不会从上一身份带过来；查询缓存另由 AuthProvider 按会话清空。
+  const identityKey = profile
+    ? qftColumnViewIdentityKey({
+        companyId: profile.companyId,
+        memberId: profile.memberId,
+        viewCode: 'ROOM_SHELL',
+      })
+    : 'anonymous';
+  return <PropertyContent key={identityKey} />;
 }
 
 export function PropertyContent() {
-  const { profile, hasPermission } = useAuth();
+  const apiRequest = useSessionRequest();
+  const { profile, sessionEpoch: profileSessionEpoch, hasPermission } = useAuth();
   const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const router = useRouter();
   const pathname = usePathname();
@@ -302,13 +363,6 @@ export function PropertyContent() {
   const { openRoomDetailById, activeRoomId } = useQftRoomDetail();
 
   const urlMode = searchParams.get('mode') || 'JOINT';
-  const urlAction = searchParams.get('action') || '';
-  const urlReserveCustomerId = searchParams.get('reserveCustomerId') || '';
-  const urlRoomId = searchParams.get('roomId') || '';
-  const urlChannelDicId = searchParams.get('channelDicId') || '';
-  const urlSalesmanMemberId = searchParams.get('salesmanMemberId') || '';
-  const prefillName = searchParams.get('prefillName') || '';
-  const prefillPhone = searchParams.get('prefillPhone') || '';
   const lockedBusinessType = qftRoute?.businessType;
   const [businessType, setBusinessType] = useState<string>(lockedBusinessType ?? urlMode);
   useEffect(() => {
@@ -367,46 +421,71 @@ export function PropertyContent() {
       : biz === 'CENTRALIZED'
         ? hasPermission(AUTH_CODES.FOCUS_LOOK_HOUSING_INFO)
         : hasPermission(AUTH_CODES.JOINT_LOOK_HOUSING_INFO);
-  const [crmPrefillState, setCrmPrefillState] = useState<CrmTenantPrefill | null>(
-    prefillName || urlReserveCustomerId
-      ? {
-          reserveCustomerId: urlReserveCustomerId || undefined,
-          prefillName: prefillName || undefined,
-          prefillPhone: prefillPhone || undefined,
-          channelDicId: urlChannelDicId || undefined,
-          salesmanMemberId: urlSalesmanMemberId || undefined,
-        }
-      : null,
-  );
+  const [crmPrefillState, setCrmPrefillState] = useState<CrmTenantPrefill | null>(null);
   const [crmRoomPickerOpen, setCrmRoomPickerOpen] = useState(false);
   const [crmSelectedRoomId, setCrmSelectedRoomId] = useState('');
-  const crmConsumedRef = useRef<string>('');
+  const mountedRef = useRef(true);
   useEffect(() => {
-    if (urlAction === 'registerTenant') {
-      const signature = `${urlAction}:${urlReserveCustomerId}:${prefillName}:${prefillPhone}:${urlRoomId}`;
-      if (crmConsumedRef.current !== signature) {
-        crmConsumedRef.current = signature;
-        const prefillPayload: CrmTenantPrefill = {
-          reserveCustomerId: urlReserveCustomerId || undefined,
-          prefillName: prefillName || undefined,
-          prefillPhone: prefillPhone || undefined,
-          channelDicId: urlChannelDicId || undefined,
-          salesmanMemberId: urlSalesmanMemberId || undefined,
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!profile || searchParams.get('action') !== 'registerTenant') return;
+    // 从实际地址同步取走一次参数。身份重建或路由仍持有旧 searchParams 时不能再次消费。
+    const url = new URL(window.location.href);
+    const params = new URLSearchParams(url.search);
+    if (params.get('action') !== 'registerTenant') return;
+    for (const key of ['action', 'sourceCompanyId', 'sourceMemberId', 'reserveCustomerId', 'prefillName',
+      'prefillPhone', 'channelDicId', 'salesmanMemberId', 'roomId']) {
+      url.searchParams.delete(key);
+    }
+    window.history.replaceState(null, '', url);
+    if (!isStoredAuthSessionCurrent() || profileSessionEpoch !== getAuthSessionEpoch() ||
+      params.get('sourceCompanyId') !== profile.companyId ||
+      params.get('sourceMemberId') !== profile.memberId) return;
+
+    const reserveCustomerId = params.get('reserveCustomerId');
+    if (!reserveCustomerId) return;
+    const roomId = params.get('roomId');
+    const expectedEpoch = profileSessionEpoch;
+
+    void (async () => {
+      try {
+        const res = await apiRequest<{
+          id: string;
+          clientSurname: string;
+          salutation: string | null;
+          sourceChannelCode: string | null;
+          salesmanMemberId: string | null;
+        }>(`/api/v1/crm/reserve-customers/${encodeURIComponent(reserveCustomerId)}`);
+        if (!mountedRef.current || !isStoredAuthSessionCurrent() || getAuthSessionEpoch() !== expectedEpoch) return;
+        const customer = res.data;
+        const prefillName = `${customer.clientSurname || ''}${customer.salutation || ''}`.trim() || undefined;
+        const prefill: CrmTenantPrefill = {
+          reserveCustomerId: customer.id,
+          prefillName,
+          channelDicId: customer.sourceChannelCode || undefined,
+          salesmanMemberId: customer.salesmanMemberId || undefined,
         };
-        setCrmPrefillState(prefillPayload);
-        if (urlRoomId) {
-          setTenantModalState({
-            open: true,
-            mode: 'create',
-            roomId: urlRoomId,
-            crmPrefill: prefillPayload,
-          });
+        setCrmPrefillState(prefill);
+        if (prefill.prefillName) {
+          setStatusNotice(`已从私海客源自动带入意向租客「${prefill.prefillName}」，点击任意空房即可一键签约或下定`);
+        }
+        if (roomId) {
+          setTenantModalState({ open: true, mode: 'create', roomId, crmPrefill: prefill });
         } else {
           setCrmRoomPickerOpen(true);
         }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if ((err as { code?: unknown } | null)?.code === 'SESSION_CHANGED') return;
+        setCrmPrefillState(null);
+        setActionError('来源客源不在当前工作门店或已无权查看，已取消自动带入');
       }
-    }
-  }, [urlAction, urlReserveCustomerId, prefillName, prefillPhone, urlChannelDicId, urlSalesmanMemberId, urlRoomId]);
+    })();
+  }, [apiRequest, profile, profileSessionEpoch, searchParams]);
 
   const [leaseState, setLeaseState] = useState<string>('');
   const [opFilter, setOpFilter] = useState<
@@ -421,8 +500,9 @@ export function PropertyContent() {
   const [prefModalOpen, setPrefModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const [qrNotice, setQrNotice] = useState<string | null>(null);
   const [frozenColCount, setFrozenColCount] = useState(2);
-  const [rowDensity, setRowDensity] = useState<'COMPACT' | 'DEFAULT' | 'RELAXED'>('DEFAULT');
+  const [rowDensity, setRowDensity] = useState<'COMPACT' | 'DEFAULT' | 'RELAXED'>('COMPACT');
   const [page, setPage] = useState(1);
   // 默认每页 30 条（内部约定，待与全房通核对，验收表 R-42）
   const [pageSize, setPageSize] = useState(QFT_ROOM_LIST_DEFAULT_PAGE_SIZE);
@@ -447,9 +527,7 @@ export function PropertyContent() {
     initialTab?: LandlordDetailTabKey;
   } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [statusNotice, setStatusNotice] = useState<string | null>(
-    prefillName ? `已从私海客源自动带入意向租客「${prefillName}」，点击任意空房即可一键签约或下定` : null,
-  );
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [frozenRegisterRoom, setFrozenRegisterRoom] = useState<RoomRow | null>(null);
   const [frozenResolveLoading, setFrozenResolveLoading] = useState(false);
   const renewFormSyncedKey = useRef<string | null>(null);
@@ -489,10 +567,6 @@ export function PropertyContent() {
     dir: 'asc' | 'desc';
   }>({ field: '', dir: 'asc' });
   const [tagEditRoom, setTagEditRoom] = useState<{ room: RoomRow; tagsText: string; saving: boolean } | null>(null);
-  const [customViews, setCustomViews] = useState<
-    Array<{ id: string; name: string; leaseState: string; opFilter: string; businessType: string }>
-  >([]);
-  const [newViewName, setNewViewName] = useState('');
 
   useEffect(() => {
     const ls = searchParams.get('ls');
@@ -501,52 +575,131 @@ export function PropertyContent() {
     if (op) setOpFilter(op as typeof opFilter);
   }, [searchParams]);
 
-  useEffect(() => {
-    const viewId = searchParams.get('view');
-    if (!viewId || customViews.length === 0) return;
-    const cv = customViews.find((v) => v.id === viewId);
-    if (!cv) return;
-    setLeaseState(cv.leaseState);
-    setOpFilter(cv.opFilter as typeof opFilter);
-  }, [searchParams, customViews]);
-
   const baseColumns = useMemo(
     () => resolveQftRentColumns((businessType as 'WHOLE' | 'JOINT' | 'CENTRALIZED') || 'JOINT'),
     [businessType],
   );
   const viewCode = `ROOM_${businessType || 'JOINT'}`;
   const [columns, setColumns] = useState<QftRentColumnDef[]>(baseColumns);
-  const [columnModalOpen, setColumnModalOpen] = useState(false);
+  const [columnSettings, setColumnSettings] = useState<{
+    binding: QftColumnViewSaveBinding;
+    layout: QftColumnSettingsDraft;
+  } | null>(null);
+  /** 每次打开 / 取消列设置递增；保存请求返回后据此判断是否已被取消。 */
+  const columnSettingsSessionRef = useRef(0);
+  /**
+   * 首次 POST 成功后即使用户取消，也要记住服务端新建的个人视图 id。
+   * 临时身份按「企业 + 成员 + 视图类型」隔离；切换任一维度后不得拿旧 id 保存。
+   */
+  const personalViewSaveSessionRef = useRef(createQftPersonalViewSaveSession());
+  const personalViewIdentity: QftColumnViewIdentityScope = {
+    companyId: profile?.companyId,
+    memberId: profile?.memberId,
+    viewCode,
+  };
+  const personalViewIdentityKey = qftColumnViewIdentityKey(personalViewIdentity);
+  /**
+   * 在渲染阶段同步更新的「当前身份」引用。
+   * 保存请求等待期间切换企业时，旧的 await 续体可能先于 effect 执行；
+   * 发送前复核这里而不是闭包里的旧身份，才能挡住用新凭据写旧视图 id。
+   */
+  const personalViewIdentityRef = useRef(personalViewIdentity);
+  personalViewIdentityRef.current = personalViewIdentity;
+  /**
+   * profile 对应的登录会话代号。跨标签页换令牌 / 登录 / 切企后，全局代号先变，
+   * profile 要等下一次渲染才更新；保存前必须同时核对这两个值，避免在窗口期
+   * 用旧身份校验放行新凭据。
+   */
+  const profileSessionEpochRef = useRef<number>(
+    profileSessionEpoch ?? getAuthSessionEpoch(),
+  );
+  profileSessionEpochRef.current = profileSessionEpoch ?? profileSessionEpochRef.current;
+  const isProfileIdentityCurrent = () =>
+    getAuthSessionEpoch() === profileSessionEpochRef.current && isStoredAuthSessionCurrent();
+  const currentIdentityKeyOrInvalid = () =>
+    isProfileIdentityCurrent()
+      ? qftColumnViewIdentityKey(personalViewIdentityRef.current)
+      : '__auth-identity-changed__';
 
   const { data: savedViews } = useQuery({
-    queryKey: ['views', profile?.companyId, viewCode],
+    queryKey: ['views', personalViewIdentityKey],
     enabled: Boolean(profile),
     queryFn: async () =>
       (
         await apiRequest<
           Array<{
             id: string;
+            scope?: 'PERSONAL' | 'COMPANY';
+            viewName?: string;
             isDefault: boolean;
             rowHeight?: 'COMPACT' | 'DEFAULT' | 'RELAXED';
-            filterConfig?: { frozenColCount?: number };
+            filterConfig?: QftSavedViewLike['filterConfig'];
             columnConfig: QftRentColumnDef[];
+            updatedAt?: string;
+            version?: number;
           }>
         >(`/api/v1/views/${viewCode}`)
       ).data,
   });
+  const savedViewsRef = useRef(savedViews);
+  savedViewsRef.current = savedViews;
+  const savedViewsReady = canOpenQftColumnSettings(savedViews);
+
+  // 企业、成员或视图类型任一变化，都丢弃上一身份临时记住的新建记录与在途创建，
+  // 并把列 / 冻结数 / 行高一起回到当前业态默认值。只重置 columns 会让 A 的
+  // 「大、冻结 5 列」被 B 首次保存写进自己的视图。
+  useEffect(() => {
+    clearQftPersonalViewSaveSession(personalViewSaveSessionRef.current);
+    columnSettingsSessionRef.current += 1;
+    setColumnSettings(null);
+    const layout = resolveQftColumnViewLayout(undefined, baseColumns);
+    setColumns(layout.columns);
+    setFrozenColCount(layout.frozenColCount);
+    setRowDensity(layout.rowHeight);
+  }, [personalViewIdentityKey, baseColumns]);
+  // 页面卸载 / 切换业态时，旧等待者不得继续用新页面身份发写请求。
+  useEffect(
+    () => () => {
+      clearQftPersonalViewSaveSession(personalViewSaveSessionRef.current);
+      columnSettingsSessionRef.current += 1;
+    },
+    [],
+  );
+  // 视图列表刷新只同步服务端已知的个人视图，不清 epoch / saveTail。
+  useEffect(() => {
+    synchronizeQftPersonalViewSaveSession(
+      personalViewSaveSessionRef.current,
+      savedViews,
+      personalViewIdentityRef.current,
+    );
+  }, [savedViews, personalViewIdentityKey]);
+
+  const openColumnSettings = () => {
+    if (!savedViewsReady) return;
+    columnSettingsSessionRef.current += 1;
+    const { created, lastSaved } = personalViewSaveSessionRef.current;
+    const binding = captureQftColumnViewSaveBinding(
+      resolveQftColumnViewsForIdentity(savedViews, created, personalViewIdentity),
+      lastSaved?.identityKey === personalViewIdentityKey ? lastSaved.view : undefined,
+    );
+    // 即使上次成功响应晚于取消，重开时版本、列和行高也从同一条记录取值。
+    const layout = binding.view ? resolveQftColumnViewLayout([binding.view], baseColumns) : null;
+    setColumnSettings({
+      binding,
+      layout: layout ? { ...layout, rowDensity: layout.rowHeight } : { columns, frozenColCount, rowDensity },
+    });
+  };
+  const cancelColumnSettings = () => {
+    columnSettingsSessionRef.current += 1;
+    setColumnSettings(null);
+  };
 
   useEffect(() => {
-    const def = savedViews?.find((v) => v.isDefault) || savedViews?.[0];
-    if (def && Array.isArray(def.columnConfig) && def.columnConfig.length > 0) {
-      setColumns(mergeSavedColumnConfig(baseColumns, def.columnConfig));
-      if (def.rowHeight) setRowDensity(def.rowHeight);
-      if (typeof def.filterConfig?.frozenColCount === 'number') {
-        setFrozenColCount(Math.max(0, Math.min(5, def.filterConfig.frozenColCount)));
-      }
-    } else {
-      setColumns(baseColumns);
-    }
-  }, [savedViews, businessType, baseColumns]);
+    const layout = resolveQftColumnViewLayout(savedViews, baseColumns);
+    setColumns(layout.columns);
+    setFrozenColCount(layout.frozenColCount);
+    setRowDensity(layout.rowHeight);
+  }, [savedViews, baseColumns]);
 
   // M4 Modals: Landlord Registration/Edit, Tenant Registration/Edit, Butler Assign, Batch Salesman, Store/Group Transfer
   const [modalError, setModalError] = useState<string | null>(null);
@@ -657,9 +810,7 @@ export function PropertyContent() {
   });
 
   const [deliveryModalRoom, setDeliveryModalRoom] = useState<RoomRow | null>(null);
-  const [deliveryDraft, setDeliveryDraft] = useState<
-    Array<{ itemCode: string; itemName: string; quantity: number; unitValue: string; condition: string; isVerified: boolean }>
-  >([]);
+  const [deliveryEdits, setDeliveryEdits] = useState<RoomDeliveryDraft | null>(null);
 
   const [workOrderForm, setWorkOrderForm] = useState<{ room: RoomRow; kind: 'REPAIR' | 'CLEANING' } | null>(null);
 
@@ -780,15 +931,21 @@ export function PropertyContent() {
   );
 
   const { data: roomsPage, isLoading } = useQuery({
-    queryKey: ['rooms', profile?.companyId, roomListQueryString, debouncedFilterSignature],
+    queryKey: ['rooms', personalViewIdentityKey, roomListQueryString, debouncedFilterSignature],
     enabled: Boolean(profile),
     queryFn: async () => {
       const res = await apiRequest<RoomRow[]>(`/api/v1/rooms?${roomListQueryString}`);
       return { items: res.data, total: res.meta?.pagination?.total ?? res.data.length };
     },
     // 切到「房东信息」tab 会换 query key（快照模式），切回来时先用上一次的页数据，
-    // 避免表格闪一下空态。分页与筛选变化仍走新的 key，不会串数据。
-    placeholderData: (previous) => previous,
+    // 避免表格闪一下空态。分页与筛选变化仍走新的 key，不会串数据；
+    // 跨企业 / 换成员时绝不复用，以免短暂展示上一身份的房号与金额。
+    placeholderData: (previous, previousQuery) =>
+      resolveQftPlaceholderDataForIdentity(
+        previous,
+        previousQuery?.queryKey[1],
+        personalViewIdentityKey,
+      ),
   });
   const roomsRaw = roomsPage?.items;
   /** 服务端返回的真实总条数（不是已加载条数）。 */
@@ -806,7 +963,7 @@ export function PropertyContent() {
   if (businessType) vacantRoomsParams.set('businessType', businessType);
   if (storeFilter) vacantRoomsParams.set('storeId', storeFilter);
   const { data: vacantRoomsForPicker } = useQuery({
-    queryKey: ['rooms-vacant-picker', profile?.companyId, vacantRoomsParams.toString()],
+    queryKey: ['rooms-vacant-picker', personalViewIdentityKey, vacantRoomsParams.toString()],
     enabled: Boolean(profile),
     queryFn: async () =>
       (await apiRequest<RoomRow[]>(`/api/v1/rooms?${vacantRoomsParams.toString()}`)).data.filter(
@@ -820,7 +977,7 @@ export function PropertyContent() {
   });
   if (storeFilter) centralizedHousingParams.set('storeId', storeFilter);
   const { data: centralizedHousingsList } = useQuery({
-    queryKey: ['housings', profile?.companyId, centralizedHousingParams.toString()],
+    queryKey: ['housings', personalViewIdentityKey, centralizedHousingParams.toString()],
     enabled: Boolean(profile) && businessType === 'CENTRALIZED',
     queryFn: async () =>
       (
@@ -937,13 +1094,13 @@ export function PropertyContent() {
   }, [rooms, businessType, centralizedHousingsList]);
 
   const { data: stats } = useQuery({
-    queryKey: ['room-stats', profile?.companyId, statsQueryString],
+    queryKey: ['room-stats', personalViewIdentityKey, statsQueryString],
     enabled: Boolean(profile),
     queryFn: async () => (await apiRequest<RoomStats>(`/api/v1/rooms/statistics?${statsQueryString}`)).data,
   });
 
   const { data: orgTree } = useQuery({
-    queryKey: ['org-tree', profile?.companyId],
+    queryKey: ['org-tree', personalViewIdentityKey],
     enabled: Boolean(profile),
     queryFn: async () => (await apiRequest<OrgTreeNode[]>('/api/v1/org/tree')).data,
   });
@@ -962,7 +1119,7 @@ export function PropertyContent() {
   );
 
   const { data: feeSubjects } = useQuery({
-    queryKey: ['fee-subjects', profile?.companyId],
+    queryKey: ['fee-subjects', personalViewIdentityKey],
     enabled: Boolean(profile && billModalRoom),
     retry: false,
     queryFn: async () => {
@@ -979,7 +1136,7 @@ export function PropertyContent() {
     checkoutRoom || renewModalRoom || extendModalRoom || exchangeModalRoom || subleaseModalRoom;
   const actionContractId = activeTargetRoom?.activeContractId ?? null;
   const { data: matchedContract, isFetching: matchedContractFetching } = useQuery({
-    queryKey: ['room-action-contract', profile?.companyId, actionContractId],
+    queryKey: ['room-action-contract', personalViewIdentityKey, actionContractId],
     enabled: Boolean(profile && actionContractId),
     queryFn: async () =>
       (
@@ -1022,34 +1179,42 @@ export function PropertyContent() {
     setExtendForm(buildExtendFormFromContract(matchedContract));
   }, [extendModalRoom, matchedContract]);
 
-  const { data: deliveryAssetsData } = useQuery({
-    queryKey: ['room-delivery-assets', deliveryModalRoom?.id],
+  const deliveryQueryKey = ['room-delivery-assets', personalViewIdentityKey, deliveryModalRoom?.id];
+  const deliveryQuery = useQuery({
+    queryKey: deliveryQueryKey,
     enabled: Boolean(profile && deliveryModalRoom),
-    queryFn: async () =>
-      (
-        await apiRequest<
-          Array<{ itemCode: string; itemName: string; quantity: number; unitValue: string | null; condition: string; isVerified: boolean }>
-        >(`/api/v1/rooms/${deliveryModalRoom!.id}/delivery-assets`)
-      ).data,
-  });
-
-  useEffect(() => {
-    if (deliveryModalRoom && deliveryAssetsData) {
-      setDeliveryDraft(
-        deliveryAssetsData.map((d) => ({
-          itemCode: d.itemCode,
-          itemName: d.itemName,
-          quantity: d.quantity,
-          unitValue: d.unitValue || '0.00',
-          condition: d.condition,
-          isVerified: d.isVerified,
-        })),
+    staleTime: 0,
+    queryFn: async (): Promise<RoomDeliveryDraft> => {
+      const roomId = deliveryModalRoom!.id;
+      const { data } = await apiRequest<DeliveryAssetsSnapshot>(
+        `/api/v1/rooms/${roomId}/delivery-assets`,
       );
-    }
-  }, [deliveryModalRoom, deliveryAssetsData]);
+      return {
+        roomId,
+        version: data.version,
+        items: data.items.map((item) => ({
+          itemCode: item.itemCode,
+          itemName: item.itemName,
+          quantity: item.quantity,
+          unitValue: item.unitValue,
+          condition: item.condition,
+          isVerified: item.isVerified,
+          remark: item.remark,
+        })),
+      };
+    },
+  });
+  const loadedDelivery = deliveryQuery.isSuccess && deliveryQuery.fetchStatus === 'idle' && deliveryModalRoom &&
+    deliveryQuery.data.roomId === deliveryModalRoom.id ? deliveryQuery.data : null;
+  const deliverySource = loadedDelivery && deliveryEdits?.roomId === loadedDelivery.roomId
+    ? deliveryEdits : loadedDelivery;
+  const deliveryDraft = deliverySource?.items ?? [];
+  const setDeliveryDraft = (items: DeliveryDraftItem[]) => {
+    if (deliverySource) setDeliveryEdits({ ...deliverySource, items });
+  };
 
   const { data: checkoutPreview } = useQuery({
-    queryKey: ['room-checkout-preview', matchedContract?.id, checkoutDate],
+    queryKey: ['room-checkout-preview', personalViewIdentityKey, matchedContract?.id, checkoutDate],
     enabled: Boolean(checkoutRoom && matchedContract),
     queryFn: async () =>
       (
@@ -1131,29 +1296,69 @@ export function PropertyContent() {
     }
   };
 
-  const saveColumnsPreference = async () => {
-    const existing = savedViews?.[0];
-    const payload = {
-      scope: 'PERSONAL',
-      viewName: '默认房态列',
-      isDefault: true,
-      rowHeight: rowDensity,
-      filterConfig: { frozenColCount },
-      columnConfig: columns,
-    };
-    if (existing) {
-      await apiRequest(`/api/v1/views/${viewCode}/${existing.id}`, {
-        method: 'PUT',
-        body: payload,
-      });
-    } else {
-      await apiRequest(`/api/v1/views/${viewCode}`, {
-        method: 'POST',
-        body: payload,
-      });
+  const saveColumnsPreference = async (draft: QftColumnSettingsDraft) => {
+    // 只更新真正的个人视图；绝不能把公司共享视图改成 PERSONAL。
+    // 只有接口成功返回空数组才新建；仅有公司共享视图时阻止请求。
+    // savedViews 仍是 undefined（读取中 / 读取失败）时不做任何请求。
+    // 首次 POST 未返回就取消、重开再保存时，等待同一身份的创建请求并改 PUT。
+    const session = columnSettingsSessionRef.current;
+    // 本次保存属于哪个身份 / 哪个登录会话，成功回调必须与当前值一致才写回页面。
+    const identityKey = personalViewIdentityKey;
+    const sessionEpoch = getAuthSessionEpoch();
+    const outcome = await savePersonalColumnViewForIdentity(
+      personalViewSaveSessionRef.current,
+      personalViewIdentity,
+      savedViewsRef.current,
+      draft,
+      (url, init) =>
+        apiRequest<QftSavedViewLike>(url, init).then((response) => response.data),
+      {
+        // 等待首次创建期间可能已切换企业；apiRequest 发送时读取的是当前凭据，
+        // 因此必须在真正发送前复核身份，发现不一致就放弃本次保存。
+        getCurrentIdentityKey: currentIdentityKeyOrInvalid,
+        // 跨标签页换令牌时全局代号先变、profile 后变；只有 profile 对应的
+        // 会话仍是当前会话才放行，避免旧身份校验放行新凭据。
+        getCurrentSessionEpoch: () =>
+          isProfileIdentityCurrent() ? getAuthSessionEpoch() : -1,
+        // 等待期间视图列表可能从 [] 刷新成仅含公司视图，必须按最新列表重新判断。
+        getCurrentViews: () => savedViewsRef.current,
+        // 弹层打开时绑定的视图 ID + 版本，保存时不再按最新列表重选目标。
+        binding: columnSettings?.binding,
+      },
+    ).catch(async (error: unknown) => {
+      if (error instanceof QftViewCreateConflict && currentIdentityKeyOrInvalid() === identityKey) {
+        await queryClient.invalidateQueries({ queryKey: ['views', identityKey] });
+      }
+      throw error;
+    });
+    if (!outcome) {
+      throw new Error(
+        savedViewsRef.current === undefined
+          ? '个人视图尚未读取完成，请稍后再试'
+          : '当前视图状态已变化，请关闭后重新打开列设置',
+      );
     }
-    setColumnModalOpen(false);
-    setStatusNotice(`已保存列显示、前 ${frozenColCount} 列冻结及行高配置`);
+    const applied = applyPersonalColumnViewIfCurrent(
+      session,
+      () => columnSettingsSessionRef.current,
+      () => {
+        setColumns(draft.columns);
+        setFrozenColCount(draft.frozenColCount);
+        setRowDensity(draft.rowDensity);
+        setColumnSettings(null);
+        setStatusNotice(buildPersonalColumnViewSavedNotice(draft));
+      },
+      {
+        identityKey,
+        getCurrentIdentityKey: currentIdentityKeyOrInvalid,
+        sessionEpoch,
+        getCurrentSessionEpoch: () =>
+          isProfileIdentityCurrent() ? getAuthSessionEpoch() : -1,
+      },
+    );
+    // 保存期间已取消：成功回调不再写回草稿，也不触发视图刷新把草稿带回页面。
+    // 但上面已记住新建记录身份，重开保存会 PUT 而不是再 POST。
+    if (!applied) return;
     await queryClient.invalidateQueries({ queryKey: ['views'] });
   };
 
@@ -1278,22 +1483,27 @@ export function PropertyContent() {
 
   const handleSaveDeliveryAssets = async (e: React.FormEvent, submitApproval = false) => {
     e.preventDefault();
-    if (!deliveryModalRoom) return;
+    if (!deliveryModalRoom || !deliverySource || !isProfileIdentityCurrent()) return;
+    const latestRead = queryClient.getQueryState(deliveryQueryKey);
+    if (latestRead?.status !== 'success' || latestRead.fetchStatus !== 'idle') return;
     setModalError(null);
+    const items = deliveryDraft.map((item) => ({
+      ...item,
+      unitValue: item.unitValue?.trim() ? normalizeMoneyInput(item.unitValue) : null,
+    }));
+    const body = { expectedVersion: deliverySource.version, items };
     try {
-      await apiRequest(`/api/v1/rooms/${deliveryModalRoom.id}/delivery-assets`, {
-        method: 'PUT',
-        body: {
-          items: deliveryDraft.map((item) => ({
-            ...item,
-            unitValue: normalizeMoneyInput(item.unitValue, '0.00'),
-          })),
-        },
-      });
       if (submitApproval) {
-        await apiRequest(`/api/v1/rooms/${deliveryModalRoom.id}/submit-delivery-approval`, { method: 'POST' });
+        await apiRequest(`/api/v1/rooms/${deliveryModalRoom.id}/submit-delivery-approval`, {
+          method: 'POST',
+          body,
+        });
         setStatusNotice('已保存房屋交割清单并提交「交割单审批」');
       } else {
+        await apiRequest(`/api/v1/rooms/${deliveryModalRoom.id}/delivery-assets`, {
+          method: 'PUT',
+          body,
+        });
         setStatusNotice('已保存房屋物品交割清单并实时留存核验记录');
       }
       setDeliveryModalRoom(null);
@@ -1446,20 +1656,6 @@ export function PropertyContent() {
       <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
     ) : null;
 
-  const savedViewsStorageKey = `mw_qft_prop_views_${profile?.companyId || 'default'}`;
-
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(savedViewsStorageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw) as typeof customViews;
-        if (Array.isArray(parsed)) setCustomViews(parsed);
-      }
-    } catch {
-      // ignore
-    }
-  }, [savedViewsStorageKey]);
-
   useEffect(() => {
     const closeAll = () => {
       setViewMenuOpen(false);
@@ -1512,32 +1708,6 @@ export function PropertyContent() {
     setCollapsedHousingIds((prev) =>
       prev.includes(housingId) ? prev.filter((id) => id !== housingId) : [...prev, housingId],
     );
-  };
-
-  const saveCurrentFilterView = () => {
-    const label = newViewName.trim() || `自定义视图 ${customViews.length + 1}`;
-    const next = [
-      ...customViews,
-      { id: `${Date.now()}`, name: label, leaseState, opFilter, businessType },
-    ];
-    setCustomViews(next);
-    setNewViewName('');
-    try {
-      window.localStorage.setItem(savedViewsStorageKey, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
-    setStatusNotice(`已保存常用筛选视图「${label}」`);
-  };
-
-  const deleteCustomView = (id: string) => {
-    const next = customViews.filter((v) => v.id !== id);
-    setCustomViews(next);
-    try {
-      window.localStorage.setItem(savedViewsStorageKey, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
   };
 
   const handleBatchPricing = async (e: React.FormEvent) => {
@@ -1664,9 +1834,6 @@ export function PropertyContent() {
         setModalError(null);
         setDeleteRoomTarget(targetRoom);
         break;
-      case 'create_delivery_order':
-        setDeliveryModalRoom(targetRoom);
-        break;
       case 'edit_room':
         setEditRoomForm({
           pricingAmount: targetRoom.pricingAmount,
@@ -1674,7 +1841,9 @@ export function PropertyContent() {
         });
         setEditRoomTarget(targetRoom);
         break;
+      case 'create_delivery_order':
       case 'delivery_assets':
+        setDeliveryEdits(null);
         setDeliveryModalRoom(targetRoom);
         break;
       case 'repair':
@@ -1744,7 +1913,6 @@ export function PropertyContent() {
       accLeft += COL_WIDTHS[k] ?? 96;
     }
   }
-  const rowPadClass = rowDensity === 'COMPACT' ? 'py-1.5' : rowDensity === 'RELAXED' ? 'py-3.5' : 'py-2';
   const getStickyHeaderProps = (colKey: string) => {
     const left = stickyLeftMap.get(colKey);
     const minW = COL_WIDTHS[colKey] ?? 96;
@@ -1758,9 +1926,9 @@ export function PropertyContent() {
   const getStickyCellProps = (colKey: string) => {
     const left = stickyLeftMap.get(colKey);
     const minW = COL_WIDTHS[colKey] ?? 96;
-    if (left === undefined) return { className: `whitespace-nowrap px-2.5 ${rowPadClass}`, style: { minWidth: minW } };
+    if (left === undefined) return { className: 'whitespace-nowrap px-2.5', style: { minWidth: minW } };
     return {
-      className: `sticky z-10 whitespace-nowrap bg-white px-2.5 ${rowPadClass} shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]`,
+      className: 'sticky z-10 whitespace-nowrap bg-white px-2.5 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)]',
       style: { left, minWidth: minW },
     };
   };
@@ -1793,10 +1961,21 @@ export function PropertyContent() {
    * 不再对已加载的最多 100 行求和，也不再用空置房定价顶替在租租金（R-40）。
    * 金额不可见时后端返回 `'***'`，这里原样展示。
    */
-  const totalRoomRent = stats?.totalTenantRent ?? '0.00';
-  const totalRoomDeposit = stats?.totalTenantDeposit ?? '0.00';
-  const leftRoomSummary = `【总租客租金：${formatRoomListAggregateMoney(totalRoomRent)} | 总租客押金：${formatRoomListAggregateMoney(totalRoomDeposit)}】`;
-  const rightRoomMeta = formatRoomListTotalMeta(stats);
+  const totalRoomRent = stats?.totalTenantRent;
+  const totalRoomDeposit = stats?.totalTenantDeposit;
+  /**
+   * 合租底栏按 batch-A 原文使用「套 / 间」口径，金额只读接口快照，前端不重算。
+   * 「套」数由服务端按与列表相同的完整筛选 where 对 housingId 去重，
+   * 不能用当前页 rooms 去重（第 2 页只有 1 条时会显示「共1套」）。
+   */
+  const leftRoomSummary =
+    businessType === 'JOINT'
+      ? formatJointRoomListSummary(totalRoomRent, totalRoomDeposit)
+      : `【总租客租金：${formatRoomListAggregateMoney(totalRoomRent)} | 总租客押金：${formatRoomListAggregateMoney(totalRoomDeposit)}】`;
+  const rightRoomMeta =
+    businessType === 'JOINT'
+      ? formatJointRoomListMeta(stats)
+      : formatRoomListTotalMeta(stats);
 
   /**
    * 筛选变化一律回第 1 页：否则在第 5 页搜一个只有 12 条结果的词，
@@ -1888,10 +2067,12 @@ export function PropertyContent() {
                 )}
               </div>
 
-              {/* ViewSelector Dropdown */}
+              {/* 默认视图下拉：batch-A 原文 5 项，未采到的新建/个人/公司视图只铺入口。 */}
               <div className="relative">
                 <button
                   type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={viewMenuOpen}
                   onClick={(e) => {
                     e.stopPropagation();
                     setViewMenuOpen((v) => !v);
@@ -1904,98 +2085,45 @@ export function PropertyContent() {
                 </button>
                 {viewMenuOpen && (
                   <div
+                    role="menu"
+                    aria-label="默认视图"
+                    data-testid="qft-view-menu"
                     onClick={(e) => e.stopPropagation()}
-                    className="mw-popover absolute right-0 top-9 z-50 w-64 p-2.5 text-[12px]"
+                    className="mw-popover absolute right-0 top-9 z-50 w-56 p-1.5 text-[12px]"
                   >
-                    <div className="px-2 py-1 text-[11px] font-medium text-[#8b8fa3]">常用预设视图</div>
-                    {[
-                      { name: '默认全部视图', ls: '', op: 'ALL' as const },
-                      { name: '空置可租房源', ls: 'VACANT', op: 'ALL' as const },
-                      { name: '在租履约房源', ls: 'LEASED', op: 'ALL' as const },
-                      { name: '到期房源预警', ls: 'EXPIRED', op: 'ALL' as const },
-                      { name: '脏房/待退房维护', ls: '', op: 'DIRTY' as const },
-                    ].map((pv) => (
-                      <button
-                        key={pv.name}
-                        type="button"
-                        onClick={() => {
-                          setLeaseState(pv.ls);
-                          setOpFilter(pv.op);
-                          setSubView('rooms');
-                          setPage(1);
-                          setViewMenuOpen(false);
-                        }}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa] hover:text-[#185bb1]"
-                      >
-                        <span>{pv.name}</span>
-                        {leaseState === pv.ls && opFilter === pv.op && <Check className="h-3.5 w-3.5 text-[#245ce5]" />}
-                      </button>
-                    ))}
-
-                    {customViews.length > 0 && (
-                      <>
-                        <div className="my-1.5 border-t border-[#e8eef5]" />
-                        <div className="px-2 py-1 text-[11px] font-medium text-[#8b8fa3]">我的保存视图</div>
-                        {customViews.map((cv) => (
-                          <div
-                            key={cv.id}
-                            className="flex items-center justify-between rounded-lg px-2 py-1 hover:bg-[#f3f6fa]"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setLeaseState(cv.leaseState);
-                                setOpFilter(cv.opFilter as typeof opFilter);
-                                const filterQs = buildRentListFilterQuery(cv.leaseState, cv.opFilter, cv.id);
-                                if (cv.businessType && cv.businessType !== businessType) {
-                                  router.replace(`${qftRentPathForBusinessType(cv.businessType)}${filterQs}`);
-                                } else {
-                                  router.replace(`${pathname}${filterQs}`, { scroll: false });
-                                }
-                                setPage(1);
-                                setViewMenuOpen(false);
-                              }}
-                              className="flex-1 truncate text-left text-[#191b2e]"
-                            >
-                              {cv.name}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => deleteCustomView(cv.id)}
-                              className="p-0.5 text-[#8b8fa3] hover:text-[#a43e42]"
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </div>
-                        ))}
-                      </>
-                    )}
-
-                    <div className="my-1.5 border-t border-[#e8eef5]" />
-                    <div className="flex items-center gap-1.5 pt-0.5">
-                      <input
-                        type="text"
-                        placeholder="保存当前筛选名称..."
-                        value={newViewName}
-                        onChange={(e) => setNewViewName(e.target.value)}
-                        className="h-7 flex-1 rounded-md border border-[#dce4ec] px-2 text-[11px] focus:border-[#245ce5] focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => saveCurrentFilterView()}
-                        className="mw-btn-primary h-7 px-2.5 text-[11px] font-medium"
-                      >
-                        保存
-                      </button>
-                    </div>
+                    {QFT_VIEW_MENU_ITEMS.map((item) => {
+                      const isDefault = item === '默认视图';
+                      return (
+                        <button
+                          key={item}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setViewMenuOpen(false);
+                            if (isDefault) {
+                              setSubView('rooms');
+                              setPage(1);
+                              return;
+                            }
+                            setStatusNotice(`待采集：${item.replace('+', '')}表单与保存流程尚未采集`);
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa] hover:text-[#185bb1]"
+                        >
+                          <span>{item}</span>
+                          {isDefault && <Check className="h-3.5 w-3.5 text-[#245ce5]" />}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
 
-              {/* Dynamic Batch Dropdown (房间信息 vs 房东信息) */}
+              {/* 批量下拉：batch-A 原文 4 项；四项表单均未采到，点击只标待采集，不发写请求。 */}
               <div className="relative">
                 <button
                   type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={batchMenuOpen}
                   onClick={(e) => {
                     e.stopPropagation();
                     setBatchMenuOpen((v) => !v);
@@ -2008,137 +2136,26 @@ export function PropertyContent() {
                 </button>
                 {batchMenuOpen && (
                   <div
+                    role="menu"
+                    aria-label="批量"
+                    data-testid="qft-batch-menu"
                     onClick={(e) => e.stopPropagation()}
-                    className="mw-popover absolute right-0 top-9 z-50 w-44 p-1.5 text-[12px]"
+                    className="mw-popover absolute right-0 top-9 z-50 w-48 p-1.5 text-[12px]"
                   >
-                    {subView === 'rooms' ? (
-                      <>
-                        {selectedRoomIds.length > 0 && hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setModalError(null);
-                              setBatchPriceForm({ mode: 'DELTA_AMOUNT', value: '' });
-                              setBatchPriceOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <Edit3 className="h-3.5 w-3.5 text-[#245ce5]" />
-                            批量录入房间价格 ({selectedRoomIds.length})
-                          </button>
-                        )}
-                        {hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setImportModalOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <Upload className="h-3.5 w-3.5 text-[#216c54]" />
-                            批量录入房源
-                          </button>
-                        )}
-                        {canEditSalesmanForBiz(businessType) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setBatchSalesmanInit({ side: 'ROOM' });
-                              setBatchSalesmanOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <Users className="h-3.5 w-3.5 text-[#245ce5]" />
-                            批量修改业务员
-                          </button>
-                        )}
-                        {hasPermission(AUTH_CODES.LEASE_HOUSING_TRANSFER_STORE) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setTransferStorePreselectedIds([]);
-                              setTransferStoreDefaultStoreId(storeFilter || '');
-                              setTransferStoreOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <ArrowLeftRight className="h-3.5 w-3.5 text-[#245ce5]" />
-                            本店/本组转移
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBatchMenuOpen(false);
-                            void apiDownloadFile(`/api/v1/rooms/export?${queryParams.toString()}`, '房源房间明细表.xlsx');
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                        >
-                          <Download className="h-3.5 w-3.5 text-[#245ce5]" />
-                          导出 Excel
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        {hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setImportModalOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <Upload className="h-3.5 w-3.5 text-[#216c54]" />
-                            批量录入房源
-                          </button>
-                        )}
-                        {canEditSalesmanForBiz(businessType) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setBatchSalesmanInit({ side: 'LANDLORD' });
-                              setBatchSalesmanOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <Users className="h-3.5 w-3.5 text-[#245ce5]" />
-                            批量修改业务员
-                          </button>
-                        )}
-                        {hasPermission(AUTH_CODES.LEASE_HOUSING_TRANSFER_STORE) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBatchMenuOpen(false);
-                              setTransferStorePreselectedIds([]);
-                              setTransferStoreDefaultStoreId(storeFilter || '');
-                              setTransferStoreOpen(true);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                          >
-                            <ArrowLeftRight className="h-3.5 w-3.5 text-[#245ce5]" />
-                            本店/本组转移
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBatchMenuOpen(false);
-                            void apiDownloadFile(`/api/v1/rooms/export?${queryParams.toString()}`, '房东套房清单.xlsx');
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
-                        >
-                          <Download className="h-3.5 w-3.5 text-[#245ce5]" />
-                          导出 Excel
-                        </button>
-                      </>
-                    )}
+                    {QFT_BATCH_MENU_ITEMS.map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBatchMenuOpen(false);
+                          setStatusNotice(`待采集：${item}表单与提交接口尚未采集，本次不发请求`);
+                        }}
+                        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
+                      >
+                        {item}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
@@ -2172,9 +2189,12 @@ export function PropertyContent() {
 
               <button
                 type="button"
-                onClick={() => setQrOpen(true)}
-                title="扫码同步微店房源 / 分享租客"
-                aria-label="房源二维码"
+                onClick={() => {
+                  setQrNotice(null);
+                  setQrOpen(true);
+                }}
+                title={QFT_QR_REGISTER_COPY.title}
+                aria-label={QFT_QR_REGISTER_COPY.title}
                 className="mw-btn-secondary inline-flex h-[30px] w-[30px] items-center justify-center text-[#526077] hover:text-[#245ce5]"
               >
                 <QrCode className="h-4 w-4" />
@@ -2287,7 +2307,7 @@ export function PropertyContent() {
                     {
                       key: 'ALL',
                       label: '全部',
-                      count: stats?.pillCounts.totalRooms ?? 0,
+                      count: resolveQftRoomPillCount(stats, 'totalRooms'),
                       active: !leaseState && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('');
@@ -2298,7 +2318,7 @@ export function PropertyContent() {
                     {
                       key: 'VACANT',
                       label: '可租',
-                      count: stats?.pillCounts.vacantRooms ?? 0,
+                      count: resolveQftRoomPillCount(stats, 'vacantRooms'),
                       active: leaseState === 'VACANT' && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('VACANT');
@@ -2309,7 +2329,7 @@ export function PropertyContent() {
                     {
                       key: 'RESERVED',
                       label: '已定',
-                      count: stats?.pillCounts.reservedRooms ?? 0,
+                      count: resolveQftRoomPillCount(stats, 'reservedRooms'),
                       active: leaseState === 'RESERVED' && opFilter === 'ALL',
                       onClick: () => {
                         setLeaseState('RESERVED');
@@ -2320,7 +2340,7 @@ export function PropertyContent() {
                     {
                       key: 'FROZEN',
                       label: '冻结',
-                      count: stats?.pillCounts.frozenRooms ?? 0,
+                      count: resolveQftRoomPillCount(stats, 'frozenRooms'),
                       active: opFilter === 'FROZEN',
                       onClick: () => {
                         setLeaseState('');
@@ -2338,7 +2358,7 @@ export function PropertyContent() {
                   {
                     key: 'UNLEASED',
                     label: '未租',
-                    count: stats?.pillCounts.unleasedRooms ?? 0,
+                    count: resolveQftRoomPillCount(stats, 'unleasedRooms'),
                     active: leaseState === 'UNLEASED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'UNLEASED' ? '' : 'UNLEASED');
@@ -2349,7 +2369,7 @@ export function PropertyContent() {
                   {
                     key: 'LEASED',
                     label: '已租',
-                    count: stats?.pillCounts.leasedRooms ?? 0,
+                    count: resolveQftRoomPillCount(stats, 'leasedRooms'),
                     active: leaseState === 'LEASED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'LEASED' ? '' : 'LEASED');
@@ -2360,7 +2380,7 @@ export function PropertyContent() {
                   {
                     key: 'EXPIRED',
                     label: '已到期',
-                    count: stats?.pillCounts.expiredRooms ?? 0,
+                    count: resolveQftRoomPillCount(stats, 'expiredRooms'),
                     active: leaseState === 'EXPIRED' && opFilter === 'ALL',
                     onClick: () => {
                       setLeaseState(leaseState === 'EXPIRED' ? '' : 'EXPIRED');
@@ -2398,8 +2418,8 @@ export function PropertyContent() {
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  title="经典模式"
-                  aria-label="经典模式"
+                  title={QFT_VIEW_MODE_TIPS.classic}
+                  aria-label={QFT_VIEW_MODE_TIPS.classic}
                   onClick={() => setViewMode('classic')}
                   className={`inline-flex h-[26px] w-[26px] items-center justify-center rounded-[5px] border transition ${
                     viewMode === 'classic'
@@ -2411,8 +2431,8 @@ export function PropertyContent() {
                 </button>
                 <button
                   type="button"
-                  title="简约模式（列表）"
-                  aria-label="简约模式（列表）"
+                  title={QFT_VIEW_MODE_TIPS.table}
+                  aria-label={QFT_VIEW_MODE_TIPS.table}
                   onClick={() => setViewMode('table')}
                   className={`inline-flex h-[26px] w-[26px] items-center justify-center rounded-[5px] border transition ${
                     viewMode === 'table'
@@ -2424,8 +2444,8 @@ export function PropertyContent() {
                 </button>
                 <button
                   type="button"
-                  title="房态图"
-                  aria-label="房态图"
+                  title={QFT_VIEW_MODE_TIPS.grid}
+                  aria-label={QFT_VIEW_MODE_TIPS.grid}
                   onClick={() => setViewMode('grid')}
                   className={`inline-flex h-[26px] w-[26px] items-center justify-center rounded-[5px] border transition ${
                     viewMode === 'grid'
@@ -2447,10 +2467,11 @@ export function PropertyContent() {
                 </button>
                 <button
                   type="button"
-                  title="列显示设置"
+                  title={savedViewsReady ? '列显示设置' : '正在读取个人列设置'}
                   aria-label="列显示设置"
-                  onClick={() => setColumnModalOpen(true)}
-                  className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[5px] border border-transparent text-[#526077] transition hover:border-[#dce4ec] hover:bg-[#f4f7fb] hover:text-[#245ce5]"
+                  disabled={!savedViewsReady}
+                  onClick={openColumnSettings}
+                  className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[5px] border border-transparent text-[#526077] transition hover:border-[#dce4ec] hover:bg-[#f4f7fb] hover:text-[#245ce5] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Columns3 className="h-4 w-4" />
                 </button>
@@ -2782,15 +2803,7 @@ export function PropertyContent() {
 
                           {/* QFT Sub-Room Cards */}
                           {hg.rooms.map((r) => {
-                            const barClass = r.isFrozen
-                              ? 'bg-[#64748b]'
-                              : r.leaseState === 'VACANT'
-                                ? 'bg-[#f26363]'
-                                : r.leaseState === 'RESERVED'
-                                  ? 'bg-[#e6a23c]'
-                                  : r.leaseState === 'EXPIRED'
-                                    ? 'bg-[#c53030]'
-                                    : 'bg-[#245ce5]';
+                            const cardAppearance = resolveQftRoomCardAppearance(r);
                             const badge = ROOM_LEASE_BADGES[r.leaseState];
                             return (
                               <div
@@ -2808,12 +2821,17 @@ export function PropertyContent() {
                                   activeRoomId === r.id ? 'ring-2 ring-[#245ce5]' : ''
                                 }`}
                               >
-                                <div className={`h-1.5 w-full shrink-0 ${barClass}`} />
+                                <div className={`h-1.5 w-full shrink-0 ${cardAppearance.barClassName}`} />
                                 <div className="flex flex-1 flex-col justify-between p-3">
                                   <div>
                                     <div className="flex items-center justify-between gap-1">
                                       <span className="truncate text-[13px] font-semibold text-[#191b2e]">{r.roomNumber}</span>
-                                      <span className={badge.className}>{badge.label}</span>
+                                      <span className="flex shrink-0 items-center gap-1">
+                                        <span className={badge.className}>{badge.label}</span>
+                                        {cardAppearance.frozenBadge && (
+                                          <span data-frozen-badge className="rounded bg-[#64748b] px-1 py-0.5 text-[10px] text-white">冻</span>
+                                        )}
+                                      </span>
                                     </div>
                                     <div className="mt-1.5 flex items-baseline justify-between">
                                       <span className="font-mono text-[14px] font-semibold text-[#191b2e] tabular-nums">
@@ -2832,8 +2850,18 @@ export function PropertyContent() {
                                               ? null
                                               : {
                                                   room: r,
-                                                  x: Math.min(Math.max(12, rect.right - 220), window.innerWidth - 232),
-                                                  y: Math.min(rect.bottom + 4, window.innerHeight - 320),
+                                                  ...resolveQftRoomMoreMenuLayout(
+                                                    r,
+                                                    {
+                                                      canEditSalesman: canEditSalesmanForBiz(r.businessType),
+                                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                    },
+                                                    { right: rect.right, bottom: rect.bottom },
+                                                    {
+                                                      width: window.innerWidth,
+                                                      height: window.innerHeight,
+                                                    },
+                                                  ),
                                                 },
                                           );
                                         }}
@@ -2862,14 +2890,17 @@ export function PropertyContent() {
                                     <div className="flex flex-wrap gap-1">
                                       {r.isDirty && <span className="rounded bg-[#fef7ec] px-1 py-0.5 text-[10px] text-[#9a5b10]">脏</span>}
                                       {r.isConfiguring && <span className="rounded bg-[#f1f5f9] px-1 py-0.5 text-[10px] text-[#526077]">配</span>}
-                                      {r.isFrozen && <span className="rounded bg-[#fff6f5] px-1 py-0.5 text-[10px] text-[#a43e42]">冻</span>}
                                     </div>
                                     <div className="flex items-center gap-1">
                                       {r.leaseState === 'VACANT' && (
-                                        <>
-                                          <button type="button" onClick={() => runRoomAction(r, 'register_tenant')} className="rounded border border-[#bfe5d2] px-1.5 py-0.5 text-[10px] font-medium text-[#216c54] hover:bg-[#edf8f2]">+签</button>
-                                          <button type="button" onClick={() => runRoomAction(r, 'register_deposit')} className="rounded border border-[#f3d9a8] px-1.5 py-0.5 text-[10px] font-medium text-[#9a5b10] hover:bg-[#fef7ec]">定</button>
-                                        </>
+                                        <button
+                                          type="button"
+                                          aria-label="登记租客"
+                                          onClick={() => runRoomAction(r, 'register_tenant')}
+                                          className="rounded border border-[#bfe5d2] px-1.5 py-0.5 text-[10px] font-medium text-[#216c54] hover:bg-[#edf8f2]"
+                                        >
+                                          +
+                                        </button>
                                       )}
                                       {(r.leaseState === 'LEASED' || r.leaseState === 'EXPIRED') && (
                                         <>
@@ -2884,6 +2915,33 @@ export function PropertyContent() {
                                           <button type="button" onClick={() => runRoomAction(r, 'clean')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077] hover:bg-[#f2f5fb]">洁</button>
                                         </>
                                       )}
+                                      <button
+                                        type="button"
+                                        aria-label="更多"
+                                        title="更多"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          const rect = e.currentTarget.getBoundingClientRect();
+                                          setRoomActionMenu({
+                                            room: r,
+                                            ...resolveQftRoomMoreMenuLayout(
+                                              r,
+                                              {
+                                                canEditSalesman: canEditSalesmanForBiz(r.businessType),
+                                                canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                              },
+                                              { right: rect.right, bottom: rect.bottom },
+                                              {
+                                                width: window.innerWidth,
+                                                height: window.innerHeight,
+                                              },
+                                            ),
+                                          });
+                                        }}
+                                        className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077] hover:bg-[#f2f5fb]"
+                                      >
+                                        ⋯
+                                      </button>
                                     </div>
                                   </div>
                                 </div>
@@ -2898,15 +2956,7 @@ export function PropertyContent() {
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">
                   {pagedRooms.map((r) => {
-                    const barClass = r.isFrozen
-                      ? 'bg-[#64748b]'
-                      : r.leaseState === 'VACANT'
-                        ? 'bg-[#f26363]'
-                        : r.leaseState === 'RESERVED'
-                          ? 'bg-[#e6a23c]'
-                          : r.leaseState === 'EXPIRED'
-                            ? 'bg-[#c53030]'
-                            : 'bg-[#245ce5]';
+                    const cardAppearance = resolveQftRoomCardAppearance(r);
                     const badge = ROOM_LEASE_BADGES[r.leaseState];
                     return (
                       <div
@@ -2922,14 +2972,19 @@ export function PropertyContent() {
                         }}
                         className="flex cursor-pointer flex-col overflow-hidden rounded-[8px] border border-[#dce4ec] bg-white text-left transition hover:border-[#245ce5]/55 hover:shadow-sm"
                       >
-                        <div className={`h-1.5 w-full shrink-0 ${barClass}`} />
+                        <div className={`h-1.5 w-full shrink-0 ${cardAppearance.barClassName}`} />
                         <div className="flex flex-1 flex-col justify-between p-3">
                           <div>
                             <div className="flex items-center justify-between gap-1">
                               <span className="truncate text-[13px] font-semibold text-[#191b2e]">
                                 {r.communityName} {r.doorNumber} · {r.roomNumber}
                               </span>
-                              <span className={badge.className}>{badge.label}</span>
+                              <span className="flex shrink-0 items-center gap-1">
+                                <span className={badge.className}>{badge.label}</span>
+                                {cardAppearance.frozenBadge && (
+                                  <span data-frozen-badge className="rounded bg-[#64748b] px-1 py-0.5 text-[10px] text-white">冻</span>
+                                )}
+                              </span>
                             </div>
                             <div className="mt-1.5 flex items-baseline justify-between">
                               <span className="font-mono text-[14px] font-semibold text-[#191b2e] tabular-nums">
@@ -2960,7 +3015,7 @@ export function PropertyContent() {
                           </div>
                           <div className="mt-2 flex items-center justify-end gap-1 border-t border-[#f0f4f9] pt-2" onClick={(e) => e.stopPropagation()}>
                             {r.leaseState === 'VACANT' ? (
-                              <button type="button" onClick={() => runRoomAction(r, 'register_tenant')} className="rounded border border-[#bfe5d2] px-1.5 py-0.5 text-[10px] text-[#216c54]">+签</button>
+                              <button type="button" aria-label="登记租客" onClick={() => runRoomAction(r, 'register_tenant')} className="rounded border border-[#bfe5d2] px-1.5 py-0.5 text-[10px] text-[#216c54]">+</button>
                             ) : (
                               <button type="button" onClick={() => runRoomAction(r, 'tenant_bill')} className="rounded border border-[#bfd6ff] px-1.5 py-0.5 text-[10px] text-[#185bb1]">账</button>
                             )}
@@ -2970,6 +3025,33 @@ export function PropertyContent() {
                                 <button type="button" onClick={() => runRoomAction(r, 'clean')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077]">洁</button>
                               </>
                             )}
+                            <button
+                              type="button"
+                              aria-label="更多"
+                              title="更多"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setRoomActionMenu({
+                                  room: r,
+                                  ...resolveQftRoomMoreMenuLayout(
+                                    r,
+                                    {
+                                      canEditSalesman: canEditSalesmanForBiz(r.businessType),
+                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                    },
+                                    { right: rect.right, bottom: rect.bottom },
+                                    {
+                                      width: window.innerWidth,
+                                      height: window.innerHeight,
+                                    },
+                                  ),
+                                });
+                              }}
+                              className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077]"
+                            >
+                              ⋯
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -2998,6 +3080,7 @@ export function PropertyContent() {
         {/* VIEW 2: HIGH-DENSITY TABLE VIEW (简约模式 — 1:1 QFT 35/30列配置支持 + 底部分页汇总) */}
         {subView === 'rooms' && viewMode === 'table' && (
           <QftListTable
+            rowDensity={rowDensity}
             pagination={{
               page,
               pageSize,
@@ -3373,6 +3456,20 @@ export function PropertyContent() {
                                 : '—'}
                             </span>
                           );
+                        case 'listingPromotion':
+                          return <span className="text-[#8b8fa3]">—</span>;
+                        case 'gender':
+                          return <span className="text-[#8b8fa3]">—</span>;
+                        case 'age':
+                          return <span className="text-[#8b8fa3]">—</span>;
+                        case 'decorationState':
+                          return (
+                            <span className="text-[#4f5368]">
+                              {resolveDecorationStateLabel(r.decorationStateCode)}
+                            </span>
+                          );
+                        case 'broadband':
+                          return <span className="text-[#8b8fa3]">—</span>;
                         case 'smartDevices':
                           return (
                             <div className="flex items-center gap-1 text-[10.5px]">
@@ -3478,7 +3575,7 @@ export function PropertyContent() {
                     return (
                       <tr key={r.id} className="hover:bg-[#f8fbff]">
                         <td
-                          className={`w-[36px] min-w-[36px] px-2.5 ${rowPadClass} ${
+                          className={`w-[36px] min-w-[36px] px-2.5 ${
                             frozenColCount > 0 ? 'sticky left-0 z-10 bg-white' : ''
                           }`}
                         >
@@ -3515,8 +3612,6 @@ export function PropertyContent() {
                             onMore={(e) => {
                                 e.stopPropagation();
                                 const rect = e.currentTarget.getBoundingClientRect();
-                                const menuWidth = getQftRoomMoreMenuWidth(r.leaseState);
-                                const maxLeft = Math.max(12, window.innerWidth - menuWidth - 12);
                                 setViewMenuOpen(false);
                                 setBatchMenuOpen(false);
                                 setLandlordActionMenu(null);
@@ -3525,8 +3620,18 @@ export function PropertyContent() {
                                     ? null
                                     : {
                                         room: r,
-                                        x: Math.min(Math.max(12, rect.right - menuWidth), maxLeft),
-                                        y: Math.max(12, Math.min(rect.bottom + 4, window.innerHeight - 420)),
+                                        ...resolveQftRoomMoreMenuLayout(
+                                          r,
+                                          {
+                                            canEditSalesman: canEditSalesmanForBiz(r.businessType),
+                                            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                          },
+                                          { right: rect.right, bottom: rect.bottom },
+                                          {
+                                            width: window.innerWidth,
+                                            height: window.innerHeight,
+                                          },
+                                        ),
                                       },
                                 );
                               }}
@@ -3556,6 +3661,7 @@ export function PropertyContent() {
                 top: roomActionMenu.y,
                 width: menuWidth,
                 maxWidth: 'calc(100vw - 24px)',
+                maxHeight: 'calc(100vh - 24px)',
               }}
               bodyClassName={
                 mr.leaseState === 'VACANT'
@@ -3960,72 +4066,15 @@ export function PropertyContent() {
           </div>
         )}
 
-        {/* Column Config Modal (UserViewPreference + Freeze + Density) */}
-        {columnModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/30 p-4">
-            <div className="w-full max-w-2xl space-y-4 rounded-[18px] bg-white p-5 shadow-xl">
-              <div className="flex items-center justify-between">
-                <h3 className="text-[15px] font-semibold text-[#191b2e]">列表自定义列、冻结与行高 ({viewCode})</h3>
-                <button type="button" onClick={() => setColumns(baseColumns)} className="text-[11.5px] text-[#245ce5] hover:underline">
-                  恢复默认 {baseColumns.length} 列
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-3 rounded-[10px] border border-[#dce4ec] bg-[#f8fbff] p-3 text-[12px]">
-                <label className="space-y-1">
-                  <span className="text-[#526077]">左侧列冻结数量 (0~5 列)</span>
-                  <MwSelect
-                    size="sm"
-                    value={String(frozenColCount)}
-                    onChange={(e) => setFrozenColCount(Number(e.target.value))}
-                    className="w-full"
-                  >
-                    {[0, 1, 2, 3, 4, 5].map((n) => (
-                      <option key={n} value={String(n)}>
-                        {n === 0 ? '不冻结' : `冻结前 ${n} 列`}
-                      </option>
-                    ))}
-                  </MwSelect>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[#526077]">表格行高密度</span>
-                  <MwSelect
-                    size="sm"
-                    value={rowDensity}
-                    onChange={(e) => setRowDensity(e.target.value as 'COMPACT' | 'DEFAULT' | 'RELAXED')}
-                    className="w-full"
-                  >
-                    <option value="COMPACT">{ROW_DENSITY_LABELS.COMPACT}</option>
-                    <option value="DEFAULT">{ROW_DENSITY_LABELS.DEFAULT}</option>
-                    <option value="RELAXED">{ROW_DENSITY_LABELS.RELAXED}</option>
-                  </MwSelect>
-                </label>
-              </div>
-              <div className="grid max-h-72 grid-cols-3 gap-2 overflow-y-auto pr-1">
-                {columns.map((col, idx) => (
-                  <label key={col.key} className="flex cursor-pointer items-center justify-between rounded-lg border border-[#dce4ec] px-3 py-2 text-[12.5px]">
-                    <span>{col.label}</span>
-                    <input
-                      type="checkbox"
-                      checked={col.visible}
-                      onChange={(e) => {
-                        const next = [...columns];
-                        next[idx] = { ...col, visible: e.target.checked };
-                        setColumns(next);
-                      }}
-                    />
-                  </label>
-                ))}
-              </div>
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setColumnModalOpen(false)} className="mw-btn-secondary px-3 py-1.5 text-[12px]">
-                  取消
-                </button>
-                <button type="button" onClick={() => void saveColumnsPreference()} className="mw-btn-primary px-3.5 py-1.5 text-[12px]">
-                  保存列与冻结配置
-                </button>
-              </div>
-            </div>
-          </div>
+        {/* Column Config Modal（batch-A「最多冻结5个」+ 列高 小/中/大） */}
+        {columnSettings && (
+          <QftColumnSettingsModal
+            {...columnSettings.layout}
+            businessType={(businessType as 'WHOLE' | 'JOINT' | 'CENTRALIZED') || 'JOINT'}
+            identityKey={personalViewIdentityKey}
+            onCancel={cancelColumnSettings}
+            onSave={saveColumnsPreference}
+          />
         )}
 
         {/* M4 Full RegisterLandlordModal (create / edit / perfect + centralized 3-step) */}
@@ -4477,10 +4526,11 @@ export function PropertyContent() {
                 </h3>
                 <button
                   type="button"
+                  disabled={!deliverySource}
                   onClick={() =>
-                    setDeliveryDraft((prev) => [
-                      ...prev,
-                      { itemCode: `ITEM_${prev.length + 1}`, itemName: '新增交割物品', quantity: 1, unitValue: '500.00', condition: 'GOOD', isVerified: true },
+                    setDeliveryDraft([
+                      ...deliveryDraft,
+                      { itemCode: `ITEM_${deliveryDraft.length + 1}`, itemName: '新增交割物品', quantity: 1, unitValue: null, condition: 'GOOD', isVerified: true },
                     ])
                   }
                   className="mw-btn-secondary px-2.5 py-1 text-[12px]"
@@ -4490,7 +4540,8 @@ export function PropertyContent() {
               </div>
               {renderModalError()}
               <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
-                {deliveryDraft.length === 0 && (
+                {!deliverySource && <p role="status">{deliveryQuery.isError ? '交割清单读取失败，请重新打开' : '正在读取交割清单…'}</p>}
+                {deliverySource && deliveryDraft.length === 0 && (
                   <div className="rounded-lg border border-dashed border-[#dce4ec] p-6 text-center text-[12px] text-[#8b8fa3]">
                     暂无已核验物品，点击右上角“+ 添加配置项”录入清单
                   </div>
@@ -4518,7 +4569,7 @@ export function PropertyContent() {
                       className="col-span-2 h-[32px] rounded border border-[#dce4ec] bg-white px-2"
                     />
                     <input
-                      value={item.unitValue}
+                      value={item.unitValue ?? ''}
                       onChange={(e) => {
                         const next = [...deliveryDraft];
                         next[idx] = { ...item, unitValue: e.target.value };
@@ -4543,10 +4594,11 @@ export function PropertyContent() {
               </div>
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setDeliveryModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" className="mw-btn-secondary px-3.5 py-2 text-[13px] font-medium">仅保存交割单</button>
+                <button type="submit" disabled={!deliverySource} className="mw-btn-secondary px-3.5 py-2 text-[13px] font-medium">仅保存交割单</button>
                 <button
                   type="button"
-                  onClick={(e) => void handleSaveDeliveryAssets(e as unknown as React.FormEvent, true)}
+                  disabled={!deliverySource || deliveryDraft.length === 0}
+                  onClick={(e) => void handleSaveDeliveryAssets(e, true)}
                   className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
                 >
                   保存并提交交割单审批
@@ -4964,11 +5016,24 @@ export function PropertyContent() {
         <PreferenceSettingsModal
           open={prefModalOpen}
           companyId={profile?.companyId}
+          identityKey={personalViewIdentityKey}
           onClose={() => setPrefModalOpen(false)}
           onApplied={(cfg) => {
+            const appliedIdentityKey = personalViewIdentityKey;
+            const appliedSessionEpoch = profileSessionEpoch;
+            if (
+              !isQftColumnViewIdentityCurrent({
+                identityKey: appliedIdentityKey,
+                getCurrentIdentityKey: currentIdentityKeyOrInvalid,
+                sessionEpoch: appliedSessionEpoch,
+                getCurrentSessionEpoch: () => profileSessionEpochRef.current,
+              })
+            ) {
+              return;
+            }
             setFrozenColCount(cfg.defaultFrozenCols);
             setRowDensity(cfg.defaultRowDensity);
-            setStatusNotice('已保存并应用企业 15 专题偏好设置');
+            setStatusNotice('已保存并应用偏好设置（14 项）');
           }}
         />
 
@@ -4990,25 +5055,62 @@ export function PropertyContent() {
         />
 
         {qrOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4" onClick={() => setQrOpen(false)}>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4"
+            onClick={() => {
+              setQrNotice(null);
+              setQrOpen(false);
+            }}
+          >
             <div
+              role="dialog"
+              aria-label={QFT_QR_REGISTER_COPY.title}
               onClick={(e) => e.stopPropagation()}
               className="w-full max-w-sm space-y-4 rounded-[16px] bg-white p-5 text-center shadow-2xl"
             >
               <div className="flex items-center justify-between">
-                <h3 className="text-[15px] font-semibold text-[#191b2e]">微店招租码 / 微信扫码看房</h3>
-                <button type="button" onClick={() => setQrOpen(false)} className="text-[#8b8fa3] hover:text-[#191b2e]">
+                <h3 className="text-[15px] font-semibold text-[#191b2e]">{QFT_QR_REGISTER_COPY.title}</h3>
+                <button
+                  type="button"
+                  aria-label="关闭租客扫码登记"
+                  onClick={() => {
+                    setQrNotice(null);
+                    setQrOpen(false);
+                  }}
+                  className="text-[#8b8fa3] hover:text-[#191b2e]"
+                >
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <div className="mx-auto flex h-44 w-44 items-center justify-center rounded-[12px] border border-[#dce4ec] bg-[#f8fafc]">
-                <QrCode className="h-32 w-32 text-[#245ce5]" />
+              <div className="rounded-[10px] border border-[#dce4ec] bg-[#f8fafc] px-3 py-2 text-[12.5px] font-medium text-[#191b2e]">
+                {QFT_QR_REGISTER_COPY.cardTitle}
               </div>
-              <p className="text-[12px] text-[#526077]">
-                当前门店可租房源 <strong className="text-[#191b2e]">{stats?.pillCounts.vacantRooms ?? 0}</strong> 间，扫码直连租客端预约看房与在线签约。
+              <div className="mx-auto flex h-44 w-44 items-center justify-center rounded-[12px] border border-[#dce4ec] bg-[#f8fafc]">
+                <QrCode className="h-32 w-32 text-[#245ce5]" aria-label="租客登记二维码" />
+              </div>
+              <p className="text-[11.5px] text-[#8b8fa3]" data-testid="qft-qr-expiry">
+                {QFT_QR_REGISTER_COPY.expiryLabel} 待采集（本系统未生成失效时间）
               </p>
-              <button type="button" onClick={() => setQrOpen(false)} className="mw-btn-primary w-full py-2 text-[12.5px] font-medium">
-                关闭
+              <p className="text-[12px] text-[#526077]">{QFT_QR_REGISTER_COPY.tip}</p>
+              <button
+                type="button"
+                title="待采集：功能说明链接未采集"
+                onClick={() => setQrNotice('待采集：二维码功能说明链接尚未采集')}
+                className="text-[12px] font-medium text-[#d97706] hover:underline"
+              >
+                {QFT_QR_REGISTER_COPY.detailLink}
+              </button>
+              {qrNotice && (
+                <p role="status" className="rounded-[8px] bg-[#fef7ec] px-3 py-1.5 text-[11.5px] text-[#9a5b10]">
+                  {qrNotice}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => setQrNotice('待采集：保存图片接口尚未采集，本次不发请求')}
+                className="mw-btn-primary w-full py-2 text-[12.5px] font-medium"
+              >
+                {QFT_QR_REGISTER_COPY.saveButton}
               </button>
             </div>
           </div>

@@ -40,7 +40,7 @@ import {
 import { SearchableMemberSelect, type SearchableOption } from '@/components/property/searchable-member-select';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { RegisterProjectStepBar, RegisterUncollectedStepPlaceholder, useRegisterFormUnsaved, type RegisterProjectWizardStep } from '@/components/qft/register-form-qft';
-import { apiRequest } from '@/lib/api';
+import { useSessionRequest } from '@/lib/use-session-request';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
   DEFAULT_CENTRALIZED_ROOM_TYPES,
@@ -303,6 +303,7 @@ export function RegisterLandlordModal({
   onClose,
   onSuccess,
 }: RegisterLandlordModalProps) {
+  const apiRequest = useSessionRequest();
   const queryClient = useQueryClient();
   const { profile } = useAuth();
   const { data: workStores } = useWorkStores();
@@ -577,7 +578,7 @@ export function RegisterLandlordModal({
   const channelOptions = useMemo(() => extractDictOptions(dictTree, 'source_of_channel'), [dictTree]);
   const storeGroups = useMemo(() => groups.filter((g) => g.storeId === storeId), [groups, storeId]);
 
-  const fetchNextHouseCode = async (targetStoreId: string, biz: 'WHOLE' | 'JOINT' | 'CENTRALIZED') => {
+  const fetchNextHouseCode = React.useCallback(async (targetStoreId: string, biz: 'WHOLE' | 'JOINT' | 'CENTRALIZED') => {
     try {
       const params = new URLSearchParams({ businessType: biz });
       if (targetStoreId) params.set('storeId', targetStoreId);
@@ -588,7 +589,7 @@ export function RegisterLandlordModal({
     } catch {
       setHouseCode(`${biz === 'CENTRALIZED' ? 'JZ' : biz === 'JOINT' ? 'HZ' : 'MH'}-${Date.now().toString().slice(-4)}`);
     }
-  };
+  }, [apiRequest]);
 
   // Initialize defaults when opening in create mode.
   // Room-type drafts are applied in a separate effect so a late landlordDetail
@@ -753,7 +754,7 @@ export function RegisterLandlordModal({
     if (!communityId && communities && communities.length > 0) {
       setCommunityId(communities[0].id);
     }
-  }, [open, mode, defaultStoreId, communities, storeId, communityId, businessType]);
+  }, [open, mode, defaultStoreId, communities, storeId, communityId, businessType, fetchNextHouseCode]);
 
   // Populate edit/perfect/继续登记 from landlordDetail
   useEffect(() => {

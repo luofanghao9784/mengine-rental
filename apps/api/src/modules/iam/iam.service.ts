@@ -207,8 +207,11 @@ export class IamService {
     }
 
     const nextRefresh = randomBytes(48).toString('hex');
-    await this.prisma.runtime.refreshSession.update({
-      where: { id: tenant.sessionId },
+    const switched = await this.prisma.runtime.refreshSession.updateMany({
+      where: {
+        id: tenant.sessionId, userId: tenant.userId, currentCompanyId: tenant.companyId,
+        revokedAt: null, expiresAt: { gt: new Date() },
+      },
       data: {
         currentCompanyId: target.company_id,
         ...(target.company_id !== tenant.companyId ? {
@@ -220,6 +223,10 @@ export class IamService {
         expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
       },
     });
+
+    if (switched.count !== 1) {
+      throw new DomainHttpException(HttpStatus.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED, '当前企业会话已失效');
+    }
 
     const { accessToken, expiresInSeconds } = this.signAccessToken({
       userId: tenant.userId,
@@ -275,11 +282,24 @@ export class IamService {
     };
   }
 
-  async logout(sessionId: string): Promise<void> {
-    await this.prisma.runtime.refreshSession.update({
-      where: { id: sessionId },
-      data: { revokedAt: new Date() },
+  async logout(tenant: TenantContext): Promise<'revoked' | 'inactive' | 'replaced'> {
+    const now = new Date();
+    const sessionOwner = { id: tenant.sessionId, userId: tenant.userId };
+    const revoked = await this.prisma.runtime.refreshSession.updateMany({
+      where: { ...sessionOwner, currentCompanyId: tenant.companyId, revokedAt: null, expiresAt: { gt: now } },
+      data: { revokedAt: now },
     });
+    if (revoked.count === 1) return 'revoked';
+
+    const current = await this.prisma.runtime.refreshSession.findUnique({
+      where: sessionOwner,
+      select: { currentCompanyId: true, revokedAt: true, expiresAt: true },
+    });
+    if (current?.currentCompanyId && current.currentCompanyId !== tenant.companyId &&
+        current.revokedAt === null && current.expiresAt > new Date()) {
+      return 'replaced';
+    }
+    return 'inactive';
   }
 
   async switchWorkContext(tenant: TenantContext, input: SwitchWorkContextRequest) {

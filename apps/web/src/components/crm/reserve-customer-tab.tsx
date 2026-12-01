@@ -142,6 +142,15 @@ export function ReserveCustomerTab({
   profileMemberId,
   protectRuleData,
 }: ReserveCustomerTabProps) {
+  const registrationUrl = (customer: ReserveCustomerRow) => {
+    const params = new URLSearchParams({
+      action: 'registerTenant',
+      sourceCompanyId: profileCompanyId ?? '',
+      sourceMemberId: profileMemberId ?? '',
+      reserveCustomerId: customer.id,
+    });
+    return `/renting/shared-house?${params}`;
+  };
   const [scopeTab, setScopeTab] = useState<ReserveCustomerScopeTab>('RENT');
   const [storeFilter, setStoreFilter] = useState<string>('');
   const [groupFilter, setGroupFilter] = useState<string>('');
@@ -1024,9 +1033,7 @@ export function ReserveCustomerTab({
                     rc.salesmanName ?? (rc.salesmanMemberId ? memberMap.get(rc.salesmanMemberId) : null);
                   const followCount = rc.followUpCount ?? rc.followUpLogs?.length ?? 0;
                   const rentSigning = rc.demandKind !== 'BUY';
-                  const signUrl = rentSigning
-                    ? `/renting/shared-house?action=registerTenant&reserveCustomerId=${encodeURIComponent(rc.id)}&prefillName=${encodeURIComponent(rc.clientSurname + (rc.salutation || ''))}&channelDicId=${encodeURIComponent(rc.sourceChannelCode || '')}&salesmanMemberId=${encodeURIComponent(rc.salesmanMemberId || '')}`
-                    : '';
+                  const signUrl = rentSigning ? registrationUrl(rc) : '';
                   return (
                     <tr key={rc.id}>
                       <td className="px-3">
@@ -1429,7 +1436,7 @@ export function ReserveCustomerTab({
             </button>
           ) : (
             <Link
-              href={`/renting/shared-house?action=registerTenant&reserveCustomerId=${encodeURIComponent(detailCustomer.id)}&prefillName=${encodeURIComponent(detailCustomer.clientSurname + (detailCustomer.salutation || ''))}&channelDicId=${encodeURIComponent(detailCustomer.sourceChannelCode || '')}&salesmanMemberId=${encodeURIComponent(detailCustomer.salesmanMemberId || '')}`}
+              href={registrationUrl(detailCustomer)}
               className="mw-btn-primary px-3 py-1.5 text-[12px] font-medium"
             >
               带客选房签约

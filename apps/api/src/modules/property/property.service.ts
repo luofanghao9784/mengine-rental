@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, type DeliveryAssetsSnapshot, type UpsertDeliveryAssetsRequest } from '@mengine/contracts';
 import { Prisma, type TenantTxClient } from '@mengine/database';
 import {
   addMoney,
@@ -17,6 +17,7 @@ import {
   redactMoney,
   resolveEffectiveRules,
   resolveFieldVisible,
+  sha256Hex,
   subMoney,
   toDecimal,
   toMoneyStr,
@@ -57,6 +58,7 @@ import {
   PropertyRegistrationService,
   stripUntrustedRegistrationBodyFlags,
 } from './property-registration.service';
+import { lockRoomDeliveryAssets } from './room-delivery-assets';
 import { RoomMediaService } from './room-media.service';
 import { FinanceService } from '../finance/finance.service';
 import {
@@ -1523,6 +1525,15 @@ export class PropertyService {
         where: pillWhere,
         _count: { _all: true },
       });
+      /**
+       * 合租底栏「共 N 套」：按与底栏计数完全相同的 where，对 housingId 去重。
+       * 不能由前端对当前页 rows 去重——分页后每页只含一部分套，数字会随页码变化。
+       */
+      const suiteGroups = await tx.room.groupBy({
+        by: ['housingId'],
+        where,
+      });
+      const totalSuites = suiteGroups.length;
 
       const tally = newRoomStatsTally();
       for (const row of grouped) tally.add(row, row._count._all);
@@ -1568,6 +1579,8 @@ export class PropertyService {
         treatSubleaseRooms: tally.treatSubleaseRooms,
         /** 底栏「未租」= 未租 + 已定（全房通房态图分组「未租含已定、含冻结」）。 */
         unleasedRooms: tally.vacantRooms + tally.reservedRooms,
+        /** 合租底栏「共 N 套」：完整筛选结果中 housingId 的去重数。 */
+        totalSuites,
         /** 底栏「总租客租金」：在租租客合同月租合计；任一行对本角色不可见时为 `'***'`。 */
         totalTenantRent: tenantRentTotals.rent,
         /** 底栏「总租客押金」：在租租客合同押金合计；任一行对本角色不可见时为 `'***'`。 */
@@ -2494,7 +2507,7 @@ export class PropertyService {
       viewName: string;
       isDefault: boolean;
       rowHeight: string;
-      filterConfig: Record<string, unknown>;
+      filterConfig?: Record<string, unknown>;
       columnConfig: Record<string, unknown>[];
     },
   ) {
@@ -2505,28 +2518,65 @@ export class PropertyService {
         '仅企业级管理员可创建全公司共享视图',
       );
     }
-    return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const targetMemberId = input.scope === 'PERSONAL' ? tenant.memberId : null;
-      if (input.isDefault) {
-        await tx.userViewPreference.updateMany({
-          where: { viewCode, scope: input.scope, memberId: targetMemberId, isDefault: true },
-          data: { isDefault: false },
+    const targetMemberId = input.scope === 'PERSONAL' ? tenant.memberId : null;
+    const create = () =>
+      this.prisma.withTenant(tenant.companyId, async (tx) => {
+        // 首次创建已落库但响应丢失时，重试必须返回同一条个人视图，
+        // 不能取消第一条的默认标记后再插入第二条（PENDING 195）。
+        if (input.scope === 'PERSONAL') {
+          const existing = await tx.userViewPreference.findFirst({
+            where: {
+              viewCode,
+              scope: 'PERSONAL',
+              memberId: targetMemberId,
+            },
+          });
+          if (existing) return { ...existing, createdNow: false };
+        }
+        if (input.isDefault) {
+          await tx.userViewPreference.updateMany({
+            where: { viewCode, scope: input.scope, memberId: targetMemberId, isDefault: true },
+            data: { isDefault: false },
+          });
+        }
+        const view = await tx.userViewPreference.create({
+          data: {
+            companyId: tenant.companyId,
+            viewCode,
+            scope: input.scope,
+            memberId: targetMemberId,
+            viewName: input.viewName,
+            isDefault: input.isDefault,
+            rowHeight: input.rowHeight,
+            filterConfig: (input.filterConfig ?? {}) as Prisma.InputJsonValue,
+            columnConfig: input.columnConfig as Prisma.InputJsonValue,
+          },
+        });
+        return { ...view, createdNow: true };
+      });
+    try {
+      return await create();
+    } catch (error) {
+      // 两个并发创建同时查不到记录时，唯一约束只允许一个成功；
+      // 后到的创建返回已经落库的那条，仍然只有一条个人视图。
+      if (
+        input.scope === 'PERSONAL' &&
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        return this.prisma.withTenant(tenant.companyId, async (tx) => {
+          const existing = await tx.userViewPreference.findFirstOrThrow({
+            where: {
+              viewCode,
+              scope: 'PERSONAL',
+              memberId: targetMemberId,
+            },
+          });
+          return { ...existing, createdNow: false };
         });
       }
-      return tx.userViewPreference.create({
-        data: {
-          companyId: tenant.companyId,
-          viewCode,
-          scope: input.scope,
-          memberId: targetMemberId,
-          viewName: input.viewName,
-          isDefault: input.isDefault,
-          rowHeight: input.rowHeight,
-          filterConfig: input.filterConfig as Prisma.InputJsonValue,
-          columnConfig: input.columnConfig as Prisma.InputJsonValue,
-        },
-      });
-    });
+      throw error;
+    }
   }
 
   async updateView(
@@ -2538,8 +2588,9 @@ export class PropertyService {
       viewName: string;
       isDefault: boolean;
       rowHeight: string;
-      filterConfig: Record<string, unknown>;
+      filterConfig?: Record<string, unknown>;
       columnConfig: Record<string, unknown>[];
+      expectedVersion?: number;
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
@@ -2557,6 +2608,11 @@ export class PropertyService {
       if (existing.scope === 'PERSONAL' && existing.memberId !== tenant.memberId) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '视图配置不存在');
       }
+      if ((existing.scope === 'PERSONAL' || input.scope === 'PERSONAL') && !Number.isInteger(input.expectedVersion)) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '修改个人视图必须提供整数 expectedVersion',
+        );
+      }
       const targetMemberId = input.scope === 'PERSONAL' ? existing.memberId ?? tenant.memberId : null;
       if (input.isDefault) {
         await tx.userViewPreference.updateMany({
@@ -2564,18 +2620,51 @@ export class PropertyService {
           data: { isDefault: false },
         });
       }
-      return tx.userViewPreference.update({
-        where: { id: viewId },
-        data: {
-          scope: input.scope,
-          memberId: targetMemberId,
-          viewName: input.viewName,
-          isDefault: input.isDefault,
-          rowHeight: input.rowHeight,
-          filterConfig: input.filterConfig as Prisma.InputJsonValue,
-          columnConfig: input.columnConfig as Prisma.InputJsonValue,
+      /**
+       * filterConfig 合并只用于个人视图：只改列 / 行高时保留原有筛选键。
+       * 显式提交 `{}` 视为清空；公司视图仍按提交对象整份替换，保持既有更新语义。
+       */
+      const filterConfig =
+        existing.scope === 'PERSONAL' &&
+        input.scope === 'PERSONAL' &&
+        input.filterConfig && Object.keys(input.filterConfig).length > 0
+          ? {
+              ...((existing.filterConfig ?? {}) as Record<string, unknown>),
+              ...input.filterConfig,
+            }
+          : input.filterConfig;
+      const data = {
+        scope: input.scope,
+        memberId: targetMemberId,
+        viewName: input.viewName,
+        isDefault: input.isDefault,
+        rowHeight: input.rowHeight,
+        ...(filterConfig !== undefined ? { filterConfig: filterConfig as Prisma.InputJsonValue } : {}),
+        columnConfig: input.columnConfig as Prisma.InputJsonValue,
+        // 整数版本号每次写入递增；不再依赖 TIMESTAMPTZ(6) 的微秒精度。
+        version: { increment: 1 },
+      };
+      /**
+       * 带版本的条件更新：读取后若已有更新落库（例如同一视图的另一次保存），
+       * 本次过期载荷返回 409，不得用旧配置整份覆盖最新配置。
+       */
+      const applied = await tx.userViewPreference.updateMany({
+        where: {
+          id: viewId,
+          scope: existing.scope,
+          memberId: existing.memberId,
+          version: input.expectedVersion ?? existing.version,
         },
+        data,
       });
+      if (applied.count !== 1) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.CONFLICT,
+          '视图配置已被更新，请刷新后重试',
+        );
+      }
+      return tx.userViewPreference.findUniqueOrThrow({ where: { id: viewId } });
     });
   }
 
@@ -3215,8 +3304,67 @@ export class PropertyService {
     });
   }
 
-  async submitDeliveryApproval(tenant: TenantContext, roomId: string) {
+  private async readRoomDeliveryAssets(tx: TenantTxClient, roomId: string): Promise<DeliveryAssetsSnapshot> {
+    const rows = await tx.roomDeliveryAsset.findMany({
+      where: { roomId },
+      orderBy: [{ itemCode: 'asc' }, { id: 'asc' }],
+    });
+    const items = rows.map((asset) => ({
+      id: asset.id,
+      roomId: asset.roomId,
+      itemCode: asset.itemCode,
+      itemName: asset.itemName,
+      quantity: asset.quantity,
+      unitValue: asset.unitValue === null ? null : toMoneyStr(asset.unitValue),
+      condition: asset.condition,
+      isVerified: asset.isVerified,
+      remark: asset.remark,
+    }));
+    // 行 ID 识别整单替换，内容和更新时间也能识别原行上的核验变化。
+    const version = sha256Hex(JSON.stringify([roomId, items, rows.map((asset) => asset.updatedAt)]));
+    return { version, items };
+  }
+
+  private async replaceRoomDeliveryAssetsInTx(
+    tx: TenantTxClient,
+    companyId: string,
+    roomId: string,
+    { expectedVersion, items }: UpsertDeliveryAssetsRequest,
+    forceVerified?: boolean,
+  ): Promise<void> {
+    const current = await this.readRoomDeliveryAssets(tx, roomId);
+    if (current.version !== expectedVersion) {
+      throw new DomainHttpException(
+        HttpStatus.CONFLICT,
+        ERROR_CODES.VERSION_CONFLICT,
+        '交割清单已更新，请重新打开并核对后再保存',
+      );
+    }
+    await tx.roomDeliveryAsset.deleteMany({ where: { roomId } });
+    if (items.length > 0) {
+      await tx.roomDeliveryAsset.createMany({
+        data: items.map((it) => ({
+          companyId,
+          roomId,
+          itemCode: it.itemCode,
+          itemName: it.itemName,
+          quantity: it.quantity,
+          unitValue: it.unitValue ?? null,
+          condition: it.condition,
+          isVerified: forceVerified !== undefined ? forceVerified : it.isVerified,
+          remark: it.remark ?? null,
+        })),
+      });
+    }
+  }
+
+  async submitDeliveryApproval(
+    tenant: TenantContext,
+    roomId: string,
+    draft?: UpsertDeliveryAssetsRequest,
+  ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await lockRoomDeliveryAssets(tx, tenant.companyId, roomId);
       const room = await tx.room.findFirst({
         where: { id: roomId, deletedAt: null },
         include: { housing: { include: { community: true } } },
@@ -3225,8 +3373,23 @@ export class PropertyService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
       }
       await this.assertRoomWriteInScope(tx, tenant, roomId);
-      const assets = await tx.roomDeliveryAsset.findMany({ where: { roomId } });
-      if (assets.length === 0) {
+      if (draft) {
+        if (draft.items.length === 0) {
+          throw new DomainHttpException(
+            HttpStatus.BAD_REQUEST,
+            ERROR_CODES.VALIDATION_ERROR,
+            '请先录入至少一条房间交割清单物品再提交审批',
+          );
+        }
+        await this.replaceRoomDeliveryAssetsInTx(tx, tenant.companyId, roomId, draft, false);
+      }
+      const [snapshot] = await tx.$queryRaw<Array<{ assetIds: string[]; totalValue: string }>>`
+        SELECT COALESCE(array_agg(id), '{}'::uuid[]) AS "assetIds",
+               COALESCE(SUM(unit_value * quantity), 0)::text AS "totalValue"
+        FROM room_delivery_assets
+        WHERE room_id = ${roomId}::uuid AND company_id = ${tenant.companyId}::uuid
+      `;
+      if (!snapshot || snapshot.assetIds.length === 0) {
         throw new DomainHttpException(
           HttpStatus.BAD_REQUEST,
           ERROR_CODES.VALIDATION_ERROR,
@@ -3234,13 +3397,11 @@ export class PropertyService {
         );
       }
 
-      await tx.roomDeliveryAsset.updateMany({ where: { roomId }, data: { isVerified: false } });
-      let totalVal = '0.00';
-      for (const a of assets) {
-        if (a.unitValue) {
-          totalVal = addMoney(totalVal, (Number(a.unitValue.toString()) * a.quantity).toFixed(2));
-        }
+      if (!draft) {
+        await tx.roomDeliveryAsset.updateMany({ where: { roomId }, data: { isVerified: false } });
       }
+      const { assetIds } = snapshot;
+      const totalVal = toMoneyStr(snapshot.totalValue);
 
       const addressSnapshot = `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
       const approvalNo = `SP-JG-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
@@ -3257,13 +3418,14 @@ export class PropertyService {
           auditStatus: 'PENDING',
           payloadSnapshot: {
             address: addressSnapshot,
-            assetCount: `${assets.length} 项物品（估值 ¥${totalVal}）`,
+            assetCount: `${assetIds.length} 项物品（估值 ¥${totalVal}）`,
+            assetIds,
             totalValue: totalVal,
           },
         },
       });
 
-      return { approvalId: approval.id, approvalNo: approval.approvalNo, assetCount: assets.length };
+      return { approvalId: approval.id, approvalNo: approval.approvalNo, assetCount: assetIds.length };
     });
   }
 
@@ -3339,73 +3501,24 @@ export class PropertyService {
   async getDeliveryAssets(tenant: TenantContext, roomId: string) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       await this.assertRoomInScope(tx, tenant, roomId);
-      const items = await tx.roomDeliveryAsset.findMany({
-        where: { roomId },
-        orderBy: [{ itemCode: 'asc' }],
-      });
-      return items.map((a) => ({
-        id: a.id,
-        roomId: a.roomId,
-        itemCode: a.itemCode,
-        itemName: a.itemName,
-        quantity: a.quantity,
-        unitValue: a.unitValue ? toMoneyStr(a.unitValue) : null,
-        condition: a.condition,
-        isVerified: a.isVerified,
-        remark: a.remark,
-      }));
+      return this.readRoomDeliveryAssets(tx, roomId);
     });
   }
 
   async upsertDeliveryAssets(
     tenant: TenantContext,
     roomId: string,
-    items: Array<{
-      itemCode: string;
-      itemName: string;
-      quantity: number;
-      unitValue?: string | null;
-      condition: string;
-      isVerified: boolean;
-      remark?: string | null;
-    }>,
+    draft: UpsertDeliveryAssetsRequest,
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await lockRoomDeliveryAssets(tx, tenant.companyId, roomId);
       const room = await tx.room.findFirst({ where: { id: roomId, deletedAt: null } });
       if (!room) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
       }
       await this.assertRoomWriteInScope(tx, tenant, roomId);
-
-      await tx.roomDeliveryAsset.deleteMany({ where: { roomId } });
-      if (items.length > 0) {
-        await tx.roomDeliveryAsset.createMany({
-          data: items.map((it) => ({
-            companyId: tenant.companyId,
-            roomId,
-            itemCode: it.itemCode,
-            itemName: it.itemName,
-            quantity: it.quantity,
-            unitValue: it.unitValue ?? null,
-            condition: it.condition,
-            isVerified: it.isVerified,
-            remark: it.remark ?? null,
-          })),
-        });
-      }
-
-      const saved = await tx.roomDeliveryAsset.findMany({ where: { roomId }, orderBy: { itemCode: 'asc' } });
-      return saved.map((a) => ({
-        id: a.id,
-        roomId: a.roomId,
-        itemCode: a.itemCode,
-        itemName: a.itemName,
-        quantity: a.quantity,
-        unitValue: a.unitValue ? toMoneyStr(a.unitValue) : null,
-        condition: a.condition,
-        isVerified: a.isVerified,
-        remark: a.remark,
-      }));
+      await this.replaceRoomDeliveryAssetsInTx(tx, tenant.companyId, roomId, draft);
+      return this.readRoomDeliveryAssets(tx, roomId);
     });
   }
 

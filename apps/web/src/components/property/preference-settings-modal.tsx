@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, SlidersHorizontal, X } from 'lucide-react';
 import {
@@ -12,7 +12,8 @@ import {
   type OverdueFeeConfig,
 } from '@mengine/domain-rules/overdue-fee';
 import { MwSelect } from '@/components/mw-select';
-import { apiRequest } from '@/lib/api';
+import { QFT_PREFERENCE_TOPICS } from '@/components/qft/qft-rent-shell-config';
+import { useSessionRequest } from '@/lib/use-session-request';
 
 export interface PreferenceTopicConfig {
   houseCodePrefix: string;
@@ -41,62 +42,46 @@ export interface PreferenceTopicConfig {
   wegAutoReadDaily: boolean;
   requiredContractIdCard: boolean;
   deliveryRequiredOnCheckout: boolean;
-  entrustDefaultFeeRatePct: number;
   coreMaskPhone: boolean;
   defaultFrozenCols: number;
   defaultRowDensity: 'COMPACT' | 'DEFAULT' | 'RELAXED';
 }
 
-const DEFAULT_PREF_CONFIG: PreferenceTopicConfig = {
-  houseCodePrefix: 'FY-',
-  defaultPayMethod: 'monthly',
-  burnHouseWarnDays: 15,
-  vacantAlertDays: 7,
-  earnestHoldDays: 7,
-  earnestAutoDeduct: true,
-  preSignAudit: false,
-  afterSignAudit: true,
-  billPreGenerateDays: 7,
-  billGraceDays: 3,
-  overdueFee: createDefaultOverdueFeeConfig(),
-  pricingMode: 'FIXED',
-  floorPriceGuardEnabled: true,
-  leaseTermMinMonths: 1,
-  leaseTermMaxMonths: 36,
-  checkoutAutoClean: true,
-  checkoutPostAudit: true,
-  defaultPenaltyPct: 100,
-  iotAutoGrantLockPwd: true,
-  iotArrearsPowerOffDays: 3,
-  realNameTenantRequired: true,
-  realNameLandlordRequired: true,
-  smsAutoRemindRent: true,
-  wegAutoReadDaily: true,
-  requiredContractIdCard: true,
-  deliveryRequiredOnCheckout: true,
-  entrustDefaultFeeRatePct: 10,
-  coreMaskPhone: true,
-  defaultFrozenCols: 2,
-  defaultRowDensity: 'DEFAULT',
-};
+function createDefaultPreferenceConfig(): PreferenceTopicConfig {
+  return {
+    houseCodePrefix: 'FY-',
+    defaultPayMethod: 'monthly',
+    burnHouseWarnDays: 15,
+    vacantAlertDays: 7,
+    earnestHoldDays: 7,
+    earnestAutoDeduct: true,
+    preSignAudit: false,
+    afterSignAudit: true,
+    billPreGenerateDays: 7,
+    billGraceDays: 3,
+    overdueFee: createDefaultOverdueFeeConfig(),
+    pricingMode: 'FIXED',
+    floorPriceGuardEnabled: true,
+    leaseTermMinMonths: 1,
+    leaseTermMaxMonths: 36,
+    checkoutAutoClean: true,
+    checkoutPostAudit: true,
+    defaultPenaltyPct: 100,
+    iotAutoGrantLockPwd: true,
+    iotArrearsPowerOffDays: 3,
+    realNameTenantRequired: true,
+    realNameLandlordRequired: true,
+    smsAutoRemindRent: true,
+    wegAutoReadDaily: true,
+    requiredContractIdCard: true,
+    deliveryRequiredOnCheckout: true,
+    coreMaskPhone: true,
+    defaultFrozenCols: 2,
+    defaultRowDensity: 'DEFAULT',
+  };
+}
 
-const QFT_15_TOPICS: Array<{ key: string; title: string }> = [
-  { key: 'code_rule', title: '编号设置' },
-  { key: 'default_rule', title: '默认设置' },
-  { key: 'bill_rule', title: '账单设置' },
-  { key: 'price_deposit', title: '定价/定金模式' },
-  { key: 'lease_term', title: '租赁期限设置' },
-  { key: 'checkout_rule', title: '退房设置' },
-  { key: 'smart_iot', title: '智能设备' },
-  { key: 'realname_verify', title: '身份实名认证' },
-  { key: 'sms_rule', title: '短信设置' },
-  { key: 'weg_rule', title: '水电管理设置' },
-  { key: 'required_fields', title: '必填项设置' },
-  { key: 'delivery_rule', title: '交割单设置' },
-  { key: 'entrust_rule', title: '轻托设置' },
-  { key: 'core_fields', title: '核心字段设置' },
-  { key: 'audit_logs', title: '操作记录' },
-];
+const QFT_14_TOPICS: Array<{ key: string; title: string }> = [...QFT_PREFERENCE_TOPICS];
 
 const OVERDUE_FEE_EXPLAIN =
   '如果选择了否，那么原有逾期费用按原有规则不变，新产生的逾期费用按新规则计算。如果选择了是，并且改动了原有规则的话，系统会按新规则重新计算逾期费用且减免费用会全部清零（例：原有逾期费用为5000元，修改后的逾期费用为3000元，原有减免费用1000元会被清零）请您谨慎操作！';
@@ -190,26 +175,41 @@ function OverdueFeeBlockEditor({
 export function PreferenceSettingsModal({
   open,
   companyId,
+  identityKey,
   onClose,
   onApplied,
 }: {
   open: boolean;
   companyId?: string;
+  /** 企业 + 成员身份键；用于隔离偏好查询缓存，换身份不串上一人的配置。 */
+  identityKey?: string;
   onClose: () => void;
   onApplied?: (cfg: PreferenceTopicConfig) => void;
 }) {
+  const apiRequest = useSessionRequest();
   const queryClient = useQueryClient();
-  const [activeTopic, setActiveTopic] = useState(QFT_15_TOPICS[0].key);
-  const [form, setForm] = useState<PreferenceTopicConfig>(DEFAULT_PREF_CONFIG);
-  const [savedForm, setSavedForm] = useState<PreferenceTopicConfig>(DEFAULT_PREF_CONFIG);
+  const [activeTopic, setActiveTopic] = useState(QFT_14_TOPICS[0].key);
+  const [form, setForm] = useState<PreferenceTopicConfig>(() => createDefaultPreferenceConfig());
+  const [savedForm, setSavedForm] = useState<PreferenceTopicConfig>(() => createDefaultPreferenceConfig());
+  const [hydratedScopeKey, setHydratedScopeKey] = useState<string | null>(null);
+  const lastHydratedRef = useRef<{ scopeKey: string; payloadSignature: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [validationPrompt, setValidationPrompt] = useState<string | null>(null);
 
-  const { data: effRules } = useQuery({
-    queryKey: ['qft-pref-rules', companyId],
-    enabled: Boolean(open && companyId),
+  const prefScopeKey = open && companyId ? `${identityKey ?? companyId}` : null;
+  const {
+    data: effRules,
+    isPending,
+    isLoading,
+    isFetching,
+    isError,
+    error: queryError,
+    refetch,
+  } = useQuery({
+    queryKey: ['qft-pref-rules', identityKey ?? companyId],
+    enabled: Boolean(prefScopeKey),
     queryFn: async () =>
       (
         await apiRequest<Array<{ ruleKey: string; effectiveValue: Record<string, unknown> }>>(
@@ -218,29 +218,63 @@ export function PreferenceSettingsModal({
       ).data,
   });
 
-  useEffect(() => {
-    const found = effRules?.find((r) => r.ruleKey === 'qft_lease_preferences');
-    if (found?.effectiveValue) {
-      const raw = found.effectiveValue as Partial<PreferenceTopicConfig>;
-      const next: PreferenceTopicConfig = {
-        ...DEFAULT_PREF_CONFIG,
-        ...raw,
-        overdueFee: normalizeOverdueFeeConfig(raw.overdueFee),
-      };
-      setForm(next);
-      setSavedForm(next);
-    }
-  }, [effRules]);
+  const queryFailed = Boolean(prefScopeKey && isError);
+  const queryReady = Boolean(
+    prefScopeKey && !queryFailed && !isPending && !isLoading && !isFetching && Array.isArray(effRules),
+  );
+  const canEditAndSave = Boolean(queryReady && hydratedScopeKey === prefScopeKey);
+  const foundPrefRule = Array.isArray(effRules)
+    ? effRules.find((r) => r.ruleKey === 'qft_lease_preferences')
+    : undefined;
+  const prefPayloadSignature = queryReady
+    ? JSON.stringify(foundPrefRule?.effectiveValue ?? null)
+    : null;
 
-  // 关闭弹窗即丢弃未保存的更改；重新打开时回到最近一次已保存（或服务端加载）的配置。
   useEffect(() => {
-    if (!open) {
-      setForm(savedForm);
+    if (!open || !prefScopeKey) {
+      lastHydratedRef.current = null;
+      const defaults = createDefaultPreferenceConfig();
+      setForm(defaults);
+      setSavedForm(defaults);
+      setHydratedScopeKey(null);
       setValidationPrompt(null);
       setErrorMsg(null);
       setNotice(null);
+      return;
     }
-  }, [open, savedForm]);
+    if (!queryReady || prefPayloadSignature === null) {
+      if (lastHydratedRef.current?.scopeKey !== prefScopeKey) {
+        lastHydratedRef.current = null;
+        const defaults = createDefaultPreferenceConfig();
+        setForm(defaults);
+        setSavedForm(defaults);
+        setHydratedScopeKey(null);
+      }
+      return;
+    }
+    if (
+      lastHydratedRef.current?.scopeKey === prefScopeKey &&
+      lastHydratedRef.current.payloadSignature === prefPayloadSignature
+    ) {
+      if (hydratedScopeKey !== prefScopeKey) {
+        setHydratedScopeKey(prefScopeKey);
+      }
+      return;
+    }
+    const parsed = JSON.parse(prefPayloadSignature) as Partial<PreferenceTopicConfig> | null;
+    const defaults = createDefaultPreferenceConfig();
+    const next: PreferenceTopicConfig = parsed
+      ? {
+          ...defaults,
+          ...parsed,
+          overdueFee: normalizeOverdueFeeConfig(parsed.overdueFee),
+        }
+      : defaults;
+    lastHydratedRef.current = { scopeKey: prefScopeKey, payloadSignature: prefPayloadSignature };
+    setForm(next);
+    setSavedForm(next);
+    setHydratedScopeKey(prefScopeKey);
+  }, [hydratedScopeKey, open, prefPayloadSignature, prefScopeKey, queryReady]);
 
   if (!open) return null;
 
@@ -251,7 +285,7 @@ export function PreferenceSettingsModal({
   };
 
   const handleSave = async () => {
-    if (!companyId) return;
+    if (!companyId || !canEditAndSave) return;
     const next: PreferenceTopicConfig = {
       ...form,
       overdueFee: normalizeOverdueFeeConfig(form.overdueFee),
@@ -309,7 +343,7 @@ export function PreferenceSettingsModal({
         <div className="flex items-center justify-between border-b border-[#e2e8f0] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="h-4 w-4 text-[#245ce5]" />
-            <h3 className="text-[15px] font-semibold text-[#191b2e]">偏好设置（15 项业态核心配置）</h3>
+            <h3 className="text-[15px] font-semibold text-[#191b2e]">偏好设置（14 项业态核心配置）</h3>
           </div>
           <button
             type="button"
@@ -322,9 +356,9 @@ export function PreferenceSettingsModal({
         </div>
 
         <div className="flex min-h-0 flex-1">
-          {/* Left 15-Topic Menu */}
+          {/* Left 14-Topic Menu */}
           <div className="w-48 shrink-0 overflow-y-auto border-r border-[#e2e8f0] bg-[#f8fafc] py-2">
-            {QFT_15_TOPICS.map((t) => {
+            {QFT_14_TOPICS.map((t) => {
               const active = activeTopic === t.key;
               return (
                 <button
@@ -345,6 +379,31 @@ export function PreferenceSettingsModal({
 
           {/* Right Config Panel */}
           <div className="flex-1 overflow-y-auto p-5 text-[12.5px]">
+            {queryFailed && (
+              <div
+                className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]"
+                data-testid="preference-load-error"
+              >
+                <span>
+                  企业偏好配置读取失败（{(queryError as Error | undefined)?.message || '请检查网络或权限'}），已禁用编辑与保存以避免覆盖已有配置
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void refetch()}
+                  className="rounded-[6px] border border-[#f3c9cb] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#a43e42] hover:bg-[#fff0ef]"
+                >
+                  重新加载
+                </button>
+              </div>
+            )}
+            {!queryFailed && !canEditAndSave && (
+              <div
+                className="mb-3 rounded-[8px] border border-[#cfe0ff] bg-[#f4f8ff] px-3 py-2 text-[12px] text-[#185bb1]"
+                data-testid="preference-loading-notice"
+              >
+                正在读取当前企业偏好配置，读取完成前暂不可编辑或保存...
+              </div>
+            )}
             {errorMsg && (
               <div className="mb-3 rounded-[8px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
                 {errorMsg}
@@ -356,6 +415,8 @@ export function PreferenceSettingsModal({
                 <span>{notice}</span>
               </div>
             )}
+
+            <fieldset disabled={!canEditAndSave || saving} className="m-0 min-w-0 border-0 p-0 disabled:opacity-65">
 
             {activeTopic === 'code_rule' && (
               <div className="space-y-4">
@@ -895,23 +956,6 @@ export function PreferenceSettingsModal({
               </div>
             )}
 
-            {activeTopic === 'entrust_rule' && (
-              <div className="space-y-4">
-                <h4 className="font-semibold text-[#191b2e]">轻托设置</h4>
-                <label className="block space-y-1">
-                  <span className="text-[#526077]">轻托管代收代付默认平台管理费率 (%)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    value={form.entrustDefaultFeeRatePct}
-                    onChange={(e) => setForm({ ...form, entrustDefaultFeeRatePct: Number(e.target.value || 10) })}
-                    className="h-[34px] w-40 rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
-                  />
-                </label>
-              </div>
-            )}
-
             {activeTopic === 'core_fields' && (
               <div className="space-y-4">
                 <h4 className="font-semibold text-[#191b2e]">核心字段设置</h4>
@@ -932,6 +976,7 @@ export function PreferenceSettingsModal({
                 <p>所有对企业偏好设置的修改均自动写入 `FinancialAuditLog` 与企业规则版本快照，可在「系统设置 → 员工授权 → 操作日志」中追溯。</p>
               </div>
             )}
+            </fieldset>
           </div>
         </div>
 
@@ -941,7 +986,7 @@ export function PreferenceSettingsModal({
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || !canEditAndSave}
             onClick={() => void handleSave()}
             className="mw-btn-primary px-5 py-1.5 text-[12px] font-medium disabled:opacity-50"
           >
