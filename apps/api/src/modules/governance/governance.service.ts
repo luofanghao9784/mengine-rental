@@ -749,15 +749,35 @@ export class GovernanceService {
         const snapshotRoomId = snap.roomId ? String(snap.roomId) : null;
         const snapshotStoreId = snap.storeId ? String(snap.storeId) : null;
         const snapshotAddress = snap.address ? String(snap.address) : null;
+        const snapshotOrderNo = snap.orderNo ? String(snap.orderNo) : null;
+        const snapshotApprovalId = snap.creditPostApprovalId ? String(snap.creditPostApprovalId) : null;
+        // 历史回填只会绑定核心快照齐全且与当前工单唯一匹配的实例。审批端同样不能把
+        // 缺金额 / 责任方 / 方向 / 地址的旧快照按「唯一待批」放行，否则等于退回按时间猜测。
+        if (!snapshotResponsibility || !snapshotDirection || !snapshotBillAmount || !snapshotAddress) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '入账申请快照缺少金额、责任方或地址，无法核对挂账身份，本次审批已回滚',
+          );
+        }
+        // 快照里记录的申请实例必须就是本次审批实例；复制旧快照不能再冒用当前申请身份。
+        if (snapshotApprovalId !== null && snapshotApprovalId !== a.id) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '入账申请身份与本次审批实例不一致，本次审批已回滚',
+          );
+        }
         if (
-          (snapshotResponsibility && snapshotResponsibility !== order.responsibility) ||
-          (snapshotDirection && snapshotDirection !== currentDirection) ||
-          (snapshotBillAmount && snapshotBillAmount !== currentBillAmount) ||
+          snapshotResponsibility !== order.responsibility ||
+          snapshotDirection !== currentDirection ||
+          snapshotBillAmount !== currentBillAmount ||
           (snapshotCollectCost && snapshotCollectCost !== toMoneyStr(order.collectCost)) ||
           (snapshotPartsCost && snapshotPartsCost !== toMoneyStr(order.partsCost)) ||
           (snapshotRoomId && snapshotRoomId !== order.roomId) ||
           (snapshotStoreId && snapshotStoreId !== order.storeId) ||
-          (snapshotAddress && snapshotAddress !== currentAddress)
+          (snapshotOrderNo && snapshotOrderNo !== order.orderNo) ||
+          snapshotAddress !== currentAddress
         ) {
           throw new DomainHttpException(
             HttpStatus.CONFLICT,
