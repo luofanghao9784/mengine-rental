@@ -1,12 +1,10 @@
-import { sha256 } from '@noble/hashes/sha256';
-import { bytesToHex } from '@noble/hashes/utils';
-
 export const AUTH_SESSION_STORAGE_KEY = 'mengine_auth_session_v2';
 const SESSION_PREFIX = AUTH_SESSION_STORAGE_KEY + ':';
 const credentialsKey = (id: string) => SESSION_PREFIX + 'tokens:' + id;
 const revokedKey = (id: string) => SESSION_PREFIX + 'revoked:' + id;
 const ACCESS_TOKEN_KEY = 'mengine_access_token';
 const REFRESH_TOKEN_KEY = 'mengine_refresh_token';
+const LEGACY_SESSION_ID = 'legacy-fixed';
 /** 旧版键值只保留非凭据占位符，供冻结 E2E 登录态检测使用，绝不向旧标签页暴露真实 JWT 或刷新令牌。 */
 const LEGACY_SESSION_MARKER = 'session-v2-isolated';
 
@@ -29,7 +27,8 @@ export interface AuthSessionChange {
 
 function generateSessionId(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
-  return 'sid-' + bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return 'sid-' + Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function toPublicTokens(state: StoredAuthSessionState): AuthSessionTokens {
@@ -44,10 +43,6 @@ interface SessionHead {
   inline?: AuthSessionTokens;
 }
 
-function legacyId(accessToken: string): string {
-  return 'legacy-' + bytesToHex(sha256(accessToken));
-}
-
 function readSessionHead(): SessionHead | null {
   if (typeof window === 'undefined') return null;
   const storage = window.localStorage;
@@ -59,7 +54,7 @@ function readSessionHead(): SessionHead | null {
       if (head?.scoped === true && id) return { sessionId: id };
       if (typeof head?.accessToken === 'string' && typeof head.refreshToken === 'string') {
         return {
-          sessionId: id || legacyId(head.accessToken),
+          sessionId: id || LEGACY_SESSION_ID,
           inline: { accessToken: head.accessToken, refreshToken: head.refreshToken },
         };
       }
@@ -73,7 +68,7 @@ function readSessionHead(): SessionHead | null {
     return null;
   }
   // 旧版分开写两项，不能证明旧 refresh 与 access 来自同一次提交。
-  return { sessionId: legacyId(accessToken), inline: { accessToken, refreshToken: null } };
+  return { sessionId: LEGACY_SESSION_ID, inline: { accessToken, refreshToken: null } };
 }
 
 function isRevoked(sessionId: string): boolean {
