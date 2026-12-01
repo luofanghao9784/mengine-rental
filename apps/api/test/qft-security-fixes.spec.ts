@@ -1891,6 +1891,7 @@ describe('QFT Security Fixes regression suite', () => {
     const refundRes = await req('POST', `/api/v1/rooms/${roomId}/refund-deposit`, {
       token: adminToken,
       body: {
+        earnestBillId: earnestRes.json.data.billId,
         refundAmount: '500.00',
         reason: '退定金回归',
         refundAccountName: '租客甲',

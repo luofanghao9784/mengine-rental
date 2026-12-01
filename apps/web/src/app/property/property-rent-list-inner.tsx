@@ -194,6 +194,7 @@ interface RoomRow {
   activeGiveDays?: number;
   totalRentDays?: number;
   earnestAmount?: string | null;
+  earnestBillId?: string | null;
   auditStatus?: string | null;
   verifyStatus?: string | null;
   vacantDays: number | null;
@@ -760,6 +761,7 @@ export function PropertyContent() {
   // Additional QFT Room Drawer Modals
   const [refundDepositRoom, setRefundDepositRoom] = useState<RoomRow | null>(null);
   const [refundDepositForm, setRefundDepositForm] = useState({
+    earnestBillId: '',
     refundAmount: '',
     reason: '租客协商退定释放房源',
     refundAccountName: '',
@@ -1455,12 +1457,17 @@ export function PropertyContent() {
     e.preventDefault();
     if (!refundDepositRoom) return;
     setModalError(null);
+    if (!refundDepositForm.earnestBillId) {
+      setModalError('未找到当前定金应收，请刷新房间列表后重新打开退款表单');
+      return;
+    }
     try {
       const res = await apiRequest<{ mode: 'PENDING_APPROVAL' | 'DIRECT_REFUNDED'; approvalId?: string | null }>(
         `/api/v1/rooms/${refundDepositRoom.id}/refund-deposit`,
         {
           method: 'POST',
           body: {
+            earnestBillId: refundDepositForm.earnestBillId,
             refundAmount: normalizeMoneyInput(refundDepositForm.refundAmount),
             reason: refundDepositForm.reason,
             refundAccountName: refundDepositForm.refundAccountName || undefined,
@@ -1762,6 +1769,7 @@ export function PropertyContent() {
             ? targetRoom.earnestAmount
             : '1000.00';
         setRefundDepositForm({
+          earnestBillId: targetRoom.earnestBillId ?? '',
           refundAmount: candidateAmt,
           reason: '租客协商退定释放房源',
           refundAccountName: targetRoom.activeTenantNameMasked && !isContactDisplayPlaceholder(targetRoom.activeTenantNameMasked)

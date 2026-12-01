@@ -718,7 +718,7 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
 
       const depRefund = await req('POST', `/api/v1/rooms/${room.id}/refund-deposit`, {
         token: adminAlphaToken,
-        body: { refundAmount: '800.00', reason: 'E2E协商退定释放' },
+        body: { earnestBillId: depLock.json.data.billId, refundAmount: '800.00', reason: 'E2E协商退定释放' },
       });
       expect(depRefund.status).toBe(200);
       expect(depRefund.json.data.mode).toBe('PENDING_APPROVAL');

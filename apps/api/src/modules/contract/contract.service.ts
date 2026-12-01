@@ -44,6 +44,7 @@ import {
   type TenantBillPreviewInput,
 } from '@mengine/domain-rules';
 import { parseHostingBillPeriodIndex } from '../property/hosting-bill-term';
+import { resolveCurrentEarnestReceivableInTx } from '../property/earnest-deposit.helper';
 
 /** 旧英文缴费码换算为月数；英文码复用 domain-rules 的统一映射，仅全额支付 0 为 QFT 专属语义。 */
 function paymentMethodCodeToNumber(code: string | number | null | undefined): number {
@@ -1490,21 +1491,9 @@ export class ContractService {
   private async getRoomEarnestDeductionInTx(tx: Prisma.TransactionClient, roomId: string): Promise<string> {
     const room = await tx.room.findFirst({ where: { id: roomId, deletedAt: null }, select: { leaseState: true } });
     if (!room || room.leaseState !== 'RESERVED') return '0.00';
-    const earnestBills = await tx.financeBill.findMany({
-      where: {
-        roomId,
-        deletedAt: null,
-        sourceType: 'DEPOSIT_EARNEST',
-        tradeDirection: 'RECEIVABLE',
-        billStatus: { in: ['SETTLED', 'PARTIAL', 'PENDING'] },
-      },
-      select: { receivableAmount: true },
-    });
-    let sum = '0.00';
-    for (const eb of earnestBills) {
-      sum = addMoney(sum, eb.receivableAmount);
-    }
-    return sum;
+    // 只能抵扣当前那笔明确的定金应收；同房多笔时由 helper 拒绝，不按创建时间或金额相加猜测。
+    const currentEarnest = await resolveCurrentEarnestReceivableInTx(tx, roomId);
+    return currentEarnest ? toMoneyStr(currentEarnest.receivableAmount) : '0.00';
   }
 
   private async redactTenantReceivablePreviewForActor<T extends Record<string, unknown>>(

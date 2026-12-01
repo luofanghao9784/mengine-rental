@@ -97,6 +97,13 @@ describe('房间「更多」菜单 action 接线', () => {
     expect(PAGE_SOURCE.slice(PAGE_SOURCE.indexOf('{subleaseModalRoom && ('))).toContain('转租办理');
   });
 
+  it('打开退款表单时携带当前定金应收身份，提交时原样回传', () => {
+    const openBody = caseBodyThroughBreak('refund_deposit');
+    expect(openBody).toContain('earnestBillId: targetRoom.earnestBillId');
+    expect(PAGE_SOURCE).toContain('earnestBillId: refundDepositForm.earnestBillId');
+    expect(PAGE_SOURCE).toContain('refundAmount: normalizeMoneyInput(refundDepositForm.refundAmount)');
+  });
+
   it('旧版房间详情的 transfer 入口与 sublease 共用转租办理分支', () => {
     const body = caseBodyThroughBreak('transfer');
     expect(body).toContain("case 'sublease':");

@@ -136,7 +136,16 @@ describe('Tier 1 — F1: Helper Staff Field & RBAC Field Masking (6 tests)', () 
 
     const { primaryRoom } = await createTempHousingAndRoom(client, tracker);
     tracker.trackCustom('refund-temp-deposit', async () => {
+      const profile = await client.get<Record<string, any>>(`/api/v1/rooms/${primaryRoom.id}/profile`);
+      const depositBill = Array.isArray(profile.data?.depositBills)
+        ? profile.data.depositBills.find(
+            (b: Record<string, any>) =>
+              b.sourceType === 'DEPOSIT_EARNEST' && b.tradeDirection === 'RECEIVABLE' && b.billStatus !== 'CANCELLED',
+          )
+        : null;
+      if (!depositBill?.id) return;
       await client.post(`/api/v1/rooms/${primaryRoom.id}/refund-deposit`, {
+        earnestBillId: depositBill.id,
         refundAmount: '800.00',
         reason: 'E2E 清理定金退还',
       });
