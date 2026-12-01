@@ -6,8 +6,8 @@ import {
 } from './auth-session';
 
 export {
-  AUTH_SESSION_STORAGE_KEY, adoptExternalTokenChange, getBoundSessionId, ownsStoredSession, clearAuthSessionIfOwned,
-  clearAuthSession, getAuthSessionEpoch, getStoredTokens, isStoredAuthSessionCurrent,
+  AUTH_SESSION_STORAGE_KEY, adoptExternalTokenChange, getBoundSessionId, ownsStoredSession, revokeAuthSessionIfOwned,
+  clearAuthSession, clearAuthSessionIfOwned, getAuthSessionEpoch, getStoredTokens, isStoredAuthSessionCurrent,
   startAuthSession, subscribeAuthSessionChange,
 } from './auth-session';
 export type { AuthSessionTokens, AuthSessionChange, AuthSessionChangeSource } from './auth-session';

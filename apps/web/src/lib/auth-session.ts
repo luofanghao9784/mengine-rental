@@ -4,7 +4,6 @@ const credentialsKey = (id: string) => SESSION_PREFIX + 'tokens:' + id;
 const revokedKey = (id: string) => SESSION_PREFIX + 'revoked:' + id;
 const ACCESS_TOKEN_KEY = 'mengine_access_token';
 const REFRESH_TOKEN_KEY = 'mengine_refresh_token';
-const LEGACY_SESSION_ID = 'legacy-fixed';
 /** 旧版键值只保留非凭据占位符，供冻结 E2E 登录态检测使用，绝不向旧标签页暴露真实 JWT 或刷新令牌。 */
 const LEGACY_SESSION_MARKER = 'session-v2-isolated';
 
@@ -37,10 +36,37 @@ function toPublicTokens(state: StoredAuthSessionState): AuthSessionTokens {
 
 const emptySession: StoredAuthSessionState = { accessToken: null, refreshToken: null, sessionId: null };
 
+interface LegacyRecord {
+  accessToken: string;
+  refreshToken: string | null;
+  // 分离键没有共享记录。保留内联原文，用于写共享键前的逐值复核。
+  rawHead: string | null;
+  explicitId: boolean;
+}
+
 interface SessionHead {
   sessionId: string;
-  // 升级前的固定键曾直接保存令牌。新版的共享键只公布 sessionId。
-  inline?: AuthSessionTokens;
+  legacy?: LegacyRecord;
+}
+
+function legacySessionId(access: string, refresh: string | null): string {
+  // FNV-1a 128 仅用于给历史快照寻址。分离键的 refresh 参与区分，但不参与鉴权。
+  const pair = new TextEncoder().encode(JSON.stringify([access, refresh]));
+  let hash = 0x6c62272e07bb014262b821756295c58dn;
+  for (const byte of pair) {
+    hash = BigInt.asUintN(128, (hash ^ BigInt(byte)) * 0x1000000000000000000013bn);
+  }
+  return 'legacy-' + hash.toString(16).padStart(32, '0');
+}
+
+function usableLegacyTokens(record: LegacyRecord): AuthSessionTokens {
+  return { accessToken: record.accessToken, refreshToken: record.rawHead === null ? null : record.refreshToken };
+}
+
+function legacyHead(record: LegacyRecord, id?: string): SessionHead {
+  // 旧实现的撤销标记没有记录凭据归属。沿用其已退出状态，保留原始记录直到显式登录。
+  if (!id && isRevoked('legacy-fixed')) return { sessionId: 'legacy-fixed' };
+  return { sessionId: id || legacySessionId(record.accessToken, record.refreshToken), legacy: record };
 }
 
 function readSessionHead(): SessionHead | null {
@@ -53,10 +79,9 @@ function readSessionHead(): SessionHead | null {
       const id = typeof head?.sessionId === 'string' && head.sessionId;
       if (head?.scoped === true && id) return { sessionId: id };
       if (typeof head?.accessToken === 'string' && typeof head.refreshToken === 'string') {
-        return {
-          sessionId: id || LEGACY_SESSION_ID,
-          inline: { accessToken: head.accessToken, refreshToken: head.refreshToken },
-        };
+        return legacyHead({
+          accessToken: head.accessToken, refreshToken: head.refreshToken, rawHead: isolated, explicitId: !!id,
+        }, id || undefined);
       }
     } catch {
       // 损坏的新版记录不提供凭据，也不回退读取旧键。
@@ -64,11 +89,12 @@ function readSessionHead(): SessionHead | null {
     return null;
   }
   const accessToken = storage.getItem(ACCESS_TOKEN_KEY);
-  if (!accessToken || accessToken === LEGACY_SESSION_MARKER || storage.getItem(REFRESH_TOKEN_KEY) === LEGACY_SESSION_MARKER) {
+  const refreshToken = storage.getItem(REFRESH_TOKEN_KEY);
+  if (!accessToken || accessToken === LEGACY_SESSION_MARKER || refreshToken === LEGACY_SESSION_MARKER) {
     return null;
   }
   // 旧版分开写两项，不能证明旧 refresh 与 access 来自同一次提交。
-  return { sessionId: LEGACY_SESSION_ID, inline: { accessToken, refreshToken: null } };
+  return legacyHead({ accessToken, refreshToken, rawHead: null, explicitId: false });
 }
 
 function isRevoked(sessionId: string): boolean {
@@ -79,15 +105,9 @@ export function ownsStoredSession(sessionId: string): boolean {
   return readSessionHead()?.sessionId === sessionId && !isRevoked(sessionId);
 }
 
-function readStoredSessionState(): StoredAuthSessionState {
-  const head = readSessionHead();
-  if (!head) return emptySession;
-  const storage = window.localStorage;
-  const { sessionId } = head;
-  if (isRevoked(sessionId)) return emptySession;
-  if (head.inline) return { ...head.inline, sessionId };
+function readScopedTokens(sessionId: string): StoredAuthSessionState {
   try {
-    const pair = JSON.parse(storage.getItem(credentialsKey(sessionId)) ?? 'null');
+    const pair = JSON.parse(window.localStorage.getItem(credentialsKey(sessionId)) ?? 'null');
     if (typeof pair?.accessToken === 'string' && (typeof pair.refreshToken === 'string' || pair.refreshToken === null)) {
       return { sessionId, accessToken: pair.accessToken, refreshToken: pair.refreshToken };
     }
@@ -95,6 +115,13 @@ function readStoredSessionState(): StoredAuthSessionState {
     // 共享指针只认自己的凭据记录。
   }
   return emptySession;
+}
+
+function readStoredSessionState(): StoredAuthSessionState {
+  const head = readSessionHead();
+  if (!head || isRevoked(head.sessionId)) return emptySession;
+  if (head.legacy) return { ...usableLegacyTokens(head.legacy), sessionId: head.sessionId };
+  return readScopedTokens(head.sessionId);
 }
 
 export function getStoredTokens(): AuthSessionTokens {
@@ -127,9 +154,13 @@ export function setStoredTokens(accessToken: string, refreshToken: string): void
   if (!sessionId || !ownsStoredSession(sessionId)) return;
   const storage = window.localStorage;
   const key = credentialsKey(sessionId);
+  const revoked = revokedKey(sessionId);
+  // 兼容已按代号迁移、尚未预留标记的旧数据。轮换只更新仍存在的凭据。
+  if (storage.getItem(revoked) === null) storage.setItem(revoked, '0');
+  if (storage.getItem(key) === null || storage.getItem(revoked) !== '0') return;
   storage.setItem(key, JSON.stringify({ accessToken, refreshToken }));
   // 刷新只写原会话的令牌对。并发无锁退出或新登录已经生效时，不得重新激活 A。
-  if (!ownsStoredSession(sessionId)) {
+  if (storage.getItem(revoked) !== '0' || !ownsStoredSession(sessionId)) {
     storage.removeItem(key);
     return;
   }
@@ -228,49 +259,103 @@ export function startAuthSession(accessToken: string, refreshToken: string): voi
 
 export function getLegacySessionId(): string | null {
   const head = readSessionHead();
-  return head?.inline ? head.sessionId : null;
+  return head?.legacy ? head.sessionId : null;
+}
+
+function removeLegacyCopies(sessionId: string, tokens: AuthSessionTokens): void {
+  const storage = window.localStorage;
+  const access = storage.getItem(ACCESS_TOKEN_KEY);
+  const refresh = storage.getItem(REFRESH_TOKEN_KEY);
+  const hasAccess = access !== null && access !== LEGACY_SESSION_MARKER;
+  const hasRefresh = refresh !== null && refresh !== LEGACY_SESSION_MARKER;
+  if (!hasAccess && !hasRefresh) return;
+  // 轮换后的 A 也能认出迁移时的原始旧键。若其中一项已换成 B，保留 B 的凭据对。
+  if ((hasAccess && access !== tokens.accessToken) || (hasRefresh && refresh !== tokens.refreshToken)) {
+    if (!hasAccess || legacySessionId(access, refresh) !== sessionId) return;
+  }
+  if (hasRefresh && storage.getItem(ACCESS_TOKEN_KEY) === access && storage.getItem(REFRESH_TOKEN_KEY) === refresh) {
+    storage.removeItem(REFRESH_TOKEN_KEY);
+  }
+  // 两次删除之间旧页可能已经发布了一对新值，即使它沿用原 bearer 也要保留。
+  const remainingRefresh = storage.getItem(REFRESH_TOKEN_KEY);
+  if (hasAccess && (remainingRefresh === null || remainingRefresh === LEGACY_SESSION_MARKER) &&
+      storage.getItem(ACCESS_TOKEN_KEY) === access) {
+    storage.removeItem(ACCESS_TOKEN_KEY);
+  }
+}
+
+function clearInlineRecord(sessionId: string, record: LegacyRecord): void {
+  if (record.rawHead === null) return;
+  const storage = window.localStorage;
+  const legacyAccess = storage.getItem(ACCESS_TOKEN_KEY);
+  const keepPointer = record.explicitId && (!legacyAccess || legacyAccess === LEGACY_SESSION_MARKER);
+  if (storage.getItem(AUTH_SESSION_STORAGE_KEY) !== record.rawHead) return;
+  if (keepPointer) publishSessionId(sessionId);
+  else storage.removeItem(AUTH_SESSION_STORAGE_KEY);
 }
 
 /** 只有持原轮换锁才可替换历史固定键。迁移保留原会话代号及凭据。 */
 export function migrateLegacyAuthSession(sessionId: string, checkOwner: () => void): void {
   const head = readSessionHead();
-  if (!head?.inline || head.sessionId !== sessionId) return;
+  if (!head?.legacy || head.sessionId !== sessionId) return;
   checkOwner();
   const storage = window.localStorage;
   const key = credentialsKey(sessionId);
-  if (!isRevoked(sessionId)) {
-    storage.setItem(key, JSON.stringify(head.inline));
-  }
-  try {
-    publishSessionId(sessionId);
-  } catch (error) {
+  const revoked = revokedKey(sessionId);
+  const previousMarker = storage.getItem(revoked);
+  if (previousMarker === '1') {
     storage.removeItem(key);
-    throw error;
+    removeLegacyCopies(sessionId, head.legacy);
+    clearInlineRecord(sessionId, head.legacy);
+    return;
   }
-  if (head.inline.refreshToken === null) {
-    // 分离键来自最早版本，迁移后擦除旧 bearer 以及从未信任的旧 refresh。
-    storage.removeItem(ACCESS_TOKEN_KEY);
-    storage.removeItem(REFRESH_TOKEN_KEY);
+  let published = false;
+  try {
+    storage.setItem(key, JSON.stringify(usableLegacyTokens(head.legacy)));
+    if (storage.getItem(revoked) === null) storage.setItem(revoked, '0');
+    checkOwner();
+    const current = readSessionHead();
+    if (current?.sessionId !== sessionId || current.legacy?.rawHead !== head.legacy.rawHead) {
+      return;
+    }
+    publishSessionId(sessionId);
+    published = true;
+  } finally {
+    if (!published) {
+      storage.removeItem(key);
+      if (previousMarker === null && storage.getItem(revoked) === '0') storage.removeItem(revoked);
+    }
   }
+  removeLegacyCopies(sessionId, head.legacy);
   if (isRevoked(sessionId)) storage.removeItem(key);
 }
 
-/** 撤销只写 A 自己的键。后读共享指针只决定向本页发布何种结果。 */
-function deleteOwnedTokens(sessionId: string, checkOwner?: () => void): boolean {
+function deleteOwnedTokens(sessionId: string, checkOwner?: () => void): { error?: Error } | null {
   const head = readSessionHead();
-  if (head?.sessionId !== sessionId) return false;
+  if (head?.sessionId !== sessionId || isRevoked(sessionId)) return null;
+  checkOwner?.();
   const storage = window.localStorage;
-  const revoked = revokedKey(sessionId);
-  if (storage.getItem(revoked) === '1') return false;
-  if (checkOwner) {
-    checkOwner();
-    if (head.inline) migrateLegacyAuthSession(sessionId, checkOwner);
+  const key = credentialsKey(sessionId);
+  const tokens = head.legacy ?? readScopedTokens(sessionId);
+  storage.removeItem(key);
+  removeLegacyCopies(sessionId, tokens);
+  let error: Error | undefined;
+  try {
+    if (head.legacy) clearInlineRecord(sessionId, head.legacy);
+    storage.setItem(revokedKey(sessionId), '1');
+  } catch (cause) {
+    error = new Error('本地会话撤销标记写入失败，请重新验证登录身份', { cause });
+    // 删除预留位也能阻止已开始的轮换写回，只操作 A 的键。
+    if (storage.getItem(revokedKey(sessionId)) === '0') storage.removeItem(revokedKey(sessionId));
+    const rawHead = head.legacy?.rawHead;
+    if (rawHead != null && storage.getItem(AUTH_SESSION_STORAGE_KEY) === rawHead) storage.removeItem(AUTH_SESSION_STORAGE_KEY);
   }
-  storage.setItem(revoked, '1');
-  storage.removeItem(credentialsKey(sessionId));
-  if (readSessionHead()?.sessionId !== sessionId) return false;
+  // 轮换页可能在第一次删除之后、撤销生效之前写回 A。
+  if (storage.getItem(key) !== null) storage.removeItem(key);
+  const current = readSessionHead();
+  if (current && current.sessionId !== sessionId) return null;
   setBoundState(emptySession);
-  return true;
+  return { error };
 }
 
 function notifyLogout(): number {
@@ -279,8 +364,15 @@ function notifyLogout(): number {
   return clearedEpoch;
 }
 
+export function revokeAuthSessionIfOwned(sessionId: string, checkOwner?: () => void) {
+  const result = deleteOwnedTokens(sessionId, checkOwner);
+  return result && { epoch: notifyLogout(), error: result.error };
+}
+
 export function clearAuthSessionIfOwned(sessionId: string, checkOwner?: () => void): number | null {
-  return deleteOwnedTokens(sessionId, checkOwner) ? notifyLogout() : null;
+  const result = revokeAuthSessionIfOwned(sessionId, checkOwner);
+  if (result?.error) throw result.error;
+  return result?.epoch ?? null;
 }
 
 export function clearStoredTokens(): boolean {
@@ -288,7 +380,7 @@ export function clearStoredTokens(): boolean {
     setBoundState(emptySession);
     return true;
   }
-  return !!boundSession.sessionId && deleteOwnedTokens(boundSession.sessionId);
+  return !!boundSession.sessionId && deleteOwnedTokens(boundSession.sessionId) !== null;
 }
 
 export function clearAuthSession(): void {

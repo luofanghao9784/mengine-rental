@@ -1337,3 +1337,174 @@ describe('切企时令牌与页面身份必须原子提交（9.6 复审 #1）', 
     expect(getStoredTokens()).toEqual({ accessToken: 'access-b', refreshToken: 'refresh-b' });
   });
 });
+
+describe('无 sessionId 的历史会话退出', () => {
+  const storage = window.localStorage;
+  const accessKey = 'mengine_access_token';
+  const refreshKey = 'mengine_refresh_token';
+  const a = { accessToken: 'old-access-a', refreshToken: 'old-refresh-a' };
+  const b = { accessToken: 'old-access-b', refreshToken: 'old-refresh-b' };
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    storage.clear();
+    host = document.createElement('div');
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    storage.clear();
+  });
+
+  function writeLegacy(tokens: typeof a, inline: boolean) {
+    storage.setItem(accessKey, tokens.accessToken);
+    storage.setItem(refreshKey, tokens.refreshToken);
+    if (inline) storage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(tokens));
+  }
+
+  async function mountLegacyA(inline: boolean) {
+    writeLegacy(a, inline);
+    window.dispatchEvent(new StorageEvent('storage', { key: accessKey }));
+    const fetchMock = vi.fn<typeof fetch>(async path => String(path).endsWith('/auth/me')
+      ? response(200, success(profile('company-a', 'member-a')))
+      : response(204, null));
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => root.render(<AuthProvider><Probe /></AuthProvider>));
+    expect(host.querySelector('[data-testid="profile"]')?.textContent).toBe('company-a');
+    return fetchMock;
+  }
+
+  function disableLocks() {
+    vi.stubGlobal('navigator', { locks: { request: vi.fn().mockRejectedValue(new Error('锁不可用')) } });
+  }
+
+  it.each([false, true])('持续无锁时旧页也读不到 A 的凭据，含内联副本=%s', async inline => {
+    disableLocks();
+    const fetchMock = await mountLegacyA(inline);
+
+    await act(async () => { await expect(runLogout!()).rejects.toThrow('登录会话锁不可用'); });
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/v1/auth/me']);
+    expect(storage.getItem(accessKey)).toBeNull();
+    expect(storage.getItem(refreshKey)).toBeNull();
+    expect(JSON.parse(storage.getItem(AUTH_SESSION_STORAGE_KEY) ?? 'null')?.accessToken).toBeUndefined();
+    expect(JSON.parse(storage.getItem(AUTH_SESSION_STORAGE_KEY) ?? 'null')?.refreshToken).toBeUndefined();
+    expect(getStoredTokens()).toEqual({ accessToken: null, refreshToken: null });
+    expect(host.querySelector<HTMLElement>('[data-testid="profile"]')?.dataset.logoutError)
+      .toBe('未能确认服务器会话已退出，登录会话锁不可用，请重新验证登录身份');
+  });
+
+  it.each([false, true])('A 写撤销标记时旧页提交无代号的 B，含内联副本=%s', async inline => {
+    disableLocks();
+    const fetchMock = await mountLegacyA(inline);
+    const set = Storage.prototype.setItem;
+    const revoked: string[] = [];
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key.startsWith(AUTH_SESSION_STORAGE_KEY + ':revoked:') && value === '1') {
+        writeLegacy(b, inline);
+        revoked.push(key);
+      }
+      set.call(this, key, value);
+    });
+
+    await act(async () => { await expect(runLogout!()).resolves.toBe(false); });
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/v1/auth/me']);
+    expect(revoked).toHaveLength(1);
+    expect(storage.getItem(revoked[0]!)).toBe('1');
+    expect(storage.getItem(accessKey)).toBe(b.accessToken);
+    expect(storage.getItem(refreshKey)).toBe(b.refreshToken);
+    if (inline) expect(JSON.parse(storage.getItem(AUTH_SESSION_STORAGE_KEY)!)).toEqual(b);
+    expect(getStoredTokens()).toEqual({ accessToken: b.accessToken, refreshToken: inline ? b.refreshToken : null });
+    expect(host.querySelector<HTMLElement>('[data-testid="profile"]')?.dataset.logoutError).toBe('');
+  });
+
+  it.each([false, true])('两次旧键删除之间 B 提交了相同 bearer 和新 refresh，含内联副本=%s', async inline => {
+    disableLocks();
+    await mountLegacyA(inline);
+    const next = { accessToken: a.accessToken, refreshToken: b.refreshToken };
+    const remove = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key) {
+      remove.call(this, key);
+      if (key === refreshKey) writeLegacy(next, inline);
+    });
+
+    await act(async () => { await expect(runLogout!()).resolves.toBe(false); });
+
+    expect(storage.getItem(accessKey)).toBe(next.accessToken);
+    expect(storage.getItem(refreshKey)).toBe(next.refreshToken);
+    if (inline) expect(JSON.parse(storage.getItem(AUTH_SESSION_STORAGE_KEY)!)).toEqual(next);
+    expect(getStoredTokens()).toEqual({ accessToken: next.accessToken, refreshToken: inline ? next.refreshToken : null });
+  });
+
+  it.each([
+    { inline: false, missingMarker: false },
+    { inline: true, missingMarker: false },
+    { inline: true, missingMarker: true },
+  ])('配额拒写时在交锁前清除 A 并记录失败，内联=$inline、缺少预留键=$missingMarker', async ({ inline, missingMarker }) => {
+    installTestWebLocks();
+    const fetchMock = await mountLegacyA(inline);
+    const { sessionId, scoped } = JSON.parse(storage.getItem(AUTH_SESSION_STORAGE_KEY)!);
+    const revoked = AUTH_SESSION_STORAGE_KEY + ':revoked:' + sessionId;
+    const key = tokenKeyForCurrentSession();
+    expect(scoped).toBe(true);
+    expect(storage.getItem(revoked)).toBe('0');
+    expect(JSON.parse(storage.getItem(key)!)).toEqual({ accessToken: a.accessToken, refreshToken: inline ? a.refreshToken : null });
+    expect(storage.getItem(accessKey)).toBeNull();
+    expect(storage.getItem(refreshKey)).toBeNull();
+    expect(Object.keys(storage).join(' ')).not.toMatch(/old-(access|refresh)-a/);
+    // 已经运行过旧迁移的浏览器可能没有预留键。仍在运行的旧页也可能写回分离键。
+    if (missingMarker) storage.removeItem(revoked);
+    writeLegacy(a, false);
+
+    const message = '本地会话撤销标记写入失败，请重新验证登录身份';
+    const writes: { held: boolean; tokens: (string | null)[] }[] = [];
+    let held = false;
+    vi.stubGlobal('navigator', { locks: { request: async (_name: string, _options: unknown, run: LockGrantedCallback<unknown>) => {
+      held = true;
+      try {
+        return await run({ name: 'mengine-auth-rotation', mode: 'exclusive' });
+      } finally {
+        held = false;
+      }
+    } } });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+      expect([name, value]).toEqual([revoked, '1']);
+      writes.push({ held, tokens: [this.getItem(key), this.getItem(accessKey), this.getItem(refreshKey)] });
+      throw new DOMException('存储已满', 'QuotaExceededError');
+    });
+
+    await act(async () => { await expect(runLogout!()).rejects.toThrow(message); });
+
+    expect(writes).toEqual([{ held: true, tokens: [null, null, null] }]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/v1/auth/me', '/api/v1/auth/logout']);
+    expect(storage.getItem(key)).toBeNull();
+    expect(getStoredTokens()).toEqual({ accessToken: null, refreshToken: null });
+    const probe = host.querySelector<HTMLElement>('[data-testid="profile"]');
+    expect(probe?.textContent).toBe('none');
+    expect(probe?.dataset.logoutError).toBe(message);
+  });
+
+  it('升级前只有固定撤销标记时保持已退出，显式新登录接管后可正常读取', async () => {
+    installTestWebLocks();
+    writeLegacy(a, true);
+    storage.setItem(AUTH_SESSION_STORAGE_KEY + ':revoked:legacy-fixed', '1');
+    window.dispatchEvent(new StorageEvent('storage', { key: AUTH_SESSION_STORAGE_KEY }));
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => root.render(<AuthProvider><Probe /></AuthProvider>));
+
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+    expect(getStoredTokens()).toEqual({ accessToken: null, refreshToken: null });
+    expect(JSON.parse(storage.getItem(AUTH_SESSION_STORAGE_KEY)!)).toEqual(a);
+    expect(storage.getItem(accessKey)).toBe(a.accessToken);
+    expect(storage.getItem(refreshKey)).toBe(a.refreshToken);
+    await act(async () => startAuthSession(b.accessToken, b.refreshToken));
+    expect(getStoredTokens()).toEqual(b);
+    expect(storage.getItem(AUTH_SESSION_STORAGE_KEY + ':revoked:legacy-fixed')).toBeNull();
+  });
+});
