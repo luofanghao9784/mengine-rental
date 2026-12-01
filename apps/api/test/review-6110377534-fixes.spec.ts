@@ -743,12 +743,21 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
           houseCode: `${tag}-REFUND`, roomNumber: '104A', pricingAmount: '2800.00', leaseState: 'RESERVED',
         },
       });
+      const earnestBill = await tx.financeBill.create({
+        data: {
+          companyId, storeId: storeA, housingId: housingA, roomId: room.id,
+          billCode: `${tag}-REFUND-EARN`, sourceType: 'DEPOSIT_EARNEST', tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT', counterpartyName: '测试-勿用退定金客',
+          tradeDate: new Date(), receivableAmount: '100.00', realAmount: '0.00', debtAmount: '100.00',
+          billStatus: 'PENDING',
+        },
+      });
       return tx.approvalInstance.create({
         data: {
           companyId, storeId: storeA, approvalNo: `${tag}-REFUND`, bizScene: 'EARNEST_REFUND',
           bizEntityType: 'Room', bizEntityId: room.id, requiredAuthCode: AUTH_CODES.APPROVAL_BUSINESS_DECIDE,
           applicantMemberId: DEMO_IDS.memberAlphaAdmin,
-          payloadSnapshot: { refundAmount: '100.00', reason: '测试-勿用退定金' },
+          payloadSnapshot: { earnestBillId: earnestBill.id, refundAmount: '100.00', reason: '测试-勿用退定金' },
         },
       });
     });
@@ -759,13 +768,17 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       where: { roomId: approval.bizEntityId, sourceType: 'DEPOSIT_EARNEST' },
       include: { items: true },
     }));
-    expect(bills).toHaveLength(1);
-    const [bill] = bills;
-    expect(bill.tradeDirection).toBe('PAYABLE');
+    expect(bills).toHaveLength(2);
+    const payable = bills.filter((b) => b.tradeDirection === 'PAYABLE');
+    expect(payable).toHaveLength(1);
+    const [bill] = payable;
     expect(bill.receivableAmount.toFixed(2)).toBe('100.00');
     expect(bill.debtAmount.toFixed(2)).toBe('100.00');
     expect(bill.items).toHaveLength(1);
     expect(bill.items[0].amount.toFixed(2)).toBe('100.00');
+    const receivable = bills.filter((b) => b.tradeDirection === 'RECEIVABLE');
+    expect(receivable).toHaveLength(1);
+    expect(receivable[0].billStatus).toBe('CANCELLED');
   });
 
   it('交割单通过提交后，已读到同一旧版本的驳回返回 409，原物品保持已核验', async () => {

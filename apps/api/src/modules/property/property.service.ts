@@ -36,6 +36,7 @@ import {
   buildPrimaryRoomOperationalScopeWhere,
   isStoreIdInTenantScope,
   isUnrestrictedScope,
+  lockRoomForUpdate,
 } from '../../common/data-scope.helper';
 import { DomainHttpException } from '../../common/http-envelope';
 import { buildQftExcelBuffer, parseUploadedExcelRows } from '../../common/excel.util';
@@ -59,6 +60,10 @@ import {
   stripUntrustedRegistrationBodyFlags,
 } from './property-registration.service';
 import { lockRoomDeliveryAssets } from './room-delivery-assets';
+import {
+  assertNoActiveEarnestReceivableInTx,
+  resolveCurrentEarnestReceivableInTx,
+} from './earnest-deposit.helper';
 import { RoomMediaService } from './room-media.service';
 import { FinanceService } from '../finance/finance.service';
 import {
@@ -1278,11 +1283,12 @@ export class PropertyService {
               where: {
                 roomId: { in: roomIds },
                 sourceType: 'DEPOSIT_EARNEST',
+                tradeDirection: 'RECEIVABLE',
                 billStatus: { not: 'CANCELLED' },
                 deletedAt: null,
               },
-              select: { roomId: true, receivableAmount: true },
-              orderBy: [{ createdAt: 'desc' }],
+              select: { id: true, roomId: true, receivableAmount: true },
+              orderBy: [{ id: 'asc' }],
             })
           : Promise.resolve([]),
         roomIds.length > 0
@@ -1301,9 +1307,22 @@ export class PropertyService {
       for (const lc of landlordContracts) {
         if (lc.housingId && !landlordMap.has(lc.housingId)) landlordMap.set(lc.housingId, lc);
       }
-      const depositMap = new Map<string, string>();
+      // 同房存在多笔有效定金时归属不明，不按创建时间挑「最后一笔」；该房当前定金留空。
+      const depositBillsByRoom = new Map<
+        string,
+        Array<{ id: string; roomId: string | null; receivableAmount: Prisma.Decimal }>
+      >();
       for (const db of depositBills) {
-        if (db.roomId && !depositMap.has(db.roomId)) depositMap.set(db.roomId, toMoneyStr(db.receivableAmount));
+        if (!db.roomId) continue;
+        const rows = depositBillsByRoom.get(db.roomId);
+        if (rows) rows.push(db);
+        else depositBillsByRoom.set(db.roomId, [db]);
+      }
+      const depositMap = new Map<string, { id: string; amount: string }>();
+      for (const [roomId, rows] of depositBillsByRoom) {
+        if (rows.length === 1) {
+          depositMap.set(roomId, { id: rows[0].id, amount: toMoneyStr(rows[0].receivableAmount) });
+        }
       }
       const verifyMap = new Map<string, string>();
       for (const vr of verifyRecords) {
@@ -1477,7 +1496,8 @@ export class PropertyService {
                   ? Math.max(0, Math.round((ac.contractEnd.getTime() - ac.contractStart.getTime()) / 86_400_000))
                   : '***'
                 : 0,
-            earnestAmount: depositMap.has(r.id) ? (canSeeEarnest ? depositMap.get(r.id)! : '***') : null,
+            earnestBillId: depositMap.get(r.id)?.id ?? null,
+            earnestAmount: depositMap.has(r.id) ? (canSeeEarnest ? depositMap.get(r.id)!.amount : '***') : null,
             auditStatus: ac?.afterAuditStatus ?? r.housing.takeoverAuditStatus,
             verifyStatus: verifyMap.get(r.id) ?? r.housing.filingStatusCode ?? 'UNVERIFIED',
             activeContractId: r.activeContractId ?? null,
@@ -2715,6 +2735,7 @@ export class PropertyService {
         );
       }
 
+      await lockRoomForUpdate(tx, roomId);
       const room = await tx.room.findFirst({
         where: { id: roomId, deletedAt: null },
         include: { housing: { include: { community: true } } },
@@ -2730,6 +2751,7 @@ export class PropertyService {
           'Only non-frozen VACANT room can register earnest deposit',
         );
       }
+      await assertNoActiveEarnestReceivableInTx(tx, room.id);
 
       const updatedRoom = await tx.room.update({
         where: { id: room.id },
@@ -2817,6 +2839,7 @@ export class PropertyService {
               counterpartyName: input.counterpartyName,
               phoneEncryptedPreview: encryptPii(input.counterpartyPhone) ? maskPhone(input.counterpartyPhone) : undefined,
               phoneHash: pHash,
+              earnestBillId: createdBillId,
               depositMoney: input.depositAmount,
               expectedMoveIn: input.expectedMoveInDate,
             },
@@ -2873,6 +2896,7 @@ export class PropertyService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       await assertMembersInCompany(tx, tenant.companyId, [input.salesmanMemberId, input.helperMemberId ?? null]);
 
+      await lockRoomForUpdate(tx, roomId);
       const room = await tx.room.findFirst({
         where: { id: roomId, deletedAt: null },
         include: { housing: { include: { community: true } } },
@@ -2881,6 +2905,15 @@ export class PropertyService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
       }
       await this.assertRoomWriteInScope(tx, tenant, room.id);
+      // 同一预订只承接一笔定金应收；已定/已有有效定金的房间必须在建账前拒绝第二笔。
+      if (room.leaseState !== 'VACANT') {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.CONFLICT,
+          '房间已定或已租，同一预订只允许一笔定金；不能在建账时再补记第二笔定金',
+        );
+      }
+      await assertNoActiveEarnestReceivableInTx(tx, room.id);
 
       const subj =
         (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'earnest' } })) ??
@@ -3186,6 +3219,7 @@ export class PropertyService {
     tenant: TenantContext,
     roomId: string,
     input: {
+      earnestBillId: string;
       refundAmount: string;
       reason: string;
       refundAccountName?: string | null;
@@ -3194,6 +3228,7 @@ export class PropertyService {
     },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      await lockRoomForUpdate(tx, roomId);
       const room = await tx.room.findFirst({
         where: { id: roomId, deletedAt: null },
         include: { housing: { include: { community: true } } },
@@ -3207,6 +3242,22 @@ export class PropertyService {
           HttpStatus.CONFLICT,
           ERROR_CODES.STATE_TRANSITION_INVALID,
           '仅已定状态 (RESERVED) 的房间支持发起退定金',
+        );
+      }
+      // 表单打开时的定金身份必须仍是事务内读到的当前定金应收；否则说明房间已重新预订，拒绝改绑。
+      const currentEarnest = await resolveCurrentEarnestReceivableInTx(tx, room.id);
+      if (!currentEarnest) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.CONFLICT,
+          '当前房间没有可退的有效定金应收，无法发起退定金',
+        );
+      }
+      if (currentEarnest.id !== input.earnestBillId) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.CONFLICT,
+          '退款申请绑定的定金已不是房间当前定金（房间可能已重新预订），请重新打开退款表单',
         );
       }
 
@@ -3269,12 +3320,23 @@ export class PropertyService {
             },
           });
         }
+        // 作废的只能是本次申请绑定的那一笔定金应收。
+        await tx.financeBill.update({
+          where: { id: currentEarnest.id },
+          data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
+        });
         await tx.room.update({ where: { id: room.id }, data: { leaseState: 'VACANT', version: { increment: 1 } } });
         await appendOutboxEvent(tx, tenant.companyId, 'Room', room.id, 'room.deposit_refunded', {
           refundBillId,
           refundAmount: input.refundAmount,
+          earnestBillId: currentEarnest.id,
         });
-        return { mode: 'DIRECT_REFUNDED' as const, refundBillId, approvalId: null };
+        return {
+          mode: 'DIRECT_REFUNDED' as const,
+          refundBillId,
+          approvalId: null,
+          earnestBillId: currentEarnest.id,
+        };
       }
 
       const approvalNo = `SP-TD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
@@ -3291,6 +3353,7 @@ export class PropertyService {
           auditStatus: 'PENDING',
           payloadSnapshot: {
             roomId: room.id,
+            earnestBillId: currentEarnest.id,
             address: addressSnapshot,
             refundAmount: input.refundAmount,
             reason: input.reason,
@@ -3300,7 +3363,12 @@ export class PropertyService {
           },
         },
       });
-      return { mode: 'PENDING_APPROVAL' as const, approvalId: approval.id, approvalNo: approval.approvalNo };
+      return {
+        mode: 'PENDING_APPROVAL' as const,
+        approvalId: approval.id,
+        approvalNo: approval.approvalNo,
+        earnestBillId: currentEarnest.id,
+      };
     });
   }
 

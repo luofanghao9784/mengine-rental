@@ -18,7 +18,16 @@ function randomMobile(): string {
 }
 
 async function releaseDepositRoom(adminClient: ApiClient, roomId: string) {
+  const profile = await adminClient.get<Record<string, any>>(`/api/v1/rooms/${roomId}/profile`);
+  const depositBill = Array.isArray(profile.data?.depositBills)
+    ? profile.data.depositBills.find(
+        (b: Record<string, any>) =>
+          b.sourceType === 'DEPOSIT_EARNEST' && b.tradeDirection === 'RECEIVABLE' && b.billStatus !== 'CANCELLED',
+      )
+    : null;
+  if (!depositBill?.id) return;
   const refRes = await adminClient.post<Record<string, any>>(`/api/v1/rooms/${roomId}/refund-deposit`, {
+    earnestBillId: depositBill.id,
     refundAmount: '0.00',
     reason: 'Tier5 cleanup release',
   });

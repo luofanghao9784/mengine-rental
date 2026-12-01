@@ -980,6 +980,8 @@ export const AuditPayrollBatchRequestSchema = z.object({
 // ============================================================================
 
 export const RefundDepositRequestSchema = z.object({
+  // 打开退款表单时所在的定金应收；提交/直接退款/审批作废都必须绑定这一笔。
+  earnestBillId: uuidSchema,
   refundAmount: nonNegativeMoneySchema,
   reason: z.string().min(2).max(255),
   refundAccountName: writablePii(z.string().max(120)).nullable().optional(),

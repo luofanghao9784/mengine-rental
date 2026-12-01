@@ -7,6 +7,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 import {
   isStoreIdInTenantScope,
   isUnrestrictedScope,
+  lockRoomForUpdate,
   resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
@@ -17,6 +18,10 @@ import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
+import {
+  findActiveEarnestReceivableBillsInTx,
+  resolveCurrentEarnestReceivableInTx,
+} from '../property/earnest-deposit.helper';
 import { finalizeCheckoutInTx, type FinalizeCheckoutParams } from '../contract/checkout-finalizer';
 
 export interface SmsTemplateItem {
@@ -472,65 +477,124 @@ export class GovernanceService {
           });
         }
       } else if (a.bizEntityType === 'Room' && a.bizScene === 'EARNEST_REGISTER' && nextStatus === 'REJECTED') {
-        await tx.room.updateMany({
-          where: { id: a.bizEntityId, leaseState: 'RESERVED', activeContractId: null },
-          data: { leaseState: 'VACANT', version: { increment: 1 } },
-        });
+        await lockRoomForUpdate(tx, a.bizEntityId);
+        const boundBillId = snap.earnestBillId ? String(snap.earnestBillId) : '';
+        let canReleaseRoom = false;
+        if (boundBillId) {
+          const boundBill = await tx.financeBill.findFirst({
+            where: {
+              id: boundBillId,
+              roomId: a.bizEntityId,
+              deletedAt: null,
+              sourceType: 'DEPOSIT_EARNEST',
+              tradeDirection: 'RECEIVABLE',
+            },
+            select: { id: true, billStatus: true },
+          });
+          if (boundBill && boundBill.billStatus !== 'CANCELLED') {
+            const activeBills = await findActiveEarnestReceivableBillsInTx(tx, a.bizEntityId);
+            canReleaseRoom = activeBills.length === 1 && activeBills[0].id === boundBill.id;
+            await tx.financeBill.update({
+              where: { id: boundBill.id },
+              data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
+            });
+          }
+        } else {
+          // 旧审批没有绑定账单身份：只有房间确实没有有效定金时才释放，避免误放后来重订的房间。
+          const activeBills = await findActiveEarnestReceivableBillsInTx(tx, a.bizEntityId);
+          canReleaseRoom = activeBills.length === 0;
+        }
+        if (canReleaseRoom) {
+          await tx.room.updateMany({
+            where: { id: a.bizEntityId, leaseState: 'RESERVED', activeContractId: null },
+            data: { leaseState: 'VACANT', version: { increment: 1 } },
+          });
+        }
       } else if (a.bizScene === 'EARNEST_REFUND' && nextStatus === 'APPROVED') {
+        await lockRoomForUpdate(tx, a.bizEntityId);
         const room = await tx.room.findFirst({
           where: { id: a.bizEntityId, deletedAt: null },
           include: { housing: { include: { community: true } } },
         });
-        if (room) {
-          const refundAmt = String(snap.refundAmount || '0.00');
-          const subj =
-            (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'earnest' } })) ??
-            (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
-          if (subj && toDecimal(refundAmt).greaterThan(0)) {
-            const addrSnapshot = String(snap.address || `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`);
-            const bill = await tx.financeBill.create({
-              data: {
-                companyId: tenant.companyId,
-                billCode: `ZD-TD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
-                storeId: room.storeId,
-                housingId: room.housingId,
-                roomId: room.id,
-                sourceType: 'DEPOSIT_EARNEST',
-                tradeDirection: 'PAYABLE',
-                counterpartyType: 'TENANT',
-                counterpartyName: String(snap.refundAccountName || '定金退还租客'),
-                propertyAddressSnapshot: addrSnapshot,
-                houseCodeSnapshot: room.houseCode,
-                billTerm: '退还定金结算单',
-                tradeDate: new Date(),
-                receivableAmount: refundAmt,
-                realAmount: '0.00',
-                debtAmount: refundAmt,
-                billStatus: 'PENDING',
-                salesmanMemberId: tenant.memberId,
-              },
-            });
-            await tx.financeBillItem.create({
-              data: {
-                companyId: tenant.companyId,
-                billId: bill.id,
-                billItemCode: `ZDMX-TD-${randomUUID().slice(0, 6).toUpperCase()}`,
-                feeSubjectId: subj.id,
-                level1Code: subj.groupCode,
-                level2Code: subj.subjectCode,
-                tradeDirection: 'PAYABLE',
-                itemTradeDate: new Date(),
-                amount: refundAmt,
-                costBearingParty: 'COMPANY',
-                remark: `审批通过退定金：${String(snap.reason || '')}`,
-              },
-            });
-          }
-          await tx.room.updateMany({
-            where: { id: room.id, leaseState: 'RESERVED' },
-            data: { leaseState: 'VACANT', version: { increment: 1 } },
+        if (!room) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Room not found');
+        }
+        const boundEarnestBillId = snap.earnestBillId ? String(snap.earnestBillId) : '';
+        if (!boundEarnestBillId) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.CONFLICT,
+            '退款申请缺少所绑定的定金应收，请重新发起退定金',
+          );
+        }
+        if (room.leaseState !== 'RESERVED') {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.STATE_TRANSITION_INVALID,
+            '房间已不处于已定状态，退定金申请已失效，请重新发起',
+          );
+        }
+        // 审批时必须作废申请所绑定的那一笔；若房间已重新预订，当前定金已换成另一笔，审批失效。
+        const currentEarnest = await resolveCurrentEarnestReceivableInTx(tx, room.id);
+        if (!currentEarnest || currentEarnest.id !== boundEarnestBillId) {
+          throw new DomainHttpException(
+            HttpStatus.CONFLICT,
+            ERROR_CODES.CONFLICT,
+            '申请绑定的定金已不是房间当前定金（房间可能已重新预订），本次退定金审批已失效',
+          );
+        }
+        const refundAmt = String(snap.refundAmount || '0.00');
+        const subj =
+          (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'earnest' } })) ??
+          (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
+        if (subj && toDecimal(refundAmt).greaterThan(0)) {
+          const addrSnapshot = String(snap.address || `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`);
+          const bill = await tx.financeBill.create({
+            data: {
+              companyId: tenant.companyId,
+              billCode: `ZD-TD-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`,
+              storeId: room.storeId,
+              housingId: room.housingId,
+              roomId: room.id,
+              sourceType: 'DEPOSIT_EARNEST',
+              tradeDirection: 'PAYABLE',
+              counterpartyType: 'TENANT',
+              counterpartyName: String(snap.refundAccountName || '定金退还租客'),
+              propertyAddressSnapshot: addrSnapshot,
+              houseCodeSnapshot: room.houseCode,
+              billTerm: '退还定金结算单',
+              tradeDate: new Date(),
+              receivableAmount: refundAmt,
+              realAmount: '0.00',
+              debtAmount: refundAmt,
+              billStatus: 'PENDING',
+              salesmanMemberId: tenant.memberId,
+            },
+          });
+          await tx.financeBillItem.create({
+            data: {
+              companyId: tenant.companyId,
+              billId: bill.id,
+              billItemCode: `ZDMX-TD-${randomUUID().slice(0, 6).toUpperCase()}`,
+              feeSubjectId: subj.id,
+              level1Code: subj.groupCode,
+              level2Code: subj.subjectCode,
+              tradeDirection: 'PAYABLE',
+              itemTradeDate: new Date(),
+              amount: refundAmt,
+              costBearingParty: 'COMPANY',
+              remark: `审批通过退定金：${String(snap.reason || '')}`,
+            },
           });
         }
+        await tx.financeBill.update({
+          where: { id: currentEarnest.id },
+          data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
+        });
+        await tx.room.updateMany({
+          where: { id: room.id, leaseState: 'RESERVED' },
+          data: { leaseState: 'VACANT', version: { increment: 1 } },
+        });
       } else if (a.bizScene === 'DELIVERY_ORDER' && nextStatus === 'APPROVED') {
         const assetIds = snap.assetIds;
         if (!Array.isArray(assetIds) || !assetIds.length || !assetIds.every((id): id is string => typeof id === 'string')) {
