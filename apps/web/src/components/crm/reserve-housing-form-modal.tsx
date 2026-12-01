@@ -465,7 +465,8 @@ export function ReserveHousingFormModal({
               <MwSelect
                 aria-label="录入房源所属店面"
                 size="sm"
-                required
+                required={mode === 'create'}
+                disabled={mode === 'edit'}
                 value={form.storeId}
                 onChange={(e) => patch({ storeId: e.target.value, propertyAddress: '', propertyCommunityId: undefined })}
                 className="w-full"

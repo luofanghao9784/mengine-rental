@@ -1981,3 +1981,43 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     );
   });
 });
+
+describe('储备房源编辑的所属店面', () => {
+  it('显示已有店面，禁用下拉，保存修改仍走不含 storeId 的 PATCH', async () => {
+    sessionStorage.clear();
+    housingPageMock = { items: [MASKED_ROW], total: 1 };
+    filterSummaryMock = {
+      items: [{ id: HOUSING_ID, salesmanMemberId: MEMBER_ID, plateType: 'PRIVATE' }],
+      total: 1,
+      plateTypeCounts: { PRIVATE: 1, PUBLIC: 0 },
+      auditStatusCounts: { PENDING: 1, APPROVED: 0 },
+    };
+    communitiesMock = [];
+    apiRequest.mockReset();
+    apiRequest.mockImplementation(async (_url, opts) => ({ data: opts?.method === 'PATCH' ? MASKED_ROW : [] }));
+    const { container, root } = renderTab();
+    try {
+      await act(async () => buttonByText(container, '更多').click());
+      await act(async () => buttonByText(document.body, '编辑资料').click());
+
+      const form = document.body.querySelector<HTMLFormElement>('form[aria-label="编辑储备房源"]')!;
+      const store = form.querySelector<HTMLButtonElement>('button[aria-label="录入房源所属店面"]')!;
+      expect(store.textContent).toContain(MASKED_ROW.storeName);
+      expect(store.disabled).toBe(true);
+      await act(async () => store.click());
+      expect(store.getAttribute('aria-expanded')).toBe('false');
+
+      expect(form.checkValidity()).toBe(true);
+      await act(async () => buttonByText(form, '保存修改').click());
+      const patchCall = apiRequest.mock.calls.find(
+        ([url, opts]) => url === `/api/v1/crm/reserve-housings/${HOUSING_ID}` && opts?.method === 'PATCH',
+      );
+      expect(patchCall?.[1]?.body).toBeDefined();
+      expect(patchCall?.[1]?.body).not.toHaveProperty('storeId');
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      sessionStorage.clear();
+    }
+  });
+});

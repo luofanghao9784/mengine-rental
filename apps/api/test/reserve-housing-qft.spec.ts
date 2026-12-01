@@ -5269,4 +5269,170 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
       });
     }
   });
+
+  describe('储备房源编辑与转正（审核 6130888877）', () => {
+    const convertedHousingIds: string[] = [];
+    const convertedReserveIds: string[] = [];
+
+    async function approve(id: string, groupId?: string | null) {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.update({ where: { id }, data: { auditStatus: 'APPROVED', groupId } }),
+      );
+    }
+
+    function convert(id: string, doorNumber: string, overrides: Record<string, unknown> = {}) {
+      return req('POST', `/api/v1/crm/reserve-housings/${id}/convert`, {
+        token: adminToken,
+        body: {
+          communityId: DEMO_IDS.communityAlpha1,
+          doorNumber: `${doorNumber}-${tag}`,
+          roomNumber: '整套',
+          pricingAmount: '3200.00',
+          ...overrides,
+        },
+      });
+    }
+
+    async function readConversion(id: string, response: Awaited<ReturnType<typeof convert>>) {
+      expect(response.status).toBe(200);
+      const { housingId, roomId } = response.json.data as { housingId: string; roomId: string };
+      convertedHousingIds.push(housingId);
+      convertedReserveIds.push(id);
+      return prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => ({
+        housing: await tx.housing.findUniqueOrThrow({ where: { id: housingId } }),
+        room: await tx.room.findUniqueOrThrow({ where: { id: roomId } }),
+        reserve: await tx.reserveHousing.findUniqueOrThrow({ where: { id } }),
+      }));
+    }
+
+    async function adminConversionCount() {
+      const res = await req('GET', '/api/v1/crm/rankings', { token: adminToken });
+      expect(res.status).toBe(200);
+      const admin = (res.json.data.rankings as Array<{ memberId: string; convertedHousingCount: number }>)
+        .find((row) => row.memberId === DEMO_IDS.memberAlphaAdmin);
+      expect(admin).toBeDefined();
+      return admin!.convertedHousingCount;
+    }
+
+    afterAll(async () => {
+      if (convertedHousingIds.length === 0) return;
+      await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        const quotaDebits = await tx.tenantQuotaTransaction.deleteMany({
+          where: { bizRefType: 'Housing', bizRefId: { in: convertedHousingIds } },
+        });
+        if (quotaDebits.count > 0) {
+          await tx.tenantQuotaLedger.update({
+            where: { companyId_quotaType: { companyId: DEMO_IDS.companyAlpha, quotaType: 'ROOM_COUNT' } },
+            data: { usedAmount: { decrement: quotaDebits.count } },
+          });
+        }
+        await tx.domainOutboxEvent.deleteMany({
+          where: {
+            aggregateType: 'ReserveHousing', eventType: 'reserve_housing.converted',
+            aggregateId: { in: convertedReserveIds },
+          },
+        });
+        await tx.room.deleteMany({ where: { housingId: { in: convertedHousingIds } } });
+        await tx.housing.deleteMany({ where: { id: { in: convertedHousingIds } } });
+      });
+    });
+
+    it('PATCH 可以修改同城物业，省略或额外传入 storeId 都不会改变所属店面', async () => {
+      const { id } = await createReserveHousing(adminToken);
+      for (const body of [
+        { propertyCommunityId: DEMO_IDS.communityAlpha1 },
+        { propertyCommunityId: DEMO_IDS.communityAlpha2, storeId: DEMO_IDS.storeXuhui },
+      ]) {
+        const response = await req('PATCH', `/api/v1/crm/reserve-housings/${id}`, { token: adminToken, body });
+        expect(response.status).toBe(200);
+        const reserve = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.reserveHousing.findUniqueOrThrow({ where: { id } }),
+        );
+        expect(reserve).toMatchObject({ storeId: DEMO_IDS.storePudong, propertyCommunityId: body.propertyCommunityId });
+      }
+    });
+
+    it.each([
+      { label: '跨店空分组时保持为空', storeId: DEMO_IDS.storeXuhui, reserveGroup: null, expected: null },
+      { label: '同店空分组时补入本店分组', storeId: DEMO_IDS.storePudong, reserveGroup: null, expected: DEMO_IDS.groupPudongA },
+      { label: '跨店保留已有的目标店分组', storeId: DEMO_IDS.storeXuhui, reserveGroup: DEMO_IDS.groupXuhuiA, expected: DEMO_IDS.groupXuhuiA },
+      { label: '丢弃储备行上的他店分组', storeId: DEMO_IDS.storePudong, reserveGroup: DEMO_IDS.groupXuhuiA, expected: null },
+    ])('$label', async ({ storeId, reserveGroup, expected }) => {
+      const { id } = await createReserveHousing(adminToken, { storeId });
+      await approve(id, reserveGroup);
+
+      const { housing, room } = await readConversion(id, await convert(id, `CV-G-${id.slice(0, 8)}`));
+      expect(housing).toMatchObject({ storeId, groupId: expected });
+      expect(room).toMatchObject({ housingId: housing.id, storeId, groupId: expected });
+    });
+
+    it('操作者虽与储备房源同店，所属分组在他店时不补入空分组', async () => {
+      const where = { id: DEMO_IDS.memberAlphaAdmin };
+      const original = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.companyMember.findUniqueOrThrow({ where, select: { groupId: true, storeId: true } }),
+      );
+      try {
+        const { id } = await createReserveHousing(adminToken, { storeId: original.storeId });
+        await approve(id, null);
+        await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.companyMember.update({ where, data: { groupId: DEMO_IDS.groupXuhuiA } }),
+        );
+
+        const { housing, room } = await readConversion(id, await convert(id, 'CV-OPERATOR-GROUP'));
+        expect(housing).toMatchObject({ storeId: original.storeId, groupId: null });
+        expect(room).toMatchObject({ storeId: original.storeId, groupId: null });
+      } finally {
+        await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.companyMember.update({ where, data: { groupId: original.groupId } }),
+        );
+      }
+    });
+
+    it('转正从锁定行保留座幢、单元、户型和装修，排行榜只统计有转正记录的软删', async () => {
+      const beforeCount = await adminConversionCount();
+      const { id } = await createReserveHousing(adminToken, {
+        buildingNo: '3栋', unitNo: '2单元', doorNumber: '原门牌',
+        layoutRooms: 3, layoutHalls: 2, layoutKitchens: 0, layoutBaths: 2, renovationState: '精装',
+      });
+      await approve(id);
+      const { housing, room, reserve } = await readConversion(id, await convert(id, 'CV-DETAIL', {
+        roomNumber: '主卧', pricingAmount: '3456.00', ownerFloorPrice: '2345.00',
+      }));
+
+      expect(housing).toMatchObject({
+        building: '3栋', unitName: '2单元', doorNumber: `CV-DETAIL-${tag}`,
+        huxing: '3室2厅0厨2卫', bedroomCount: 3, livingRoomCount: 2, kitchenCount: 0, bathroomCount: 2,
+        decorationStateCode: '精装',
+      });
+      expect(housing.ownerFloorPrice?.toFixed(2)).toBe('2345.00');
+      expect(room.roomNumber).toBe('主卧');
+      expect(room.pricingAmount.toFixed(2)).toBe('3456.00');
+      expect(reserve.deletedAt).toBeInstanceOf(Date);
+      expect(reserve.renovationState).toBe('精装');
+      expect(await adminConversionCount()).toBe(beforeCount + 1);
+
+      const ordinary = await createReserveHousing(adminToken, { renovationState: '已转正式房源' });
+      const deleted = await req('DELETE', `/api/v1/crm/reserve-housings/${ordinary.id}`, { token: adminToken });
+      expect(deleted.status).toBe(204);
+      expect(await adminConversionCount()).toBe(beforeCount + 1);
+    });
+
+    it('显式的座幢和单元优先，超出正式房源列容量的储备值可以用显式值覆盖', async () => {
+      const { id } = await createReserveHousing(adminToken, { buildingNo: '栋'.repeat(41), unitNo: '2单元' });
+      await approve(id);
+
+      const tooLong = await convert(id, 'CV-LONG');
+      expect(tooLong.status).toBe(400);
+      const afterFailure = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveHousing.findUniqueOrThrow({ where: { id } }),
+      );
+      expect(afterFailure.deletedAt).toBeNull();
+      expect(afterFailure.buildingNo).toBe('栋'.repeat(41));
+
+      const { housing } = await readConversion(id, await convert(id, 'CV-OVERRIDE', {
+        building: '5栋', unitName: '4单元',
+      }));
+      expect(housing).toMatchObject({ building: '5栋', unitName: '4单元' });
+    });
+  });
 });

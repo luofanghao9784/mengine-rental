@@ -93,6 +93,7 @@ const RESERVE_HOUSING_DEPOSIT_FLAG = 'viewHouseDepositMoney';
 const RESERVE_HOUSING_DEPOSIT_CORE_KEY = 'houseDeposit';
 
 const HOUSING_BATCH_ACTION = 'CRM_RESERVE_HOUSING_BATCH_SALESMAN';
+const RESERVE_HOUSING_CONVERTED_EVENT = 'reserve_housing.converted';
 
 const RESERVE_HOUSING_DETAIL_KEYS = [
   'layoutComment',
@@ -2059,18 +2060,44 @@ export class CrmService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.QUOTA_EXCEEDED, 'ROOM_COUNT quota exceeded');
       }
 
+      const candidateGroupId = reserve.groupId ?? tenant.groupId;
+      const group = candidateGroupId ? await tx.storeGroup.findFirst({
+        where: { id: candidateGroupId, companyId: tenant.companyId, storeId: reserve.storeId, deletedAt: null },
+        select: { id: true },
+      }) : null;
+      const groupId = group?.id ?? null;
+
+      const building = input.building === undefined ? reserve.buildingNo : input.building;
+      const unitName = input.unitName === undefined ? reserve.unitNo : input.unitName;
+      // 储备房源允许 64 字符，正式房源的座幢和单元各最多 40 字符。
+      if (Array.from(building ?? '').length > 40 || Array.from(unitName ?? '').length > 40) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '转正的座幢和单元各不能超过 40 个字符');
+      }
+      const layoutParts = [
+        { count: reserve.layoutRooms, label: '室' },
+        { count: reserve.layoutHalls, label: '厅' },
+        { count: reserve.layoutKitchens, label: '厨' },
+        { count: reserve.layoutBaths, label: '卫' },
+      ];
+      const huxing = layoutParts.filter(({ count }) => count !== null).map(({ count, label }) => `${count}${label}`).join('');
       const houseCode = `FY-CB-${Date.now().toString().slice(-5)}-${randomUUID().slice(0, 3).toUpperCase()}`;
       const housing = await tx.housing.create({
         data: {
           companyId: tenant.companyId,
           storeId: reserve.storeId,
-          groupId: reserve.groupId ?? tenant.groupId,
+          groupId,
           communityId,
           businessType: reserve.businessType,
           houseCode,
-          building: input.building ?? null,
-          unitName: input.unitName ?? null,
+          building,
+          unitName,
           doorNumber: input.doorNumber,
+          huxing: huxing || null,
+          bedroomCount: reserve.layoutRooms ?? undefined,
+          livingRoomCount: reserve.layoutHalls ?? undefined,
+          kitchenCount: reserve.layoutKitchens ?? undefined,
+          bathroomCount: reserve.layoutBaths ?? undefined,
+          decorationStateCode: reserve.renovationState,
           ownerFloorPrice: input.ownerFloorPrice ?? reserve.expectedPrice ?? null,
           salesmanMemberId: reserve.salesmanMemberId ?? tenant.memberId,
           butlerMemberId: reserve.followerMemberId ?? null,
@@ -2083,7 +2110,7 @@ export class CrmService {
           companyId: tenant.companyId,
           housingId: housing.id,
           storeId: reserve.storeId,
-          groupId: reserve.groupId ?? tenant.groupId,
+          groupId,
           businessType: reserve.businessType,
           houseCode,
           roomNumber: input.roomNumber,
@@ -2121,7 +2148,7 @@ export class CrmService {
             { id: reserve.id, deletedAt: null },
           ],
         },
-        data: { deletedAt: new Date(), renovationState: '已转正式房源' },
+        data: { deletedAt: new Date() },
       });
       if (softDeleted.count !== 1) {
         throw new DomainHttpException(
@@ -2131,7 +2158,7 @@ export class CrmService {
         );
       }
 
-      await appendOutboxEvent(tx, tenant.companyId, 'ReserveHousing', reserve.id, 'reserve_housing.converted', {
+      await appendOutboxEvent(tx, tenant.companyId, 'ReserveHousing', reserve.id, RESERVE_HOUSING_CONVERTED_EVENT, {
         housingId: housing.id,
         roomId: room.id,
       });
@@ -2690,7 +2717,7 @@ export class CrmService {
         }),
         tx.reserveHousing.findMany({
           where: { AND: [contextWhere, storeWhere] },
-          select: { salesmanMemberId: true, deletedAt: true, renovationState: true, createdAt: true },
+          select: { id: true, salesmanMemberId: true, deletedAt: true, createdAt: true },
         }),
         tx.reserveCustomer.findMany({
           where: { deletedAt: null, AND: [contextWhere, storeWhere] },
@@ -2706,7 +2733,15 @@ export class CrmService {
         }),
       ]);
 
-      // 软删的储备房源不进排行（验收清单第 12 条）。转正式房源的转化数单独统计。
+      // 转正与软删在同一事务写出事件。先读取软删行，再按事件区分转正和普通删除。
+      const deletedIds = reserveHousings.filter((r) => r.deletedAt !== null).map((r) => r.id);
+      const conversions = deletedIds.length === 0 ? [] : await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT DISTINCT "aggregate_id" AS "id"
+        FROM "domain_outbox_events"
+        WHERE "company_id" = ${tenant.companyId}::uuid AND "aggregate_type" = 'ReserveHousing'
+          AND "event_type" = ${RESERVE_HOUSING_CONVERTED_EVENT} AND "aggregate_id" = ANY(${deletedIds}::uuid[])
+      `;
+      const convertedIds = new Set(conversions.map((event) => event.id));
       const liveHousings = reserveHousings.filter((r) => r.deletedAt === null);
       const monthKeys = recentMonthKeys(6);
       const currentMonth = monthKeys[monthKeys.length - 1];
@@ -2714,7 +2749,7 @@ export class CrmService {
       const rankings = members.map((m) => {
         const rhList = liveHousings.filter((r) => r.salesmanMemberId === m.id);
         const convertedList = reserveHousings.filter(
-          (r) => r.salesmanMemberId === m.id && r.deletedAt !== null && r.renovationState === '已转正式房源',
+          (r) => r.salesmanMemberId === m.id && convertedIds.has(r.id),
         );
         const rcList = reserveCustomers.filter((c) => c.salesmanMemberId === m.id);
         const hCount = housings.filter((h) => h.salesmanMemberId === m.id).length;
