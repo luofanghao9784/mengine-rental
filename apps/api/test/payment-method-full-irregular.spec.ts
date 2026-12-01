@@ -869,8 +869,8 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
     const bills = await loadBills(registered.json.data?.id as string);
     expect(bills).toHaveLength(4);
     const depositBill = bills.find((bill) => bill.billTerm === '押金');
-    if (!depositBill) throw new Error('登记后应有押金账单');
-    expect(toMoneyStr(depositBill.receivableAmount)).toBe(IRREGULAR_DEPOSIT);
+    expect(depositBill?.billTerm).toBe('押金');
+    expect(toMoneyStr(depositBill!.receivableAmount)).toBe(IRREGULAR_DEPOSIT);
     const rentBills = bills
       .filter((bill) => bill.billTerm !== '押金')
       .sort((left, right) => left.billPeriodStart!.getTime() - right.billPeriodStart!.getTime());
@@ -885,6 +885,7 @@ describe('全额支付与不规则分期的试算、登记和权限', () => {
       ['2/3期', '2026-03-01', '3000.00'],
       ['3/3期', '2026-05-01', '3400.00'],
     ]);
+    expect(rentBills.map((bill) => toMoneyStr(bill.receivableAmount))).toEqual(['3200.00', '3000.00', '3400.00']);
     let sum = toDecimal(0);
     for (const bill of bills) sum = sum.plus(toMoneyStr(bill.receivableAmount));
     expect(toMoneyStr(sum)).toBe(IRREGULAR_TOTAL);
