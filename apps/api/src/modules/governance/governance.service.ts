@@ -599,7 +599,7 @@ export class GovernanceService {
             },
           });
         }
-        await applyEarnestRefundAccountingInTx(tx, room.id, currentEarnest, refundable);
+        await applyEarnestRefundAccountingInTx(tx, room.id, currentEarnest, refundable, refundAmt);
       } else if (a.bizScene === 'DELIVERY_ORDER' && nextStatus === 'APPROVED') {
         const assetIds = snap.assetIds;
         if (!Array.isArray(assetIds) || !assetIds.length || !assetIds.every((id): id is string => typeof id === 'string')) {

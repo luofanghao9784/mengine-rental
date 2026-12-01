@@ -53,6 +53,7 @@ import {
 } from '../../common/zod-validation.pipe';
 import { enqueueContractSignAudit, loadContractAuditGates } from '../contract/contract-audit.helper';
 import { assertMembersInCompany, type BizType } from './property-staff.service';
+import { resolveEarnestRefundableInTx } from './earnest-deposit.helper';
 import { lockRoomDeliveryAssets } from './room-delivery-assets';
 import { parseHostingBillPeriodIndex } from './hosting-bill-term';
 import {
@@ -5863,6 +5864,23 @@ export class PropertyRegistrationService {
         select: { storeName: true },
       });
 
+      // 预检与创建合同共用同一个剩余可退额口径；已用额不能再看原单实收/应收全额。
+      const availableDeposits = await Promise.all(
+        depositBills.map(async (bill) => {
+          const refundable = await resolveEarnestRefundableInTx(tx, room.id, bill);
+          return {
+            id: bill.id,
+            billCode: bill.billCode,
+            customerName: bill.counterpartyName,
+            amount: toMoneyStr(bill.receivableAmount),
+            paidAmount: toMoneyStr(bill.realAmount),
+            refundableAmount: toMoneyStr(refundable.refundableAmount),
+            billStatus: bill.billStatus,
+            helperMemberId: bill.helperMemberId,
+          };
+        }),
+      );
+
       return {
         roomId: room.id,
         housingId: room.housingId,
@@ -5888,15 +5906,7 @@ export class PropertyRegistrationService {
           verifyNo: verifyRecord?.verifyNo ?? null,
           verifyStatus: verifyRecord?.verifyStatus ?? 'UNVERIFIED',
         },
-        availableDeposits: depositBills.map((d) => ({
-          id: d.id,
-          billCode: d.billCode,
-          customerName: d.counterpartyName,
-          amount: toMoneyStr(d.receivableAmount),
-          paidAmount: toMoneyStr(d.realAmount),
-          billStatus: d.billStatus,
-          helperMemberId: d.helperMemberId,
-        })),
+        availableDeposits,
         pricingAmount: toMoneyStr(room.pricingAmount),
       };
     });

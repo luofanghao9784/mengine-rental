@@ -137,40 +137,50 @@ export async function assertEarnestRefundWithinRefundableInTx(
 
 /**
  * 退款成功后的定金应收处理：
- * - 仍有已用额：保留这笔应收，只把金额收敛为已用部分并记作已核销，避免整单作废后失去抵扣依据，
- *   也避免原 1000 应收继续存在而被再次按 700 退款；
- * - 已用额为 0：沿用原行为整单作废，并仅在房间仍为 RESERVED 时释放为空房。
+ * - 已用额 > 0：只按本次实际退款额扣减原应收和明细应收，保留尚未抵扣/尚未退还的余额，
+ *   不改写原单实收（原收款流水仍应与原实收一致）；已用部分继续留在原应收上作为核销依据。
+ *   房间仍有在途抵扣合同时不释放。
+ * - 已用额 = 0：沿用原行为整单作废，并仅在房间仍为 RESERVED 时释放为空房。
  */
 export async function applyEarnestRefundAccountingInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
   earnestBill: { id: string; receivableAmount: Prisma.Decimal },
   refundable: EarnestRefundableAmount,
+  refundAmount: Prisma.Decimal | string,
 ): Promise<'RETAINED' | 'CANCELLED'> {
-  const retainedAmount = refundable.usedAmount.greaterThan(refundable.receivableAmount)
-    ? refundable.receivableAmount
-    : refundable.usedAmount;
+  if (refundable.usedAmount.greaterThan(0)) {
+    const requested = toDecimal(refundAmount);
+    if (!requested.greaterThan(0)) return 'RETAINED';
 
-  if (retainedAmount.greaterThan(0)) {
-    const retained = toMoneyStr(retainedAmount);
+    const nextReceivable = refundable.receivableAmount.minus(requested);
+    const safeReceivable = nextReceivable.isNegative() ? toDecimal(0) : nextReceivable;
+    const currentBill = await tx.financeBill.findFirst({
+      where: { id: earnestBill.id },
+      select: { realAmount: true },
+    });
+    const nextDebt = safeReceivable.minus(currentBill?.realAmount ?? toDecimal(0));
+    const safeDebt = nextDebt.isNegative() ? toDecimal(0) : nextDebt;
     const firstItem = await tx.financeBillItem.findFirst({
       where: { billId: earnestBill.id },
       orderBy: { id: 'asc' },
-      select: { id: true },
+      select: { id: true, amount: true },
     });
     if (firstItem) {
+      const nextItemAmount = toDecimal(firstItem.amount).minus(requested);
       await tx.financeBillItem.update({
         where: { id: firstItem.id },
-        data: { amount: retained, realAmount: retained },
+        data: { amount: toMoneyStr(nextItemAmount.isNegative() ? toDecimal(0) : nextItemAmount) },
       });
     }
+    // 只减本次退款额；原单实收保持原收款流水口径，不退足剩余额时未退余额仍可继续退。
     await tx.financeBill.update({
       where: { id: earnestBill.id },
       data: {
-        receivableAmount: retained,
-        realAmount: retained,
-        debtAmount: '0.00',
-        billStatus: 'SETTLED',
+        receivableAmount: toMoneyStr(safeReceivable),
+        ...(safeReceivable.eq(refundable.usedAmount)
+          ? { debtAmount: '0.00', billStatus: 'SETTLED' }
+          : { debtAmount: toMoneyStr(safeDebt), billStatus: 'PENDING' }),
         isInvalid: false,
         version: { increment: 1 },
       },

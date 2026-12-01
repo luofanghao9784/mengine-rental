@@ -87,6 +87,8 @@ interface SignPrecheckResp {
     customerName: string;
     amount: string;
     paidAmount: string;
+    /** 服务端按「定金应收 − 已用额」算出的剩余可退额，预检与创建合同共用同一口径。 */
+    refundableAmount: string;
     billStatus: string;
     helperMemberId: string | null;
   }>;
@@ -1032,7 +1034,7 @@ export function RegisterTenantModal({
       .filter((d) => d.costName.trim() && Number(d.costMoney) > 0 && d.costMethod !== 0)
       .reduce((acc, d) => acc + Number(normalizeMoneyInput(d.costMoney, '0.00')), 0);
     const earnestMax = applyEarnestDeduction
-      ? Number(precheck?.availableDeposits?.[0]?.paidAmount || precheck?.availableDeposits?.[0]?.amount || 0)
+      ? Number(precheck?.availableDeposits?.[0]?.refundableAmount || 0)
       : 0;
     const couponMax = Number(normalizeMoneyInput(couponAmount, '0.00'));
 

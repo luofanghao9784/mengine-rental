@@ -3330,8 +3330,8 @@ export class PropertyService {
             },
           });
         }
-        // 只有已用额为 0 才整单作废并放房；仍有已抵扣部分时保留应收和房间占用。
-        await applyEarnestRefundAccountingInTx(tx, room.id, currentEarnest, refundable);
+        // 已用额为 0 才整单作废并放房；仍有已抵扣部分时只扣本次退款额，保留未退余额和房间占用。
+        await applyEarnestRefundAccountingInTx(tx, room.id, currentEarnest, refundable, input.refundAmount);
         await appendOutboxEvent(tx, tenant.companyId, 'Room', room.id, 'room.deposit_refunded', {
           refundBillId,
           refundAmount: input.refundAmount,

@@ -178,6 +178,13 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     );
   }
 
+  async function setBillRealAmount(billId: string, amount: string) {
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.financeBill.update({ where: { id: billId }, data: { realAmount: amount } });
+      await tx.financeBillItem.updateMany({ where: { billId }, data: { realAmount: amount } });
+    });
+  }
+
   async function getRoom(roomId: string) {
     return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.room.findUniqueOrThrow({ where: { id: roomId } }),
@@ -519,6 +526,38 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
   });
 
+  it('租客签前预检返回剩余可退额，供不规则分期预览与保存共用同一口径', async () => {
+    await setGates({
+      tenantsBefore: true,
+      tenantsAfter: false,
+      earnestRegister: false,
+      earnestRefund: false,
+    });
+    const room = await createRoom('precheck-refundable');
+    const deposit = await registerDeposit(room.roomId, '1000.00');
+    await setBillRealAmount(deposit.billId!, '1000.00');
+
+    const contractId = await createPendingContract(room, {
+      rentPrice: '300.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+    const approval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.approvalInstance.findFirstOrThrow({
+        where: { bizEntityId: contractId, bizScene: 'TENANT_BEFORE_SIGN' },
+      }),
+    );
+    expect((await decide(approval.id, 'REJECT')).status).toBe(200);
+
+    const precheck = await req('GET', `/api/v1/rooms/${room.roomId}/sign-precheck`, { token: adminToken });
+    expect(precheck.status, JSON.stringify(precheck.json)).toBe(200);
+    const depositInfo = (precheck.json.data.availableDeposits as Array<Record<string, unknown>>)[0];
+    expect(depositInfo.amount).toBe('1000.00');
+    expect(depositInfo.paidAmount).toBe('1000.00');
+    expect(depositInfo.refundableAmount).toBe('700.00');
+    expect(precheck.json.data.leaseState).toBe('RESERVED');
+  });
+
   it('直接退款金额大于可退额拒绝且原应收完好；剩余可退额仍可按口径退', async () => {
     await setGates({ tenantsBefore: false, tenantsAfter: false, earnestRegister: false, earnestRefund: false });
     const room = await createRoom('direct-over');
@@ -571,6 +610,116 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
       reason: `${TEST_PREFIX}已用额不得重复退`,
     });
     expect(refundRetainedAgain.status, JSON.stringify(refundRetainedAgain.json)).toBe(409);
+  });
+
+  it('直接退款少退 200 再退 500：保留未退余额，原单实收仍与 1000 收款流水一致', async () => {
+    await setGates({ tenantsBefore: false, tenantsAfter: false, earnestRegister: false, earnestRefund: false });
+    const room = await createRoom('direct-partial');
+    const deposit = await registerDeposit(room.roomId, '1000.00');
+    const depositBillId = deposit.billId!;
+    await setBillRealAmount(depositBillId, '1000.00');
+
+    const contractId = await createPendingContract(room, {
+      rentPrice: '300.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+
+    const firstRefund = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '200.00',
+      reason: `${TEST_PREFIX}直接退款先退200`,
+    });
+    expect(firstRefund.status, JSON.stringify(firstRefund.json)).toBe(200);
+    expect(firstRefund.json.data.mode).toBe('DIRECT_REFUNDED');
+
+    let bill = await getBill(depositBillId);
+    expect(bill.billStatus).toBe('PENDING');
+    expect(bill.isInvalid).toBe(false);
+    expect(bill.receivableAmount.toFixed(2)).toBe('800.00');
+    expect(bill.realAmount.toFixed(2)).toBe('1000.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+
+    let payables = (await depositBillsOf(room.roomId)).filter((b) => b.tradeDirection === 'PAYABLE');
+    expect(payables.map((b) => b.receivableAmount.toFixed(2))).toEqual(['200.00']);
+
+    const secondRefund = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '500.00',
+      reason: `${TEST_PREFIX}直接退款再退500`,
+    });
+    expect(secondRefund.status, JSON.stringify(secondRefund.json)).toBe(200);
+    expect(secondRefund.json.data.mode).toBe('DIRECT_REFUNDED');
+
+    bill = await getBill(depositBillId);
+    expect(bill.billStatus).toBe('SETTLED');
+    expect(bill.isInvalid).toBe(false);
+    expect(bill.receivableAmount.toFixed(2)).toBe('300.00');
+    expect(bill.realAmount.toFixed(2)).toBe('1000.00');
+    expect(bill.debtAmount.toFixed(2)).toBe('0.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+    const contractRent = firstRentBill(await contractBillsOf(contractId));
+    expect(contractRent?.items.find((it) => it.level2Code === 'rent')?.earnestMoney.toFixed(2)).toBe('300.00');
+
+    payables = (await depositBillsOf(room.roomId)).filter((b) => b.tradeDirection === 'PAYABLE');
+    expect(payables.map((b) => b.receivableAmount.toFixed(2)).sort()).toEqual(['200.00', '500.00']);
+
+    const noMore = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '100.00',
+      reason: `${TEST_PREFIX}退完剩余后不得再退`,
+    });
+    expect(noMore.status, JSON.stringify(noMore.json)).toBe(409);
+  });
+
+  it('批准退款少退 200 再退 500：两步都只按实际退款额记账', async () => {
+    await setGates({ tenantsBefore: false, tenantsAfter: false, earnestRegister: false, earnestRefund: true });
+    const room = await createRoom('approve-partial');
+    const deposit = await registerDeposit(room.roomId, '1000.00');
+    const depositBillId = deposit.billId!;
+    await setBillRealAmount(depositBillId, '1000.00');
+
+    const contractId = await createPendingContract(room, {
+      rentPrice: '300.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+
+    const firstSubmit = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '200.00',
+      reason: `${TEST_PREFIX}批准退款先退200`,
+    });
+    expect(firstSubmit.status, JSON.stringify(firstSubmit.json)).toBe(200);
+    const firstApprove = await decide(firstSubmit.json.data.approvalId as string, 'APPROVE');
+    expect(firstApprove.status, JSON.stringify(firstApprove.json)).toBe(200);
+
+    let bill = await getBill(depositBillId);
+    expect(bill.billStatus).toBe('PENDING');
+    expect(bill.receivableAmount.toFixed(2)).toBe('800.00');
+    expect(bill.realAmount.toFixed(2)).toBe('1000.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+
+    const secondSubmit = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '500.00',
+      reason: `${TEST_PREFIX}批准退款再退500`,
+    });
+    expect(secondSubmit.status, JSON.stringify(secondSubmit.json)).toBe(200);
+    const secondApprove = await decide(secondSubmit.json.data.approvalId as string, 'APPROVE');
+    expect(secondApprove.status, JSON.stringify(secondApprove.json)).toBe(200);
+
+    bill = await getBill(depositBillId);
+    expect(bill.billStatus).toBe('SETTLED');
+    expect(bill.receivableAmount.toFixed(2)).toBe('300.00');
+    expect(bill.realAmount.toFixed(2)).toBe('1000.00');
+    expect(bill.debtAmount.toFixed(2)).toBe('0.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+    const contractRent = firstRentBill(await contractBillsOf(contractId));
+    expect(contractRent?.items.find((it) => it.level2Code === 'rent')?.earnestMoney.toFixed(2)).toBe('300.00');
+
+    const payables = (await depositBillsOf(room.roomId)).filter((b) => b.tradeDirection === 'PAYABLE');
+    expect(payables.map((b) => b.receivableAmount.toFixed(2)).sort()).toEqual(['200.00', '500.00']);
   });
 
   it('批准退款按审批时的真实可退额重新核对：提交后被抵扣的金额不得照样付', async () => {
