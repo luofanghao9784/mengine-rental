@@ -59,6 +59,7 @@ import { QftAddMemoDialog } from '@/components/qft/qft-add-memo-dialog';
 import { QftQuickAccountingDialog } from '@/components/qft/qft-quick-accounting-dialog';
 import { CleaningRegisterDialog, VacantRepairDialog } from '@/components/work-orders/work-order-create-forms';
 import { buildExtendFormFromContract, buildRenewFormFromContract } from '@/lib/room-contract-renew-form';
+import { resolveInitialRefundDepositAmount } from './refund-deposit-default';
 import {
   resolveQftRentColumns,
   type QftRentColumnDef,
@@ -1461,6 +1462,10 @@ export function PropertyContent() {
       setModalError('未找到当前定金应收，请刷新房间列表后重新打开退款表单');
       return;
     }
+    if (!refundDepositForm.refundAmount.trim()) {
+      setModalError('请填写应退定金金额');
+      return;
+    }
     try {
       const res = await apiRequest<{ mode: 'PENDING_APPROVAL' | 'DIRECT_REFUNDED'; approvalId?: string | null }>(
         `/api/v1/rooms/${refundDepositRoom.id}/refund-deposit`,
@@ -1764,10 +1769,8 @@ export function PropertyContent() {
         setAddDepositRoom(targetRoom);
         break;
       case 'refund_deposit': {
-        const candidateAmt =
-          targetRoom.earnestAmount && !String(targetRoom.earnestAmount).includes('*')
-            ? targetRoom.earnestAmount
-            : '1000.00';
+        // 遮罩或无当前定金时留空，不用固定金额顶替真实可退额；服务端再按真实数据校验。
+        const candidateAmt = resolveInitialRefundDepositAmount(targetRoom.earnestAmount);
         setRefundDepositForm({
           earnestBillId: targetRoom.earnestBillId ?? '',
           refundAmount: candidateAmt,

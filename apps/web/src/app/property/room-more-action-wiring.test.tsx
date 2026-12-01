@@ -13,6 +13,7 @@ import {
   type QftRoomMoreAction,
   QftRoomMoreMenuGroups,
 } from '@/components/qft/qft-room-more-menu';
+import { resolveInitialRefundDepositAmount } from './refund-deposit-default';
 
 const PAGE_SOURCE = readFileSync(path.join(__dirname, 'property-rent-list-inner.tsx'), 'utf8');
 const OPTIONS = { canEditSalesman: true, canDeleteRoom: true };
@@ -102,6 +103,16 @@ describe('房间「更多」菜单 action 接线', () => {
     expect(openBody).toContain('earnestBillId: targetRoom.earnestBillId');
     expect(PAGE_SOURCE).toContain('earnestBillId: refundDepositForm.earnestBillId');
     expect(PAGE_SOURCE).toContain('refundAmount: normalizeMoneyInput(refundDepositForm.refundAmount)');
+  });
+
+  it('金额遮罩时退款表单不默认 1000.00，也不用 0 顶替真实可退额', () => {
+    const openBody = caseBodyThroughBreak('refund_deposit');
+    expect(openBody).toContain('resolveInitialRefundDepositAmount(targetRoom.earnestAmount)');
+    expect(openBody).not.toContain('1000.00');
+    expect(resolveInitialRefundDepositAmount('***')).toBe('');
+    expect(resolveInitialRefundDepositAmount(null)).toBe('');
+    expect(resolveInitialRefundDepositAmount(undefined)).toBe('');
+    expect(resolveInitialRefundDepositAmount('1000.00')).toBe('1000.00');
   });
 
   it('旧版房间详情的 transfer 入口与 sublease 共用转租办理分支', () => {

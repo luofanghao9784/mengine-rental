@@ -9,13 +9,14 @@ import { RegisterTenantModal } from './register-tenant-modal';
 
 const queryState = vi.hoisted(() => ({
   defaultSets: {} as Record<string, unknown>,
+  precheckOverride: null as Record<string, unknown> | null,
 }));
 
 vi.mock('@tanstack/react-query', () => ({
   useQueryClient: () => ({ invalidateQueries: async () => undefined }),
   useQuery: (options: { queryKey?: unknown[] }) => {
     if (options.queryKey?.[0] === 'room-sign-precheck') {
-      return { data: precheckFixture(), refetch: async () => undefined };
+      return { data: queryState.precheckOverride ?? precheckFixture(), refetch: async () => undefined };
     }
     if (options.queryKey?.[0] === 'leasing-default-sets') {
       return { data: queryState.defaultSets };
@@ -202,6 +203,7 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
       close: { configurable: true, value: vi.fn() },
     });
     queryState.defaultSets = {};
+    queryState.precheckOverride = null;
     vi.mocked(apiRequest).mockReset();
     vi.mocked(apiRequest).mockImplementation(async (path: string) => {
       if (String(path).includes('/contracts/preview-bills')) return ok(previewFixture);
@@ -427,5 +429,64 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
       .filter((el) => (el.querySelector('input') as HTMLInputElement).checked)
       .map((el) => el.textContent?.trim());
     expect(checked).toEqual(['总水表底数']);
+  });
+
+  it.each([
+    { label: '签前驳回后抵扣剩余 700 元', billStatus: 'PENDING', paid: '1000.00', deductible: '700.00', due: '300.00' },
+    { label: '未收款定金标记坏账后应收 1000 元', billStatus: 'BAD_DEBT', paid: '0.00', deductible: '0.00', due: '1000.00' },
+  ])('不规则分期核对账单：$label', async ({ billStatus, paid, deductible, due }) => {
+    queryState.precheckOverride = {
+      ...precheckFixture(),
+      pricingAmount: '0.00',
+      availableDeposits: [
+        {
+          id: 'earnest-1',
+          billCode: 'ZD-DJ-1',
+          customerName: '测试-勿用 定金客',
+          amount: '1000.00',
+          paidAmount: paid,
+          refundableAmount: deductible,
+          billStatus,
+          helperMemberId: null,
+        },
+      ],
+    };
+    renderModal();
+    fillBasicIdentity({ idCard: '11010519491231002X' });
+
+    const deductLabel = Array.from(container.querySelectorAll('label')).find((el) =>
+      el.textContent?.includes('自动抵扣定金'),
+    );
+    expect(deductLabel).toBeTruthy();
+    expect((deductLabel?.querySelector('input') as HTMLInputElement).checked).toBe(true);
+
+    const irregularLabel = Array.from(container.querySelectorAll('label')).find((el) =>
+      el.textContent?.includes('不规则分期'),
+    );
+    expect(irregularLabel).toBeTruthy();
+    await act(async () => {
+      (irregularLabel?.querySelector('input') as HTMLInputElement).click();
+    });
+
+    await clickButton(container, '+ 添加期次');
+    const heading = Array.from(container.querySelectorAll('span')).find(
+      (el) => el.textContent?.trim() === '自定义不规则分期收款计划',
+    );
+    const amountInput = Array.from(heading?.parentElement?.parentElement?.querySelectorAll('input') ?? []).find(
+      (el) => el.type !== 'date',
+    );
+    expect(amountInput).toBeTruthy();
+    setNativeValue(amountInput as HTMLInputElement, '1000.00');
+
+    await clickButton(container, '核对账单');
+    expect(container.textContent).toContain(`定金抵扣：¥${deductible}`);
+    const firstStageRow = Array.from(container.querySelectorAll('tbody tr')).find((row) =>
+      row.textContent?.includes('第 1 期'),
+    );
+    const cells = Array.from(firstStageRow?.querySelectorAll('td') ?? []).map((cell) => cell.textContent?.trim());
+    expect(cells[3]).toBe('¥1000.00');
+    expect(cells[4]).toBe('¥0.00');
+    expect(cells[5]).toBe(`-¥${deductible}`);
+    expect(cells[6]).toBe(`¥${due}`);
   });
 });
