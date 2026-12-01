@@ -1276,3 +1276,57 @@ describe('储备房源编辑业主姓名中的普通空格', () => {
     }
   });
 });
+
+describe('储备房源业主姓氏拒绝含空格的掩码写回', () => {
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let headers: { authorization: string };
+  const url = '/api/v1/crm/reserve-housings';
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    headers = { authorization: `Bearer ${login.json().data.tokens.accessToken}` };
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('拒绝银行卡与旧电话掩码并保留原业主姓氏', async () => {
+    const ownerSurname = '王 小明';
+    const created = await app.inject({
+      method: 'POST', url, headers,
+      payload: {
+        storeId: DEMO_IDS.storePudong,
+        businessType: 'WHOLE',
+        propertyAddress: `测试-勿用 掩码写回 ${randomUUID()}`,
+        ownerSurname,
+      },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json().data as { id: string };
+    try {
+      for (const maskedName of ['**** **** **** 1234', '13 ****0000']) {
+        const rejected = await app.inject({
+          method: 'PATCH', url: `${url}/${id}`, headers, payload: { ownerSurname: maskedName },
+        });
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        const row = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.reserveHousing.findUniqueOrThrow({ where: { id }, select: { ownerSurname: true } }),
+        );
+        expect(row.ownerSurname).toBe(ownerSurname);
+      }
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveHousing.delete({ where: { id } }));
+    }
+  });
+});

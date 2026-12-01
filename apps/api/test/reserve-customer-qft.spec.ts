@@ -3082,3 +3082,99 @@ describe('储备客源编辑拒绝控制字符和拆开的掩码', () => {
     }
   });
 });
+
+describe('储备客源编辑保护历史原号与姓名', () => {
+  const url = '/api/v1/crm/reserve-customers';
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let headers: { authorization: string };
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { account: 'agent@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    headers = { authorization: `Bearer ${login.json().data.tokens.accessToken}` };
+    const tenant = await resolveTenantFromBearer(prisma, headers.authorization, randomUUID());
+    expect(tenant).toMatchObject({ memberId: DEMO_IDS.memberAlphaAgent, isSuperManager: false });
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('有编辑权限的业务员提交需规范化的历史号时，命中与不命中返回相同的错误', async () => {
+    const suffix = String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
+    const phone = `1390${suffix}`;
+    const otherPhone = `1391${suffix}`;
+    const clientSurname = '测试-勿用 王小明';
+    const created = await app.inject({
+      method: 'POST', url, headers,
+      payload: { storeId: DEMO_IDS.storePudong, clientSurname, phone },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json().data as { id: string };
+    try {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveCustomer.update({ where: { id }, data: { phoneDedupeKey: null } }),
+      );
+      const readPhone = () => prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveCustomer.findUniqueOrThrow({
+          where: { id },
+          select: { phoneEncrypted: true, phoneHash: true, phoneMasked: true, phoneDedupeKey: true },
+        }),
+      );
+      const before = await readPhone();
+      expect(before.phoneMasked).toBe(maskPhone(otherPhone));
+      const patch = (payload: Record<string, string>) =>
+        app.inject({ method: 'PATCH', url: `${url}/${id}`, headers, payload });
+      const validEdit = await patch({ remark: '测试-勿用 更新备注' });
+      expect(validEdit.statusCode, validEdit.body).toBe(200);
+
+      for (const format of [(value: string) => ` ${value} `, (value: string) => `${value}\u2060`]) {
+        const match = await patch({ phone: format(phone) });
+        const miss = await patch({ phone: format(otherPhone) });
+        expect([match.statusCode, miss.statusCode], `${match.body}\n${miss.body}`).toEqual([400, 400]);
+        expect(match.json().error).toEqual({
+          code: 'VALIDATION_ERROR',
+          message: '联系电话含不支持的空白或不可见字符，请重新输入',
+        });
+        expect(miss.json().error).toEqual(match.json().error);
+        expect(await readPhone()).toStrictEqual(before);
+      }
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveCustomer.delete({ where: { id } }));
+    }
+  });
+
+  it('拒绝将含普通空格的银行卡或旧电话掩码写入客户姓名', async () => {
+    const phone = `139${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
+    const clientSurname = '王 小明';
+    const created = await app.inject({
+      method: 'POST', url, headers,
+      payload: { storeId: DEMO_IDS.storePudong, clientSurname, phone },
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const { id } = created.json().data as { id: string };
+    try {
+      for (const maskedName of ['**** **** **** 1234', '13 ****0000']) {
+        const rejected = await app.inject({
+          method: 'PATCH', url: `${url}/${id}`, headers, payload: { clientSurname: maskedName },
+        });
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        const row = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.reserveCustomer.findUniqueOrThrow({ where: { id }, select: { clientSurname: true } }),
+        );
+        expect(row.clientSurname).toBe(clientSurname);
+      }
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveCustomer.delete({ where: { id } }));
+    }
+  });
+});

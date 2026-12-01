@@ -282,7 +282,9 @@ export function RbacEmployeesTab({
         method: 'PATCH',
         body: {
           ...(editForm.realName !== editDetail?.displayName ? { realName: editForm.realName } : {}),
-          ...(editForm.phone && editForm.phone !== editDetail?.phone ? { phone: editForm.phone } : {}),
+          ...(editForm.phone && !editForm.phone.includes('*') && editForm.phone !== editDetail?.phone
+            ? { phone: editForm.phone }
+            : {}),
           ...(editForm.idCardNumber.trim() ? { idCardNumber: editForm.idCardNumber.trim() } : {}),
           departmentId: editForm.departmentId || null,
           infoCardNo: editForm.infoCardNo || null,

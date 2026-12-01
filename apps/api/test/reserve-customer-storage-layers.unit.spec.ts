@@ -611,3 +611,25 @@ describe('储备客源编辑姓名中的普通空格', () => {
     expect(withTenant).not.toHaveBeenCalled();
   });
 });
+
+describe('储备客源编辑保护历史原号与姓名掩码', () => {
+  it.each([' 13900001234 ', ' 13900011234 ', '13900001234\u2060', '13900011234\u2060'])(
+    '业务员提交需要规范化的历史号 %j 时，在查询前返回统一错误',
+    async (phone) => {
+      const withTenant = vi.fn();
+      const service: CrmService = Object.assign(Object.create(CrmService.prototype), { prisma: { withTenant } });
+      await expect(service.updateReserveCustomer(TENANT, 'customer-id', { phone })).rejects.toMatchObject({
+        status: 400,
+        errorCode: ERROR_CODES.VALIDATION_ERROR,
+        message: '联系电话含不支持的空白或不可见字符，请重新输入',
+      });
+      expect(withTenant).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['**** **** **** 1234', '13 ****0000'])('合约拒绝含普通空格的姓名掩码 %j', (clientSurname) => {
+    const parsed = UpdateReserveCustomerRequestSchema.safeParse({ clientSurname });
+    expect(parsed.error?.issues).toMatchObject([{ path: ['clientSurname'], message: '客户姓名为脱敏占位，不能写回' }]);
+    expect(reserveCustomerUpdateHasForbiddenStorage({ clientSurname })).toBe(true);
+  });
+});

@@ -1701,3 +1701,72 @@ describe('M3 Leasing Submenus Backend Parity (F10 + F11 + FORCE RLS + RBAC + PII
     });
   });
 });
+
+describe('供应商联系人和工人姓名拒绝含空格的掩码写回', () => {
+  let app: NestFastifyApplication;
+  let prisma: TenantPrismaService;
+  let headers: { authorization: string };
+  const url = '/api/v1/suppliers';
+
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    prisma = app.get(TenantPrismaService);
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { account: 'admin@demo.local', password: 'DemoPass123!', companyId: DEMO_IDS.companyAlpha },
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    headers = { authorization: `Bearer ${login.json().data.tokens.accessToken}` };
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('PATCH 和 PUT 拒绝银行卡与旧电话掩码并保留原联系人与工人姓名', async () => {
+    const contactName = '王 小明';
+    const workerName = '李 小明';
+    const supplier = await app.inject({
+      method: 'POST', url, headers,
+      payload: { supplierName: `测试-勿用 掩码写回 ${randomUUID()}`, contactName, contactPhone: '13812340000' },
+    });
+    expect(supplier.statusCode, supplier.body).toBe(201);
+    const { id: supplierId } = supplier.json().data as { id: string };
+    const supplierUrl = `${url}/${supplierId}`;
+    try {
+      const worker = await app.inject({
+        method: 'POST', url: `${supplierUrl}/workers`, headers,
+        payload: { supplierId, workerName, workerPhone: '13856780000' },
+      });
+      expect(worker.statusCode, worker.body).toBe(201);
+      const { id: workerId } = worker.json().data as { id: string };
+      for (const method of ['PATCH', 'PUT'] as const) {
+        for (const maskedName of ['**** **** **** 1234', '13 ****0000']) {
+          const contactEdit = await app.inject({
+            method, url: supplierUrl, headers, payload: { contactName: maskedName },
+          });
+          expect(contactEdit.statusCode, contactEdit.body).toBe(400);
+          const workerEdit = await app.inject({
+            method, url: `${supplierUrl}/workers/${workerId}`, headers, payload: { workerName: maskedName },
+          });
+          expect(workerEdit.statusCode, workerEdit.body).toBe(400);
+          const row = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+            tx.supplier.findUniqueOrThrow({
+              where: { id: supplierId },
+              select: { contactName: true, workers: { where: { id: workerId }, select: { workerName: true } } },
+            }),
+          );
+          expect(row).toStrictEqual({ contactName, workers: [{ workerName }] });
+        }
+      }
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.supplierWorker.deleteMany({ where: { supplierId } });
+        await tx.supplier.delete({ where: { id: supplierId } });
+      });
+    }
+  });
+});

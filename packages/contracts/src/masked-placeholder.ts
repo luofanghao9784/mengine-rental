@@ -42,7 +42,7 @@ export function hasUnsupportedContactUpdateCharacters(value: string): boolean {
 export function contactNameUpdateError(value: string, fieldName: string): string | undefined {
   const visible = value.replace(UNSUPPORTED_CONTACT_CHARACTERS, '');
   if (visible === '') return `${fieldName}不能只包含空白字符`;
-  if (isMaskedPlaceholder(visible)) return `${fieldName}为脱敏占位，不能写回`;
+  if (isMaskedPlaceholder(value) || isMaskedPlaceholder(visible)) return `${fieldName}为脱敏占位，不能写回`;
   if (
     value.startsWith(' ') ||
     value.endsWith(' ') ||

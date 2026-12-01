@@ -1512,9 +1512,14 @@ export class CrmService {
       const phoneStorageValue = normalizeReserveCustomerStorageCompareValue(input.phone);
       const message = reserveCustomerPhoneUpdateError(input.phone, phoneStorageValue);
       if (message) throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, message);
+      const requiresLegacyMatch = input.phone !== phoneStorageValue;
+      // 历史原号比对和精确查号使用同一超管权限，普通员工在查询前统一拒绝。
+      if (requiresLegacyMatch && !tenant.isSuperManager) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, UNSUPPORTED_PHONE_UPDATE_MESSAGE);
+      }
       submittedPhone = {
         ...reserveCustomerPhone(input.phone, phoneStorageValue),
-        requiresLegacyMatch: input.phone !== phoneStorageValue,
+        requiresLegacyMatch,
       };
     }
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
