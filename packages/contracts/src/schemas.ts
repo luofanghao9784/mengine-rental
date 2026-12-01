@@ -211,6 +211,7 @@ export const CreateMemberRequestSchema = z.object({
 });
 export const ResignTransferRequestSchema = z.object({
   successorMemberId: uuidSchema,
+  workOrderStoreSuccessors: z.record(uuidSchema, uuidSchema).optional(),
   leaveDate: dateStringSchema,
   leaveReason: z.string().max(255).nullable().optional(),
 });
@@ -831,18 +832,20 @@ export const CreateWorkOrderRequestSchema = z.object({
   kind: WorkOrderKindSchema.default('REPAIR'),
   source: WorkOrderSourceSchema.default('PC'),
   categoryCode: z.string().max(64).nullable().optional(),
+  repairItemLabel: z.string().max(80).nullable().optional(),
+  timeSlot: z.string().max(32).nullable().optional(),
   description: z.string().min(2).max(2000),
   expectedVisitAt: z.string().datetime().nullable().optional(),
   directEnterRepair: z.boolean().default(false),
   responsibility: WorkOrderResponsibilitySchema.default('COMPANY'),
   collectCost: decimalMoneySchema.default('0.00'),
   partsCost: decimalMoneySchema.default('0.00'),
+  assigneeMemberId: uuidSchema.nullable().optional(),
   butlerMemberId: uuidSchema.nullable().optional(),
 });
 export const UpdateWorkOrderRequestSchema = z.object({
   roomId: uuidSchema.optional(),
   kind: WorkOrderKindSchema.optional(),
-  source: WorkOrderSourceSchema.optional(),
   categoryCode: z.string().max(64).nullable().optional(),
   description: z.string().min(2).max(2000).optional(),
   expectedVisitAt: z.string().datetime().nullable().optional(),
@@ -864,9 +867,10 @@ export const TransitionWorkOrderRequestSchema = z.object({
   tenantCommentText: z.string().max(500).nullable().optional(),
   version: z.number().int().min(1),
 });
+export const workOrderTradeDateSchema = z.string().date();
 export const PostWorkOrderToFinanceRequestSchema = z.object({
   feeSubjectId: uuidSchema.optional(),
-  tradeDate: dateStringSchema.optional(),
+  tradeDate: workOrderTradeDateSchema.optional(),
   version: z.number().int().min(1),
 });
 export const CreateWeChatComplainRequestSchema = z.object({

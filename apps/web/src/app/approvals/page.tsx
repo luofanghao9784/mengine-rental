@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell, Check, CheckCircle2, Settings2, X } from 'lucide-react';
 import { AUTH_CODES } from '@mengine/contracts';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { AppShell } from '@/components/app-shell';
 import { useAuth } from '@/components/auth-provider';
 import { MwSelect } from '@/components/mw-select';
@@ -124,7 +125,12 @@ function extractSnapshotSummary(a: ApprovalRow) {
     s.amount ??
     s.expectedPrice ??
     s.totalValue;
-  const amount = amtRaw !== undefined && amtRaw !== null && String(amtRaw) !== '' ? `¥${amtRaw}` : '—';
+  const amount =
+    amtRaw !== undefined && amtRaw !== null && String(amtRaw) !== ''
+      ? String(amtRaw) === REDACTED_MONEY
+        ? REDACTED_MONEY
+        : `¥${amtRaw}`
+      : '—';
 
   const businessType =
     typeof s.businessType === 'string' ? BUSINESS_TYPE_LABELS[s.businessType] || s.businessType : '—';

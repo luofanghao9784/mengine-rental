@@ -1,8 +1,9 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import { IotRoomMeterLink } from '@/components/iot/iot-room-meter-link';
 import { QftPagination } from '@/components/qft-pagination';
+import { CleaningRegisterDialog, VacantRepairDialog } from '@/components/work-orders/work-order-create-forms';
 
 /**
  * 房间详情 · 维修/保洁/代金券/修改/带看/水电记录 tab（batch-B 第 5 节已采）。
@@ -113,9 +114,10 @@ export const QFT_METER_FOOTER_ITEMS = [
   '余额：0元',
 ] as const;
 
-/** 未采到表单/内部页的入口，统一保持待采集禁用。 */
-export const QFT_REPAIR_PENDING_ENTRIES = ['空置维修'] as const;
-export const QFT_CLEANING_PENDING_ENTRIES = ['登记保洁'] as const;
+/** 房间详情已接通的维修/保洁登记入口（batch-E 9.4 补采）。 */
+export const QFT_REPAIR_ENTRY_LABELS = ['空置维修'] as const;
+export const QFT_CLEANING_ENTRY_LABELS = ['登记保洁'] as const;
+/** 仍未采到表单/内部页的入口，统一保持待采集禁用。 */
 export const QFT_VIEWING_PENDING_ENTRIES = ['当前空置带看分析'] as const;
 
 export const QFT_AUDIT_FILTER_LABELS = ['操作类型', '时间段'] as const;
@@ -241,13 +243,41 @@ function RecordsPagination({
   );
 }
 
-export function QftRepairsPanel({ total }: { total: number }) {
+function EntryButton({ label, actionKey, onClick }: { label: string; actionKey: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      data-qft-records-action={actionKey}
+      onClick={onClick}
+      className="mw-btn-secondary px-3 py-1 text-[12px]"
+    >
+      {label}
+    </button>
+  );
+}
+
+export function QftRepairsPanel({
+  total,
+  roomId,
+  storeId,
+  canManage = true,
+  onCreated,
+}: {
+  total: number;
+  roomId: string;
+  storeId?: string;
+  canManage?: boolean;
+  onCreated?: () => void;
+}) {
+  const [formOpen, setFormOpen] = useState(false);
   return (
     <div className="space-y-3" data-qft-records-panel="repairs">
       <div className="flex justify-end">
-        {QFT_REPAIR_PENDING_ENTRIES.map((entry) => (
-          <PendingActionButton key={entry} label={entry} actionKey={entry} />
-        ))}
+        {canManage
+          ? QFT_REPAIR_ENTRY_LABELS.map((entry) => (
+              <EntryButton key={entry} label={entry} actionKey={entry} onClick={() => setFormOpen(true)} />
+            ))
+          : null}
       </div>
       <RecordsTable
         panelKey="repairs"
@@ -256,17 +286,42 @@ export function QftRepairsPanel({ total }: { total: number }) {
         minWidthClass="min-w-[1500px]"
       />
       <RecordsPagination panelKey="repairs" total={total} />
+      {formOpen && (
+        <VacantRepairDialog
+          roomId={roomId}
+          storeId={storeId ?? ''}
+          onClose={() => setFormOpen(false)}
+          onCreated={() => {
+            onCreated?.();
+          }}
+        />
+      )}
     </div>
   );
 }
 
-export function QftCleaningsPanel({ total }: { total: number }) {
+export function QftCleaningsPanel({
+  total,
+  roomId,
+  storeId,
+  canManage = true,
+  onCreated,
+}: {
+  total: number;
+  roomId: string;
+  storeId?: string;
+  canManage?: boolean;
+  onCreated?: () => void;
+}) {
+  const [formOpen, setFormOpen] = useState(false);
   return (
     <div className="space-y-3" data-qft-records-panel="cleanings">
       <div className="flex justify-end">
-        {QFT_CLEANING_PENDING_ENTRIES.map((entry) => (
-          <PendingActionButton key={entry} label={entry} actionKey={entry} />
-        ))}
+        {canManage
+          ? QFT_CLEANING_ENTRY_LABELS.map((entry) => (
+              <EntryButton key={entry} label={entry} actionKey={entry} onClick={() => setFormOpen(true)} />
+            ))
+          : null}
       </div>
       <RecordsTable
         panelKey="cleanings"
@@ -275,6 +330,16 @@ export function QftCleaningsPanel({ total }: { total: number }) {
         minWidthClass="min-w-[1420px]"
       />
       <RecordsPagination panelKey="cleanings" total={total} />
+      {formOpen && (
+        <CleaningRegisterDialog
+          roomId={roomId}
+          storeId={storeId ?? ''}
+          onClose={() => setFormOpen(false)}
+          onCreated={() => {
+            onCreated?.();
+          }}
+        />
+      )}
     </div>
   );
 }

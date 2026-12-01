@@ -57,6 +57,7 @@ import { QftAddDepositDialog } from '@/components/qft/qft-add-deposit-dialog';
 import { QftAddFollowUpDialog } from '@/components/qft/qft-add-follow-up-dialog';
 import { QftAddMemoDialog } from '@/components/qft/qft-add-memo-dialog';
 import { QftQuickAccountingDialog } from '@/components/qft/qft-quick-accounting-dialog';
+import { CleaningRegisterDialog, VacantRepairDialog } from '@/components/work-orders/work-order-create-forms';
 import { buildExtendFormFromContract, buildRenewFormFromContract } from '@/lib/room-contract-renew-form';
 import {
   mergeSavedColumnConfig,
@@ -292,6 +293,7 @@ export function PropertyRentListContent() {
 
 export function PropertyContent() {
   const { profile, hasPermission } = useAuth();
+  const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -659,14 +661,7 @@ export function PropertyContent() {
     Array<{ itemCode: string; itemName: string; quantity: number; unitValue: string; condition: string; isVerified: boolean }>
   >([]);
 
-  const [workOrderModal, setWorkOrderModal] = useState<{ room: RoomRow; kind: 'REPAIR' | 'CLEANING' } | null>(null);
-  const [woForm, setWoForm] = useState({
-    description: '',
-    responsibility: 'COMPANY' as 'COMPANY' | 'TENANT' | 'LANDLORD' | 'THIRD_PARTY',
-    directEnterRepair: true,
-    collectCost: '0.00',
-    partsCost: '0.00',
-  });
+  const [workOrderForm, setWorkOrderForm] = useState<{ room: RoomRow; kind: 'REPAIR' | 'CLEANING' } | null>(null);
 
   const [exchangeModalRoom, setExchangeModalRoom] = useState<RoomRow | null>(null);
   const [pendingCollectionFlow, setPendingCollectionFlow] = useState<{ flowName: string } | null>(null);
@@ -1309,32 +1304,6 @@ export function PropertyContent() {
     }
   };
 
-  const handleCreateRoomWorkOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!workOrderModal) return;
-    setModalError(null);
-    try {
-      await apiRequest('/api/v1/work-orders', {
-        method: 'POST',
-        body: {
-          storeId: workOrderModal.room.storeId,
-          roomId: workOrderModal.room.id,
-          kind: workOrderModal.kind,
-          source: 'PC',
-          description: woForm.description.trim(),
-          directEnterRepair: woForm.directEnterRepair,
-          responsibility: woForm.responsibility,
-          collectCost: normalizeMoneyInput(woForm.collectCost, '0.00'),
-          partsCost: normalizeMoneyInput(woForm.partsCost, '0.00'),
-        },
-      });
-      setWorkOrderModal(null);
-      setStatusNotice('已创建租后工单，可前往“维修保洁”模块跟踪派单完工与财务入账');
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
-  };
-
   const closePendingSublease = (notice: string) => {
     setSubleaseModalRoom(null);
     setStatusNotice(notice);
@@ -1709,24 +1678,10 @@ export function PropertyContent() {
         setDeliveryModalRoom(targetRoom);
         break;
       case 'repair':
-        setWoForm({
-          description: '',
-          responsibility: 'COMPANY',
-          directEnterRepair: true,
-          collectCost: '0.00',
-          partsCost: '0.00',
-        });
-        setWorkOrderModal({ room: targetRoom, kind: 'REPAIR' });
+        setWorkOrderForm({ room: targetRoom, kind: 'REPAIR' });
         break;
       case 'clean':
-        setWoForm({
-          description: '',
-          responsibility: 'COMPANY',
-          directEnterRepair: true,
-          collectCost: '0.00',
-          partsCost: '0.00',
-        });
-        setWorkOrderModal({ room: targetRoom, kind: 'CLEANING' });
+        setWorkOrderForm({ room: targetRoom, kind: 'CLEANING' });
         break;
       case 'quick_bill':
         setQuickAccountingRoom(targetRoom);
@@ -2923,8 +2878,12 @@ export function PropertyContent() {
                                           <button type="button" onClick={() => runRoomAction(r, 'renew')} className="rounded border border-[#bfd6ff] px-1.5 py-0.5 text-[10px] font-medium text-[#245ce5] hover:bg-[#e4eeff]">续</button>
                                         </>
                                       )}
-                                      <button type="button" onClick={() => runRoomAction(r, 'repair')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077] hover:bg-[#f2f5fb]">修</button>
-                                      <button type="button" onClick={() => runRoomAction(r, 'clean')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077] hover:bg-[#f2f5fb]">洁</button>
+                                      {canManageWorkOrders && (
+                                        <>
+                                          <button type="button" onClick={() => runRoomAction(r, 'repair')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077] hover:bg-[#f2f5fb]">修</button>
+                                          <button type="button" onClick={() => runRoomAction(r, 'clean')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077] hover:bg-[#f2f5fb]">洁</button>
+                                        </>
+                                      )}
                                     </div>
                                   </div>
                                 </div>
@@ -3005,8 +2964,12 @@ export function PropertyContent() {
                             ) : (
                               <button type="button" onClick={() => runRoomAction(r, 'tenant_bill')} className="rounded border border-[#bfd6ff] px-1.5 py-0.5 text-[10px] text-[#185bb1]">账</button>
                             )}
-                            <button type="button" onClick={() => runRoomAction(r, 'repair')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077]">修</button>
-                            <button type="button" onClick={() => runRoomAction(r, 'clean')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077]">洁</button>
+                            {canManageWorkOrders && (
+                              <>
+                                <button type="button" onClick={() => runRoomAction(r, 'repair')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077]">修</button>
+                                <button type="button" onClick={() => runRoomAction(r, 'clean')} className="rounded border border-[#dce4ec] px-1.5 py-0.5 text-[10px] text-[#526077]">洁</button>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -3584,6 +3547,7 @@ export function PropertyContent() {
           const groups = buildQftRoomMoreGroups(mr, {
             canEditSalesman: canEditSalesmanForBiz(mr.businessType),
             canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+            canManageWorkOrders,
           });
           return (
             <QftRowActionMenu
@@ -4592,51 +4556,29 @@ export function PropertyContent() {
           </div>
         )}
 
-        {/* Quick Repair/Clean Work Order Modal */}
-        {workOrderModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleCreateRoomWorkOrder(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">
-                {workOrderModal.kind === 'CLEANING' ? '登记保洁工单' : '登记维修工单'} — {workOrderModal.room.houseCode} · {workOrderModal.room.roomNumber}
-              </h3>
-              {renderModalError()}
-              <div>
-                <label className="text-[12px] font-medium text-[#526077]">工单问题描述</label>
-                <textarea required rows={3} placeholder="请描述故障或保洁需求" value={woForm.description} onChange={(e) => setWoForm({ ...woForm, description: e.target.value })} className="mt-1 w-full rounded-[8px] border border-[#dce4ec] p-2.5 text-[13px]" />
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">费用归属</label>
-                  <MwSelect
-                    size="md"
-                    value={woForm.responsibility}
-                    onChange={(e) => setWoForm({ ...woForm, responsibility: e.target.value as typeof woForm.responsibility })}
-                    className="mt-1 w-full"
-                  >
-                    <option value="COMPANY">公司承担</option>
-                    <option value="TENANT">租客承担</option>
-                    <option value="LANDLORD">房东承担</option>
-                  </MwSelect>
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">向租客收费</label>
-                  <input value={woForm.collectCost} onChange={(e) => setWoForm({ ...woForm, collectCost: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">配件成本</label>
-                  <input value={woForm.partsCost} onChange={(e) => setWoForm({ ...woForm, partsCost: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                </div>
-              </div>
-              <label className="flex items-center gap-2 text-[12px] text-[#4f5368]">
-                <input type="checkbox" checked={woForm.directEnterRepair} onChange={(e) => setWoForm({ ...woForm, directEnterRepair: e.target.checked })} />
-                允许师傅直接进门施工（无须租客在场，可下发一次性门锁密码）
-              </label>
-              <div className="flex justify-end gap-2 pt-1">
-                <button type="button" onClick={() => setWorkOrderModal(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
-                <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">派发工单</button>
-              </div>
-            </form>
-          </div>
+        {workOrderForm?.kind === 'REPAIR' && (
+          <VacantRepairDialog
+            roomId={workOrderForm.room.id}
+            storeId={workOrderForm.room.storeId}
+            roomLabel={`${workOrderForm.room.communityName} ${workOrderForm.room.doorNumber} · ${workOrderForm.room.roomNumber}`}
+            onClose={() => setWorkOrderForm(null)}
+            onCreated={(orderNo) => {
+              setStatusNotice(`已登记空置维修工单 ${orderNo}，可前往“维修保洁”模块跟踪派单完工与财务入账`);
+              void refreshRooms();
+            }}
+          />
+        )}
+        {workOrderForm?.kind === 'CLEANING' && (
+          <CleaningRegisterDialog
+            roomId={workOrderForm.room.id}
+            storeId={workOrderForm.room.storeId}
+            roomLabel={`${workOrderForm.room.communityName} ${workOrderForm.room.doorNumber} · ${workOrderForm.room.roomNumber}`}
+            onClose={() => setWorkOrderForm(null)}
+            onCreated={(orderNo) => {
+              setStatusNotice(`已登记保洁工单 ${orderNo}，可前往“维修保洁”模块跟踪派单完工与财务入账`);
+              void refreshRooms();
+            }}
+          />
         )}
 
         {/* Room Exchange Modal — 按第一轮「租客换房」已采字段校准，共用合同弹窗 */}

@@ -113,16 +113,21 @@ const REPAIR_EXPORT_COLUMNS: Array<[string, string]> = [
   ['责任归属', 'responsibilityLabel'],
   ['登记人', 'registrarLabel'],
   ['期望时间', 'expectedVisitAt'],
-  ['客户反馈', 'customerFeedback'],
+  ['客户电话', 'customerPhone'],
   ['维修人员', 'assigneeName'],
   ['任务领取', 'taskClaimLabel'],
   ['进展', 'progressLabel'],
   ['完成时间', 'completedAtLabel'],
   ['收租客费', 'collectCost'],
-  ['配件费', 'partsCost'],
-  ['是否交回', 'handbackLabel'],
-  ['完成结果', 'visitResultLabel'],
+  ['配件花费', 'partsCost'],
+  ['是否交差', 'handbackLabel'],
+  ['回访结果', 'visitResultLabel'],
   ['回访时间', 'visitRatingAt'],
+  ['审核入账', 'creditPostLabel'],
+  ['是否允许直接进门', 'allowDirectEnterLabel'],
+  ['派单人', 'dispatcherName'],
+  ['派单时间', 'dispatchedAt'],
+  ['工单管家', 'butlerName'],
 ];
 
 const CLEANING_EXPORT_COLUMNS: Array<[string, string]> = [
@@ -181,6 +186,15 @@ export class OperationsController {
   // ============================================================================
   // Omni-channel Work Orders (Repair / Cleaning / Patrol)
   // ============================================================================
+  @Get('work-orders/form-members')
+  @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
+  listWorkOrderFormMembers(
+    @CurrentTenant() tenant: TenantContext,
+    @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+  ) {
+    return this.operationsService.listWorkOrderFormMembers(tenant, storeId);
+  }
+
   @Get('work-orders/summary')
   @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
   getWorkOrderSummary(
@@ -386,6 +400,16 @@ export class OperationsController {
   @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
   async deleteWorkOrder(@CurrentTenant() tenant: TenantContext, @Param('orderId', ParseUUIDPipe) orderId: string) {
     await this.operationsService.deleteWorkOrder(tenant, orderId);
+  }
+
+  @Post('work-orders/:orderId/reissue-pre-audit')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE)
+  reissuePreAudit(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('orderId', ParseUUIDPipe) orderId: string,
+  ) {
+    return this.operationsService.reissuePreAudit(tenant, orderId);
   }
 
   @Post('work-orders/:orderId/transition')

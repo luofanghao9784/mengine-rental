@@ -1,3 +1,4 @@
+import { cancelRoomCreditPostApprovals } from '../../common/work-order-finance.helper';
 import { randomUUID } from 'node:crypto';
 import { HttpStatus } from '@nestjs/common';
 import {
@@ -3774,6 +3775,9 @@ export class PropertyRegistrationService {
 
   async updateHousingLandlord(tenant: TenantContext, housingId: string, rawInput: Record<string, unknown>) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      if (rawInput.doorNumber !== undefined) {
+        await tx.$queryRaw`SELECT id FROM housings WHERE id = ${housingId}::uuid FOR UPDATE`;
+      }
       const existing = await tx.housing.findFirst({
         where: { id: housingId, companyId: tenant.companyId, deletedAt: null },
         include: {
@@ -4331,6 +4335,18 @@ export class PropertyRegistrationService {
         where: { id: existing.id },
         data: updateData,
       });
+
+      // 门牌号变化会让待入账快照中的地址失效。审批回写会因地址不一致整笔回滚，
+      // 而入账接口原本又拒绝重发。这里在同一事务收结失效申请并把工单退回可重新申请，
+      // 既保留原工单，也允许按当前资料重新提交。
+      const doorNumberChanged =
+        rawInput.doorNumber !== undefined && String(rawInput.doorNumber).trim() !== (existing.doorNumber ?? '');
+      if (doorNumberChanged) {
+        // 已持有当前房源行锁（Level 1），再按 id 升序锁定房源下房间（Level 2），
+        // 然后进入工单锁与失效实例复核收结（Level 3），与换房、入账严格保持同一加锁顺序。
+        await tx.$queryRaw`SELECT "id" FROM "rooms" WHERE "housing_id" = ${existing.id}::uuid ORDER BY "id" FOR UPDATE`;
+        await cancelRoomCreditPostApprovals(tx, { room: { housingId: existing.id }, deletedAt: null });
+      }
 
       if (rawInput.butlerMemberId !== undefined) {
         const nextButlerId = (rawInput.butlerMemberId as string | null) ?? null;

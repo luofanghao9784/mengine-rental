@@ -1,6 +1,7 @@
 export interface QftRoomDetailModalData {
   modalTitle: string;
   roomId: string;
+  storeId: string;
   businessType: string;
   leaseState: string;
   tenantIntent: {

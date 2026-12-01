@@ -1,3 +1,4 @@
+import { cancelRoomCreditPostApprovals } from '../../common/work-order-finance.helper';
 import { HttpStatus } from '@nestjs/common';
 import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
 import { Prisma, type TenantTxClient } from '@mengine/database';
@@ -1357,12 +1358,16 @@ export class PropertyStaffService {
         };
 
         if (roomIds.length > 0) {
+          const movingOrders: Prisma.RepairWorkOrderWhereInput = {
+            roomId: { in: roomIds },
+            deletedAt: null,
+            orderStatus: { notIn: ['CLOSED_ARCHIVED', 'CANCELLED'] },
+          };
+          if (input.transferType === 1 && newStoreId !== input.beforeStoreId) {
+            await cancelRoomCreditPostApprovals(tx, { ...movingOrders, storeId: { not: newStoreId } });
+          }
           const woRes = await tx.repairWorkOrder.updateMany({
-            where: {
-              roomId: { in: roomIds },
-              deletedAt: null,
-              orderStatus: { notIn: ['CLOSED_ARCHIVED', 'CANCELLED'] },
-            },
+            where: movingOrders,
             data: { storeId: newStoreId, version: { increment: 1 } },
           });
           migratedWorkOrderCount = woRes.count;

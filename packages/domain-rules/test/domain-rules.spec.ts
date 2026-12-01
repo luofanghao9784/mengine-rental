@@ -93,6 +93,19 @@ describe('@mengine/domain-rules', () => {
     });
   });
 
+  it('门店审核开关覆盖小区与公司，同一规则的其它键继续继承', () => {
+    const entries = (['STORE', 'COMPANY', 'COMMUNITY'] as const).map((scopeType) => ({
+      scopeType, scopeId: scopeType, businessType: null, ruleKey: 'contract_gates',
+      rulePayload: { repairCreditPost: scopeType !== 'STORE', ...(scopeType === 'COMMUNITY' ? { repairPreAudit: true } : {}) },
+    }));
+    const [rule] = resolveEffectiveRules(entries, {
+      ruleDomain: 'AUDIT_GATE', companyId: 'COMPANY', communityId: 'COMMUNITY', storeId: 'STORE',
+    });
+    expect(rule.effectiveValue).toEqual({ repairCreditPost: false, repairPreAudit: true });
+    expect(rule.keySources).toEqual({ repairCreditPost: 'STORE', repairPreAudit: 'COMMUNITY' });
+    expect(rule.sourceScope).toBe('STORE');
+  });
+
   it('compiles 16-flag VisibleRangePolicy and strips unauthorized server fields cleanly', () => {
     const ctx = {
       memberId: 'm1',

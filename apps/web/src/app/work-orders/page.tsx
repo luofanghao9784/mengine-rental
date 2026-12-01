@@ -3,7 +3,7 @@
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Edit3, Plus, Trash2, X } from 'lucide-react';
+
 import { AUTH_CODES } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
@@ -13,18 +13,23 @@ import { MwSelect } from '@/components/mw-select';
 import { QftDetailModal } from '@/components/qft-detail-modal';
 import { CleaningTab } from '@/components/work-orders/cleaning-tab';
 import {
+  INITIAL_WORK_ORDER_MORE_FILTERS,
   RepairTab,
   WorkOrderAccessNotice,
   WorkOrderViewTabs,
+  dispatchAssigneePlaceholder,
+  initialDispatchAssigneeId,
   type WorkOrderFilterState,
+  type WorkOrderMoreFilterState,
   type WorkOrderPageTabId,
   type WorkOrderTableRow,
 } from '@/components/work-orders/repair-tab';
-import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { WorkOrderSettings } from '@/components/work-orders/work-order-settings';
+import { expectedVisitAtInputValue, expectedVisitAtSubmitValue } from '@/components/work-orders/work-order-edit-date';
+import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 import {
   CREDIT_POST_LABELS,
-  SHIFT_TYPE_LABELS,
   WORK_ORDER_KIND_LABELS,
   WORK_ORDER_RESPONSIBILITY_LABELS,
   WORK_ORDER_SOURCE_LABELS,
@@ -48,9 +53,13 @@ interface WorkOrderRow {
   orderStatus: string;
   dispatcherName: string | null;
   assigneeName: string | null;
+  assigneeMemberId?: string | null;
   confirmerName: string | null;
   butlerMemberId?: string | null;
   butlerName?: string | null;
+  preAuditApprovalId?: string | null;
+  preAuditApprovalVersion?: number | null;
+  preAuditReissueRequired?: boolean;
   responsibility: string;
   collectCost: string;
   partsCost: string;
@@ -102,27 +111,6 @@ function shownMoneyIsPositive(value: string): boolean {
   return moneyLiteralOrEmpty(value) !== '' && Number(value) > 0;
 }
 
-interface ShiftPlanRow {
-  id: string;
-  memberId: string | null;
-  staffName: string;
-  storeId: string | null;
-  shiftDate: string | null;
-  shiftType: 'MORNING' | 'AFTERNOON' | 'NIGHT' | 'FULL_DAY';
-  startTime: string;
-  endTime: string;
-  maxOrders: number;
-  workOrderKinds: string[];
-  isActive: boolean;
-  remark: string | null;
-  createdAt: string;
-}
-
-interface ShiftPlanListData {
-  summary: { total: number; activeCount: number; totalCapacity: number };
-  items: ShiftPlanRow[];
-}
-
 function WorkOrdersContent() {
   const { profile, hasPermission } = useAuth();
   const searchParams = useSearchParams();
@@ -140,13 +128,15 @@ function WorkOrdersContent() {
     categoryCode: '',
     doorNumber: '',
     keyword: '',
+    butlerMemberId: '',
   });
+  const [moreFilters, setMoreFilters] = useState<WorkOrderMoreFilterState>(INITIAL_WORK_ORDER_MORE_FILTERS);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
 
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<WorkOrderRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<WorkOrderRow | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -166,23 +156,9 @@ function WorkOrdersContent() {
   const [detailOrder, setDetailOrder] = useState<WorkOrderRow | null>(null);
   const [detailTab, setDetailTab] = useState<'info' | 'progress' | 'finance'>('info');
 
-  const [form, setForm] = useState({
-    storeId: '',
-    roomId: '',
-    kind: 'REPAIR' as 'REPAIR' | 'CLEANING' | 'PATROL',
-    source: 'PC' as 'PC' | 'APP' | 'WECHAT_TENANT',
-    butlerMemberId: '',
-    expectedVisitAt: '',
-    description: '',
-    directEnterRepair: false,
-    responsibility: 'COMPANY' as 'COMPANY' | 'TENANT' | 'LANDLORD' | 'THIRD_PARTY',
-    collectCost: '0.00',
-    partsCost: '0.00',
-  });
   const [editForm, setEditForm] = useState({
     roomId: '',
     kind: 'REPAIR' as 'REPAIR' | 'CLEANING' | 'PATROL',
-    source: 'PC' as 'PC' | 'APP' | 'WECHAT_TENANT',
     butlerMemberId: '',
     expectedVisitAt: '',
     description: '',
@@ -190,79 +166,85 @@ function WorkOrdersContent() {
     responsibility: 'COMPANY' as 'COMPANY' | 'TENANT' | 'LANDLORD' | 'THIRD_PARTY',
     collectCost: '0.00',
     partsCost: '0.00',
-  });
-
-  // Shift Plan states
-  const [shiftModalOpen, setShiftModalOpen] = useState(false);
-  const [editingShift, setEditingShift] = useState<ShiftPlanRow | null>(null);
-  const [shiftSaving, setShiftSaving] = useState(false);
-  const [deleteShiftTarget, setDeleteShiftTarget] = useState<ShiftPlanRow | null>(null);
-  const [shiftForm, setShiftForm] = useState({
-    memberId: '',
-    staffName: '',
-    storeId: '',
-    shiftDate: new Date().toISOString().slice(0, 10),
-    shiftType: 'FULL_DAY' as 'MORNING' | 'AFTERNOON' | 'NIGHT' | 'FULL_DAY',
-    startTime: '09:00',
-    endTime: '18:00',
-    maxOrders: '10',
-    workOrderKinds: ['REPAIR', 'CLEANING'] as string[],
-    isActive: true,
-    remark: '',
   });
 
   const listKind = pageTab === 'CLEANING' ? 'CLEANING' : 'REPAIR';
   const filterQuery = useMemo(() => {
     const params = new URLSearchParams();
-    if (pageTab !== 'SHIFTS') params.set('kind', listKind);
+    params.set('kind', listKind);
     if (filters.storeId) params.set('storeId', filters.storeId);
     if (filters.keyword.trim()) params.set('keyword', filters.keyword.trim());
     if (filters.statMonth) params.set('statMonth', filters.statMonth);
     if (filters.categoryCode.trim()) params.set('categoryCode', filters.categoryCode.trim());
     if (filters.doorNumber.trim()) params.set('doorNumber', filters.doorNumber.trim());
+    if (filters.butlerMemberId) params.set('butlerMemberId', filters.butlerMemberId);
     return params;
-  }, [filters, listKind, pageTab]);
+  }, [filters, listKind]);
 
   const { data: stores } = useWorkStores();
 
   const { data: members } = useQuery({
-    queryKey: ['wo-members', profile?.companyId],
+    queryKey: ['wo-members', profile?.companyId, filters.storeId],
     enabled: Boolean(profile),
-    queryFn: async () =>
-      (await apiRequest<Array<{ id: string; displayName: string; positionName: string }>>('/api/v1/org/members?pageSize=100'))
-        .data,
+    queryFn: async () => {
+      const query = filters.storeId ? `?storeId=${encodeURIComponent(filters.storeId)}` : '';
+      return (
+        await apiRequest<Array<{ id: string; displayName: string; positionName?: string }>>(
+          `/api/v1/work-orders/form-members${query}`,
+        )
+      ).data;
+    },
+  });
+
+  const { data: dispatchMembers } = useQuery({
+    queryKey: ['wo-dispatch-members', profile?.companyId, dispatchTarget?.storeId],
+    enabled: Boolean(profile && dispatchTarget?.storeId),
+    queryFn: async () => {
+      const query = dispatchTarget?.storeId ? `?storeId=${encodeURIComponent(dispatchTarget.storeId)}` : '';
+      return (
+        await apiRequest<Array<{ id: string; displayName: string }>>(
+          `/api/v1/work-orders/form-members${query}`,
+        )
+      ).data;
+    },
   });
 
   const { data: orderPage } = useQuery({
     queryKey: ['work-orders', profile?.companyId, filterQuery.toString(), page, pageSize],
-    enabled: Boolean(profile && pageTab !== 'SHIFTS'),
+    enabled: Boolean(profile),
     queryFn: async () =>
       apiRequest<WorkOrderRow[]>(`/api/v1/work-orders?${filterQuery.toString()}&page=${page}&pageSize=${pageSize}`),
   });
   const orders = orderPage?.data ?? [];
   const orderTotal = orderPage?.meta.pagination?.total ?? orders.length;
 
-  const { data: shiftPlansData } = useQuery({
-    queryKey: ['work-order-shift-plans', profile?.companyId],
-    enabled: Boolean(profile && pageTab === 'SHIFTS'),
-    queryFn: async () => (await apiRequest<ShiftPlanListData>('/api/v1/work-orders/shift-plans')).data,
+  const { data: communities } = useQuery({
+    queryKey: ['wo-communities', profile?.companyId],
+    enabled: Boolean(profile),
+    queryFn: async () =>
+      (
+        await apiRequest<Array<{ id: string; communityName: string; cityName?: string | null }>>(
+          '/api/v1/properties/communities',
+        )
+      ).data,
   });
 
   const resetFilters = () => {
-    setFilters({ statMonth: '', storeId: '', categoryCode: '', doorNumber: '', keyword: '' });
+    setFilters({ statMonth: '', storeId: '', categoryCode: '', doorNumber: '', keyword: '', butlerMemberId: '' });
+    setMoreFilters(INITIAL_WORK_ORDER_MORE_FILTERS);
     setPage(1);
   };
 
   const { data: summary } = useQuery({
     queryKey: ['work-orders-summary', profile?.companyId, filterQuery.toString()],
-    enabled: Boolean(profile && pageTab !== 'SHIFTS'),
+    enabled: Boolean(profile),
     queryFn: async () =>
       (await apiRequest<WorkOrderSummary>(`/api/v1/work-orders/summary?${filterQuery.toString()}`)).data,
   });
 
   const { data: rooms } = useQuery({
     queryKey: ['wo-rooms', profile?.companyId],
-    enabled: Boolean(profile && (createOpen || Boolean(editTarget))),
+    enabled: Boolean(profile && Boolean(editTarget)),
     queryFn: async () =>
       (
         await apiRequest<Array<{ id: string; storeId: string; houseCode: string; roomNumber: string; communityName?: string }>>(
@@ -271,61 +253,12 @@ function WorkOrdersContent() {
       ).data,
   });
 
-  const storeMap = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const s of stores ?? []) m.set(s.id, s.storeName);
-    return m;
-  }, [stores]);
-
   const refreshOrders = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['work-orders'] }),
       queryClient.invalidateQueries({ queryKey: ['work-orders-summary'] }),
-      queryClient.invalidateQueries({ queryKey: ['work-order-shift-plans'] }),
       queryClient.invalidateQueries({ queryKey: ['finance-bills'] }),
     ]);
-  };
-
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setModalError(null);
-    setErrorMsg(null);
-    const chosenRoom = rooms?.find((r) => r.id === form.roomId) || rooms?.[0];
-    if (!chosenRoom) {
-      setModalError('请先选择关联房源房间');
-      return;
-    }
-    try {
-      await apiRequest('/api/v1/work-orders', {
-        method: 'POST',
-        body: {
-          storeId: chosenRoom.storeId,
-          roomId: chosenRoom.id,
-          kind: form.kind,
-          source: form.source,
-          description: form.description,
-          expectedVisitAt: form.expectedVisitAt ? new Date(form.expectedVisitAt).toISOString() : null,
-          directEnterRepair: form.directEnterRepair,
-          responsibility: form.responsibility,
-          butlerMemberId: form.butlerMemberId || null,
-          collectCost: normalizeMoneyInput(form.collectCost),
-          partsCost: normalizeMoneyInput(form.partsCost),
-        },
-      });
-      setCreateOpen(false);
-      setForm({
-        ...form,
-        description: '',
-        expectedVisitAt: '',
-        butlerMemberId: '',
-        collectCost: '0.00',
-        partsCost: '0.00',
-      });
-      setStatusNotice('已创建全渠道维修/保洁工单');
-      await refreshOrders();
-    } catch (err) {
-      setModalError((err as Error).message);
-    }
   };
 
   const handleUpdateOrder = async (e: React.FormEvent) => {
@@ -338,9 +271,8 @@ function WorkOrdersContent() {
         body: {
           roomId: editForm.roomId,
           kind: editForm.kind,
-          source: editForm.source,
           description: editForm.description,
-          expectedVisitAt: editForm.expectedVisitAt ? new Date(editForm.expectedVisitAt).toISOString() : null,
+          expectedVisitAt: expectedVisitAtSubmitValue(editForm.expectedVisitAt, editTarget.expectedVisitAt),
           directEnterRepair: editForm.directEnterRepair,
           responsibility: editForm.responsibility,
           butlerMemberId: editForm.butlerMemberId || null,
@@ -400,14 +332,36 @@ function WorkOrdersContent() {
     }
   };
 
-  const handleTransition = async (wo: WorkOrderRow, nextStatus: string) => {
+  const handleApprovePreAudit = async (wo: WorkOrderRow) => {
+    setErrorMsg(null);
+    if (!wo.preAuditApprovalId || wo.preAuditApprovalVersion == null) {
+      setErrorMsg('未找到待审批实例，请刷新后重试');
+      return;
+    }
+    try {
+      // 前置审核必须走统一审批决定，不能再用工单流转接口绕过 approval:business:decide。
+      await apiRequest(`/api/v1/approvals/${wo.preAuditApprovalId}/decision`, {
+        method: 'POST',
+        body: { decision: 'APPROVE', version: wo.preAuditApprovalVersion },
+      });
+      setDetailOrder(null);
+      setStatusNotice(`工单 ${wo.orderNo} 已审核通过`);
+      await refreshOrders();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleReissuePreAudit = async (wo: WorkOrderRow) => {
     setErrorMsg(null);
     try {
-      await apiRequest(`/api/v1/work-orders/${wo.id}/transition`, {
-        method: 'POST',
-        body: { nextStatus, version: wo.version },
-      });
-      setStatusNotice(`工单 ${wo.orderNo} 状态已推进`);
+      // 房源转店后旧店实例不能在新店决定；新店在原工单上重新发起前审。
+      const res = await apiRequest<{ approvalNo: string }>(
+        `/api/v1/work-orders/${wo.id}/reissue-pre-audit`,
+        { method: 'POST' },
+      );
+      setDetailOrder(null);
+      setStatusNotice(`工单 ${wo.orderNo} 已重新发起前审（${res.data.approvalNo}）`);
       await refreshOrders();
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -446,7 +400,8 @@ function WorkOrdersContent() {
         method: 'POST',
         body: {
           nextStatus: 'DISPATCHED',
-          assigneeMemberId: assigneeId || members?.[0]?.id || null,
+          // 未明确改选时不传执行人；有原执行人后端保留，没有时由当前操作者接单。
+          ...(assigneeId ? { assigneeMemberId: assigneeId } : {}),
           version: dispatchTarget.version,
         },
       });
@@ -491,113 +446,13 @@ function WorkOrdersContent() {
     }
   };
 
-  // Shift Plan Handlers
-  const openCreateShift = () => {
-    setEditingShift(null);
-    setModalError(null);
-    setShiftForm({
-      memberId: members?.[0]?.id || '',
-      staffName: members?.[0]?.displayName || '',
-      storeId: stores?.[0]?.id || '',
-      shiftDate: new Date().toISOString().slice(0, 10),
-      shiftType: 'FULL_DAY',
-      startTime: '09:00',
-      endTime: '18:00',
-      maxOrders: '10',
-      workOrderKinds: ['REPAIR', 'CLEANING'],
-      isActive: true,
-      remark: '',
-    });
-    setShiftModalOpen(true);
-  };
-
-  const openEditShift = (sp: ShiftPlanRow) => {
-    setEditingShift(sp);
-    setModalError(null);
-    setShiftForm({
-      memberId: sp.memberId || '',
-      staffName: sp.staffName,
-      storeId: sp.storeId || '',
-      shiftDate: sp.shiftDate || '',
-      shiftType: sp.shiftType,
-      startTime: sp.startTime,
-      endTime: sp.endTime,
-      maxOrders: String(sp.maxOrders),
-      workOrderKinds: sp.workOrderKinds?.length ? sp.workOrderKinds : ['REPAIR'],
-      isActive: sp.isActive,
-      remark: sp.remark || '',
-    });
-    setShiftModalOpen(true);
-  };
-
-  const handleSaveShift = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setModalError(null);
-    if (!shiftForm.staffName.trim()) {
-      setModalError('请填写排班员工姓名');
-      return;
-    }
-    setShiftSaving(true);
-    try {
-      const payload = {
-        memberId: shiftForm.memberId || null,
-        staffName: shiftForm.staffName.trim(),
-        storeId: shiftForm.storeId || null,
-        ...(shiftForm.shiftDate ? { shiftDate: shiftForm.shiftDate } : {}),
-        shiftType: shiftForm.shiftType,
-        startTime: shiftForm.startTime,
-        endTime: shiftForm.endTime,
-        maxOrders: Math.max(1, Number(shiftForm.maxOrders || 10)),
-        workOrderKinds: shiftForm.workOrderKinds.length > 0 ? shiftForm.workOrderKinds : ['REPAIR'],
-        isActive: shiftForm.isActive,
-        remark: shiftForm.remark.trim() || null,
-      };
-      if (editingShift) {
-        await apiRequest(`/api/v1/work-orders/shift-plans/${editingShift.id}`, {
-          method: 'PUT',
-          body: payload,
-        });
-        setStatusNotice(`已更新「${payload.staffName}」排班计划`);
-      } else {
-        await apiRequest('/api/v1/work-orders/shift-plans', {
-          method: 'POST',
-          body: payload,
-        });
-        setStatusNotice(`已新增「${payload.staffName}」排班计划`);
-      }
-      setShiftModalOpen(false);
-      await refreshOrders();
-    } catch (err) {
-      setModalError((err as Error).message);
-    } finally {
-      setShiftSaving(false);
-    }
-  };
-
-  const handleConfirmDeleteShift = async () => {
-    if (!deleteShiftTarget) return;
-    setModalError(null);
-    setDeleting(true);
-    try {
-      await apiRequest(`/api/v1/work-orders/shift-plans/${deleteShiftTarget.id}`, { method: 'DELETE' });
-      setStatusNotice(`已删除「${deleteShiftTarget.staffName}」的排班计划`);
-      setDeleteShiftTarget(null);
-      await refreshOrders();
-    } catch (err) {
-      setModalError((err as Error).message);
-    } finally {
-      setDeleting(false);
-    }
-  };
-
   const openEditOrder = (wo: WorkOrderRow) => {
     setModalError(null);
     setEditForm({
       roomId: wo.roomId,
       kind: wo.kind as typeof editForm.kind,
-      source: (wo.source === 'SYSTEM_AUTO' ? 'PC' : wo.source) as typeof editForm.source,
       butlerMemberId: wo.butlerMemberId || '',
-      expectedVisitAt: wo.expectedVisitAt ? wo.expectedVisitAt.slice(0, 16) : '',
+      expectedVisitAt: expectedVisitAtInputValue(wo.expectedVisitAt),
       description: wo.description,
       directEnterRepair: wo.directEnterRepair,
       responsibility: wo.responsibility as typeof editForm.responsibility,
@@ -607,35 +462,26 @@ function WorkOrdersContent() {
     setEditTarget(wo);
   };
 
-  const handleExportOrders = async () => {
-    setErrorMsg(null);
-    try {
-      const name = await apiDownloadFile(`/api/v1/work-orders/export?${filterQuery.toString()}`, '维修保洁.xlsx');
-      setStatusNotice(`已导出 ${name}`);
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    }
-  };
-
   const canManage = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
+  const canDecideApproval = hasPermission(AUTH_CODES.APPROVAL_BUSINESS_DECIDE);
 
   const orderTabProps = {
     rows: orders,
     stores: (stores ?? []).map((store) => ({ id: store.id, storeName: store.storeName })),
+    communities: communities ?? [],
+    members: (members ?? []).map((member) => ({ id: member.id, displayName: member.displayName })),
     filters,
     onFiltersChange: (next: WorkOrderFilterState) => {
       setFilters(next);
       setPage(1);
     },
+    moreFilters,
+    onMoreFiltersChange: (next: WorkOrderMoreFilterState) => {
+      setMoreFilters(next);
+      setPage(1);
+    },
     onReset: resetFilters,
-    onExport: () => {
-      void handleExportOrders();
-    },
-    onCreate: () => {
-      setModalError(null);
-      setForm((prev) => ({ ...prev, kind: listKind }));
-      setCreateOpen(true);
-    },
+    onOpenSettings: () => setSettingsOpen(true),
     canManage,
     selectedIds: selectedOrderIds,
     onToggleRow: (id: string, checked: boolean) => {
@@ -690,276 +536,39 @@ function WorkOrdersContent() {
       <div className="mw-saas-sheet">
         <h1 className="sr-only">维修保洁</h1>
 
-        <div className="mw-saas-sheet-toolbar">
-          <WorkOrderViewTabs
-            active={pageTab}
-            onChange={(id) => {
-              setPageTab(id);
-              setPage(1);
-              setSelectedOrderIds([]);
-            }}
+        {settingsOpen ? (
+          <WorkOrderSettings
+            stores={(stores ?? []).map((store) => ({ id: store.id, storeName: store.storeName }))}
+            onBack={() => setSettingsOpen(false)}
           />
-          {pageTab === 'SHIFTS' && canManage && (
-            <button type="button" onClick={openCreateShift} className="mw-btn mw-btn-primary">
-              <Plus className="h-3.5 w-3.5" />
-              新增排班
-            </button>
-          )}
-        </div>
-
-        {errorMsg && (
-          <div className="mx-4 mt-2.5 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-4 py-2 text-[12px] text-[#a43e42]">
-            {errorMsg}
-          </div>
-        )}
-        {statusNotice && (
-          <div className="mx-4 mt-2.5 rounded-[10px] border border-[#bfe5d2] bg-[#edf8f2] px-4 py-2 text-[12px] text-[#216c54]">
-            {statusNotice}
-          </div>
-        )}
-
-        {pageTab === 'SHIFTS' ? (
-          <>
-            <div className="mw-saas-sheet-filters text-[12px] tabular-nums">
-              <div className="flex flex-wrap items-center gap-3 text-[#526077]">
-                <span>
-                  排班计划总数：<strong className="text-[#191b2e]">{shiftPlansData?.summary?.total ?? 0}</strong>
-                </span>
-                <span>
-                  生效启用：<strong className="text-[#216c54]">{shiftPlansData?.summary?.activeCount ?? 0}</strong>
-                </span>
-                <span>
-                  总接单产能上限：<strong className="text-[#185bb1]">{shiftPlansData?.summary?.totalCapacity ?? 0} 单</strong>
-                </span>
-              </div>
-            </div>
-<div className="mw-saas-sheet-body">
-            <table className="mw-qft-table">
-              <thead>
-                <tr>
-                  <th>员工姓名</th>
-                  <th>所属门店</th>
-                  <th>排班日期</th>
-                  <th>班次</th>
-                  <th>工作时段</th>
-                  <th>接单上限</th>
-                  <th>负责工单类型</th>
-                  <th>状态</th>
-                  <th>备注</th>
-                  <th className="mw-qft-sticky-right">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(!shiftPlansData?.items || shiftPlansData.items.length === 0) ? (
-                  <tr>
-                    <td colSpan={10} className="px-4 py-12 text-center text-[#8b8fa3]">
-                      暂无维修保洁排班计划，点击右上角「新增排班计划」配置
-                    </td>
-                  </tr>
-                ) : (
-                  shiftPlansData.items.map((sp) => (
-                    <tr key={sp.id}>
-                      <td className="font-medium text-[#191b2e]">{sp.staffName}</td>
-                      <td className="text-[#4f5368]">{(sp.storeId && storeMap.get(sp.storeId)) || '全门店通用'}</td>
-                      <td className="font-mono text-[#647189] tabular-nums">{sp.shiftDate || '长期轮值'}</td>
-                      <td>
-                        <span className="rounded bg-[#e4eeff] px-2 py-0.5 text-[11px] font-medium text-[#185bb1]">
-                          {SHIFT_TYPE_LABELS[sp.shiftType] || sp.shiftType}
-                        </span>
-                      </td>
-                      <td className="font-mono text-[#191b2e] tabular-nums">
-                        {sp.startTime} ~ {sp.endTime}
-                      </td>
-                      <td className="font-mono font-semibold text-[#185bb1] tabular-nums">{sp.maxOrders} 单/班</td>
-                      <td>
-                        <div className="flex flex-wrap gap-1">
-                          {(sp.workOrderKinds ?? []).map((k) => (
-                            <span
-                              key={k}
-                              className="rounded border border-[#dce4ec] bg-[#f8fafc] px-1.5 py-0.5 text-[11px] text-[#4f5368]"
-                            >
-                              {WORK_ORDER_KIND_LABELS[k] || k}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] ${
-                            sp.isActive
-                              ? 'border-[#bfe5d2] bg-[#edf8f2] text-[#216c54]'
-                              : 'border-[#dce4ec] bg-[#f3f6fa] text-[#647189]'
-                          }`}
-                        >
-                          {sp.isActive ? '启用中' : '已停用'}
-                        </span>
-                      </td>
-                      <td className="max-w-[180px] truncate text-[#526077]">{sp.remark || '—'}</td>
-                      <td className="mw-qft-sticky-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          {canManage && (
-                            <button type="button" onClick={() => openEditShift(sp)} className="mw-qft-btn-view">
-                              <Edit3 className="h-3 w-3" /> 编辑
-                            </button>
-                          )}
-                          {canManage && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setModalError(null);
-                                setDeleteShiftTarget(sp);
-                              }}
-                              className="inline-flex h-[26px] items-center rounded-[5px] border border-[#f3c9cb] bg-[#fff6f5] px-2 text-[#a43e42] hover:bg-[#fee2e2]"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-          </>
-        ) : pageTab === 'CLEANING' ? (
-          <CleaningTab {...orderTabProps} />
         ) : (
-          <RepairTab {...orderTabProps} />
-        )}
-
-        {/* Create Work Order Modal */}
-        {createOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form
-              onSubmit={(e) => void handleCreate(e)}
-              className="w-full max-w-md space-y-3 rounded-[16px] border border-[#dce4ec] bg-white p-6 shadow-2xl"
-            >
-              <h3 className="text-[16px] font-semibold text-[#191b2e]">新建维修 / 保洁工单</h3>
-              <p className="text-[12px] text-[#8b8fa3]">新建表单待采集，当前沿用已有字段。</p>
-              {modalError && (
-                <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
-                  {modalError}
-                </div>
-              )}
-              <MwSelect
-                size="md"
-                value={form.roomId || rooms?.[0]?.id || ''}
-                onChange={(e) => setForm({ ...form, roomId: e.target.value })}
-                className="w-full"
-              >
-                {rooms?.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.communityName} · {r.houseCode} · {r.roomNumber}
-                  </option>
-                ))}
-              </MwSelect>
-              <div className="grid grid-cols-3 gap-2">
-                <MwSelect
-                  size="md"
-                  value={form.kind}
-                  onChange={(e) => setForm({ ...form, kind: e.target.value as typeof form.kind })}
-                  className="w-full"
-                >
-                  <option value="REPAIR">工程维修</option>
-                  <option value="CLEANING">保洁</option>
-                  <option value="PATROL">巡房</option>
-                </MwSelect>
-                <MwSelect
-                  size="md"
-                  value={form.source}
-                  onChange={(e) => setForm({ ...form, source: e.target.value as typeof form.source })}
-                  className="w-full"
-                >
-                  <option value="PC">PC后台</option>
-                  <option value="APP">管家App</option>
-                  <option value="WECHAT_TENANT">微信报修</option>
-                </MwSelect>
-                <MwSelect
-                  size="md"
-                  value={form.responsibility}
-                  onChange={(e) => setForm({ ...form, responsibility: e.target.value as typeof form.responsibility })}
-                  className="w-full"
-                >
-                  <option value="COMPANY">公司承担</option>
-                  <option value="TENANT">租客承担</option>
-                  <option value="LANDLORD">房东承担</option>
-                </MwSelect>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="text-[11px] text-[#526077]">工单管家（留空自动继承房源管家）</label>
-                  <MwSelect
-                    size="sm"
-                    value={form.butlerMemberId}
-                    onChange={(e) => setForm({ ...form, butlerMemberId: e.target.value })}
-                    className="mt-1 w-full"
-                  >
-                    <option value="">自动继承房间管家</option>
-                    {(members || []).map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName}
-                      </option>
-                    ))}
-                  </MwSelect>
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#526077]">预约上门时间</label>
-                  <input
-                    type="datetime-local"
-                    value={form.expectedVisitAt}
-                    onChange={(e) => setForm({ ...form, expectedVisitAt: e.target.value })}
-                    className="mw-input mt-1 w-full font-mono"
-                  />
-                </div>
-              </div>
-              <textarea
-                required
-                rows={3}
-                placeholder="请描述具体报修物品及故障问题（至少2字）"
-                value={form.description}
-                onChange={(e) => setForm({ ...form, description: e.target.value })}
-                className="w-full rounded border border-[#dce4ec] p-2.5 text-[13px]"
+          <>
+            <div className="mw-saas-sheet-toolbar">
+              <WorkOrderViewTabs
+                active={pageTab}
+                onChange={(id) => {
+                  setPageTab(id);
+                  setFilters((prev) => ({ ...prev, categoryCode: '' }));
+                  setMoreFilters((prev) => ({ ...prev, categoryCode: '' }));
+                  setPage(1);
+                  setSelectedOrderIds([]);
+                }}
               />
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] text-[#526077]">向租客收费 (元)</label>
-                  <input
-                    placeholder="0.00"
-                    value={form.collectCost}
-                    onChange={(e) => setForm({ ...form, collectCost: e.target.value })}
-                    className="mw-input mt-1 w-full font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#526077]">配件支出成本 (元)</label>
-                  <input
-                    placeholder="0.00"
-                    value={form.partsCost}
-                    onChange={(e) => setForm({ ...form, partsCost: e.target.value })}
-                    className="mw-input mt-1 w-full font-mono"
-                  />
-                </div>
+            </div>
+
+            {errorMsg && (
+              <div className="mx-4 mt-2.5 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-4 py-2 text-[12px] text-[#a43e42]">
+                {errorMsg}
               </div>
-              <label className="flex items-center gap-2 text-[12px] text-[#4f5368]">
-                <input
-                  type="checkbox"
-                  checked={form.directEnterRepair}
-                  onChange={(e) => setForm({ ...form, directEnterRepair: e.target.checked })}
-                />
-                允许师傅直接进门维修
-              </label>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setCreateOpen(false)} className="mw-btn mw-btn-outline">
-                  取消
-                </button>
-                <button type="submit" className="mw-btn mw-btn-primary">
-                  提交工单
-                </button>
+            )}
+            {statusNotice && (
+              <div className="mx-4 mt-2.5 rounded-[10px] border border-[#bfe5d2] bg-[#edf8f2] px-4 py-2 text-[12px] text-[#216c54]">
+                {statusNotice}
               </div>
-            </form>
-          </div>
+            )}
+
+            {pageTab === 'CLEANING' ? <CleaningTab {...orderTabProps} /> : <RepairTab {...orderTabProps} />}
+          </>
         )}
 
         {/* Edit Work Order Modal */}
@@ -987,7 +596,7 @@ function WorkOrdersContent() {
                   </option>
                 ))}
               </MwSelect>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <MwSelect
                   size="md"
                   value={editForm.kind}
@@ -997,16 +606,6 @@ function WorkOrdersContent() {
                   <option value="REPAIR">工程维修</option>
                   <option value="CLEANING">保洁</option>
                   <option value="PATROL">巡房</option>
-                </MwSelect>
-                <MwSelect
-                  size="md"
-                  value={editForm.source}
-                  onChange={(e) => setEditForm({ ...editForm, source: e.target.value as typeof editForm.source })}
-                  className="w-full"
-                >
-                  <option value="PC">PC后台</option>
-                  <option value="APP">管家App</option>
-                  <option value="WECHAT_TENANT">微信报修</option>
                 </MwSelect>
                 <MwSelect
                   size="md"
@@ -1094,191 +693,6 @@ function WorkOrdersContent() {
           </div>
         )}
 
-        {/* Shift Plan Create / Edit Modal */}
-        {shiftModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form
-              onSubmit={(e) => void handleSaveShift(e)}
-              className="w-full max-w-lg space-y-3 rounded-[16px] border border-[#dce4ec] bg-white p-6 text-[12.5px] shadow-2xl"
-            >
-              <div className="flex items-center justify-between border-b border-[#edf1f7] pb-2.5">
-                <h3 className="text-[15.5px] font-semibold text-[#191b2e]">
-                  {editingShift ? `编辑排班计划 · ${editingShift.staffName}` : '新增维修保洁排班计划'}
-                </h3>
-                <button type="button" onClick={() => setShiftModalOpen(false)} className="rounded p-1 text-[#8b8fa3]">
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              {modalError && (
-                <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
-                  {modalError}
-                </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-3">
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">关联员工</span>
-                  <MwSelect
-                    size="sm"
-                    value={shiftForm.memberId}
-                    onChange={(e) => {
-                      const m = members?.find((item) => item.id === e.target.value);
-                      setShiftForm({
-                        ...shiftForm,
-                        memberId: e.target.value,
-                        staffName: m ? m.displayName : shiftForm.staffName,
-                      });
-                    }}
-                    className="w-full"
-                  >
-                    <option value="">自定义员工姓名</option>
-                    {(members || []).map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName} {m.positionName ? `(${m.positionName})` : ''}
-                      </option>
-                    ))}
-                  </MwSelect>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">排班员工姓名 *</span>
-                  <input
-                    required
-                    value={shiftForm.staffName}
-                    onChange={(e) => setShiftForm({ ...shiftForm, staffName: e.target.value })}
-                    className="mw-input w-full"
-                  />
-                </label>
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">服务门店</span>
-                  <MwSelect
-                    size="sm"
-                    value={shiftForm.storeId}
-                    onChange={(e) => setShiftForm({ ...shiftForm, storeId: e.target.value })}
-                    className="w-full"
-                  >
-                    <option value="">全门店通用</option>
-                    {(stores || []).map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.storeName}
-                      </option>
-                    ))}
-                  </MwSelect>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">排班日期</span>
-                  <input
-                    type="date"
-                    value={shiftForm.shiftDate}
-                    onChange={(e) => setShiftForm({ ...shiftForm, shiftDate: e.target.value })}
-                    className="mw-input w-full font-mono"
-                  />
-                  <span className="block text-[10.5px] text-[#8b8fa3]">留空按默认日期/不修改原日期提交</span>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">班次类型</span>
-                  <MwSelect
-                    size="sm"
-                    value={shiftForm.shiftType}
-                    onChange={(e) =>
-                      setShiftForm({ ...shiftForm, shiftType: e.target.value as typeof shiftForm.shiftType })
-                    }
-                    className="w-full"
-                  >
-                    <option value="FULL_DAY">全天班</option>
-                    <option value="MORNING">早班</option>
-                    <option value="AFTERNOON">午班</option>
-                    <option value="NIGHT">晚班</option>
-                  </MwSelect>
-                </label>
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">上班时间</span>
-                  <input
-                    type="time"
-                    value={shiftForm.startTime}
-                    onChange={(e) => setShiftForm({ ...shiftForm, startTime: e.target.value })}
-                    className="mw-input w-full font-mono"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">下班时间</span>
-                  <input
-                    type="time"
-                    value={shiftForm.endTime}
-                    onChange={(e) => setShiftForm({ ...shiftForm, endTime: e.target.value })}
-                    className="mw-input w-full font-mono"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11.5px] text-[#526077]">接单上限 (单/班)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={200}
-                    value={shiftForm.maxOrders}
-                    onChange={(e) => setShiftForm({ ...shiftForm, maxOrders: e.target.value })}
-                    className="mw-input w-full font-mono tabular-nums"
-                  />
-                </label>
-              </div>
-
-              <div className="space-y-1.5 rounded-[10px] border border-[#dce4ec] bg-[#f8fbff] p-3">
-                <div className="font-medium text-[#191b2e]">负责工单类型</div>
-                <div className="flex flex-wrap gap-4">
-                  {(['REPAIR', 'CLEANING', 'PATROL'] as const).map((k) => (
-                    <label key={k} className="inline-flex cursor-pointer items-center gap-1.5">
-                      <input
-                        type="checkbox"
-                        checked={shiftForm.workOrderKinds.includes(k)}
-                        onChange={() =>
-                          setShiftForm({
-                            ...shiftForm,
-                            workOrderKinds: shiftForm.workOrderKinds.includes(k)
-                              ? shiftForm.workOrderKinds.filter((x) => x !== k)
-                              : [...shiftForm.workOrderKinds, k],
-                          })
-                        }
-                      />
-                      <span>{WORK_ORDER_KIND_LABELS[k]}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <label className="inline-flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={shiftForm.isActive}
-                    onChange={(e) => setShiftForm({ ...shiftForm, isActive: e.target.checked })}
-                  />
-                  <span>启用该排班计划</span>
-                </label>
-                <input
-                  placeholder="备注说明（选填）"
-                  value={shiftForm.remark}
-                  onChange={(e) => setShiftForm({ ...shiftForm, remark: e.target.value })}
-                  className="mw-input w-64"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setShiftModalOpen(false)} className="mw-btn mw-btn-outline">
-                  取消
-                </button>
-                <button type="submit" disabled={shiftSaving} className="mw-btn mw-btn-primary">
-                  {shiftSaving ? '保存中...' : '保存排班'}
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
-
         {dispatchTarget && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
             <form
@@ -1293,13 +707,21 @@ function WorkOrdersContent() {
               )}
               <MwSelect
                 size="md"
-                value={assigneeId || members?.[0]?.id || ''}
+                aria-label="派单执行人"
+                value={assigneeId}
                 onChange={(e) => setAssigneeId(e.target.value)}
                 className="w-full"
               >
-                {members?.map((m) => (
+                <option value="">{dispatchAssigneePlaceholder(dispatchTarget)}</option>
+                {dispatchTarget.assigneeMemberId &&
+                  !dispatchMembers?.some((m) => m.id === dispatchTarget.assigneeMemberId) && (
+                    <option value={dispatchTarget.assigneeMemberId}>
+                      {dispatchTarget.assigneeName || '原执行人'}
+                    </option>
+                  )}
+                {dispatchMembers?.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.displayName} ({m.positionName})
+                    {m.displayName}
                   </option>
                 ))}
               </MwSelect>
@@ -1394,17 +816,6 @@ function WorkOrdersContent() {
         />
 
         <MwConfirmDialog
-          open={Boolean(deleteShiftTarget)}
-          title="确认删除排班计划"
-          description={`确认删除员工「${deleteShiftTarget?.staffName || ''}」的排班计划吗？`}
-          confirmText="确认删除"
-          loading={deleting}
-          error={modalError}
-          onConfirm={handleConfirmDeleteShift}
-          onCancel={() => setDeleteShiftTarget(null)}
-        />
-
-        <MwConfirmDialog
           open={batchDeleteOpen}
           title="批量删除工单确认"
           description={`确认批量删除选中的 ${selectedOrderIds.length} 条工单吗？已财务入账的工单将被自动跳过。`}
@@ -1440,25 +851,40 @@ function WorkOrdersContent() {
           headerActions={
             detailOrder && (
               <>
-                {detailOrder.orderStatus === 'PRE_AUDIT_PENDING' && (
+                {detailOrder.orderStatus === 'PRE_AUDIT_PENDING' &&
+                  canDecideApproval &&
+                  Boolean(detailOrder.preAuditApprovalId) && (
                   <button
                     type="button"
                     onClick={() => {
                       const wo = detailOrder;
-                      setDetailOrder(null);
-                      void handleTransition(wo, 'SUBMITTED');
+                      void handleApprovePreAudit(wo);
                     }}
                     className="mw-btn mw-btn-primary"
                   >
                     审核通过
                   </button>
                 )}
+                {detailOrder.orderStatus === 'PRE_AUDIT_PENDING' &&
+                  detailOrder.preAuditReissueRequired &&
+                  canManage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const wo = detailOrder;
+                        void handleReissuePreAudit(wo);
+                      }}
+                      className="mw-btn mw-btn-primary"
+                    >
+                      重新发起前审
+                    </button>
+                  )}
                 {detailOrder.orderStatus === 'SUBMITTED' && (
                   <button
                     type="button"
                     onClick={() => {
                       setModalError(null);
-                      setAssigneeId('');
+                      setAssigneeId(initialDispatchAssigneeId(detailOrder));
                       setDispatchTarget(detailOrder);
                     }}
                     className="mw-btn mw-btn-primary"
@@ -1486,6 +912,8 @@ function WorkOrdersContent() {
                   </button>
                 )}
                 {detailOrder.creditPostStatus === 'UNPOSTED' &&
+                  detailOrder.orderStatus !== 'PRE_AUDIT_PENDING' &&
+                  detailOrder.preAuditStatus !== 'PENDING' &&
                   (shownMoneyIsPositive(detailOrder.collectCost) || shownMoneyIsPositive(detailOrder.partsCost)) && (
                     <button
                       type="button"

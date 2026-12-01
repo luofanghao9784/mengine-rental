@@ -2261,6 +2261,17 @@ export class PropertyService {
         }
       }
 
+      // 查询具体房间的审核门时，继承范围与执行端一样来自该房间。
+      const gateRoom = query.ruleDomain === 'AUDIT_GATE' && query.roomId
+        ? await tx.room.findFirst({
+            where: { id: query.roomId, AND: [buildPrimaryRoomOperationalScopeWhere(tenant)] },
+            select: { storeId: true, businessType: true, housing: { select: { communityId: true } } },
+          })
+        : null;
+      if (query.ruleDomain === 'AUDIT_GATE' && query.roomId && !gateRoom) {
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '房间不存在或超出数据权限范围');
+      }
+
       const entries = await tx.businessRuleConfig.findMany({
         where: { ruleDomain: query.ruleDomain as Prisma.EnumRuleDomainFilter },
       });
@@ -2284,10 +2295,11 @@ export class PropertyService {
         })),
         {
           companyId: tenant.companyId,
-          storeId: query.storeId ?? null,
-          communityId: query.communityId ?? null,
+          ruleDomain: query.ruleDomain,
+          storeId: gateRoom?.storeId ?? query.storeId ?? null,
+          communityId: gateRoom?.housing.communityId ?? query.communityId ?? null,
           roomId: query.roomId ?? null,
-          businessType: query.businessType ?? null,
+          businessType: gateRoom?.businessType ?? query.businessType ?? null,
         },
       );
     });
@@ -2302,6 +2314,8 @@ export class PropertyService {
       businessType?: 'CENTRALIZED' | 'WHOLE' | 'JOINT' | null;
       ruleKey: string;
       rulePayload: Record<string, unknown>;
+      /** 为 true 时把提交的键合并到现有 payload，而不是整份替换。 */
+      mergeRulePayload?: boolean;
     },
   ) {
     if (scopeType === 'COMPANY') {
@@ -2363,14 +2377,58 @@ export class PropertyService {
       }
 
       // 权限与范围检查全部通过后才做逾期费校验/规范化，避免非法 payload 抢先返回 400。
-      const rulePayload: Record<string, unknown> = { ...input.rulePayload };
-      if (input.ruleKey === 'qft_lease_preferences' && rulePayload.overdueFee !== undefined) {
-        const overdueFeeMessage = validateOverdueFeeConfig(rulePayload.overdueFee);
+      const submittedPayload: Record<string, unknown> = { ...input.rulePayload };
+      if (input.ruleKey === 'qft_lease_preferences' && submittedPayload.overdueFee !== undefined) {
+        const overdueFeeMessage = validateOverdueFeeConfig(submittedPayload.overdueFee);
         if (overdueFeeMessage) {
           // 校验在写入之前完成，失败时不会把「启用应收账单逾期费」落库为开启。
           throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, overdueFeeMessage);
         }
-        rulePayload.overdueFee = normalizeOverdueFeeConfig(rulePayload.overdueFee) as unknown as Prisma.InputJsonValue;
+        submittedPayload.overdueFee = normalizeOverdueFeeConfig(
+          submittedPayload.overdueFee,
+        ) as unknown as Prisma.InputJsonValue;
+      }
+
+      if (input.mergeRulePayload) {
+        // 按键合并必须在数据库内原子完成：不先读旧快照再整包写回，避免覆盖并发保存的其它键。
+        // 未提交 businessType 时保留库里原值，避免把限定整租等类型的规则扩大适用范围。
+        const mergedBusinessType =
+          input.businessType === undefined
+            ? Prisma.sql`"business_rule_configs"."business_type"`
+            : Prisma.sql`EXCLUDED."business_type"`;
+        const mergedRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            scope_type: string;
+            scope_id: string;
+            rule_domain: string;
+            rule_key: string;
+            rule_payload: Record<string, unknown>;
+          }>
+        >(Prisma.sql`
+          INSERT INTO "business_rule_configs"
+            ("company_id", "scope_type", "scope_id", "rule_domain", "business_type", "rule_key", "rule_payload", "updated_by_id", "updated_at")
+          VALUES
+            (${tenant.companyId}::uuid, ${scopeType}::"ConfigScopeType", ${scopeId}::uuid, ${input.ruleDomain}::"RuleDomain",
+             ${input.businessType ?? null}::"BusinessType", ${input.ruleKey}, ${JSON.stringify(submittedPayload)}::jsonb,
+             ${tenant.memberId}::uuid, now())
+          ON CONFLICT ("company_id", "scope_type", "scope_id", "rule_domain", "rule_key")
+          DO UPDATE SET
+            "business_type" = ${mergedBusinessType},
+            "rule_payload" = "business_rule_configs"."rule_payload" || EXCLUDED."rule_payload",
+            "updated_by_id" = EXCLUDED."updated_by_id",
+            "updated_at" = now()
+          RETURNING "id", "scope_type", "scope_id", "rule_domain", "rule_key", "rule_payload"
+        `);
+        const saved = mergedRows[0];
+        return {
+          id: saved.id,
+          scopeType: saved.scope_type,
+          scopeId: saved.scope_id,
+          ruleDomain: saved.rule_domain,
+          ruleKey: saved.rule_key,
+          rulePayload: saved.rule_payload,
+        };
       }
 
       const saved = await tx.businessRuleConfig.upsert({
@@ -2390,12 +2448,12 @@ export class PropertyService {
           ruleDomain: input.ruleDomain,
           businessType: input.businessType ?? null,
           ruleKey: input.ruleKey,
-          rulePayload: rulePayload as Prisma.InputJsonValue,
+          rulePayload: submittedPayload as Prisma.InputJsonValue,
           updatedById: tenant.memberId,
         },
         update: {
           businessType: input.businessType ?? null,
-          rulePayload: rulePayload as Prisma.InputJsonValue,
+          rulePayload: submittedPayload as Prisma.InputJsonValue,
           updatedById: tenant.memberId,
         },
       });
@@ -6131,6 +6189,7 @@ export class PropertyService {
     return {
       modalTitle,
       roomId: r.id,
+      storeId: r.storeId,
       businessType: r.businessType,
       leaseState: r.leaseState,
       tenantIntent: {

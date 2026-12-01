@@ -53,6 +53,8 @@ export interface QftRoomMoreRoom {
 export interface QftRoomMoreOptions {
   canEditSalesman: boolean;
   canDeleteRoom: boolean;
+  /** 与房间详情入口一致：没有工单管理权限时不显示登记维修/登记保洁。 */
+  canManageWorkOrders?: boolean;
 }
 
 /**
@@ -80,12 +82,16 @@ const OPERATIONAL_FLAGS: QftRoomMoreItem[] = [
  * 空置菜单只采到 3.2.1 第二轮 C 的四个分组；定金入口在列表「定金」列图标，
  * 不在「更多」里。物品增配、装修、代金券、纸质合同也不出现在空置菜单。
  */
-export function buildVacantRoomMoreGroups(): QftRoomMoreGroup[] {
+export function buildVacantRoomMoreGroups(options: QftRoomMoreOptions = { canEditSalesman: true, canDeleteRoom: true }): QftRoomMoreGroup[] {
   return [
-    {
-      title: '维修/保洁',
-      items: [action('repair', '登记维修'), action('clean', '登记保洁')],
-    },
+    ...(options.canManageWorkOrders === false
+      ? []
+      : [
+          {
+            title: '维修/保洁',
+            items: [action('repair', '登记维修'), action('clean', '登记保洁')],
+          },
+        ]),
     {
       title: '更多操作',
       items: [action('follow_up', '添加跟进'), action('quick_bill', '快速做账'), action('remark', '添加备注')],
@@ -111,10 +117,14 @@ export function buildLeasedRoomMoreGroups(options: QftRoomMoreOptions): QftRoomM
       title: '账单管理',
       items: [action('tenant_bill', '租客账单')],
     },
-    {
-      title: '维修/保洁',
-      items: [action('repair', '登记维修'), action('clean', '登记保洁')],
-    },
+    ...(options.canManageWorkOrders === false
+      ? []
+      : [
+          {
+            title: '维修/保洁',
+            items: [action('repair', '登记维修'), action('clean', '登记保洁')],
+          },
+        ]),
     {
       title: '代金券',
       items: [action('first_month_coupon', '首月代金券'), action('cash_coupon', '现金抵用券')],
@@ -165,7 +175,7 @@ export function buildQftRoomMoreGroups(
   room: Pick<QftRoomMoreRoom, 'leaseState'>,
   options: QftRoomMoreOptions,
 ): QftRoomMoreGroup[] {
-  return room.leaseState === 'VACANT' ? buildVacantRoomMoreGroups() : buildLeasedRoomMoreGroups(options);
+  return room.leaseState === 'VACANT' ? buildVacantRoomMoreGroups(options) : buildLeasedRoomMoreGroups(options);
 }
 
 export function getQftRoomMoreMenuWidth(leaseState: string): number {

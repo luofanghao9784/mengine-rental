@@ -11,7 +11,7 @@ describe('维修保洁底栏手算', () => {
     await tracker.cleanupAll();
   });
 
-  it('造维修单 A、B 后，底栏收租客费 350.50、配件费 80.00', async () => {
+  it('造维修单 A、B 后，底栏收租客费 350.50、配件花费 80.00', async () => {
     const { client } = await clientFor('adminAlpha');
     const tag = `测试-勿用 ${uniqueTag('WO')}`;
     const doorNumber = `测试-勿用${uniqueTag('D').replace(/[^a-z0-9]/gi, '').slice(-8)}`;

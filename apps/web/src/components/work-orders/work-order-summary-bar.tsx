@@ -14,7 +14,7 @@ export interface WorkOrderSummaryBarProps {
 }
 
 function moneyText(amount: string): string {
-  return `${amount} 元`;
+  return `${amount}元`;
 }
 
 export function WorkOrderSummaryBar({
@@ -49,22 +49,29 @@ export function WorkOrderSummaryBar({
           批量删除 ({selectedCount})
         </button>
       )}
-      {kind === 'REPAIR' && (
+      {kind === 'REPAIR' ? (
         <>
           <span>
-            微信报修：<strong className="text-[#191b2e]">{wechatCount}</strong> 条
+            微信报修：<strong data-testid="work-order-wechat-total" className="text-[#191b2e]">{wechatCount}</strong>条
           </span>
+          <span className="text-[#c7cedb]">|</span>
           <span>
-            员工报修：<strong className="text-[#191b2e]">{staffReportCount}</strong> 条
+            员工报修：<strong data-testid="work-order-staff-total" className="text-[#191b2e]">{staffReportCount}</strong>条
           </span>
+          <span className="text-[#c7cedb]">|</span>
           <span>
-            配件费：<strong data-testid="work-order-parts-total">{moneyText(partsCost)}</strong>
+            收租客费：<strong data-testid="work-order-collect-total">{moneyText(collectCost)}</strong>
+          </span>
+          <span className="text-[#c7cedb]">|</span>
+          <span>
+            配件花费：<strong data-testid="work-order-parts-total">{moneyText(partsCost)}</strong>
           </span>
         </>
+      ) : (
+        <span>
+          收租客费：<strong data-testid="work-order-collect-total">{moneyText(collectCost)}</strong>
+        </span>
       )}
-      <span>
-        收租客费：<strong data-testid="work-order-collect-total">{moneyText(collectCost)}</strong>
-      </span>
     </div>
   );
 }

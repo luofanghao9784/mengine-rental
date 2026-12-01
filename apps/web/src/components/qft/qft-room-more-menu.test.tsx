@@ -104,6 +104,17 @@ describe('房间「更多」菜单分组', () => {
     }
   });
 
+  it('无工单管理权限时菜单不出现登记维修/登记保洁，与房间详情入口一致', () => {
+    const options = { ...OPTIONS, canManageWorkOrders: false };
+    for (const leaseState of ['VACANT', 'LEASED'] as const) {
+      const groups = buildQftRoomMoreGroups({ leaseState }, options);
+      const labels = labelsOf(groups);
+      expect(labels.includes('登记维修')).toBe(false);
+      expect(labels.includes('登记保洁')).toBe(false);
+      expect(groups.map((group) => group.title).includes('维修/保洁')).toBe(false);
+    }
+  });
+
   it('运营状态项渲染为复选框，并随房间标记显示勾选状态', () => {
     const html = renderToStaticMarkup(
       <QftRoomMoreMenuGroups

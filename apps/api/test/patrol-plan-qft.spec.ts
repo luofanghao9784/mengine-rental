@@ -1102,6 +1102,11 @@ describe('巡房计划对齐全房通', () => {
       body: { status: 'COMPLETED', score: 100, checkResults: [{ itemName: '日常巡房', passed: true }] },
     });
     expect(done.status).toBe(200);
+    const issue = await req('POST', `/api/v1/patrol/tasks/${convertTaskId}/complete`, {
+      token: writer.token,
+      body: { status: 'ISSUE_FOUND', score: 75, checkResults: [{ itemName: '日常巡房', passed: false }] },
+    });
+    expect(issue.status).toBe(200);
     const noRepair = await req('POST', `/api/v1/patrol/tasks/${convertTaskId}/convert-repair`, { token: writer.token, body: {} });
     expect(noRepair.status).toBe(403);
     const repaired = await req('POST', `/api/v1/patrol/tasks/${convertTaskId}/convert-repair`, { token: repairer.token, body: {} });

@@ -94,6 +94,8 @@ describe('QFT 房间详情弹窗 API', () => {
     expect(res.status).toBe(200);
     const data = res.json.data;
     expect(data.modalTitle).toBeTruthy();
+    expect(data.roomId).toBe(roomId);
+    expect(data.storeId).toBeTruthy();
     expect(data.roomInfo?.basic).toBeTruthy();
     expect(Array.isArray(data.tenantBills)).toBe(true);
     expect(Array.isArray(data.followUps)).toBe(true);
