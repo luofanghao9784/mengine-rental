@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CreateReserveCustomerRequestSchema,
+  UpdateReserveHousingRequestSchema,
   contactNameUpdateError,
   formatReserveCustomerRentTypeLabel,
   formatReserveCustomerSourceLabel,
@@ -19,7 +20,7 @@ import { LeasingSubmenusService } from '../src/modules/operations/leasing-submen
 describe('联系资料使用归一化后的整字段识别展示占位', () => {
   it.each([
     '—', '-', '--', '无', '暂无', '暂无数据', ' — ', '暂\u200b\u007f\u0085无', '\u200b',
-    '脱敏姓名（无权查看明文）', '无权查看或修改银行卡号', '未命名',
+    '脱敏姓名（无权查看明文）', '无权查看或修改银行卡号', '无权查看，保持原报价', '无权查看，保持原押金', '未命名',
     formatReserveCustomerSourceLabel(null), formatReserveCustomerRentTypeLabel(null),
     maskPhone(''), maskBankAccount('1234'), maskPersonName('王'), maskBankAccount('6222000000001234'),
     '****  **** **** 1234', '************1234', '王* *', '13 ****0000', '+86138****0000', '138***0000',
@@ -53,6 +54,45 @@ describe('联系资料使用归一化后的整字段识别展示占位', () => {
     expect(CreateReserveCustomerRequestSchema.safeParse({ ...input, clientSurname: '王 小明' }).success).toBe(true);
     expect(CreateReserveCustomerRequestSchema.safeParse(input).success).toBe(false);
     expect(reserveCustomerCreateHasForbiddenStorage(input)).toBe(true);
+  });
+});
+
+describe('储备房源报价与托管押金的展示占位不能写回', () => {
+  const tenant = { companyId: 'company-id' } as TenantContext;
+  const variants = (label: string) => [label, ` ${label} `, `${label}\u200b`, `${label}\u2060`];
+
+  it.each(variants('无权查看，保持原报价'))('业主报价 %j 在进入数据库前被拒绝', async (expectedPrice) => {
+    const prisma = { withTenant: vi.fn() } as unknown as TenantPrismaService;
+    const crm = new CrmService(prisma);
+    await expect(crm.updateReserveHousing(tenant, 'record-id', { expectedPrice })).rejects.toMatchObject({
+      status: 400,
+      errorCode: 'VALIDATION_ERROR',
+      message: expect.stringContaining('业主底价'),
+    });
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it.each(variants('无权查看，保持原押金'))('托管押金 %j 在进入数据库前被拒绝', async (deposit) => {
+    const prisma = { withTenant: vi.fn() } as unknown as TenantPrismaService;
+    const crm = new CrmService(prisma);
+    await expect(
+      crm.updateReserveHousing(tenant, 'record-id', { trusteeshipInfo: { deposit } }),
+    ).rejects.toMatchObject({
+      status: 400,
+      errorCode: 'VALIDATION_ERROR',
+      message: expect.stringContaining('托管押金'),
+    });
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it('共享清单与编辑 DTO 对两句占位的判定一致', () => {
+    for (const expectedPrice of variants('无权查看，保持原报价')) {
+      expect(isContactDisplayPlaceholder(expectedPrice)).toBe(true);
+      expect(UpdateReserveHousingRequestSchema.safeParse({ expectedPrice }).success).toBe(false);
+    }
+    for (const deposit of variants('无权查看，保持原押金')) {
+      expect(isContactDisplayPlaceholder(deposit)).toBe(true);
+    }
   });
 });
 

@@ -766,6 +766,30 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(cleared.ownerPhoneMasked).toBeNull();
   });
 
+  it('无权查看时的报价 / 押金展示占位写回被 400 拒绝，真值保持', async () => {
+    const created = await createReserveHousing(adminToken, {
+      propertyAddress: `测试-勿用 小区J1 金额占位写回 ${tag}`,
+      expectedPrice: '1800.00',
+      trusteeshipInfo: { deposit: '1800.00', renovationCost: '10000.00' },
+    });
+    const url = `/api/v1/crm/reserve-housings/${created.id}`;
+
+    for (const expectedPrice of ['无权查看，保持原报价', ' 无权查看，保持原报价\u200b ']) {
+      const res = await req('PATCH', url, { token: adminToken, body: { expectedPrice } });
+      expect(res.status).toBe(400);
+    }
+    for (const deposit of ['无权查看，保持原押金', ' 无权查看，保持原押金\u200b ']) {
+      const res = await req('PATCH', url, { token: adminToken, body: { trusteeshipInfo: { deposit } } });
+      expect(res.status).toBe(400);
+    }
+
+    const raw = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.reserveHousing.findUniqueOrThrow({ where: { id: created.id } }),
+    );
+    expect(raw.expectedPrice?.toString()).toBe('1800');
+    expect(raw.trusteeshipInfo).toEqual({ deposit: '1800.00', renovationCost: '10000.00' });
+  });
+
   it('房源电话拒绝掩码、纯空白和会留在库内的不可见字符并保留原密文', async () => {
     const ownerPhone = '13812340000';
     const created = await createReserveHousing(adminToken, { ownerPhone });

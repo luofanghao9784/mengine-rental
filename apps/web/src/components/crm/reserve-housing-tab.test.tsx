@@ -443,6 +443,51 @@ describe('录入房源请求体：新列与空值', () => {
     expect((body.trusteeshipInfo as Record<string, unknown>).deposit).toBeUndefined();
   });
 
+  it('报价与押金同时被遮蔽时，输入回显为空串且请求体都不带这两个字段', () => {
+    const row: ReserveHousingRow = {
+      id: '11111111-2222-4222-8222-000000000009',
+      storeId: STORES[0].id,
+      storeName: STORES[0].storeName,
+      businessType: 'WHOLE',
+      plateType: 'PRIVATE',
+      auditStatus: 'PENDING',
+      propertyAddress: '测试-勿用 小区E1 报价押金同时遮蔽',
+      ownerSurname: '测试-勿用 王五',
+      ownerPhoneMasked: '138****0000',
+      sourceChannelCode: null,
+      renovationState: null,
+      expectedPrice: REDACTED_MONEY,
+      salesmanMemberId: MEMBERS[0].id,
+      followerMemberId: null,
+      creatorMemberId: MEMBERS[0].id,
+      followUpAt: null,
+      trusteeshipInfo: { renovationCost: '10000.00', deposit: REDACTED_MONEY },
+    };
+    const { form, priceHidden, depositHidden } = buildReserveHousingEditFormState(row);
+    expect(priceHidden).toBe(true);
+    expect(depositHidden).toBe(true);
+    expect(form.expectedPrice).toBe('');
+    expect(form.trusteeshipInfo.deposit).toBe('');
+
+    const originalPayload = buildReserveHousingFormBody(
+      { form, businessType: 'WHOLE', plateType: 'PRIVATE', mode: 'edit' },
+      { expectedPriceUnchanged: priceHidden },
+    );
+    const body = buildReserveHousingFormBody(
+      {
+        form: { ...form, originalPayload, remark: '测试-勿用 只改备注' },
+        businessType: 'WHOLE',
+        plateType: 'PRIVATE',
+        mode: 'edit',
+      },
+      { expectedPriceUnchanged: priceHidden },
+    );
+    expect(Object.keys(body)).toEqual(expect.not.arrayContaining(['expectedPrice']));
+    expect(Object.prototype.hasOwnProperty.call(body, 'trusteeshipInfo')).toBe(false);
+    expect(JSON.stringify(body)).not.toContain('无权查看，保持原报价');
+    expect(JSON.stringify(body)).not.toContain('无权查看，保持原押金');
+  });
+
   it('旧行编辑保留多值 suitableTypes（整租 + 普租），新建单选另测', () => {
     const form: ReserveHousingFormState = {
       ...createEmptyReserveHousingForm(STORES[0].id, MEMBERS[0].id),

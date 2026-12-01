@@ -20,6 +20,7 @@ import {
   formatReserveCustomerRentTypeLabel,
   formatReserveCustomerShanghaiDate,
   formatReserveCustomerSourceLabel,
+  isContactDisplayPlaceholder,
   isReserveCustomerStateAllowedForDemandKind,
   normalizeReserveCustomerStorageCompareValue,
   reserveCustomerCreateHasForbiddenStorage,
@@ -1084,7 +1085,10 @@ export class CrmService {
     },
     ownerPhoneStorageValue?: string,
   ): void {
-    if (input.expectedPrice != null && isMaskedPlaceholder(input.expectedPrice)) {
+    if (
+      input.expectedPrice != null &&
+      (isMaskedPlaceholder(input.expectedPrice) || isContactDisplayPlaceholder(input.expectedPrice))
+    ) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
         ERROR_CODES.VALIDATION_ERROR,
@@ -1093,7 +1097,7 @@ export class CrmService {
     }
     if (input.ownerPhone) assertWritablePhone(input.ownerPhone, ownerPhoneStorageValue);
     const deposit = input.trusteeshipInfo?.deposit;
-    if (typeof deposit === 'string' && isMaskedPlaceholder(deposit)) {
+    if (typeof deposit === 'string' && (isMaskedPlaceholder(deposit) || isContactDisplayPlaceholder(deposit))) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
         ERROR_CODES.VALIDATION_ERROR,
