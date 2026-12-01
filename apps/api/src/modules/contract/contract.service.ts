@@ -44,7 +44,10 @@ import {
   type TenantBillPreviewInput,
 } from '@mengine/domain-rules';
 import { parseHostingBillPeriodIndex } from '../property/hosting-bill-term';
-import { resolveCurrentEarnestReceivableInTx } from '../property/earnest-deposit.helper';
+import {
+  resolveCurrentEarnestReceivableInTx,
+  resolveEarnestRefundableInTx,
+} from '../property/earnest-deposit.helper';
 
 /** 签约抵扣只允许仍可收回的定金状态，坏账/逾期不得冲减首期租金。 */
 const DEDUCTIBLE_EARNEST_BILL_STATUSES = new Set<string>(['PENDING', 'PARTIAL', 'SETTLED']);
@@ -1502,7 +1505,10 @@ export class ContractService {
     if (!currentEarnest) return null;
     // 抵扣取额只认仍可收回的定金：坏账、逾期等不可抵扣状态不得冲减首期租金。
     if (!DEDUCTIBLE_EARNEST_BILL_STATUSES.has(currentEarnest.billStatus)) return null;
-    return { amount: toMoneyStr(currentEarnest.receivableAmount), earnestBillId: currentEarnest.id };
+    // 同一笔定金只能抵扣尚未用掉的部分；已抵扣给前一份合同的金额不得再次冲减首期租金。
+    const refundable = await resolveEarnestRefundableInTx(tx, roomId, currentEarnest);
+    if (!refundable.refundableAmount.greaterThan(0)) return null;
+    return { amount: toMoneyStr(refundable.refundableAmount), earnestBillId: currentEarnest.id };
   }
 
   private async getRoomEarnestDeductionInTx(tx: Prisma.TransactionClient, roomId: string): Promise<string> {

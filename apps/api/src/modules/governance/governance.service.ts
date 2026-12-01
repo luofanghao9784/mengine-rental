@@ -19,6 +19,7 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import {
+  applyEarnestRefundAccountingInTx,
   assertEarnestRefundWithinRefundableInTx,
   findActiveEarnestReceivableBillsInTx,
   getEarnestUsedAmountInTx,
@@ -554,7 +555,7 @@ export class GovernanceService {
         }
         const refundAmt = String(snap.refundAmount || '0.00');
         // 审批通过前重新按真实数据核对可退额：提交后若定金已被签约抵扣，旧申请的金额不能照样付。
-        await assertEarnestRefundWithinRefundableInTx(tx, room.id, currentEarnest, refundAmt);
+        const refundable = await assertEarnestRefundWithinRefundableInTx(tx, room.id, currentEarnest, refundAmt);
         const subj =
           (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'earnest' } })) ??
           (await tx.feeSubject.findFirst({ where: { groupCode: '121' } }));
@@ -598,14 +599,7 @@ export class GovernanceService {
             },
           });
         }
-        await tx.financeBill.update({
-          where: { id: currentEarnest.id },
-          data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
-        });
-        await tx.room.updateMany({
-          where: { id: room.id, leaseState: 'RESERVED' },
-          data: { leaseState: 'VACANT', version: { increment: 1 } },
-        });
+        await applyEarnestRefundAccountingInTx(tx, room.id, currentEarnest, refundable);
       } else if (a.bizScene === 'DELIVERY_ORDER' && nextStatus === 'APPROVED') {
         const assetIds = snap.assetIds;
         if (!Array.isArray(assetIds) || !assetIds.length || !assetIds.every((id): id is string => typeof id === 'string')) {

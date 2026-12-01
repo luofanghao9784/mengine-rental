@@ -61,6 +61,7 @@ import {
 } from './property-registration.service';
 import { lockRoomDeliveryAssets } from './room-delivery-assets';
 import {
+  applyEarnestRefundAccountingInTx,
   assertEarnestRefundWithinRefundableInTx,
   assertNoActiveEarnestReceivableInTx,
   resolveCurrentEarnestReceivableInTx,
@@ -3263,7 +3264,12 @@ export class PropertyService {
       }
       // 退款金额必须与这笔定金的真实可退额核对：已抵扣给首期租金的部分不可再退，
       // 不能只信提交金额；校验失败时不得写应付或作废原定金应收。
-      await assertEarnestRefundWithinRefundableInTx(tx, room.id, currentEarnest, input.refundAmount);
+      const refundable = await assertEarnestRefundWithinRefundableInTx(
+        tx,
+        room.id,
+        currentEarnest,
+        input.refundAmount,
+      );
 
       const addressSnapshot = `${room.housing.community.communityName} ${room.housing.doorNumber} ${room.roomNumber}`;
       const gateConfig = await tx.businessRuleConfig.findUnique({
@@ -3324,12 +3330,8 @@ export class PropertyService {
             },
           });
         }
-        // 作废的只能是本次申请绑定的那一笔定金应收。
-        await tx.financeBill.update({
-          where: { id: currentEarnest.id },
-          data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
-        });
-        await tx.room.update({ where: { id: room.id }, data: { leaseState: 'VACANT', version: { increment: 1 } } });
+        // 只有已用额为 0 才整单作废并放房；仍有已抵扣部分时保留应收和房间占用。
+        await applyEarnestRefundAccountingInTx(tx, room.id, currentEarnest, refundable);
         await appendOutboxEvent(tx, tenant.companyId, 'Room', room.id, 'room.deposit_refunded', {
           refundBillId,
           refundAmount: input.refundAmount,

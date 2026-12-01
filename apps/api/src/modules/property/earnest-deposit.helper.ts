@@ -1,6 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
-import { toDecimal } from '@mengine/domain-rules';
+import { toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import type { Prisma } from '@mengine/database';
 import { DomainHttpException } from '../../common/http-envelope';
 
@@ -125,13 +125,68 @@ export async function assertEarnestRefundWithinRefundableInTx(
 ): Promise<EarnestRefundableAmount> {
   const refundable = await resolveEarnestRefundableInTx(tx, roomId, earnestBill);
   if (toDecimal(refundAmount).greaterThan(refundable.refundableAmount)) {
+    // 错误文案对所有调用者统一不含精确可退额，避免无金额查看权限的审批人从 409 读出真实余额。
     throw new DomainHttpException(
       HttpStatus.CONFLICT,
       ERROR_CODES.CONFLICT,
-      `退款金额不能超过该笔定金当前可退额 ${refundable.refundableAmount.toFixed(2)} 元；已抵扣部分不可再退`,
+      '退款金额不能超过该笔定金当前可退额；已抵扣部分不可再退，请按剩余可退额重新提交或核对合同',
     );
   }
   return refundable;
+}
+
+/**
+ * 退款成功后的定金应收处理：
+ * - 仍有已用额：保留这笔应收，只把金额收敛为已用部分并记作已核销，避免整单作废后失去抵扣依据，
+ *   也避免原 1000 应收继续存在而被再次按 700 退款；
+ * - 已用额为 0：沿用原行为整单作废，并仅在房间仍为 RESERVED 时释放为空房。
+ */
+export async function applyEarnestRefundAccountingInTx(
+  tx: Prisma.TransactionClient,
+  roomId: string,
+  earnestBill: { id: string; receivableAmount: Prisma.Decimal },
+  refundable: EarnestRefundableAmount,
+): Promise<'RETAINED' | 'CANCELLED'> {
+  const retainedAmount = refundable.usedAmount.greaterThan(refundable.receivableAmount)
+    ? refundable.receivableAmount
+    : refundable.usedAmount;
+
+  if (retainedAmount.greaterThan(0)) {
+    const retained = toMoneyStr(retainedAmount);
+    const firstItem = await tx.financeBillItem.findFirst({
+      where: { billId: earnestBill.id },
+      orderBy: { id: 'asc' },
+      select: { id: true },
+    });
+    if (firstItem) {
+      await tx.financeBillItem.update({
+        where: { id: firstItem.id },
+        data: { amount: retained, realAmount: retained },
+      });
+    }
+    await tx.financeBill.update({
+      where: { id: earnestBill.id },
+      data: {
+        receivableAmount: retained,
+        realAmount: retained,
+        debtAmount: '0.00',
+        billStatus: 'SETTLED',
+        isInvalid: false,
+        version: { increment: 1 },
+      },
+    });
+    return 'RETAINED';
+  }
+
+  await tx.financeBill.update({
+    where: { id: earnestBill.id },
+    data: { billStatus: 'CANCELLED', isInvalid: true, version: { increment: 1 } },
+  });
+  await tx.room.updateMany({
+    where: { id: roomId, leaseState: 'RESERVED' },
+    data: { leaseState: 'VACANT', version: { increment: 1 } },
+  });
+  return 'CANCELLED';
 }
 
 export async function assertNoActiveEarnestReceivableInTx(

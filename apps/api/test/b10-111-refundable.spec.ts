@@ -1,9 +1,11 @@
 import 'reflect-metadata';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { hashPassword } from '@mengine/domain-rules';
 import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
@@ -25,6 +27,9 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
   let seq = 0;
   const createdHousingIds: string[] = [];
   const createdRoomIds: string[] = [];
+  const createdPositionIds: string[] = [];
+  const createdMemberIds: string[] = [];
+  const createdUserIds: string[] = [];
   let originalGatePayload: Prisma.JsonValue;
 
   const gateWhere = {
@@ -68,15 +73,16 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     });
   }
 
-  async function createRoom(label: string): Promise<{ housingId: string; roomId: string }> {
+  async function createRoom(label: string): Promise<{ housingId: string; roomId: string; doorNumber: string }> {
     seq += 1;
+    const doorNumber = `${TEST_PREFIX}-${label}-${seq}`;
     const created = await req('POST', '/api/v1/housings', {
       token: adminToken,
       body: {
         storeId: DEMO_IDS.storePudong,
         communityId: DEMO_IDS.communityAlpha1,
         businessType: 'WHOLE',
-        doorNumber: `${TEST_PREFIX}-${label}-${seq}`,
+        doorNumber,
         houseCode: `${TEST_PREFIX}-${label}-${seq}`,
         roomCount: 1,
         defaultPricingAmount: '1000.00',
@@ -87,7 +93,7 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     const roomId = created.json.data?.rooms?.[0]?.id as string;
     createdHousingIds.push(housingId);
     createdRoomIds.push(roomId);
-    return { housingId, roomId };
+    return { housingId, roomId, doorNumber };
   }
 
   async function registerDeposit(roomId: string, amount: string) {
@@ -153,13 +159,17 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     expect(res.status, JSON.stringify(res.json)).toBe(200);
   }
 
-  async function decide(approvalId: string, decision: 'APPROVE' | 'REJECT') {
-    const detail = await req('GET', `/api/v1/approvals/${approvalId}`, { token: adminToken });
+  async function decideWithToken(token: string, approvalId: string, decision: 'APPROVE' | 'REJECT') {
+    const detail = await req('GET', `/api/v1/approvals/${approvalId}`, { token });
     expect(detail.status, JSON.stringify(detail.json)).toBe(200);
     return req('POST', `/api/v1/approvals/${approvalId}/decision`, {
-      token: adminToken,
+      token,
       body: { decision, comment: `${TEST_PREFIX} ${decision}`, version: detail.json.data.version },
     });
+  }
+
+  async function decide(approvalId: string, decision: 'APPROVE' | 'REJECT') {
+    return decideWithToken(adminToken, approvalId, decision);
   }
 
   async function getBill(billId: string) {
@@ -195,6 +205,125 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
 
   async function refund(roomId: string, body: Record<string, unknown>) {
     return req('POST', `/api/v1/rooms/${roomId}/refund-deposit`, { token: adminToken, body });
+  }
+
+  function depositMaskedCoreSlice() {
+    return {
+      landlordFields: {
+        landlordName: true,
+        landlordPhone: false,
+        purchasePrice: false,
+        houseDeposit: false,
+      },
+      tenantFields: {
+        tenantName: true,
+        tenantPhone: false,
+        leasePrice: true,
+        tenantDeposit: false,
+      },
+      creatorSelfBypass: false,
+      salesmanSelfBypass: false,
+      butlerSelfBypass: false,
+    };
+  }
+
+  async function createMaskedApprover(label: string): Promise<string> {
+    const roleCode = `B111_${label}_${randomUUID().slice(0, 6)}`.toUpperCase();
+    const pos = await req('POST', '/api/v1/rbac/positions', {
+      token: adminToken,
+      body: {
+        roleCode,
+        roleName: `${TEST_PREFIX} 无金额审批人${label}`,
+        dataRange: 'COMPANY',
+        viewHousingDataMode: 1,
+        authCodes: ['lease:housing:view', 'approval:business:view', 'approval:business:decide'],
+        fieldMaskingConfig: {
+          viewLeasePrice: true,
+          viewHouseJoePrice: false,
+          viewTenantsDepositMoney: false,
+          viewHouseDepositMoney: false,
+        },
+        corePermissions: {
+          WHOLE: depositMaskedCoreSlice(),
+          JOINT: depositMaskedCoreSlice(),
+          CENTRALIZED: depositMaskedCoreSlice(),
+        },
+        visibleRangePolicy: {
+          viewRefineDataMode: 1,
+          primaryScopeMode: 'ALL',
+          canSeeCityIds: [DEMO_IDS.cityShanghai],
+          canSeeStoreIds: [DEMO_IDS.storePudong],
+          canSeeStoreGroupIds: [],
+          canSeeOtherDepositStatus: false,
+          canSeeOtherTreatCheckOut: false,
+          canSeeOtherTreatBarter: false,
+          canSeeOtherTreatSublease: false,
+          canSeeRoomIsFreeze: false,
+          otherStoreCityIds: [],
+          otherStoreIds: [],
+          otherStoreGroupIds: [],
+          otherStoreNotRented: false,
+          otherStoreOneselfDepositStatus: false,
+          otherStoreOneselfAlreadyRented: false,
+          otherStoreOneselfAlreadyRecv: false,
+          otherStoreOtherTreatCheckOut: false,
+          otherStoreOtherTreatBarter: false,
+          otherStoreOtherTreatSublease: false,
+          otherStoreRoomIsFreeze: false,
+        },
+      },
+    });
+    expect(pos.status, JSON.stringify(pos.json)).toBe(201);
+    const positionId = pos.json.data?.id as string;
+    createdPositionIds.push(positionId);
+
+    const userId = randomUUID();
+    const memberId = randomUUID();
+    await tenantPrisma.runtime.userAccount.create({
+      data: {
+        id: userId,
+        username: `${roleCode.toLowerCase()}@demo.local`,
+        realName: `${TEST_PREFIX}无金额审批人${label}`,
+        phoneEncrypted: `enc-${userId}`,
+        phoneHash: `ph-${userId}`,
+        phoneMasked: '139****0000',
+        passwordHash: hashPassword(SEED_PASSWORD!),
+        status: 'ACTIVE',
+      },
+    });
+    createdUserIds.push(userId);
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      await tx.companyMember.create({
+        data: {
+          id: memberId,
+          companyId: DEMO_IDS.companyAlpha,
+          userId,
+          displayName: `${TEST_PREFIX}无金额审批人${label}`,
+          userNumber: roleCode,
+          departmentId: DEMO_IDS.deptAlphaPudong,
+          storeId: DEMO_IDS.storePudong,
+          positionId,
+          employmentStatus: 'ACTIVE',
+        },
+      });
+    });
+    createdMemberIds.push(memberId);
+
+    const login = await req('POST', '/api/v1/auth/login', {
+      body: {
+        account: `${roleCode.toLowerCase()}@demo.local`,
+        password: SEED_PASSWORD,
+        companyId: DEMO_IDS.companyAlpha,
+      },
+    });
+    expect(login.status, JSON.stringify(login.json)).toBe(200);
+    const token = login.json.data?.tokens?.accessToken as string;
+    const ctx = await req('PUT', '/api/v1/auth/work-context', {
+      token,
+      body: { mode: 'STORE', storeId: DEMO_IDS.storePudong },
+    });
+    expect([200, 201]).toContain(ctx.status);
+    return token;
   }
 
   function firstRentBill(
@@ -270,7 +399,16 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
         if (createdHousingIds.length > 0) {
           await tx.housing.deleteMany({ where: { id: { in: createdHousingIds } } });
         }
+        if (createdMemberIds.length > 0) {
+          await tx.companyMember.deleteMany({ where: { id: { in: createdMemberIds } } });
+        }
+        if (createdPositionIds.length > 0) {
+          await tx.positionRole.deleteMany({ where: { id: { in: createdPositionIds } } });
+        }
       });
+      if (createdUserIds.length > 0) {
+        await tenantPrisma.runtime.userAccount.deleteMany({ where: { id: { in: createdUserIds } } });
+      }
     }
     await app?.close();
   });
@@ -331,13 +469,63 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     expect((await getBill(depositBillId)).billStatus).toBe('PENDING');
   });
 
+  it('签前审批驳回后再次登记合同只能抵扣剩余可退额，两份账单合计不超过定金', async () => {
+    await setGates({
+      tenantsBefore: true,
+      tenantsAfter: false,
+      earnestRegister: false,
+      earnestRefund: false,
+    });
+    const room = await createRoom('repeated-deduction');
+    const deposit = await registerDeposit(room.roomId, '1000.00');
+    const depositBillId = deposit.billId!;
+
+    const firstContractId = await createPendingContract(room, {
+      rentPrice: '300.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+    const firstApproval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.approvalInstance.findFirstOrThrow({
+        where: { bizEntityId: firstContractId, bizScene: 'TENANT_BEFORE_SIGN' },
+      }),
+    );
+    const rejectBeforeSign = await decide(firstApproval.id, 'REJECT');
+    expect(rejectBeforeSign.status, JSON.stringify(rejectBeforeSign.json)).toBe(200);
+
+    const firstContract = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.contractTreaty.findUniqueOrThrow({ where: { id: firstContractId } }),
+    );
+    expect(firstContract.contractStatus).toBe('DRAFT');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+
+    const secondContractId = await createPendingContract(room, {
+      rentPrice: '1000.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+    const firstBills = await contractBillsOf(firstContractId);
+    const secondBills = await contractBillsOf(secondContractId);
+    const firstRent = firstRentBill(firstBills);
+    const secondRent = firstRentBill(secondBills);
+    const firstApplied = firstRent?.items.find((it) => it.level2Code === 'rent')?.earnestMoney ?? new Prisma.Decimal(0);
+    const secondApplied = secondRent?.items.find((it) => it.level2Code === 'rent')?.earnestMoney ?? new Prisma.Decimal(0);
+
+    expect(firstApplied.toFixed(2)).toBe('300.00');
+    expect(secondApplied.toFixed(2)).toBe('700.00');
+    expect(firstApplied.plus(secondApplied).toFixed(2)).toBe('1000.00');
+    expect(secondRent?.receivableAmount.toFixed(2)).toBe('300.00');
+    expect((await getBill(depositBillId)).receivableAmount.toFixed(2)).toBe('1000.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+  });
+
   it('直接退款金额大于可退额拒绝且原应收完好；剩余可退额仍可按口径退', async () => {
     await setGates({ tenantsBefore: false, tenantsAfter: false, earnestRegister: false, earnestRefund: false });
     const room = await createRoom('direct-over');
     const deposit = await registerDeposit(room.roomId, '1000.00');
     const depositBillId = deposit.billId!;
 
-    await createPendingContract(room, {
+    const contractId = await createPendingContract(room, {
       rentPrice: '300.00',
       leaseStart: '2026-12-01',
       leaseEnd: '2026-12-31',
@@ -365,7 +553,24 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     const payables = (await depositBillsOf(room.roomId)).filter((b) => b.tradeDirection === 'PAYABLE');
     expect(payables).toHaveLength(1);
     expect(payables[0].receivableAmount.toFixed(2)).toBe('700.00');
-    expect((await getRoom(room.roomId)).leaseState).toBe('VACANT');
+
+    // 已抵 300 的应收依据保留：原定金单不整单作废，金额收敛为已用额并核销，房间仍被在途合同占用。
+    const retainedBill = await getBill(depositBillId);
+    expect(retainedBill.billStatus).toBe('SETTLED');
+    expect(retainedBill.isInvalid).toBe(false);
+    expect(retainedBill.receivableAmount.toFixed(2)).toBe('300.00');
+    expect(retainedBill.debtAmount.toFixed(2)).toBe('0.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+    const contractRent = firstRentBill(await contractBillsOf(contractId));
+    expect(contractRent?.items.find((it) => it.level2Code === 'rent')?.earnestMoney.toFixed(2)).toBe('300.00');
+
+    // 已保留的 300 不能再退一次。
+    const refundRetainedAgain = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '300.00',
+      reason: `${TEST_PREFIX}已用额不得重复退`,
+    });
+    expect(refundRetainedAgain.status, JSON.stringify(refundRetainedAgain.json)).toBe(409);
   });
 
   it('批准退款按审批时的真实可退额重新核对：提交后被抵扣的金额不得照样付', async () => {
@@ -393,6 +598,7 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
     const approve = await decide(approvalId, 'APPROVE');
     expect(approve.status, JSON.stringify(approve.json)).toBe(409);
     expect(approve.json.error.code).toBe('CONFLICT');
+    expect(JSON.stringify(approve.json)).not.toContain('700.00');
 
     expect((await getBill(depositBillId)).billStatus).toBe('PENDING');
     expect((await getBill(depositBillId)).receivableAmount.toFixed(2)).toBe('1000.00');
@@ -404,6 +610,83 @@ describe('第 9 批 9.6 后续：定金抵扣、退款与登记驳回共同维�
       tx.approvalInstance.findUniqueOrThrow({ where: { id: approvalId } }),
     );
     expect(approval.auditStatus).toBe('PENDING');
+  });
+
+  it('批准退款退剩余可退额时同样保留已用应收且不放房', async () => {
+    await setGates({ tenantsBefore: false, tenantsAfter: false, earnestRegister: false, earnestRefund: true });
+    const room = await createRoom('approve-remaining');
+    const deposit = await registerDeposit(room.roomId, '1000.00');
+    const depositBillId = deposit.billId!;
+
+    const contractId = await createPendingContract(room, {
+      rentPrice: '300.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+
+    const submitted = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '700.00',
+      reason: `${TEST_PREFIX}批准退剩余可退额`,
+    });
+    expect(submitted.status, JSON.stringify(submitted.json)).toBe(200);
+    expect(submitted.json.data.mode).toBe('PENDING_APPROVAL');
+    const approve = await decide(submitted.json.data.approvalId as string, 'APPROVE');
+    expect(approve.status, JSON.stringify(approve.json)).toBe(200);
+
+    const payables = (await depositBillsOf(room.roomId)).filter((b) => b.tradeDirection === 'PAYABLE');
+    expect(payables).toHaveLength(1);
+    expect(payables[0].receivableAmount.toFixed(2)).toBe('700.00');
+    const retainedBill = await getBill(depositBillId);
+    expect(retainedBill.billStatus).toBe('SETTLED');
+    expect(retainedBill.isInvalid).toBe(false);
+    expect(retainedBill.receivableAmount.toFixed(2)).toBe('300.00');
+    expect(retainedBill.debtAmount.toFixed(2)).toBe('0.00');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
+    const contractRent = firstRentBill(await contractBillsOf(contractId));
+    expect(contractRent?.items.find((it) => it.level2Code === 'rent')?.earnestMoney.toFixed(2)).toBe('300.00');
+  });
+
+  it('无金额查看权限的审批人批准超额退款时，文案不得泄露精确可退额', async () => {
+    await setGates({ tenantsBefore: false, tenantsAfter: false, earnestRegister: false, earnestRefund: true });
+    const maskedToken = await createMaskedApprover('mask');
+    const room = await createRoom('masked-approve');
+    const deposit = await registerDeposit(room.roomId, '1000.00');
+    const depositBillId = deposit.billId!;
+
+    const submitted = await refund(room.roomId, {
+      earnestBillId: depositBillId,
+      refundAmount: '1000.00',
+      reason: `${TEST_PREFIX}遮罩审批人超额退款`,
+    });
+    expect(submitted.status, JSON.stringify(submitted.json)).toBe(200);
+    const approvalId = submitted.json.data.approvalId as string;
+
+    await createPendingContract(room, {
+      rentPrice: '300.00',
+      leaseStart: '2026-12-01',
+      leaseEnd: '2026-12-31',
+    });
+
+    const list = await req(
+      'GET',
+      `/api/v1/rooms?businessType=WHOLE&keyword=${encodeURIComponent(room.doorNumber)}&pageSize=50`,
+      { token: maskedToken },
+    );
+    expect(list.status, JSON.stringify(list.json)).toBe(200);
+    const row = (list.json.data as Array<Record<string, unknown>>).find((item) => item.id === room.roomId);
+    expect(row).toBeTruthy();
+    expect(row!.earnestAmount).toBe('***');
+
+    const blocked = await decideWithToken(maskedToken, approvalId, 'APPROVE');
+    expect(blocked.status, JSON.stringify(blocked.json)).toBe(409);
+    expect(blocked.json.error.code).toBe('CONFLICT');
+    expect(blocked.json.error.message).toContain('可退额');
+    expect(JSON.stringify(blocked.json)).not.toContain('700.00');
+    expect(JSON.stringify(blocked.json)).not.toContain(depositBillId);
+
+    expect((await getBill(depositBillId)).billStatus).toBe('PENDING');
+    expect((await getRoom(room.roomId)).leaseState).toBe('RESERVED');
   });
 
   it('登记驳回不得把已抵扣定金作废再退；未抵扣定金仍按原口径作废释放', async () => {
