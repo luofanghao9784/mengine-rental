@@ -12,7 +12,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 export async function findActiveEarnestReceivableBillsInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
-): Promise<Array<{ id: string; receivableAmount: Prisma.Decimal }>> {
+): Promise<Array<{ id: string; receivableAmount: Prisma.Decimal; billStatus: string }>> {
   return tx.financeBill.findMany({
     where: {
       roomId,
@@ -21,7 +21,7 @@ export async function findActiveEarnestReceivableBillsInTx(
       tradeDirection: 'RECEIVABLE',
       billStatus: { not: 'CANCELLED' },
     },
-    select: { id: true, receivableAmount: true },
+    select: { id: true, receivableAmount: true, billStatus: true },
     orderBy: { id: 'asc' },
   });
 }
@@ -29,7 +29,7 @@ export async function findActiveEarnestReceivableBillsInTx(
 export async function resolveCurrentEarnestReceivableInTx(
   tx: Prisma.TransactionClient,
   roomId: string,
-): Promise<{ id: string; receivableAmount: Prisma.Decimal } | null> {
+): Promise<{ id: string; receivableAmount: Prisma.Decimal; billStatus: string } | null> {
   const bills = await findActiveEarnestReceivableBillsInTx(tx, roomId);
   if (bills.length === 0) return null;
   if (bills.length > 1) {

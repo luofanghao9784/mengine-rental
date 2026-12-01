@@ -9,6 +9,7 @@ import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 import { ContractService } from '../src/modules/contract/contract.service';
+import { resolveCurrentEarnestReceivableInTx } from '../src/modules/property/earnest-deposit.helper';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -470,5 +471,46 @@ describe('第 9 批 9.6 后续：退定金绑定预订身份与当前定金（B1
     expect(row!.earnestAmount).toBeNull();
     const bills = await depositBillsOf(roomId);
     expect(bills.filter((b) => b.tradeDirection === 'PAYABLE')).toHaveLength(0);
+  });
+
+  it('当前唯一应收为坏账/逾期时签约抵扣为 0，仅 PENDING/PARTIAL/SETTLED 参与抵扣', async () => {
+    await setGates({ earnestRegister: false, earnestRefund: true });
+    const { roomId } = await createRoom('deduct-status');
+
+    const created = await createDepositRecord(roomId, '120.00');
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    const billId = created.json.data.billId as string;
+
+    const deduction = () =>
+      tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        (contractService as unknown as {
+          getRoomEarnestDeductionInTx: (tx: unknown, roomId: string) => Promise<string>;
+        }).getRoomEarnestDeductionInTx(tx, roomId),
+      );
+
+    const setBillStatus = (status: 'PENDING' | 'OVERDUE' | 'PARTIAL' | 'SETTLED' | 'BAD_DEBT') =>
+      tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.financeBill.update({ where: { id: billId }, data: { billStatus: status } }),
+      );
+
+    for (const status of ['PENDING', 'PARTIAL', 'SETTLED'] as const) {
+      await setBillStatus(status);
+      expect(await deduction(), status).toBe('120.00');
+    }
+
+    for (const status of ['OVERDUE', 'BAD_DEBT'] as const) {
+      await setBillStatus(status);
+      expect(await deduction(), status).toBe('0.00');
+    }
+
+    // 抵扣取额归零，但“当前定金身份”仍认这笔唯一的非 CANCELLED 应收，绑定口径不回退。
+    const currentEarnest = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      resolveCurrentEarnestReceivableInTx(tx, roomId),
+    );
+    expect(currentEarnest?.id).toBe(billId);
+    expect(currentEarnest?.billStatus).toBe('BAD_DEBT');
+
+    const bills = await depositBillsOf(roomId);
+    expect(bills.filter((b) => b.tradeDirection === 'RECEIVABLE' && b.billStatus !== 'CANCELLED')).toHaveLength(1);
   });
 });
