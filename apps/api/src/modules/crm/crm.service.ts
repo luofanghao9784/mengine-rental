@@ -2724,6 +2724,10 @@ export class CrmService {
     const phone = reserveCustomerPhone(input.phone);
     const qftRent = 'rentScope' in input ? input : null;
     const qftBuy = 'demandKind' in input && input.demandKind === 'BUY' ? input : null;
+    // 求租与求购共用创建入口，只收紧 BUY：录入求购须同时具备写权限和可写门店。
+    if (qftBuy && !tenant.isSuperManager && !tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_WRITE)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少录入求购客源的写权限');
+    }
     const legacy = qftRent || qftBuy ? null : input;
     const qft = qftRent ?? qftBuy;
     const businessType = qftRent

@@ -1483,6 +1483,66 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect((await rawRow(legacy.json.data.id as string)).demandTypeCode).toBe('2室1厅');
   });
 
+  it('9.2 录入求购须同时具备写权限与可写门店：只读岗位 403 且零落库、有写权限可录入', async () => {
+    const readonlySurname = `测试-勿用 只读求购${tag}${randomUUID().slice(0, 4)}`;
+    const selfOtherSurname = `测试-勿用 求购指定他人${tag}${randomUUID().slice(0, 4)}`;
+    const crossStoreSurname = `测试-勿用 求购跨店业务员${tag}${randomUUID().slice(0, 4)}`;
+    const writableSurname = `测试-勿用 求购可写${tag}${randomUUID().slice(0, 4)}`;
+    const attemptedSurnames = [readonlySurname, selfOtherSurname, crossStoreSurname];
+    const countBySurname = (clientSurname: string) =>
+      prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveCustomer.count({ where: { clientSurname, deletedAt: null } }));
+    const r4Tenant = (await resolveTenantFromBearer(prisma, `Bearer ${r4SelfToken}`, 'buy-create-write'))!;
+
+    try {
+      // R6 只有 lease:housing:view；即使在本店并以本人为业务员，创建 BUY 也必须 403 且不落库。
+      const readonly = await req('POST', '/api/v1/crm/reserve-customers', {
+        token: r6NoAmountToken,
+        body: buyBody({ clientSurname: readonlySurname }),
+      });
+      expect(readonly.status, JSON.stringify(readonly.json)).toBe(403);
+      expect(await countBySurname(readonlySurname)).toBe(0);
+
+      // 有写权限且门店可写：本人录入 BUY 仍成功，保留 issue#98 已采字段与单位口径。
+      const writable = await req('POST', '/api/v1/crm/reserve-customers', {
+        token: r4SelfToken,
+        body: buyBody({ clientSurname: writableSurname, salesmanMemberId: r4Tenant.memberId }),
+      });
+      expect(writable.status, JSON.stringify(writable.json)).toBe(201);
+      const writableId = writable.json.data.id as string;
+      createdCustomerIds.push(writableId);
+      const writableRow = await rawRow(writableId);
+      expect(writableRow.demandKind).toBe('BUY');
+      expect(writableRow.demandTypeCode).toBe('2室1厅');
+      expect(writableRow.buyHouseType).toBe('高层');
+      expect(writableRow.paymentMethod).toBe('按揭');
+      expect(writableRow.minMoney?.toString()).toBe('100');
+      expect(writableRow.maxMoney?.toString()).toBe('150');
+      expect([writableRow.salesmanMemberId, writableRow.followerMemberId]).toEqual([
+        r4Tenant.memberId,
+        r4Tenant.memberId,
+      ]);
+
+      // 写权限不改变既有口径：SELF 指定他人 403，跨店业务员 404，均不得落库。
+      const selfOther = await req('POST', '/api/v1/crm/reserve-customers', {
+        token: r4SelfToken,
+        body: buyBody({ clientSurname: selfOtherSurname, salesmanMemberId: DEMO_IDS.memberAlphaAdmin }),
+      });
+      expect(selfOther.status, JSON.stringify(selfOther.json)).toBe(403);
+      expect(await countBySurname(selfOtherSurname)).toBe(0);
+
+      const crossStore = await req('POST', '/api/v1/crm/reserve-customers', {
+        token: r2FinanceToken,
+        body: buyBody({ clientSurname: crossStoreSurname, salesmanMemberId: DEMO_IDS.memberAlphaMgr }),
+      });
+      expect(crossStore.status, JSON.stringify(crossStore.json)).toBe(404);
+      expect(await countBySurname(crossStoreSurname)).toBe(0);
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.reserveCustomer.deleteMany({ where: { clientSurname: { in: attemptedSurnames } } }));
+    }
+  });
+
   it('9.2 求购 PATCH 按 demandKind 拒绝求租字段与已签约状态；已购可保存', async () => {
     const created = await req('POST', '/api/v1/crm/reserve-customers', { token: adminToken, body: buyBody() });
     expect(created.status, JSON.stringify(created.json)).toBe(201);
