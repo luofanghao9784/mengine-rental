@@ -628,7 +628,6 @@ export class GovernanceService {
                 orderBy: { createdAt: 'asc' },
                 include: { feeSubject: { select: { subjectCode: true } } },
               },
-              contract: { select: contractAuditSelect },
             },
           });
           if (!bill) {
@@ -672,8 +671,19 @@ export class GovernanceService {
               '目标账单已不属于房间当前租客合同，无法抵扣代金券',
             );
           }
+          const contract = await tx.contractTreaty.findUnique({
+            where: { id: bill.contractId },
+            select: contractAuditSelect,
+          });
+          if (contract?.contractStatus === 'CHECKING_OUT') {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '该合同有待审批的退房，退房处理完成前不能抵扣代金券',
+            );
+          }
           assertContractAllowsFinance(
-            bill.contract,
+            contract,
             bill.items.map((item) => item.feeSubject.subjectCode),
           );
           const debtDec = toDecimal(bill.debtAmount);

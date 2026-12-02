@@ -1420,6 +1420,86 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(approval.body.data).toMatchObject({ auditStatus: 'PENDING', version: 1, steps: [] });
     }
 
+    it('退房待审期间不能批准现金券，退房通过后按未改动的 100 元欠款结算', async () => {
+      const room = await createRoom('COUPON-CHECKOUT');
+      const previousGates = await prisma.withTenant(companyId, async (tx) => {
+        const { rulePayload } = await tx.businessRuleConfig.findUniqueOrThrow({ where: gateWhere });
+        await tx.businessRuleConfig.update({
+          where: gateWhere,
+          data: { rulePayload: { ...(rulePayload as Prisma.JsonObject), tenantsBefore: true, tenantsAfter: true, tenantCheckout: true } },
+        });
+        return rulePayload as Prisma.InputJsonValue;
+      });
+      try {
+        const checkoutDate = '2026-11-30';
+        const registered = await request('POST', '/contracts/register-tenant', {
+          ...buildRegisterTenantPayload({ housingId: housingA, roomId: room.id, name: '测试-勿用 退房抵券租客' }),
+          leaseStarttime: '2026-11-01', leaseEndtime: checkoutDate, limitYear: 0, limitMonth: 1,
+          leasePrice: '100.00', depositMoney: '0.00', generateAllStageBills: false,
+        });
+        expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+        const contractId = registered.body.data.id as string;
+        const loadPendingApproval = (bizScene: 'TENANT_BEFORE_SIGN' | 'TENANT_AFTER_SIGN' | 'TENANT_CHECKOUT') =>
+          prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({
+            where: { bizEntityId: contractId, bizEntityType: 'ContractTreaty', bizScene, auditStatus: 'PENDING' },
+          }));
+        expect((await decide((await loadPendingApproval('TENANT_BEFORE_SIGN')).id)).status).toBe(200);
+        const signed = await request('POST', `/contracts/${contractId}/sign`, {
+          signMode: 'PAPER_UPLOAD', paperFileUrls: ['https://example.invalid/contract.pdf'],
+        });
+        expect(signed.status, JSON.stringify(signed.body)).toBe(200);
+        expect((await decide((await loadPendingApproval('TENANT_AFTER_SIGN')).id)).status).toBe(200);
+        const contract = await request('GET', `/contracts/${contractId}`);
+        expect(contract.body.data).toMatchObject({
+          contractStatus: 'ACTIVE', beforeAuditStatus: 'APPROVED', afterAuditStatus: 'APPROVED',
+        });
+
+        const bill = await loadFirstRentBill(contractId);
+        expect(bill.tradeDate.getTime()).toBeLessThan(new Date(checkoutDate).getTime());
+        const couponApprovalId = await approveCouponForBill(room.id, bill.id, '退房前十元现金券');
+        const couponApproval = await request('GET', `/approvals/${couponApprovalId}`);
+        expect(couponApproval.body.data.auditStatus).toBe('PENDING');
+
+        const checkout = await request('POST', `/contracts/${contractId}/checkout`, {
+          actualCheckoutDate: checkoutDate, checkoutTypeCode: 'normal_expire', version: contract.body.data.version,
+        });
+        expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
+        expect(checkout.body.data.contractStatus).toBe('CHECKING_OUT');
+        const checkoutApproval = await loadPendingApproval('TENANT_CHECKOUT');
+        expect(checkoutApproval.payloadSnapshot).toMatchObject({
+          preview: { unpaidBillsTotal: '100.00' },
+          tenantV2Settlement: { netRefundOrCollect: '-100.00' },
+        });
+        const pendingRoom = await prisma.withTenant(companyId, (tx) => tx.room.findUniqueOrThrow({ where: { id: room.id } }));
+        expect(pendingRoom.activeContractId).toBe(contractId);
+        const before = await loadBillWithItems(bill.id);
+        expect(before.billStatus).toBe('PENDING');
+        expect(before.receivableAmount.toFixed(2)).toBe('100.00');
+        expect(before.debtAmount.toFixed(2)).toBe('100.00');
+        expect(before.items.map((item) => [item.level2Code, item.amount.toFixed(2), item.couponMoney.toFixed(2)]))
+          .toEqual([['rent', '100.00', '0.00']]);
+
+        await expectCouponConflict(couponApprovalId, '该合同有待审批的退房');
+        expect(await loadBillWithItems(bill.id)).toEqual(before);
+
+        const approved = await decide(checkoutApproval.id);
+        expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+        expect(approved.body.data.auditStatus).toBe('APPROVED');
+        const settlements = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
+          where: { contractId, sourceType: 'CHECKOUT_SETTLEMENT', deletedAt: null },
+        }));
+        expect(settlements).toHaveLength(1);
+        expect(settlements[0].tradeDirection).toBe('RECEIVABLE');
+        expect(settlements[0].receivableAmount.toFixed(2)).toBe('100.00');
+        expect(settlements[0].debtAmount.toFixed(2)).toBe(before.debtAmount.toFixed(2));
+        expect(await loadBillWithItems(bill.id)).toEqual(before);
+      } finally {
+        await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
+          where: gateWhere, data: { rulePayload: previousGates },
+        }));
+      }
+    });
+
     it('退房再签入新租客后，待审现金券不能抵扣原租客的到期欠款', async () => {
       const room = await createRoom('COUPON-NEW-TENANT');
       const firstContract = await registerAndSignCouponTenant(room.id, '测试-勿用 甲租客');
