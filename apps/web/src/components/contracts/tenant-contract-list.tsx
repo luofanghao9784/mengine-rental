@@ -12,6 +12,7 @@ import { apiDownloadFile, apiRequest } from '@/lib/api';
 import { ContractRowActions } from './contract-row-actions';
 import { ContractPreviewDialog } from './contract-preview-dialog';
 import { ContractStatusHelpDialog } from './contract-status-help-dialog';
+import { ContractStoreFilter, type ContractStoreOption } from './contract-store-filter';
 import { ContractUploadDialog } from './contract-upload-dialog';
 
 const TABS = [
@@ -80,6 +81,40 @@ interface Counts {
   settledCount: number;
 }
 
+const EMPTY_FILTERS = {
+  tabStatus: '',
+  keyword: '',
+  businessType: '',
+  contractCategory: '',
+  contractType: '',
+  contractNature: '',
+  dateType: 'START',
+  contractKind: '',
+  storeIds: [] as string[],
+  isUploaded: '',
+  isSigned: '',
+  startDate: '',
+  endDate: '',
+  expireSort: '',
+};
+
+type Filters = typeof EMPTY_FILTERS;
+
+function listParams(filters: Filters, stores: ContractStoreOption[], page: number, pageSize: number) {
+  const params = new URLSearchParams({ rentType: 'TENANT_RECEIVABLE', page: String(page), pageSize: String(pageSize) });
+  const { storeIds, ...otherFilters } = filters;
+  for (const [key, value] of Object.entries(otherFilters)) {
+    if (value) params.set(key, value);
+  }
+  const selectedIds = new Set(storeIds);
+  const selectedStores = stores.filter((store) => selectedIds.has(store.id));
+  // 全选等同于不加门店条件，沿用服务端默认数据范围（也保留可见的历史合同）。
+  if (selectedStores.length < stores.length) {
+    for (const store of selectedStores) params.append('storeIds', store.id);
+  }
+  return params;
+}
+
 /** 合同种类的真实选项未采集。待与全房通核对。电子 / 纸质显示在「合同类型」列。 */
 function kindLabel(): string {
   return '待采集';
@@ -134,7 +169,7 @@ export function TenantContractList({
   onNotice,
   onError,
 }: {
-  stores: Array<{ id: string; storeName: string }>;
+  stores: ContractStoreOption[];
   canCreate: boolean;
   canSign: boolean;
   canCheckout: boolean;
@@ -149,21 +184,9 @@ export function TenantContractList({
   onError: (message: string) => void;
 }) {
   const queryClient = useQueryClient();
-  const [tabStatus, setTabStatus] = useState('');
-  const [keywordDraft, setKeywordDraft] = useState('');
-  const [keyword, setKeyword] = useState('');
-  const [businessType, setBusinessType] = useState('');
-  const [contractCategory, setContractCategory] = useState('');
-  const [contractType, setContractType] = useState('');
-  const [contractNature, setContractNature] = useState('');
-  const [dateType, setDateType] = useState('START');
-  const [contractKind, setContractKind] = useState('');
-  const [storeId, setStoreId] = useState('');
-  const [isUploaded, setIsUploaded] = useState('');
-  const [isSigned, setIsSigned] = useState('');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const [expireSort, setExpireSort] = useState('');
+  const [draft, setDraft] = useState(EMPTY_FILTERS);
+  const [appliedFilters, setAppliedFilters] = useState(EMPTY_FILTERS);
+  const [resetPending, setResetPending] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -172,24 +195,10 @@ export function TenantContractList({
   const [uploadRow, setUploadRow] = useState<TenantContractRow | null>(null);
   const [removeRow, setRemoveRow] = useState<TenantContractRow | null>(null);
 
-  const params = new URLSearchParams({ rentType: 'TENANT_RECEIVABLE', page: String(page), pageSize: String(pageSize) });
-  if (tabStatus) params.set('tabStatus', tabStatus);
-  if (keyword) params.set('keyword', keyword);
-  if (businessType) params.set('businessType', businessType);
-  if (contractCategory) params.set('contractCategory', contractCategory);
-  if (contractType) params.set('contractType', contractType);
-  if (contractNature) params.set('contractNature', contractNature);
-  params.set('dateType', dateType);
-  if (contractKind) params.set('contractKind', contractKind);
-  if (storeId && storeId !== 'ALL') params.set('storeId', storeId);
-  if (isUploaded) params.set('isUploaded', isUploaded);
-  if (isSigned) params.set('isSigned', isSigned);
-  if (startDate) params.set('startDate', startDate);
-  if (endDate) params.set('endDate', endDate);
-  if (expireSort) params.set('expireSort', expireSort);
+  const params = listParams(appliedFilters, stores, page, pageSize);
   const queryString = params.toString();
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, refetch } = useQuery({
     queryKey: ['contracts', 'tenant-qft', queryString],
     queryFn: async () => {
       const res = await apiRequest<TenantContractRow[]>(`/api/v1/contracts?${queryString}`);
@@ -201,23 +210,31 @@ export function TenantContractList({
     queryFn: async () => (await apiRequest<Counts>('/api/v1/contracts/summary-counts?rentType=TENANT_RECEIVABLE')).data,
   });
 
-  const reset = () => {
-    setKeywordDraft('');
-    setKeyword('');
-    setBusinessType('');
-    setContractCategory('');
-    setContractType('');
-    setContractNature('');
-    setDateType('START');
-    setContractKind('');
-    setStoreId('');
-    setIsUploaded('');
-    setIsSigned('');
-    setStartDate('');
-    setEndDate('');
-    setExpireSort('');
-    setTabStatus('');
+  const changeFilter = <K extends keyof Filters>(key: K, value: Filters[K]) => {
+    setDraft((previous) => ({ ...previous, [key]: value }));
+    // 重置后的条件等到搜索再生效；其它时候沿用原有的即时筛选。
+    if (resetPending || key === 'keyword') return;
+    setAppliedFilters((previous) => ({ ...previous, [key]: value }));
     setPage(1);
+  };
+
+  const search = () => {
+    const filters = { ...draft, keyword: draft.keyword.trim() };
+    const nextQuery = listParams(filters, stores, 1, pageSize).toString();
+    if (nextQuery === queryString) {
+      void refetch();
+    } else {
+      // 显式搜索也要刷新已经在缓存中的结果。
+      void queryClient.invalidateQueries({ queryKey: ['contracts', 'tenant-qft', nextQuery], exact: true, refetchType: 'none' });
+    }
+    setAppliedFilters(filters);
+    setResetPending(false);
+    setPage(1);
+  };
+
+  const reset = () => {
+    setDraft(EMPTY_FILTERS);
+    setResetPending(true);
   };
 
   const exportExcel = async () => {
@@ -237,13 +254,10 @@ export function TenantContractList({
     <div data-tenant-contract-list className="flex flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-[#e5eaf2] px-4 py-2">
         <input
-          value={keywordDraft}
-          onChange={(e) => setKeywordDraft(e.target.value)}
+          value={draft.keyword}
+          onChange={(e) => changeFilter('keyword', e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              setKeyword(keywordDraft.trim());
-              setPage(1);
-            }
+            if (e.key === 'Enter') search();
           }}
           placeholder="姓名/电话/物业地址/业务员/门牌号/房间号"
           aria-label="综合查询"
@@ -274,75 +288,66 @@ export function TenantContractList({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 border-b border-[#e5eaf2] bg-[#fafbfd] px-4 py-2 text-[12px]">
-        <FilterSelect label="业务类型" value={businessType} onChange={setBusinessType} onPage={() => setPage(1)}>
+        <FilterSelect label="业务类型" value={draft.businessType} onChange={(value) => changeFilter('businessType', value)}>
           <option value="">请选择</option>
           <option value="WHOLE">整租</option>
           <option value="JOINT">合租</option>
           <option value="CENTRALIZED">集中</option>
         </FilterSelect>
         {/* F1 原文：合同类别为双方合同 / 三方合同；本库暂无对应字段，选项先铺出，筛选能力标待采集。 */}
-        <FilterSelect label="合同类别" value={contractCategory} onChange={setContractCategory} onPage={() => setPage(1)} pending>
+        <FilterSelect label="合同类别" value={draft.contractCategory} onChange={(value) => changeFilter('contractCategory', value)} pending>
           <option value="">请选择</option>
           <option value="TWO_PARTY">双方合同</option>
           <option value="THREE_PARTY">三方合同</option>
         </FilterSelect>
         {/* 已复核：合同类型以 spec:484 与 G-K01 为准，电子合同 / 纸质合同。 */}
-        <FilterSelect label="合同类型" value={contractType} onChange={setContractType} onPage={() => setPage(1)}>
+        <FilterSelect label="合同类型" value={draft.contractType} onChange={(value) => changeFilter('contractType', value)}>
           <option value="">请选择</option>
           <option value="STANDARD_ELECTRONIC">电子合同</option>
           <option value="PAPER_ARCHIVE">纸质合同</option>
         </FilterSelect>
         {/* F1 原文：新签 / 续签 / 转租 / 换房。接口枚举续签仍为 RENEWAL，只改展示，不动已有续约数据。 */}
-        <FilterSelect label="合同性质" value={contractNature} onChange={setContractNature} onPage={() => setPage(1)}>
+        <FilterSelect label="合同性质" value={draft.contractNature} onChange={(value) => changeFilter('contractNature', value)}>
           <option value="">请选择</option>
           <option value="NEW_SIGN">新签</option>
           <option value="RENEWAL">续签</option>
           <option value="SUBLEASE">转租</option>
           <option value="ROOM_EXCHANGE">换房</option>
         </FilterSelect>
-        <FilterSelect label="日期类型" value={dateType} onChange={setDateType} onPage={() => setPage(1)}>
+        <FilterSelect label="日期类型" value={draft.dateType} onChange={(value) => changeFilter('dateType', value)}>
           <option value="START">合同开始</option>
           <option value="END">合同结束</option>
         </FilterSelect>
         <label className="flex items-center gap-1 text-[#647189]">
-          <input aria-label="开始日期" type="date" value={startDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
+          <input aria-label="开始日期" type="date" value={draft.startDate} onChange={(e) => changeFilter('startDate', e.target.value)} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
           至
-          <input aria-label="结束日期" type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
+          <input aria-label="结束日期" type="date" value={draft.endDate} onChange={(e) => changeFilter('endDate', e.target.value)} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
         </label>
         {/* F1 原文：合同种类为租赁合同 / 非租赁合同；本库暂无对应字段，选项先铺出，筛选能力标待采集。 */}
-        <FilterSelect label="合同种类" value={contractKind} onChange={setContractKind} onPage={() => setPage(1)} pending>
+        <FilterSelect label="合同种类" value={draft.contractKind} onChange={(value) => changeFilter('contractKind', value)} pending>
           <option value="">请选择</option>
           <option value="LEASE">租赁合同</option>
           <option value="NON_LEASE">非租赁合同</option>
         </FilterSelect>
-        <FilterSelect label="店面" value={storeId} onChange={setStoreId} onPage={() => setPage(1)}>
-          <option value="">请选择</option>
-          <option value="ALL">全选</option>
-          {stores.map((store) => (
-            <option key={store.id} value={store.id}>{store.storeName}</option>
-          ))}
-        </FilterSelect>
-        <FilterSelect label="是否上传" value={isUploaded} onChange={setIsUploaded} onPage={() => setPage(1)}>
+        <ContractStoreFilter stores={stores} value={draft.storeIds} onChange={(ids) => changeFilter('storeIds', ids)} />
+        <FilterSelect label="是否上传" value={draft.isUploaded} onChange={(value) => changeFilter('isUploaded', value)}>
           <option value="">请选择</option>
           <option value="true">已上传</option>
           <option value="false">未上传</option>
         </FilterSelect>
-        <FilterSelect label="是否签字" value={isSigned} onChange={setIsSigned} onPage={() => setPage(1)}>
+        <FilterSelect label="是否签字" value={draft.isSigned} onChange={(value) => changeFilter('isSigned', value)}>
           <option value="">请选择</option>
           <option value="true">已签字</option>
           <option value="false">未签字</option>
         </FilterSelect>
-        <FilterSelect label="合同到期排序" value={expireSort} onChange={setExpireSort} onPage={() => setPage(1)}>
+        <FilterSelect label="合同到期排序" value={draft.expireSort} onChange={(value) => changeFilter('expireSort', value)}>
           <option value="">请选择</option>
           <option value="asc">从近到远</option>
           <option value="desc">从远到近</option>
         </FilterSelect>
         <button
           type="button"
-          onClick={() => {
-            setKeyword(keywordDraft.trim());
-            setPage(1);
-          }}
+          onClick={search}
           className="mw-btn-primary inline-flex h-[28px] items-center gap-1 px-2.5 text-[12px]"
         >
           <Search className="h-3 w-3" />
@@ -358,12 +363,9 @@ export function TenantContractList({
           <button
             key={tab.label}
             type="button"
-            onClick={() => {
-              setTabStatus(tab.key);
-              setPage(1);
-            }}
+            onClick={() => changeFilter('tabStatus', tab.key)}
             className={`rounded-full border px-2.5 py-0.5 ${
-              tabStatus === tab.key ? 'border-[#245ce5] bg-[#e4eeff] font-semibold text-[#185bb1]' : 'border-[#dce4ec] bg-white text-[#526077]'
+              draft.tabStatus === tab.key ? 'border-[#245ce5] bg-[#e4eeff] font-semibold text-[#185bb1]' : 'border-[#dce4ec] bg-white text-[#526077]'
             }`}
           >
             {tab.label} ({counts?.[tab.countKey] ?? 0})
@@ -492,14 +494,12 @@ function FilterSelect({
   label,
   value,
   onChange,
-  onPage,
   pending = false,
   children,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
-  onPage: () => void;
   pending?: boolean;
   children: React.ReactNode;
 }) {
@@ -514,10 +514,7 @@ function FilterSelect({
         aria-label={label}
         size="xs"
         value={value}
-        onChange={(e) => {
-          onChange(e.target.value);
-          onPage();
-        }}
+        onChange={(e) => onChange(e.target.value)}
         className="min-w-[88px]"
       >
         {children}

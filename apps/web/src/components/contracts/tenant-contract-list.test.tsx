@@ -21,6 +21,10 @@ vi.mock('@/lib/api', () => ({
 }));
 
 const calls: string[] = [];
+const STORES = ['A', 'B', 'C', 'D'].map((suffix, index) => ({
+  id: `00000000-0000-4000-8000-00000000000${index + 1}`,
+  storeName: `测试-勿用 门店${suffix}`,
+}));
 
 function row(partial: Partial<TenantContractRow> & Pick<TenantContractRow, 'id' | 'displayStatus' | 'rowActions'>): TenantContractRow {
   return {
@@ -99,11 +103,13 @@ const ROWS: TenantContractRow[] = [
 
 function Harness({
   children,
+  staleTime,
 }: {
   children: React.ReactNode;
+  staleTime?: number;
 }) {
   const [client] = useState(
-    () => new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }),
+    () => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime }, mutations: { retry: false } } }),
   );
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
@@ -124,6 +130,19 @@ function buttonByText(scope: ParentNode, name: string): HTMLButtonElement {
   const found = Array.from(scope.querySelectorAll('button')).find((el) => el.textContent?.replace(/\s+/g, '') === name.replace(/\s+/g, ''));
   if (!found) throw new Error(`找不到按钮：${name}`);
   return found as HTMLButtonElement;
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function listCalls() {
+  return calls.filter((path) => path.startsWith('/api/v1/contracts?'));
+}
+
+function lastListParams() {
+  return new URLSearchParams(listCalls().at(-1)?.split('?')[1]);
 }
 
 describe('租客合同列表对齐', () => {
@@ -166,12 +185,16 @@ describe('租客合同列表对齐', () => {
     document.body.innerHTML = '';
   });
 
-  async function mount(perms: { canSign?: boolean; canCheckout?: boolean; canRenew?: boolean; canEdit?: boolean } = {}) {
+  async function mount(
+    perms: { canSign?: boolean; canCheckout?: boolean; canRenew?: boolean; canEdit?: boolean } = {},
+    stores = [{ id: 'store-a', storeName: '测试-勿用 门店A' }],
+    staleTime?: number,
+  ) {
     await act(async () => {
       root.render(
-        <Harness>
+        <Harness staleTime={staleTime}>
           <TenantContractList
-            stores={[{ id: 'store-a', storeName: '测试-勿用 门店A' }]}
+            stores={stores}
             canCreate
             canSign={perms.canSign ?? true}
             canCheckout={perms.canCheckout ?? true}
@@ -189,6 +212,24 @@ describe('租客合同列表对齐', () => {
       );
     });
     await settle();
+  }
+
+  function storeTrigger() {
+    return host.querySelector<HTMLButtonElement>('button[aria-label="店面"]')!;
+  }
+
+  function storeMenu() {
+    return document.querySelector('[role="group"][aria-label="店面选项"]')!;
+  }
+
+  function storeChoices() {
+    return Array.from(storeMenu().querySelectorAll('label')).map((label) => label.textContent?.trim());
+  }
+
+  function storeCheckbox(name: string) {
+    const label = Array.from(storeMenu().querySelectorAll('label')).find((item) => item.textContent?.trim() === name);
+    if (!label) throw new Error(`找不到门店选项：${name}`);
+    return label.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   }
 
   it('五个状态 tab 带计数，且没有待审核', async () => {
@@ -366,7 +407,11 @@ describe('租客合同列表对齐', () => {
     expect(await open('合同性质')).toEqual(['请选择', '新签', '续签', '转租', '换房']);
     expect(await open('日期类型')).toEqual(['合同开始', '合同结束']);
     expect(await open('合同种类')).toEqual(['请选择', '租赁合同', '非租赁合同']);
-    expect(await open('店面')).toEqual(['请选择', '全选', '测试-勿用 门店A']);
+    expect(storeTrigger().textContent).toBe('请选择');
+    await act(async () => { storeTrigger().click(); });
+    expect(storeChoices()).toEqual(['全选', '测试-勿用 门店A']);
+    expect(storeMenu().querySelector('input[placeholder="请输入文字进行搜索"]')).toBeInstanceOf(HTMLInputElement);
+    await act(async () => { storeTrigger().click(); });
     expect(await open('是否上传')).toEqual(['请选择', '已上传', '未上传']);
     expect(await open('是否签字')).toEqual(['请选择', '已签字', '未签字']);
     expect(await open('合同到期排序')).toEqual(['请选择', '从近到远', '从远到近']);
@@ -382,10 +427,9 @@ describe('租客合同列表对齐', () => {
       '请选择',
       '请选择',
       '请选择',
-      '请选择',
       '20条/页',
     ]);
-    expect(triggers).toHaveLength(11);
+    expect(triggers).toHaveLength(10);
     expect(host.querySelector('input[aria-label="开始日期"]')).toBeInstanceOf(HTMLInputElement);
     expect(host.querySelector('input[aria-label="结束日期"]')).toBeInstanceOf(HTMLInputElement);
     expect(buttonByText(host, '搜索')).toBeInstanceOf(HTMLButtonElement);
@@ -429,6 +473,128 @@ describe('租客合同列表对齐', () => {
     expect(last.get('dateType')).toBe('END');
     expect(last.get('startDate')).toBe('2026-12-01');
     expect(last.get('endDate')).toBe('2026-12-01');
+  });
+
+  it('店面搜索仅缩小平铺选项，单选显示店名标签，多选显示首个标签和 +N', async () => {
+    await mount({}, STORES);
+    await act(async () => { storeTrigger().click(); });
+    const search = storeMenu().querySelector<HTMLInputElement>('input[placeholder="请输入文字进行搜索"]')!;
+    const requests = listCalls();
+    await act(async () => { setInputValue(search, ' 门店b '); });
+    expect(storeChoices()).toEqual(['全选', STORES[1].storeName]);
+    expect(listCalls()).toEqual(requests);
+
+    await act(async () => { storeCheckbox(STORES[1].storeName).click(); });
+    await settle();
+    expect(storeTrigger().querySelector('[title]')?.textContent).toBe(STORES[1].storeName);
+    expect(storeTrigger().textContent).toBe(STORES[1].storeName);
+    expect(lastListParams().getAll('storeIds')).toEqual([STORES[1].id]);
+
+    await act(async () => { setInputValue(search, ''); });
+    expect(storeChoices()).toEqual(['全选', ...STORES.map((store) => store.storeName)]);
+    await act(async () => { storeCheckbox(STORES[0].storeName).click(); });
+    await settle();
+    expect(storeTrigger().textContent).toBe(`${STORES[1].storeName}+1`);
+    expect(lastListParams().getAll('storeIds')).toEqual([STORES[0].id, STORES[1].id]);
+
+    await act(async () => { storeCheckbox(STORES[2].storeName).click(); });
+    await settle();
+    expect(storeTrigger().textContent).toBe(`${STORES[1].storeName}+2`);
+    expect(lastListParams().getAll('storeIds')).toEqual(STORES.slice(0, 3).map((store) => store.id));
+    expect(lastListParams().has('storeId')).toBe(false);
+
+    await act(async () => {
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(storeTrigger().getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(storeTrigger());
+  });
+
+  it('全选勾选所有门店，部分取消后重新全选，再点击全选才能清空', async () => {
+    await mount({}, STORES);
+    const unfilteredQuery = lastListParams().toString();
+    await act(async () => { storeTrigger().click(); });
+    const all = storeCheckbox('全选');
+    const checked = () => Array.from(storeMenu().querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      .map((input) => input.checked);
+    const search = storeMenu().querySelector<HTMLInputElement>('input[placeholder="请输入文字进行搜索"]')!;
+    expect(checked()).toEqual([false, false, false, false, false]);
+
+    await act(async () => { setInputValue(search, '门店B'); });
+    await act(async () => { all.click(); });
+    await act(async () => { setInputValue(search, ''); });
+    expect(checked()).toEqual([true, true, true, true, true]);
+    expect(storeTrigger().textContent).toBe(`${STORES[0].storeName}+3`);
+    await act(async () => { buttonByText(host, '搜索').click(); });
+    await settle();
+    expect(lastListParams().toString()).toBe(unfilteredQuery);
+
+    await act(async () => { storeCheckbox(STORES[1].storeName).click(); });
+    await settle();
+    expect(checked()).toEqual([false, true, false, true, true]);
+    expect(all.indeterminate).toBe(false);
+    expect(lastListParams().getAll('storeIds')).toEqual([STORES[0].id, STORES[2].id, STORES[3].id]);
+
+    await act(async () => { all.click(); });
+    await settle();
+    expect(checked()).toEqual([true, true, true, true, true]);
+    expect(lastListParams().toString()).toBe(unfilteredQuery);
+    await act(async () => { all.click(); });
+    expect(checked()).toEqual([false, false, false, false, false]);
+    expect(storeTrigger().textContent).toBe('请选择');
+    expect(lastListParams().toString()).toBe(unfilteredQuery);
+  });
+
+  it('重置清空店面、业务类型和综合查询，保留列表与总数，重新搜索才请求', async () => {
+    const defaultResponse = apiRequest.getMockImplementation()!;
+    apiRequest.mockImplementation(async (path: string) => {
+      const params = new URLSearchParams(path.split('?')[1]);
+      if (!params.has('storeIds')) return defaultResponse(path);
+      calls.push(path);
+      return {
+        data: [ROWS[0]],
+        meta: { pagination: { page: 1, pageSize: 20, total: 1 } },
+      };
+    });
+    await mount({}, STORES, 10_000);
+    const businessType = host.querySelector<HTMLButtonElement>('button[aria-label="业务类型"]')!;
+    const keyword = host.querySelector<HTMLInputElement>('input[aria-label="综合查询"]')!;
+
+    await act(async () => { businessType.click(); });
+    const whole = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent === '整租')!;
+    await act(async () => { whole.click(); });
+    await act(async () => { storeTrigger().click(); });
+    await act(async () => { storeCheckbox(STORES[0].storeName).click(); });
+    await act(async () => { storeTrigger().click(); });
+    await act(async () => { setInputValue(keyword, ' 测试-勿用 '); });
+    await act(async () => { buttonByText(host, '搜索').click(); });
+    await settle();
+
+    expect(lastListParams().getAll('storeIds')).toEqual([STORES[0].id]);
+    expect(lastListParams().get('businessType')).toBe('WHOLE');
+    expect(lastListParams().get('keyword')).toBe('测试-勿用');
+    const previousRows = host.querySelector('tbody')?.textContent;
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(host.textContent).toContain('第 1 页/共 1 条');
+    const previousCalls = [...calls];
+
+    await act(async () => { buttonByText(host, '重置').click(); });
+    await settle();
+    expect(storeTrigger().textContent).toBe('请选择');
+    expect(businessType.textContent).toBe('请选择');
+    expect(keyword.value).toBe('');
+    expect(calls).toEqual(previousCalls);
+    expect(host.querySelector('tbody')?.textContent).toBe(previousRows);
+    expect(host.textContent).toContain('第 1 页/共 1 条');
+
+    await act(async () => { buttonByText(host, '搜索').click(); });
+    await settle();
+    expect(calls).toHaveLength(previousCalls.length + 1);
+    expect(lastListParams().has('storeIds')).toBe(false);
+    expect(lastListParams().has('businessType')).toBe(false);
+    expect(lastListParams().has('keyword')).toBe(false);
+    expect(host.querySelectorAll('tbody tr')).toHaveLength(5);
+    expect(host.textContent).toContain('第 1 页/共 5 条');
   });
 
   it('「查看」打开合同预览 PDF 阅读器，不是字段表单，且只读工具栏不提供写操作', async () => {
