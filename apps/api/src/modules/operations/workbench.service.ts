@@ -21,7 +21,6 @@ import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { workStoreWhere } from '../../common/work-context';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -288,7 +287,7 @@ export class WorkbenchService {
         canViewRoomMemos(tenant)
           ? tx.roomMemoReminder.findMany({
               where: {
-                room: { AND: [workStoreWhere(tenant), buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput] },
+                room: { AND: [primaryRoomScope, buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput] },
               },
               orderBy: [{ isCompleted: 'asc' }, { remindAt: 'asc' }],
               take: 60,

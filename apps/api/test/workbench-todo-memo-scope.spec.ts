@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { randomInt, randomUUID } from 'node:crypto';
 import { AUTH_CODES, type SwitchWorkContextRequest } from '@mengine/contracts';
+import type { TenantTxClient } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { encryptPii, hashPassword, hmacBlindIndex, maskPhone } from '@mengine/domain-rules';
 import { NestFactory } from '@nestjs/core';
@@ -63,14 +64,17 @@ describe('工作台待办备忘可见范围（#231）', () => {
   }
 
   async function createActor(
-    label: 'finance' | 'store' | 'company' | 'super',
+    label: 'finance' | 'store' | 'company' | 'super' | 'self-related',
     dataRange: 'COMPANY' | 'STORE',
     authCodes: string[],
-    isSuperManager = false,
+    { isSuperManager = false, selfRelatedStoreId }: { isSuperManager?: boolean; selfRelatedStoreId?: string } = {},
   ): Promise<Actor> {
     const fakePhone = `000${randomInt(100_000_000).toString().padStart(8, '0')}`;
     const displayName = `${prefix}-${label}`;
     const username = `test231-${tag}-${label}@example.invalid`;
+    const selfRelatedPolicy = selfRelatedStoreId
+      ? { viewRefineDataMode: 1, primaryScopeMode: 'SELF_RELATED', canSeeStoreIds: [selfRelatedStoreId] }
+      : undefined;
     const user = await prisma!.runtime.userAccount.create({
       data: {
         username,
@@ -85,7 +89,13 @@ describe('工作台待办备忘可见范围（#231）', () => {
     const positionId = await prisma!.withTenant(companyId, async (tx) => {
       const permissions = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: authCodes } } });
       const position = await tx.positionRole.create({
-        data: { companyId, roleCode: displayName, roleName: displayName, dataRange, isSuperManager },
+        data: {
+          companyId, roleCode: displayName, roleName: displayName, dataRange, isSuperManager,
+          ...(selfRelatedPolicy && {
+            viewHousingDataMode: 1,
+            visibleRangePolicy: { create: { companyId, ...selfRelatedPolicy } },
+          }),
+        },
       });
       if (permissions.length > 0) {
         await tx.positionPermission.createMany({
@@ -106,9 +116,28 @@ describe('工作台待办备忘可见范围（#231）', () => {
     expect(profile.status).toBe(200);
     expect(profile.data).toMatchObject({ dataRange, isSuperManager });
     expect([...profile.data.authCodes].sort()).toEqual([...authCodes].sort());
-    await switchContext(token, { mode: 'STORE', storeId });
+    if (selfRelatedPolicy) {
+      expect(profile.data).toMatchObject({ storeId, visibleRangePolicy: selfRelatedPolicy });
+    }
+    await switchContext(token, { mode: 'STORE', storeId: selfRelatedStoreId ?? storeId });
     const { unreadCount } = await getTodos(token, label === 'finance' ? 'finance' : 'boss');
     return { token, memberId: profile.data.memberId, unreadBefore: unreadCount };
+  }
+
+  function createMemo(
+    tx: TenantTxClient,
+    roomId: string,
+    label: string,
+    { isCompleted = false, creatorMemberId }: { isCompleted?: boolean; creatorMemberId?: string } = {},
+  ) {
+    return tx.roomMemoReminder.create({
+      data: {
+        companyId, roomId, title: `${prefix} ${label}`, creatorName: prefix, creatorMemberId,
+        remindAt: new Date('2026-12-31T10:00:00.000Z'),
+        isCompleted, completedAt: isCompleted ? new Date() : null,
+      },
+      select: { id: true, title: true },
+    });
   }
 
   function expectHidden(todos: Todos, ...memos: Memo[]) {
@@ -127,24 +156,16 @@ describe('工作台待办备忘可见范围（#231）', () => {
     finance = await createActor('finance', 'COMPANY', [AUTH_CODES.MODULE_HOME, AUTH_CODES.FINANCE_BILL_VIEW]);
     storeWriter = await createActor('store', 'STORE', housingPermissions);
     companyWriter = await createActor('company', 'COMPANY', housingPermissions);
-    superManager = await createActor('super', 'STORE', [], true);
+    superManager = await createActor('super', 'STORE', [], { isSuperManager: true });
     await switchContext(superManager.token, { mode: 'COMPANY' });
     superCompanyUnreadBefore = (await getTodos(superManager.token)).unreadCount;
     await switchContext(superManager.token, { mode: 'STORE', storeId });
 
     await prisma.withTenant(companyId, async (tx) => {
-      const remindAt = new Date('2026-12-31T10:00:00.000Z');
-      const createMemo = (roomId: string, label: string, isCompleted = false) => tx.roomMemoReminder.create({
-        data: {
-          companyId, roomId, title: `${prefix} ${label}`, creatorName: prefix,
-          remindAt, isCompleted, completedAt: isCompleted ? new Date() : null,
-        },
-        select: { id: true, title: true },
-      });
-      ownMemo = await createMemo(DEMO_IDS.roomAlphaJointA, '甲店可见房间');
-      reservedMemo = await createMemo(DEMO_IDS.roomAlphaJointC, '甲店已定房间');
-      otherMemo = await createMemo(DEMO_IDS.roomAlphaXuhuiLeased, '乙店未读');
-      otherReadMemo = await createMemo(DEMO_IDS.roomAlphaXuhuiLeased, '乙店已读', true);
+      ownMemo = await createMemo(tx, DEMO_IDS.roomAlphaJointA, '甲店可见房间');
+      reservedMemo = await createMemo(tx, DEMO_IDS.roomAlphaJointC, '甲店已定房间');
+      otherMemo = await createMemo(tx, DEMO_IDS.roomAlphaXuhuiLeased, '乙店未读');
+      otherReadMemo = await createMemo(tx, DEMO_IDS.roomAlphaXuhuiLeased, '乙店已读', { isCompleted: true });
       const alert = await tx.auditTodoAlert.create({
         data: {
           companyId, targetMemberId: finance.memberId, alertType: prefix,
@@ -161,6 +182,7 @@ describe('工作台待办备忘可见范围（#231）', () => {
         await prisma.withTenant(companyId, async (tx) => {
           await tx.auditTodoAlert.deleteMany({ where: { summaryText: alertTitle } });
           await tx.roomMemoReminder.deleteMany({ where: { creatorName: prefix } });
+          await tx.room.deleteMany({ where: { storeId: DEMO_IDS.storeXuhui, roomNumber: prefix } });
           await tx.companyMember.deleteMany({ where: { userId: { in: userIds } } });
           await tx.positionRole.deleteMany({ where: { id: { in: positionIds } } });
         });
@@ -220,5 +242,33 @@ describe('工作台待办备忘可见范围（#231）', () => {
       const original = await prisma!.withTenant(companyId, (tx) => tx.roomMemoReminder.findUnique({ where: { id: memo.id } }));
       expect(original).toMatchObject({ ...memo, isCompleted: false, completedAt: null });
     }
+  });
+
+  it('指定门店按店或组只看本人相关房间：他人普通空房备忘不进入已读、未读或未读数', async () => {
+    const actor = await createActor('self-related', 'STORE', [AUTH_CODES.MODULE_HOME, AUTH_CODES.LEASE_HOUSING_VIEW], {
+      selfRelatedStoreId: DEMO_IDS.storeXuhui,
+    });
+    const otherRoomId = DEMO_IDS.roomAlphaXuhuiVacant;
+    const creatorMemberId = DEMO_IDS.memberAlphaMgr;
+    const { relatedMemo, unrelatedUnread, unrelatedRead } = await prisma!.withTenant(companyId, async (tx) => {
+      const roomFields = await tx.room.findUniqueOrThrow({
+        where: { id: otherRoomId },
+        select: { housingId: true, storeId: true, businessType: true, houseCode: true, pricingAmount: true },
+      });
+      const relatedRoom = await tx.room.create({
+        data: { ...roomFields, companyId, roomNumber: prefix, leaseState: 'VACANT', salesmanMemberId: actor.memberId },
+        select: { id: true },
+      });
+      return {
+        relatedMemo: await createMemo(tx, relatedRoom.id, '乙店本人相关未读', { creatorMemberId }),
+        unrelatedUnread: await createMemo(tx, otherRoomId, '乙店他人空房未读', { creatorMemberId }),
+        unrelatedRead: await createMemo(tx, otherRoomId, '乙店他人空房已读', { creatorMemberId, isCompleted: true }),
+      };
+    });
+
+    const todos = await getTodos(actor.token);
+    expect(todos.unread).toContainEqual(expect.objectContaining({ ...relatedMemo, source: 'MEMO' }));
+    expectHidden(todos, unrelatedUnread, unrelatedRead);
+    expect(todos.unreadCount).toBe(actor.unreadBefore + 1);
   });
 });
