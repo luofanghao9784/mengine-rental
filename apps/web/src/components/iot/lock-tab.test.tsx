@@ -113,7 +113,7 @@ describe('门锁标签', () => {
     await settle();
     expect(attrs('data-qft-pill')).toEqual(['全部', '在线', '离线', '电量预警']);
     expect(document.querySelector('[data-qft-pill="电量预警"]')?.className).toContain('text-[#a43e42]');
-    expect(attrs('data-qft-filter')).toEqual(['联网状态', '业务类型', '物业地址', '座栋', '单元', '设备品牌', '管家', '搜索', '重置']);
+    expect(attrs('data-qft-filter')).toEqual(['联网状态', '业务类型', '物业地址', '设备品牌', '管家', '搜索', '重置']);
     expect(attrs('data-qft-tool')).toEqual(['默认视图', '批量绑定', '设备异常', '设备授权', '硬件配置']);
     expect(attrs('data-qft-search')).toEqual(['综合查询']);
     expect(document.querySelector('[data-qft-search] span')?.textContent).toBe('综合查询');

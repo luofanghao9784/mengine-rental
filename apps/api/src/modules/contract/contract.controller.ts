@@ -27,6 +27,10 @@ import { ParseOptionalUuidPipe, UUID_REGEX, ZodValidationPipe } from '../../comm
 import { ContractService } from './contract.service';
 
 const FlexibleContractBodySchema = z.object({}).passthrough();
+const CheckoutPreviewWithAdjustmentsSchema = ExecuteCheckoutRequestSchema.pick({
+  actualCheckoutDate: true,
+  adjustments: true,
+});
 
 const ContractKindSchema = z.enum(['STANDARD', 'NON_STANDARD']);
 const TemplateMediumSchema = z.enum(['ELECTRONIC', 'PAPER', 'DEPOSIT']);
@@ -336,6 +340,20 @@ export class ContractController {
       penaltyAmount: query.penaltyAmount,
       prepaidElectricity,
       energyDeductTotal: query.energyDeductTotal,
+    });
+  }
+
+  @Post('contracts/:contractId/checkout-preview')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_CHECKOUT)
+  previewCheckoutWithAdjustments(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('contractId', ParseUUIDPipe) contractId: string,
+    @Body(new ZodValidationPipe(CheckoutPreviewWithAdjustmentsSchema))
+    body: z.infer<typeof CheckoutPreviewWithAdjustmentsSchema>,
+  ) {
+    return this.contractService.previewCheckout(tenant, contractId, body.actualCheckoutDate, {
+      adjustments: body.adjustments,
     });
   }
 

@@ -1556,6 +1556,113 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       }
     });
 
+    it.each([
+      { label: '测试-勿用 批券后旧试算', code: '测试-勿用-I219-STALE', deposit: '95.00', approveAfterTrial: true, net: '5.00' },
+      { label: '测试-勿用 清空加减项', code: '测试-勿用-I219-BLANK', deposit: '100.00', approveAfterTrial: false, net: '10.00' },
+    ])('#219 $label：房源页核对的方向和净额与冻结一致', async ({ label, code, deposit, approveAfterTrial, net }) => {
+      const room = await createCouponRoom(code);
+      const previousGates = await setContractGates({ tenantCheckout: true });
+      try {
+        const date = '2026-11-30';
+        const contract = await registerAndSignCouponTenant(room.id, label, {
+          leaseEndtime: date, limitYear: 0, limitMonth: 1, depositMoney: deposit,
+        });
+        const depositBill = await prisma.withTenant(companyId, (tx) => tx.financeBill.findFirstOrThrow({
+          where: { contractId: contract.id, sourceType: 'CONTRACT_CYCLE', billTerm: '押金' },
+        }));
+        const collected = await request('POST', `/finance/bills/${depositBill.id}/settle`, {
+          ...payment, tradeAmount: deposit, transactionAt: `${date}T12:00:00.000Z`, version: depositBill.version,
+        });
+        expect(collected.status, JSON.stringify(collected.body)).toBe(200);
+        const rentBill = await loadFirstRentBill(contract.id);
+        const couponId = await approveCouponForBill(room.id, rentBill.id, '测试-勿用 十元券');
+        const route = `/contracts/${contract.id}`;
+        const approvalWhere = { bizEntityId: contract.id, bizScene: 'TENANT_CHECKOUT' } as const;
+        const trial = async (adjustments: Array<{ label: string; direction: 'DEDUCT' | 'REFUND'; amount: string }>) => {
+          const response = await request('POST', `${route}/checkout-preview`, { actualCheckoutDate: date, adjustments });
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+          return response.body.data as CheckoutTrial & { netRefundOrCollect: string; settlementDirection: string };
+        };
+        const submit = ({ previewBillLineKeys, settlement }: CheckoutTrial) => {
+          const query = new URLSearchParams({ previewBillLineKeys });
+          return request('POST', `${route}/checkout?${query}`, {
+            actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: contract.version, adjustments: [],
+            settlementRefundLines: settlement.refundLines, settlementDeductLines: settlement.deductLines,
+            refundAccountName: label, refundBankName: '中国工商银行', refundAccountNo: null,
+          });
+        };
+
+        if (approveAfterTrial) {
+          const stale = await trial([]);
+          expect(stale).toMatchObject({
+            netRefundOrCollect: '-5.00', settlementDirection: 'COLLECT_FROM_COUNTERPARTY',
+            previewBillLineKeys: 'unpaid_debt,deposit',
+            settlement: {
+              refundLines: [{ key: 'deposit', amount: '95.00' }],
+              deductLines: [{ key: 'unpaid_debt', amount: '100.00', manuallyEdited: false }],
+            },
+          });
+          expect((await decide(couponId)).status).toBe(200);
+          const rejected = await submit(stale);
+          expect(rejected.status).toBe(409);
+          expect(rejected.body.error.message).toBe('欠款已变化，请重新试算后再提交退房');
+          expect((await request('GET', route)).body.data).toMatchObject({ contractStatus: 'ACTIVE', version: contract.version });
+          await prisma.withTenant(companyId, async (tx) => {
+            expect(await tx.approvalInstance.count({ where: approvalWhere })).toBe(0);
+            expect(await tx.room.findUniqueOrThrow({ where: { id: room.id } })).toMatchObject({
+              leaseState: 'LEASED', activeContractId: contract.id, treatCheckOut: false,
+            });
+          });
+        } else {
+          expect((await decide(couponId)).status).toBe(200);
+          const fee = '测试-勿用 水电杂费';
+          const withAdjustment = await trial([{ label: fee, direction: 'DEDUCT', amount: '50.00' }]);
+          expect(withAdjustment).toMatchObject({
+            netRefundOrCollect: '-40.00', settlementDirection: 'COLLECT_FROM_COUNTERPARTY',
+            settlement: { deductLines: [
+              { key: 'unpaid_debt', amount: '90.00' },
+              { key: 'extra-deduct-0', feeName: fee, side: 'DEDUCT', amount: '50.00' },
+            ] },
+          });
+        }
+
+        // 费用名称被清空后，房源页试算和提交均传空调整项。
+        const fresh = await trial([]);
+        expect(fresh).toEqual(await checkoutTrial(route, date));
+        expect(fresh).toMatchObject({
+          netRefundOrCollect: net, settlementDirection: 'PAY_TO_COUNTERPARTY',
+          settlement: {
+            refundLines: [{ key: 'deposit', amount: deposit }],
+            deductLines: [{ key: 'unpaid_debt', amount: '90.00' }],
+          },
+        });
+        const accepted = await submit(fresh);
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect(accepted.body.data.contractStatus).toBe('CHECKING_OUT');
+        const approval = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({ where: approvalWhere }));
+        expect(approval.payloadSnapshot).toMatchObject({
+          adjustments: [],
+          netRefundOrCollect: net,
+          tenantV2Settlement: {
+            netRefundOrCollect: net,
+            refundLines: [{ key: 'deposit', amount: deposit }],
+            deductLines: [{ key: 'unpaid_debt', amount: '90.00' }],
+          },
+        });
+        expect((await decide(approval.id)).status).toBe(200);
+        const bills = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
+          where: { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' },
+        }));
+        expect(bills).toHaveLength(1);
+        expect(bills[0].tradeDirection).toBe('PAYABLE');
+        expect(bills[0].debtAmount.toFixed(2)).toBe(net);
+      } finally {
+        await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
+          where: gateWhere, data: { rulePayload: previousGates },
+        }));
+      }
+    });
+
     async function approveDepositCheckout(code: string, refundAmount: string | null, net: string) {
       const room = await createCouponRoom(`CHECKOUT-REFUND-${code}`);
       const previousGates = await setContractGates({ tenantCheckout: true });

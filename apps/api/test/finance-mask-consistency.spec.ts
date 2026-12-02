@@ -764,4 +764,130 @@ describe('Issue #47 账单汇总与明细遮蔽口径统一', () => {
     expect(defaulted.status).toBe(200);
     expect(defaulted.json.meta.pagination.pageSize).toBe(30);
   });
+
+  it.each([
+    { tradeDirection: 'RECEIVABLE' as const, received: '95.00', paid: '10.00', netAmount: '85.00' },
+    { tradeDirection: 'PAYABLE' as const, received: '90.00', paid: '105.00', netAmount: '15.00' },
+  ])('Issue #236 $tradeDirection 混合退房账单导出明细分列后与单头实收付相符', async ({
+    tradeDirection, received, paid, netAmount,
+  }) => {
+    const billCode = `测试-勿用-I236-${stamp}-${tradeDirection}`;
+    const tradeDate = new Date(`${TRADE_DATE}T00:00:00Z`);
+    const bill = await prisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const rentSubject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
+      const depositSubject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'deposit' } });
+      const items = [
+        { suffix: 'ARREARS', subject: rentSubject, direction: 'RECEIVABLE' as const, amount: received },
+        { suffix: 'DEPOSIT', subject: depositSubject, direction: 'PAYABLE' as const, amount: paid },
+      ];
+      return tx.financeBill.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          billCode,
+          storeId: DEMO_IDS.storePudong,
+          sourceType: 'CHECKOUT_SETTLEMENT',
+          tradeDirection,
+          counterpartyType: 'TENANT',
+          counterpartyName: '测试-勿用 混合退房账单',
+          tradeDate,
+          receivableAmount: netAmount,
+          realAmount: netAmount,
+          billStatus: 'SETTLED',
+          items: {
+            create: items.map(({ suffix, subject, direction, amount }) => ({
+              companyId: DEMO_IDS.companyAlpha,
+              billItemCode: `${billCode}-${suffix}`,
+              feeSubjectId: subject.id,
+              level1Code: subject.groupCode,
+              level2Code: subject.subjectCode,
+              tradeDirection: direction,
+              itemTradeDate: tradeDate,
+              amount,
+              realAmount: amount,
+            })),
+          },
+        },
+        select: { id: true, realAmount: true },
+      });
+    });
+
+    try {
+      const res = await req(
+        'GET',
+        `/api/v1/finance/bills/export?viewMode=items&keyword=${encodeURIComponent(billCode)}`,
+        { token: adminToken, raw: true },
+      );
+      expect(res.status).toBe(200);
+      const rows = parseXlsxRows(res.body as Buffer);
+      expect(rows).toHaveLength(2);
+      expect(rows.find((row) => row['账单明细编号'] === `${billCode}-ARREARS`)).toMatchObject({
+        账单编号: billCode,
+        收付标记: '收',
+        应收付金额: received,
+        实收金额: received,
+        实付金额: '',
+      });
+      expect(rows.find((row) => row['账单明细编号'] === `${billCode}-DEPOSIT`)).toMatchObject({
+        账单编号: billCode,
+        收付标记: '付',
+        应收付金额: paid,
+        实收金额: '',
+        实付金额: paid,
+      });
+      const netReceived = rows.reduce((net, row) => net + Number(row['实收金额']) - Number(row['实付金额']), 0);
+      expect(tradeDirection === 'RECEIVABLE' ? netReceived : -netReceived).toBe(Number(bill.realAmount));
+    } finally {
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.financeBill.delete({ where: { id: bill.id } }));
+    }
+  });
+
+  it('Issue #236 普通同向账单的明细导出逐字段保持原样', async () => {
+    const billItemCode = `${RECV_BILL_CODE}-I1`;
+    const item = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeBillItem.findFirstOrThrow({
+        where: { billItemCode },
+        include: { feeSubject: true, bill: { include: { store: { include: { city: true } } } } },
+      }),
+    );
+    const res = await req(
+      'GET',
+      `/api/v1/finance/bills/export?viewMode=items&keyword=${encodeURIComponent(RECV_BILL_CODE)}`,
+      { token: adminToken, raw: true },
+    );
+    expect(res.status).toBe(200);
+    expect(parseXlsxRows(res.body as Buffer)).toEqual([{
+      账单编号: RECV_BILL_CODE,
+      账单明细编号: billItemCode,
+      房源编号: '',
+      店面: item.bill.store.storeName,
+      区域: item.bill.store.city?.cityName || '',
+      业务类型: '其他',
+      物业地址: '测试-勿用 小区A',
+      收付款人: '测试-勿用 租客应收',
+      收付款人电话: '',
+      应收付日: TRADE_DATE,
+      缴费次数: '2/12',
+      账单开始日期: '',
+      账单结束日期: '',
+      收付标记: '收',
+      账单明细类型: item.feeSubject.subjectName,
+      是否逾期: '否',
+      逾期费用: '0.00',
+      应收付金额: '1200.00',
+      实收金额: '0.00',
+      实付金额: '',
+      收付状态: '待平账：+1200',
+      代金券: '0.00',
+      定金抵扣: '0.00',
+      欠款抵扣: '0.00',
+      优惠: '0.00',
+      免租期: '0.00',
+      未生成流水: '0.00',
+      逾期费减免: '0.00',
+      抵扣其它账单: '0.00',
+      业务员: '',
+      管家: '',
+      备注: '',
+    }]);
+  });
 });
