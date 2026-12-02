@@ -55,12 +55,16 @@ export const QFT_VIEW_MODE_TIPS = {
   grid: '房态图',
 } as const;
 
-/** 二维码弹窗 / 卡片文案（batch-A 第 2 节）。 */
+/** 二维码弹窗 / 卡片文案（batch-A 第 2 节与 #207）。 */
 export const QFT_QR_REGISTER_COPY = {
   title: '租客扫码登记',
   cardTitle: '租客扫码登记',
   tip: '温馨提示：可请租客微信扫码自助填写信息',
   detailLink: '点击查看详细功能说明',
+  detailLines: [
+    '租客扫描二维码录入自己姓名证件银行卡等相关信息',
+    '业务员在登记租客时输入租客姓名2个字，自动带出租客录入的所有信息',
+  ],
   saveButton: '保存图片',
   expiryLabel: '二维码失效时间',
 } as const;
@@ -119,6 +123,7 @@ export const QFT_HELP_MENU_ITEMS = ['帮助中心', '更新日志', '400投诉�
 
 /** 已采飞书「租赁管理」目录页；只打开目录，不编未读专题正文。 */
 export const QFT_HELP_DIRECTORY_URL = 'https://quanfangtong.feishu.cn/wiki/RGEVwfT37i5jK3kauqmcNcBQnGg';
+export const QFT_HELP_CHANGELOG_URL = 'https://quanfangtong.feishu.cn/wiki/T6powFrASin36HkvSlPcFN1dn0g';
 
 /** 钱包页左菜单（batch-A「我的钱包」已采结构）。 */
 export interface QftWalletMenuItem {
