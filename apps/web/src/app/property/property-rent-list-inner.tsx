@@ -48,6 +48,7 @@ import {
 import {
   buildQftRoomMoreGroups,
   getQftRoomMoreMenuWidth,
+  QFT_ROOM_MORE_VACANT_MENU_WIDTH,
   QftRoomMoreMenuGroups,
   resolveQftRoomDepositColumnTarget,
   resolveQftRoomMoreMenuLayout,
@@ -545,7 +546,7 @@ export function PropertyContent() {
   const [collapsedHousingIds, setCollapsedHousingIds] = useState<string[]>([]);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const [batchMenuOpen, setBatchMenuOpen] = useState(false);
-  const [roomActionMenu, setRoomActionMenu] = useState<{ room: RoomRow; x: number; y: number } | null>(null);
+  const [roomActionMenu, setRoomActionMenu] = useState<{ room: RoomRow; x: number; y: number; isListRow?: boolean } | null>(null);
   const [landlordActionMenu, setLandlordActionMenu] = useState<{
     housingId: string;
     title: string;
@@ -2867,7 +2868,7 @@ export function PropertyContent() {
                                                     {
                                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
                                                       canDeleteRoom: canWriteHousing,
-                                                      canWriteRoomRecords: canWriteHousing,
+                                                      canWriteHousing,
                                                     },
                                                     { right: rect.right, bottom: rect.bottom },
                                                     {
@@ -2942,7 +2943,7 @@ export function PropertyContent() {
                                               {
                                                 canEditSalesman: canEditSalesmanForBiz(r.businessType),
                                                 canDeleteRoom: canWriteHousing,
-                                                canWriteRoomRecords: canWriteHousing,
+                                                canWriteHousing,
                                               },
                                               { right: rect.right, bottom: rect.bottom },
                                               {
@@ -3053,7 +3054,7 @@ export function PropertyContent() {
                                     {
                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
                                       canDeleteRoom: canWriteHousing,
-                                      canWriteRoomRecords: canWriteHousing,
+                                      canWriteHousing,
                                     },
                                     { right: rect.right, bottom: rect.bottom },
                                     {
@@ -3635,12 +3636,15 @@ export function PropertyContent() {
                                     ? null
                                     : {
                                         room: r,
+                                        isListRow: true,
                                         ...resolveQftRoomMoreMenuLayout(
                                           r,
                                           {
                                             canEditSalesman: canEditSalesmanForBiz(r.businessType),
                                             canDeleteRoom: canWriteHousing,
-                                            canWriteRoomRecords: canWriteHousing,
+                                            canWriteHousing,
+                                            canManageWorkOrders,
+                                            isListRow: true,
                                           },
                                           { right: rect.right, bottom: rect.bottom },
                                           {
@@ -3664,13 +3668,15 @@ export function PropertyContent() {
         {/* 房间操作菜单 */}
         {roomActionMenu && (() => {
           const mr = roomActionMenu.room;
-          const menuWidth = getQftRoomMoreMenuWidth(mr.leaseState);
-          const groups = buildQftRoomMoreGroups(mr, {
+          const menuOptions = {
             canEditSalesman: canEditSalesmanForBiz(mr.businessType),
             canDeleteRoom: canWriteHousing,
-            canWriteRoomRecords: canWriteHousing,
+            canWriteHousing,
             canManageWorkOrders,
-          });
+            isListRow: roomActionMenu.isListRow,
+          };
+          const menuWidth = getQftRoomMoreMenuWidth(mr, menuOptions);
+          const groups = buildQftRoomMoreGroups(mr, menuOptions);
           return (
             <QftRowActionMenu
               style={{
@@ -3681,7 +3687,7 @@ export function PropertyContent() {
                 maxHeight: 'calc(100vh - 24px)',
               }}
               bodyClassName={
-                mr.leaseState === 'VACANT'
+                menuWidth === QFT_ROOM_MORE_VACANT_MENU_WIDTH
                   ? 'max-h-[70vh] space-y-1 overflow-y-auto'
                   : 'max-h-[70vh] columns-2 gap-x-3 overflow-y-auto [column-fill:balance]'
               }
