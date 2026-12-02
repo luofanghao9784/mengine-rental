@@ -10,12 +10,14 @@ import {
   type ContractCheckoutTarget,
 } from '@/components/contracts/contract-checkout-modal';
 import type { SettlementLineRow } from '@/components/contracts/settlement-lines-editor';
+import { ApiClientError } from '@/lib/api';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const apiRequest = vi.hoisted(() => vi.fn());
 
-vi.mock('@/lib/api', () => ({
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
   apiRequest,
 }));
 
@@ -193,16 +195,10 @@ function feeNameText(host: ParentNode, feeName: string): string {
   return span.textContent ?? '';
 }
 
-function Harness({ children }: { children: React.ReactNode }) {
-  const [client] = React.useState(
-    () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-  );
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-}
-
 describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49）', () => {
   let host: HTMLDivElement;
   let root: Root;
+  let queryClient: QueryClient;
 
   beforeEach(() => {
     Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value: vi.fn() });
@@ -216,6 +212,7 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   });
 
   afterEach(async () => {
@@ -223,6 +220,7 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
       root.unmount();
     });
     host.remove();
+    queryClient.clear();
     document.body.innerHTML = '';
     vi.useRealTimers();
   });
@@ -230,12 +228,58 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
   async function renderModal(contract: ContractCheckoutTarget) {
     await act(async () => {
       root.render(
-        <Harness>
+        <QueryClientProvider client={queryClient}>
           <ContractCheckoutModal contract={contract} onClose={() => undefined} onCompleted={() => undefined} />
-        </Harness>,
+        </QueryClientProvider>,
       );
     });
   }
+
+  it('#248 旧版租客核对过的基线不被后台刷新覆盖，409 后回到更新后的试算', async () => {
+    const stale = 'a'.repeat(64);
+    const fresh = 'b'.repeat(64);
+    const date = new Date().toISOString().slice(0, 10);
+    const message = '结算账单已变化，请重新试算后再提交退房';
+    const initialPreview = {
+      contractId: CONTRACT.id, depositHeld: '95.00', proratedRentAmount: '0.00',
+      unpaidBillsTotal: '100.00', netRefundOrCollect: '-5.00', settlementDirection: 'COLLECT_FROM_COUNTERPARTY',
+      previewBillLineKeys: stale, checkoutAuditRequired: true,
+    };
+    const trial = vi.fn().mockReturnValueOnce(initialPreview).mockReturnValue({
+      ...initialPreview, unpaidBillsTotal: '90.00', netRefundOrCollect: '5.00', settlementDirection: 'PAY_TO_COUNTERPARTY',
+      previewBillLineKeys: fresh,
+    });
+    const submit = vi.fn().mockRejectedValueOnce(new ApiClientError(409, 'CONFLICT', message))
+      .mockResolvedValueOnce({ contractStatus: 'CHECKING_OUT' });
+    const checkoutPath = `/api/v1/contracts/${CONTRACT.id}/checkout`;
+    apiRequest.mockImplementation(async (path: string) => (
+      path.includes('checkout-preview') ? { data: trial() } : submit()
+    ));
+    await renderModal({ ...CONTRACT, lifecycleVersion: 1, rentType: 'TENANT_RECEIVABLE' });
+    await settle();
+    expect(host.textContent).toContain('应收 ¥5.00');
+    await clickText(host, '下一步：填写退款银行卡');
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['checkout-preview'] }); });
+    await settle();
+    expect(host.textContent).toContain('步骤 2/2：核对退款银行账户');
+    await clickText(host, '提交退房审批');
+    await settle();
+    expect(trial).toHaveBeenCalledTimes(3);
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).toContain('步骤 1/2：退房清算试算');
+    expect(host.textContent).toContain('应退 ¥5.00');
+    await clickText(host, '下一步：填写退款银行卡');
+    await clickText(host, '提交退房审批');
+    expect(apiRequest.mock.calls.filter(([path]) => path.startsWith(`${checkoutPath}?`))).toEqual(
+      [stale, fresh].map((key) => [`${checkoutPath}?previewBillLineKeys=${key}`, {
+        method: 'POST', withIdempotency: true, body: {
+          actualCheckoutDate: date, checkoutTypeCode: 'normal_expire',
+          version: CONTRACT.version, adjustments: [], refundAccountName: CONTRACT.counterpartyNameSnapshot,
+          refundBankName: '中国工商银行', refundAccountNo: null,
+        },
+      }]),
+    );
+  });
 
   it('提交未编辑的试算行遇到欠款冲突时，弹窗显示服务端的重新试算提示', async () => {
     const debt = { ...settlementLine('unpaid_debt', '100.00', 'DEDUCT'), feeName: '欠款', manuallyEdited: false };
@@ -987,9 +1031,9 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
       async function show(contract: ContractCheckoutTarget | null) {
         await act(async () => {
           root.render(
-            <Harness>
+            <QueryClientProvider client={queryClient}>
               <ContractCheckoutModal contract={contract} onClose={onClose} onCompleted={() => undefined} />
-            </Harness>,
+            </QueryClientProvider>,
           );
         });
       }

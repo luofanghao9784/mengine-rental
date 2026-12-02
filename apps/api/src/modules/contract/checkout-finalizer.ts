@@ -6,6 +6,7 @@ import {
   addMoney,
   calculateCheckoutPreview,
   encryptPii,
+  hmacBlindIndex,
   maskBankAccount,
   NEW_CONTRACT_LIFECYCLE_VERSION,
   redactMoney,
@@ -14,6 +15,7 @@ import {
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
+  type CheckoutPreviewResult,
   type FieldRedactionActor,
   type FieldRedactionSelfMatch,
   type TenantCheckoutSettlementResult,
@@ -26,6 +28,7 @@ import { sortBillItemsForSettlement } from '../finance/finance-settlement-order'
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import { hashCheckoutDebtTransfers, planTenantCheckoutDebtTransfers, tenantCheckoutDebtLineTotal } from './tenant-checkout-context';
 import {
+  assertFrozenTenantV2CheckoutLineKeysCurrent,
   createTenantV2CheckoutSettlementBill,
   resolveTenantV2CheckoutSettlement,
   type TenantCheckoutRuntimeParams,
@@ -65,6 +68,8 @@ export interface FinalizeCheckoutParams {
   frozenTenantV2Settlement?: TenantCheckoutSettlementResult;
   frozenDebtTransferHash?: string;
   frozenUnpaidBillsTotal?: string;
+  /** undefined 为直接退房；null 为无法核对基线的历史审批。 */
+  frozenLegacyTenantBillLineKeys?: string | null;
 }
 
 /**
@@ -261,6 +266,33 @@ async function applyTenantCheckoutDebtTransfer(
       arrearsCarryItems,
     },
   });
+}
+
+export function legacyTenantCheckoutBillLineKeys(
+  contractId: string,
+  actualCheckoutDate: string,
+  unpaidBills: ReadonlyArray<Pick<CheckoutDebtBillInput, 'tradeDirection' | 'debtAmount'> & { id: string; version: number }>,
+  preview: CheckoutPreviewResult,
+): string {
+  // 旧版没有可回传的系统行。在同一个查询参数里传不透明基线，避免暴露受限金额。
+  const billKeys = unpaidBills
+    .filter((bill) => bill.tradeDirection === 'RECEIVABLE')
+    .map((bill) => `${bill.id}:${bill.version}:${toMoneyStr(bill.debtAmount)}`)
+    .sort();
+  return hmacBlindIndex(JSON.stringify(['legacy-tenant-checkout', contractId, actualCheckoutDate, billKeys, preview]));
+}
+
+export function assertLegacyTenantCheckoutBaseline(
+  submitted: string | null | undefined,
+  current: string,
+  action: 'submit' | 'approve' = 'submit',
+): void {
+  // 与 v2 一样兼容没有回传基线的旧 API 调用方。
+  if (submitted === current || (action === 'submit' && submitted === undefined)) return;
+  const message = action === 'approve'
+    ? '退房试算基线已变化或缺失，请重新试算并提交退房（须先驳回原审批）'
+    : '结算账单已变化，请重新试算后再提交退房';
+  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, message);
 }
 
 /**
@@ -460,6 +492,7 @@ export async function finalizeCheckoutInTx(
   let preview: ReturnType<typeof calculateCheckoutPreview>;
   if (isTenantV2 && tenantV2Settlement) {
     const depositHeld = await computeCheckoutDeposit(tx, c);
+    await assertFrozenTenantV2CheckoutLineKeysCurrent(tx, c, runtimeParams, depositHeld, debtSum);
     preview = {
       depositHeld,
       proratedRentAmount: tenantV2Settlement.occupiedRentAmount,
@@ -481,6 +514,15 @@ export async function finalizeCheckoutInTx(
       unpaidBillDebtSum: debtSum,
       extraAdjustments: params.adjustments,
     });
+    if (c.rentType === 'TENANT_RECEIVABLE') {
+      const approving = params.frozenLegacyTenantBillLineKeys !== undefined;
+      const submitted = approving ? params.frozenLegacyTenantBillLineKeys : params.previewBillLineKeys;
+      if (submitted !== undefined) {
+        // 摘要也绑定试算的各项金额，一致时才可按已确认金额落账。
+        const current = legacyTenantCheckoutBillLineKeys(c.id, params.actualCheckoutDate, unpaidBills, preview);
+        assertLegacyTenantCheckoutBaseline(submitted, current, approving ? 'approve' : 'submit');
+      }
+    }
   }
 
   const debtToTransfer = tenantV2Settlement ? tenantCheckoutDebtLineTotal(tenantV2Settlement) : toDecimal(debtSum);

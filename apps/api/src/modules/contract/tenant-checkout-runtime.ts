@@ -3,9 +3,12 @@ import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '@mengine/contracts';
 import { Prisma, type ContractTreaty } from '@mengine/database';
 import {
+  TENANT_CHECKOUT_FUTURE_REFUND,
   addMoney,
   subMoney,
   calculateTenantCheckoutSettlement,
+  hasStaleTenantCheckoutLineKeys,
+  isTenantCheckoutFutureBillRefund,
   redactAggregate,
   redactSettlementCommentNumbers,
   resolveFieldVisible,
@@ -40,12 +43,24 @@ function sumAdjustments(items: CheckoutAdjustmentItem[] | undefined, direction: 
   );
 }
 
-const futureRefundComment = '退房日后未开始账期已收部分整期退还（内部约定，待与全房通核对）';
+const deductConflictMessage = '欠款已变化，请重新试算后再提交退房';
+const refundConflictMessage = '应退金额已变化，请重新试算后再提交退房';
 
 function isBillRefund(line: TenantCheckoutSettlementLineInput) {
-  // extra-refund-0 也可能是经办人的调整行；只有系统生成的未来账期退款使用这段注释。
   return line.key === 'deposit' || line.key === 'remaining_rent' || line.key === 'remaining_property_mgmt' ||
-    (line.key === 'extra-refund-0' && line.feeName === '未住账期已收' && line.comment === futureRefundComment);
+    isTenantCheckoutFutureBillRefund(line);
+}
+
+function assertTenantV2CheckoutLineKeysCurrent(
+  params: Pick<TenantCheckoutRuntimeParams, 'settlementDeductLines' | 'settlementRefundLines'>,
+  current: TenantCheckoutSettlementResult,
+) {
+  if (hasStaleTenantCheckoutLineKeys(params.settlementDeductLines, current.deductLines)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, deductConflictMessage);
+  }
+  if (hasStaleTenantCheckoutLineKeys(params.settlementRefundLines, current.refundLines)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, refundConflictMessage);
+  }
 }
 
 function assertBillLinesCurrent(
@@ -71,21 +86,20 @@ function assertBillLinesCurrent(
   }
 }
 
-export async function resolveTenantV2CheckoutSettlement(
+async function loadTenantV2CheckoutInput(
   tx: Prisma.TransactionClient,
-  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  contractId: string,
   params: TenantCheckoutRuntimeParams,
+  depositHeld: string,
   unpaidDebt: string,
 ) {
-  const depositHeld = await computeCheckoutDeposit(tx, contract);
-  const ctx = await loadTenantV2CheckoutContext(tx, contract.id, params.actualCheckoutDate);
+  const ctx = await loadTenantV2CheckoutContext(tx, contractId, params.actualCheckoutDate);
 
   const extraRefundLines: Array<{ feeName: string; amount: string; comment: string; periodLabel: null }> = [];
   if (toDecimal(ctx.futureCollectedRefundTotal).gt(0)) {
     extraRefundLines.push({
-      feeName: '未住账期已收',
+      ...TENANT_CHECKOUT_FUTURE_REFUND,
       amount: ctx.futureCollectedRefundTotal,
-      comment: futureRefundComment,
       periodLabel: null,
     });
   }
@@ -110,6 +124,30 @@ export async function resolveTenantV2CheckoutSettlement(
     extraRefundLines: [...extraRefundLines, ...adjRefund],
     extraDeductLines: adjDeduct,
   };
+  return { ctx, input };
+}
+
+export async function assertFrozenTenantV2CheckoutLineKeysCurrent(
+  tx: Prisma.TransactionClient,
+  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  params: TenantCheckoutRuntimeParams,
+  depositHeld: string,
+  unpaidDebt: string,
+) {
+  if (!params.settlementDeductLines?.length && !params.settlementRefundLines?.length) return;
+  const { input } = await loadTenantV2CheckoutInput(tx, contract.id, params, depositHeld, unpaidDebt);
+  // 审批批准只复核原提交行是否仍存在，金额继续使用提交时的冻结结果。
+  assertTenantV2CheckoutLineKeysCurrent(params, calculateTenantCheckoutSettlement(input));
+}
+
+export async function resolveTenantV2CheckoutSettlement(
+  tx: Prisma.TransactionClient,
+  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  params: TenantCheckoutRuntimeParams,
+  unpaidDebt: string,
+) {
+  const depositHeld = await computeCheckoutDeposit(tx, contract);
+  const { ctx, input } = await loadTenantV2CheckoutInput(tx, contract.id, params, depositHeld, unpaidDebt);
   const defaults = calculateTenantCheckoutSettlement(input);
   const billRefunds = defaults.refundLines.filter(isBillRefund);
   const isDebt = (line: TenantCheckoutSettlementLineInput) => line.key === 'unpaid_debt';
@@ -118,8 +156,9 @@ export async function resolveTenantV2CheckoutSettlement(
   const previewKeys = params.previewBillLineKeys === undefined ? undefined : new Set(params.previewBillLineKeys.split(','));
   let settlement = defaults;
   if (params.settlementDeductLines || params.settlementRefundLines) {
-    assertBillLinesCurrent(params.settlementDeductLines, billDebts, isDebt, previewKeys, '欠款已变化，请重新试算后再提交退房');
-    assertBillLinesCurrent(params.settlementRefundLines, billRefunds, isBillRefund, previewKeys, '应退金额已变化，请重新试算后再提交退房');
+    assertBillLinesCurrent(params.settlementDeductLines, billDebts, isDebt, previewKeys, deductConflictMessage);
+    assertBillLinesCurrent(params.settlementRefundLines, billRefunds, isBillRefund, previewKeys, refundConflictMessage);
+    assertTenantV2CheckoutLineKeysCurrent(params, defaults);
     settlement = calculateTenantCheckoutSettlement({
       ...input,
       refundLinesOverride: params.settlementRefundLines,

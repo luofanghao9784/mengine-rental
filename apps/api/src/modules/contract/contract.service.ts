@@ -271,6 +271,7 @@ import {
   buildReserveCustomerScopeWhere,
   isContractOperationalInScope,
   isUnrestrictedScope,
+  lockRoomForUpdate,
 } from '../../common/data-scope.helper';
 import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
@@ -281,10 +282,12 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
 import {
+  assertLegacyTenantCheckoutBaseline,
   computeAccruedUnpaidBills,
   computeCheckoutDebtSum,
   computeCheckoutDeposit,
   finalizeCheckoutInTx,
+  legacyTenantCheckoutBillLineKeys,
   redactCheckoutPreviewForActor,
   resolveCheckoutSettlementDirection,
 } from './checkout-finalizer';
@@ -3794,7 +3797,11 @@ export class ContractService {
           : null,
         checkoutAuditRequired,
       };
-      if (!isTenantV2) return base;
+      if (!isTenantV2) {
+        return c.rentType === 'TENANT_RECEIVABLE'
+          ? { ...base, previewBillLineKeys: legacyTenantCheckoutBillLineKeys(c.id, actualCheckoutDate, unpaidBills, preview) }
+          : base;
+      }
       return {
         ...base,
         lifecycleVersion: c.lifecycleVersion,
@@ -3969,6 +3976,12 @@ export class ContractService {
               unpaidBillDebtSum: debtSum,
               extraAdjustments: input.adjustments,
             });
+        const legacyBillLineKeys = !isTenantV2 && c.rentType === 'TENANT_RECEIVABLE'
+          ? legacyTenantCheckoutBillLineKeys(c.id, input.actualCheckoutDate, unpaidBills, preview)
+          : undefined;
+        if (legacyBillLineKeys !== undefined) {
+          assertLegacyTenantCheckoutBaseline(input.previewBillLineKeys, legacyBillLineKeys);
+        }
 
         const approvalNo = `SP-TF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
         const payloadSnapshot: Record<string, unknown> = {
@@ -3985,6 +3998,7 @@ export class ContractService {
           refundAccountMasked: input.refundAccountNo ? maskBankAccount(input.refundAccountNo) : null,
           netRefundOrCollect: preview.netRefundOrCollect,
           preview,
+          ...(legacyBillLineKeys !== undefined ? { legacyTenantBillLineKeys: legacyBillLineKeys } : {}),
         };
         if (isTenantV2) {
           payloadSnapshot.checkoutNature = input.checkoutNature ?? 'NORMAL';
@@ -4018,6 +4032,11 @@ export class ContractService {
         return;
       }
 
+      if (!isTenantV2 && c.rentType === 'TENANT_RECEIVABLE' && c.roomId && input.previewBillLineKeys !== undefined) {
+        // 与审批提交保持同一加锁顺序，并与现金券审批串行化，再读取校验用的欠款。
+        await tx.$queryRaw`SELECT id FROM contract_treaties WHERE id = ${c.id}::uuid FOR NO KEY UPDATE`;
+        await lockRoomForUpdate(tx, c.roomId);
+      }
       await finalizeCheckoutInTx(tx, tenant.companyId, tenant.memberId, tenant.requestId, {
         contractId: c.id,
         actualCheckoutDate: input.actualCheckoutDate,
