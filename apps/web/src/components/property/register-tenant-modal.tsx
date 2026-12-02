@@ -166,6 +166,7 @@ interface ContractDetailResp {
   depositMoney: string | null;
   salesmanMemberId?: string | null;
   helperMemberId?: string | null;
+  helperName?: string | null;
   housekeeperMemberId?: string | null;
   channelDicId?: string | null;
   useType?: string | null;
@@ -876,6 +877,11 @@ export function RegisterTenantModal({
         contractDetail.counterpartyNameSnapshot?.includes('*') ||
         contractDetail.enterpriseInfo?.companyName?.includes('*')),
   );
+  const isHelperRestricted = isPerfect && (
+    contractDetail?._fieldPermissions?.viewTenantsHelperName === false ||
+    isContactDisplayPlaceholder(contractDetail?.helperName)
+  );
+  const shouldSubmitHelper = !isHelperRestricted && helperMemberId !== (initialTenantSnap?.helperMemberId ?? '');
   const isPhoneRestricted = Boolean(
     isEditOrPerfect && contractDetail && contractDetail._fieldPermissions?.viewTenantsPhone === false,
   );
@@ -1278,7 +1284,12 @@ export function RegisterTenantModal({
       version: contractVersion,
     };
 
-    if (!isNameRestricted && cleanName && cleanName !== (snap?.name ?? '')) {
+    if (
+      !isNameRestricted &&
+      (!isPerfect || tenantNature !== 'ENTERPRISE') &&
+      cleanName &&
+      cleanName !== (snap?.name ?? '')
+    ) {
       payload.name = cleanName;
     }
     if (phone.trim()) {
@@ -1296,7 +1307,7 @@ export function RegisterTenantModal({
     if (!isPerfect && salesmanMemberId !== (snap?.salesmanMemberId ?? '')) {
       payload.salesmanMemberId = salesmanMemberId || null;
     }
-    if (!isPerfect && helperMemberId !== (snap?.helperMemberId ?? '')) {
+    if (shouldSubmitHelper) {
       payload.helperMemberId = helperMemberId || null;
     }
     if (housekeeperMemberId !== (snap?.housekeeperMemberId ?? '')) {
@@ -1410,7 +1421,7 @@ export function RegisterTenantModal({
     }
     if (!isNameRestricted && tenantNature === 'ENTERPRISE' && enterpriseDirty) {
       payload.enterpriseInfo = {
-        ...(enterpriseInfo.companyName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.companyName)
+        ...(!isPerfect && enterpriseInfo.companyName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.companyName)
           ? { companyName: enterpriseInfo.companyName.trim() }
           : {}),
         ...(enterpriseInfo.businessLicenseNo.trim() && !isContactDisplayPlaceholder(enterpriseInfo.businessLicenseNo)
@@ -1497,10 +1508,14 @@ export function RegisterTenantModal({
           body: buildPayload(true),
         });
       } else if (contractId) {
+        const payload = buildUpdatePayload();
         await apiRequest(`/api/v1/contracts/${contractId}/tenant`, {
           method: 'PUT',
-          body: buildUpdatePayload(),
+          body: payload,
         });
+        if (payload.helperMemberId !== undefined) {
+          await queryClient.invalidateQueries({ queryKey: ['tenant-edit-contract-detail', contractId] });
+        }
       }
 
       await Promise.all([
@@ -1567,6 +1582,14 @@ export function RegisterTenantModal({
   const toggleDraft = (list: string[], name: string): string[] =>
     list.includes(name) ? list.filter((item) => item !== name) : [...list, name];
 
+  const showHelperErrorInBillPreview = isPerfect && shouldSubmitHelper && billPreviewOpen && billPreview !== null;
+  const errorBanner = errorMsg && (
+    <div className="flex items-start gap-2 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
+      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+      <span>{errorMsg}</span>
+    </div>
+  );
+
   const billPreviewOverlay =
     billPreviewOpen && billPreview ? (
       <div
@@ -1587,6 +1610,7 @@ export function RegisterTenantModal({
               <X className="h-4 w-4" />
             </button>
           </div>
+          {showHelperErrorInBillPreview && errorBanner}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[#bfe5d2] bg-[#edf8f2] p-4">
             <div className="mt-1 flex flex-wrap gap-4 font-mono text-[12px] text-[#191b2e] tabular-nums">
               <span>租金总额：¥{billPreview.totalRentAmount}</span>
@@ -2111,12 +2135,7 @@ export function RegisterTenantModal({
             </div>
           )}
 
-          {errorMsg && (
-            <div className="flex items-start gap-2 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
+          {!showHelperErrorInBillPreview && errorBanner}
 
           {/* Room Picker when opened without fixed roomId (e.g., from /contracts or /crm redirect) */}
           {mode === 'create' && !propRoomId && !billPreviewOpen && (
@@ -2315,7 +2334,7 @@ export function RegisterTenantModal({
                         {!isNameRestricted && <span className="text-[#a43e42]">* </span>}企业名称
                       </label>
                       <input
-                        disabled={isNameRestricted}
+                        disabled={isNameRestricted || isPerfect}
                         readOnly={isNameRestricted}
                         value={isNameRestricted ? `${enterpriseInfo.companyName || '脱敏企业'}（无权查看明文）` : enterpriseInfo.companyName}
                         onChange={(e) => {
@@ -2381,10 +2400,11 @@ export function RegisterTenantModal({
                     <label className="mb-1 block text-[11.5px] text-[#526077]">出房协助人员</label>
                     <SearchableMemberSelect
                       aria-label="出房协助人员"
-                      value={helperMemberId}
+                      value={isHelperRestricted ? '' : helperMemberId}
+                      disabled={isHelperRestricted}
                       onChange={(val) => setHelperMemberId(val)}
                       options={memberOptions}
-                      placeholder={isEditOrPerfect ? '请选择' : '可选协助人'}
+                      placeholder={isHelperRestricted ? '无权查看明文' : isEditOrPerfect ? '请选择' : '可选协助人'}
                     />
                   </div>
                   <div>
