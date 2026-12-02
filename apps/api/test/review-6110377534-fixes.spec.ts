@@ -154,7 +154,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
   function buildRegisterTenantPayload(params: {
     housingId: string;
     roomId: string;
-    reservedCustomerId: string;
+    reservedCustomerId?: string;
     name: string;
   }) {
     return {
@@ -819,7 +819,11 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         originalGates = config.rulePayload;
         await tx.businessRuleConfig.update({
           where: gateWhere,
-          data: { rulePayload: { ...(originalGates as Prisma.JsonObject), earnestRegister: true, earnestRefund: true, repairCreditPost: true } },
+          data: { rulePayload: {
+            ...(originalGates as Prisma.JsonObject),
+            earnestRegister: true, earnestRefund: true, repairCreditPost: true,
+            tenantsBefore: false, tenantsAfter: false, tenantCheckout: false,
+          } },
         });
       });
     });
@@ -837,6 +841,24 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         data: { companyId, storeId: storeA, housingId: housingA, businessType: 'WHOLE',
           houseCode: `${tag}-${code}`, roomNumber: code, pricingAmount: '2800.00', leaseState },
       }));
+    }
+
+    function createCouponContract(roomId: string, code: string, housingId = housingA, storeId = storeA) {
+      return prisma.withTenant(companyId, async (tx) => {
+        const contract = await tx.contractTreaty.create({
+          data: {
+            companyId, storeId, housingId, roomId, contractNo: `${tag}-${code}-CONTRACT`,
+            businessType: 'WHOLE', rentType: 'TENANT_RECEIVABLE', contractType: 'PAPER_ARCHIVE',
+            contractStatus: 'ACTIVE', signStatus: 'SIGNED', signedAt: new Date(),
+            propertyAddressSnapshot: '审核验证小区 1栋101', houseCodeSnapshot: `${tag}-${code}`,
+            counterpartyNameSnapshot: '测试-勿用 抵券租客', counterpartyPhoneEncrypted: encryptPii('13900000000'),
+            counterpartyPhoneHash: hmacBlindIndex('13900000000'), counterpartyPhoneMasked: '139****0000',
+            contractStart: new Date('2032-01-01'), contractEnd: new Date('2034-12-31'), rentPrice: '100.00',
+          },
+        });
+        await tx.room.update({ where: { id: roomId }, data: { activeContractId: contract.id, leaseState: 'LEASED' } });
+        return contract.id;
+      });
     }
 
     function createLegacyDuplicate(approvalId: string) {
@@ -859,12 +881,13 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
 
     it('同一账单的两张 10 元券并发通过，欠款从 100 元减到 80 元', async () => {
       const room = await createRoom('COUPON-DUP');
+      const contractId = await createCouponContract(room.id, 'COUPON-DUP');
       const bill = await prisma.withTenant(companyId, async (tx) => {
-        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'earnest' } });
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
         const tradeDate = new Date('2032-05-01');
         return tx.financeBill.create({
           data: {
-            companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-COUPON`,
+            companyId, storeId: storeA, housingId: housingA, roomId: room.id, contractId, billCode: `${tag}-COUPON`,
             sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT',
             counterpartyName: '测试-勿用代金券', tradeDate, receivableAmount: '100.00', debtAmount: '100.00',
             items: { create: {
@@ -971,11 +994,12 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
 
     async function createCouponBill(code: string) {
       const room = await createRoom(code);
+      const contractId = await createCouponContract(room.id, code);
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
         const tradeDate = new Date('2032-06-01');
         return tx.financeBill.create({ data: {
-          companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-${code}`,
+          companyId, storeId: storeA, housingId: housingA, roomId: room.id, contractId, billCode: `${tag}-${code}`,
           sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyName: '收款测试', counterpartyType: 'TENANT',
           tradeDate, receivableAmount: '100.00', debtAmount: '100.00',
           items: { create: {
@@ -1158,12 +1182,13 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     });
   async function createMultiItemCouponBill(code: string) {
       const room = await createRoom(code);
+      const contractId = await createCouponContract(room.id, code);
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
         const tradeDate = new Date('2033-02-01');
         return tx.financeBill.create({
           data: {
-            companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-${code}`,
+            companyId, storeId: storeA, housingId: housingA, roomId: room.id, contractId, billCode: `${tag}-${code}`,
             sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyName: '测试-勿用 抵券分摊',
             counterpartyType: 'TENANT', tradeDate, receivableAmount: '100.00', realAmount: '0.00', debtAmount: '100.00',
             items: {
@@ -1333,12 +1358,13 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       }
       const storeId = extra?.storeId ?? storeA;
       const housingId = extra?.housingId ?? housingA;
+      const contractId = extra?.contractId ?? await createCouponContract(roomId, code, housingId, storeId);
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
         const tradeDate = new Date('2034-01-01');
         return tx.financeBill.create({
           data: {
-            companyId, storeId, housingId, roomId, contractId: extra?.contractId ?? null,
+            companyId, storeId, housingId, roomId, contractId,
             billCode: `${tag}-${code}`, sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE',
             counterpartyType: 'TENANT', counterpartyName: '测试-勿用 券写回复核',
             tradeDate, receivableAmount: '100.00', realAmount: '0.00', debtAmount: '100.00',
@@ -1362,6 +1388,183 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(coupon.status).toBe(200);
       return coupon.body.data.approvalId as string;
     }
+
+    async function registerAndSignCouponTenant(roomId: string, name: string, overrides?: Record<string, unknown>) {
+      const registered = await request('POST', '/contracts/register-tenant', {
+        ...buildRegisterTenantPayload({ housingId: housingA, roomId, name }),
+        leaseStarttime: '2026-11-01', leaseEndtime: '2027-10-31',
+        leasePrice: '100.00', depositMoney: '0.00', generateAllStageBills: false,
+        ...overrides,
+      });
+      expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+      const signed = await request('POST', `/contracts/${registered.body.data.id}/sign`, {
+        signMode: 'PAPER_UPLOAD', paperFileUrls: ['https://example.invalid/contract.pdf'],
+      });
+      expect(signed.status, JSON.stringify(signed.body)).toBe(200);
+      return signed.body.data as { id: string; version: number };
+    }
+
+    function loadFirstRentBill(contractId: string) {
+      return prisma.withTenant(companyId, (tx) => tx.financeBill.findFirstOrThrow({
+        where: { contractId, sourceType: 'CONTRACT_CYCLE', billTerm: { startsWith: '1/' } },
+        include: { items: true },
+      }));
+    }
+
+    async function expectCouponConflict(approvalId: string, message: string) {
+      const decision = await decide(approvalId);
+      expect(decision.status).toBe(409);
+      expect(decision.body.error.message).toContain(message);
+      const approval = await request('GET', `/approvals/${approvalId}`);
+      expect(approval.status).toBe(200);
+      expect(approval.body.data).toMatchObject({ auditStatus: 'PENDING', version: 1, steps: [] });
+    }
+
+    it('退房再签入新租客后，待审现金券不能抵扣原租客的到期欠款', async () => {
+      const room = await createRoom('COUPON-NEW-TENANT');
+      const firstContract = await registerAndSignCouponTenant(room.id, '测试-勿用 甲租客');
+      const bill = await loadFirstRentBill(firstContract.id);
+      const approvalId = await approveCouponForBill(room.id, bill.id, '甲租客现金券');
+
+      const checkoutDate = '2026-11-30';
+      expect(bill.tradeDate.getTime()).toBeLessThan(new Date(checkoutDate).getTime());
+      const checkout = await request('POST', `/contracts/${firstContract.id}/checkout`, {
+        actualCheckoutDate: checkoutDate,
+        checkoutTypeCode: 'normal_expire',
+        version: firstContract.version,
+      });
+      expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+
+      const secondContract = await registerAndSignCouponTenant(room.id, '测试-勿用 乙租客', {
+        phone: '13800138101', idCard: makeValidIdCard('11010119900101', '002'),
+        leaseStarttime: '2026-12-01', leaseEndtime: '2027-11-30',
+      });
+      const currentRoom = await prisma.withTenant(companyId, (tx) => tx.room.findUniqueOrThrow({ where: { id: room.id } }));
+      expect(currentRoom.activeContractId).toBe(secondContract.id);
+      expect(currentRoom.activeContractId).not.toBe(firstContract.id);
+      const before = await loadBillWithItems(bill.id);
+      expect(before.contractId).toBe(firstContract.id);
+      expect(before.billStatus).toBe('PENDING');
+      expect(before.receivableAmount.toFixed(2)).toBe('100.00');
+      expect(before.debtAmount.toFixed(2)).toBe('100.00');
+
+      await expectCouponConflict(approvalId, '已不属于房间当前租客合同');
+      expect(await loadBillWithItems(bill.id)).toEqual(before);
+    });
+
+    it('待审期间改为零欠款坏账后，批准失败且账单与明细完整保留', async () => {
+      const { bill, roomId } = await createCouponOnlyBill('COUPON-BAD-DEBT');
+      const settled = await request('POST', `/finance/bills/${bill.id}/settle`, {
+        ...payment, tradeAmount: '90.00', version: bill.version,
+      });
+      expect(settled.status).toBe(200);
+      const partial = await loadBillWithItems(bill.id);
+      expect(partial.realAmount.toFixed(2)).toBe('90.00');
+      expect(partial.debtAmount.toFixed(2)).toBe('10.00');
+      const approvalId = await approveCouponForBill(roomId, bill.id, '改坏账前现金券');
+
+      const policyWhere = {
+        companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+          companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'FINANCE_POLICY', ruleKey: 'finance_controls',
+        },
+      } satisfies Prisma.BusinessRuleConfigWhereUniqueInput;
+      const originalPolicy = await prisma.withTenant(companyId, async (tx) => {
+        const policy = await tx.businessRuleConfig.findUniqueOrThrow({ where: policyWhere });
+        await tx.businessRuleConfig.update({
+          where: policyWhere, data: { rulePayload: { ...(policy.rulePayload as Prisma.JsonObject), noUpdateMoney: false } },
+        });
+        return policy.rulePayload as Prisma.InputJsonValue;
+      });
+      try {
+        const modified = await request('PATCH', `/finance/bills/${bill.id}`, {
+          receivableAmount: '90.00', isBadDebt: true, version: partial.version,
+        });
+        expect(modified.status, JSON.stringify(modified.body)).toBe(200);
+      } finally {
+        await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
+          where: policyWhere, data: { rulePayload: originalPolicy },
+        }));
+      }
+      const before = await loadBillWithItems(bill.id);
+      expect(before).toMatchObject({ billStatus: 'BAD_DEBT', isBadDebt: true });
+      expect(before.receivableAmount.toFixed(2)).toBe('90.00');
+      expect(before.realAmount.toFixed(2)).toBe('90.00');
+      expect(before.debtAmount.toFixed(2)).toBe('0.00');
+
+      await expectCouponConflict(approvalId, '没有可抵扣的剩余租金待收额');
+      expect(await loadBillWithItems(bill.id)).toEqual(before);
+    });
+
+    it.each([
+      { code: 'ZERO', firstCoupon: '100.00', rentDebt: '0.00', receivable: '50.00' },
+      { code: 'LIMIT', firstCoupon: '95.00', rentDebt: '5.00', receivable: '55.00' },
+    ])('首期租金只剩 $rentDebt 元时，现金券不占用同单 50 元门禁卡押金', async ({ code, firstCoupon, rentDebt, receivable }) => {
+      const room = await createRoom(`COUPON-DEPOSIT-${code}`);
+      const contract = await registerAndSignCouponTenant(room.id, '测试-勿用 门禁卡押金', {
+        couponAmount: firstCoupon,
+        otherDeposits: [{ costName: '门禁卡押金', costMethod: 1, costMoney: '50.00' }],
+      });
+      const bill = await loadFirstRentBill(contract.id);
+      const before = await loadBillWithItems(bill.id);
+      const items = (rows: typeof before.items) => Object.fromEntries(rows.map((item) => [
+        item.level2Code, [item.amount.toFixed(2), item.couponMoney.toFixed(2)],
+      ]));
+      expect(before.items).toHaveLength(2);
+      expect(items(before.items)).toEqual({ rent: [rentDebt, firstCoupon], deposit: ['50.00', '0.00'] });
+      const profile = await request('GET', `/rooms/${room.id}/profile`);
+      expect(profile.status).toBe(200);
+      expect(profile.body.data.tenantBills).toContainEqual(expect.objectContaining({
+        id: bill.id, contractId: contract.id, hasRentItem: true, debtAmount: receivable, rentDebtAmount: rentDebt,
+      }));
+
+      const approvalId = await approveCouponForBill(room.id, bill.id, '首期后十元券');
+      if (rentDebt === '0.00') {
+        await expectCouponConflict(approvalId, '没有可抵扣的剩余租金待收额');
+        expect(await loadBillWithItems(bill.id)).toEqual(before);
+      } else {
+        const decision = await decide(approvalId);
+        expect(decision.status).toBe(200);
+        expect(decision.body.data.auditStatus).toBe('APPROVED');
+        const after = await loadBillWithItems(bill.id);
+        expect(after.receivableAmount.toFixed(2)).toBe('50.00');
+        expect(after.debtAmount.toFixed(2)).toBe('50.00');
+        expect(after.billStatus).toBe('PENDING');
+        expect(after.items).toHaveLength(2);
+        expect(items(after.items)).toEqual({ rent: ['0.00', '100.00'], deposit: ['50.00', '0.00'] });
+      }
+    });
+
+    it('手工账单按已有优惠和实收计算租金待收，押金明细不变', async () => {
+      const { bill, roomId } = await createCouponOnlyBill('COUPON-GROSS');
+      await prisma.withTenant(companyId, async (tx) => {
+        const deposit = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'deposit' } });
+        await tx.financeBill.update({ where: { id: bill.id }, data: {
+          sourceType: 'MANUAL_ENTRY', receivableAmount: '60.00', realAmount: '5.00', debtAmount: '55.00', billStatus: 'PARTIAL',
+          items: {
+            updateMany: { where: { level2Code: 'rent' }, data: { couponMoney: '90.00', realAmount: '5.00' } },
+            create: {
+              companyId, billItemCode: `${tag}-COUPON-GROSS-DEPOSIT`, feeSubjectId: deposit.id,
+              level1Code: deposit.groupCode, level2Code: deposit.subjectCode,
+              tradeDirection: 'RECEIVABLE', itemTradeDate: bill.tradeDate, amount: '50.00',
+            },
+          },
+        } });
+      });
+      const approvalId = await approveCouponForBill(roomId, bill.id, '手工账单十元券');
+      expect((await decide(approvalId)).status).toBe(200);
+      const after = await loadBillWithItems(bill.id);
+      expect(after.receivableAmount.toFixed(2)).toBe('55.00');
+      expect(after.realAmount.toFixed(2)).toBe('5.00');
+      expect(after.debtAmount.toFixed(2)).toBe('50.00');
+      expect(after.billStatus).toBe('PARTIAL');
+      const rentItem = after.items.find((item) => item.level2Code === 'rent');
+      const depositItem = after.items.find((item) => item.level2Code === 'deposit');
+      expect(rentItem?.amount.toFixed(2)).toBe('100.00');
+      expect(rentItem?.couponMoney.toFixed(2)).toBe('95.00');
+      expect(depositItem?.amount.toFixed(2)).toBe('50.00');
+      expect(depositItem?.couponMoney.toFixed(2)).toBe('0.00');
+    });
 
     it('抵券批准时目标账单已转到乙店，甲店审批不得改写乙店账单', async () => {
       const transferSetup = await prisma.withTenant(companyId, async (tx) => {
@@ -1412,8 +1615,8 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
 
     it('抵券批准遵守目标账单合同的租前审核限制', async () => {
       const room = await createRoom('COUPON-AUDIT');
-      const contract = await prisma.withTenant(companyId, (tx) => tx.contractTreaty.create({
-        data: {
+      const contract = await prisma.withTenant(companyId, async (tx) => {
+        const created = await tx.contractTreaty.create({ data: {
           companyId,
           contractNo: `${tag}-AUDIT-CONTRACT`,
           rentType: 'TENANT_RECEIVABLE',
@@ -1435,8 +1638,10 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
           contractStart: new Date('2034-01-01'),
           contractEnd: new Date('2034-12-31'),
           rentPrice: '100.00',
-        },
-      }));
+        } });
+        await tx.room.update({ where: { id: room.id }, data: { activeContractId: created.id } });
+        return created;
+      });
       const { bill } = await createCouponOnlyBill('COUPON-AUDIT', {
         roomId: room.id, contractId: contract.id,
       });

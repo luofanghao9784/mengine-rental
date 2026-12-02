@@ -734,6 +734,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       realAmount: '0.00',
       debtAmount: '100.00',
       hasRentItem: false,
+      rentDebtAmount: '0.00',
     };
     const oldRentBill = {
       id: 'bill-old-rent-1',
@@ -747,6 +748,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       realAmount: '0.00',
       debtAmount: '100.00',
       hasRentItem: true,
+      rentDebtAmount: '100.00',
     };
     const rentBill = {
       id: 'bill-coupon-1',
@@ -760,8 +762,17 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       realAmount: '0.00',
       debtAmount: '100.00',
       hasRentItem: true,
+      rentDebtAmount: '100.00',
     };
-    let profileBills = [depositBill, oldRentBill, rentBill];
+    const depositOnlyBalanceBill = {
+      ...rentBill,
+      id: 'bill-zero-rent-with-deposit',
+      billTerm: '1/12期',
+      receivableAmount: '50.00',
+      debtAmount: '50.00',
+      rentDebtAmount: '0.00',
+    };
+    let profileBills = [depositBill, oldRentBill, depositOnlyBalanceBill, rentBill];
 
     mockState.apiRequest.mockImplementation(async (path: string) => {
       if (path.startsWith('/api/v1/rooms/statistics?')) {
@@ -833,6 +844,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     expect(couponForm.textContent).toContain('1/1 · 待收 ¥100.00');
     expect(couponForm.textContent).not.toContain('押金 · 待收');
     expect(couponForm.textContent).not.toContain('12/12 · 待收');
+    expect(couponForm.textContent).not.toContain('1/12期 · 待收');
     expect(buttonByText(couponForm, '确认发放抵扣券').disabled).toBe(false);
     await act(async () => { setInputValue(inputs[0]!, '现金直抵券'); });
     await act(async () => { setInputValue(inputs[1]!, '10.00'); });
@@ -850,8 +862,8 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       billId: 'bill-coupon-1',
     });
 
-    // 只剩合同押金和旧租客欠款、没有当前租客租金时，不得再提交一笔没有正确 billId 的现金券。
-    profileBills = [depositBill, oldRentBill];
+    // 当前合同首期仅剩押金待收，合同押金和旧租客欠款也不能作为抵扣目标。
+    profileBills = [depositBill, oldRentBill, depositOnlyBalanceBill];
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
     await act(async () => { buttonByText(host, '更多').click(); });
     await act(async () => { buttonByText(host, '现金抵用券').click(); });
@@ -862,6 +874,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     const noTargetInputs = noTargetForm.querySelectorAll<HTMLInputElement>('input');
     await act(async () => { setInputValue(noTargetInputs[0]!, '无目标券'); });
     await act(async () => { setInputValue(noTargetInputs[1]!, '10.00'); });
+    expect(noTargetForm.textContent).toContain('当前房间没有可抵扣的待收租金账单');
     expect(buttonByText(noTargetForm, '确认发放抵扣券').disabled).toBe(true);
     await act(async () => {
       noTargetForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));

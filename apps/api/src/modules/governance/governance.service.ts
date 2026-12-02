@@ -18,6 +18,7 @@ import { workOrderMoneyVisible } from '../operations/operations.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
+import { getCouponRentBalance } from '../finance/bill-item-balance';
 import { assertContractAllowsFinance, contractAuditSelect } from '../finance/finance.service';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import {
@@ -618,8 +619,7 @@ export class GovernanceService {
       } else if (a.bizScene === 'COUPON_GRANT' && nextStatus === 'APPROVED') {
         const billId = snap.billId ? String(snap.billId) : null;
         const snapRoomId = snap.roomId ? String(snap.roomId) : null;
-        const couponAmtStr = String(snap.amount || '0.00');
-        if (billId && toDecimal(couponAmtStr).greaterThan(0)) {
+        if (billId) {
           await lockBillBalance(tx, billId);
           const bill = await tx.financeBill.findFirst({
             where: { id: billId, AND: [buildFinanceBillScopeWhere(tenant)] },
@@ -638,7 +638,7 @@ export class GovernanceService {
               '目标账单已不在当前门店范围或已删除，无法抵扣代金券',
             );
           }
-          if (snapRoomId && bill.roomId !== snapRoomId) {
+          if (!bill.roomId || (snapRoomId && bill.roomId !== snapRoomId)) {
             throw new DomainHttpException(
               HttpStatus.CONFLICT,
               ERROR_CODES.STATE_TRANSITION_INVALID,
@@ -652,11 +652,24 @@ export class GovernanceService {
               '目标账单已结清或作废，无法抵扣代金券',
             );
           }
-          if (bill.items.length === 0) {
+          if (bill.tradeDirection !== 'RECEIVABLE' || bill.billTerm === '押金') {
             throw new DomainHttpException(
               HttpStatus.CONFLICT,
               ERROR_CODES.STATE_TRANSITION_INVALID,
-              '目标账单没有可抵扣明细，无法抵扣代金券',
+              '目标账单不是可抵扣的租金应收账单',
+            );
+          }
+          await lockRoomForUpdate(tx, bill.roomId);
+          const room = await tx.room.findFirst({
+            where: { id: bill.roomId, deletedAt: null },
+            select: { activeContractId: true },
+          });
+          if (!bill.contractId || room?.activeContractId !== bill.contractId ||
+              (snap.contractId && snap.contractId !== bill.contractId)) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '目标账单已不属于房间当前租客合同，无法抵扣代金券',
             );
           }
           assertContractAllowsFinance(
@@ -664,25 +677,31 @@ export class GovernanceService {
             bill.items.map((item) => item.feeSubject.subjectCode),
           );
           const debtDec = toDecimal(bill.debtAmount);
-          const couponDec = toDecimal(couponAmtStr);
-          const applied = couponDec.gt(debtDec) ? debtDec : couponDec;
+          const couponDec = toDecimal(String(snap.amount || '0.00'));
+          const rentBalance = getCouponRentBalance(bill);
+          const billLimit = couponDec.lt(debtDec) ? couponDec : debtDec;
+          const applied = rentBalance.debt.lt(billLimit) ? rentBalance.debt : billLimit;
+          if (applied.lte(0)) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '目标账单没有可抵扣的剩余租金待收额，无法抵扣代金券',
+            );
+          }
           const nextRecv = toDecimal(bill.receivableAmount).minus(applied);
           const nextDebt = debtDec.minus(applied);
-          // 券额记在首条明细，明细原额同步扣到扣券后的应收，保证各行原额之和等于账单应收。
-          await tx.financeBillItem.update({
-            where: { id: bill.items[0].id },
-            data: { couponMoney: addMoney(bill.items[0].couponMoney, applied) },
-          });
+          // 明细以抵扣后净额记账时，同步下调原额；以抵扣前原额记账时，只累计券额。
           let remainingReduction = applied;
-          for (const item of bill.items) {
+          for (const { item, debt } of rentBalance.items) {
             if (remainingReduction.lte(0)) break;
-            const reducible = toDecimal(item.amount).minus(item.realAmount);
-            if (reducible.lte(0)) continue;
-            const reduction = remainingReduction.gt(reducible) ? reducible : remainingReduction;
-            const nextAmount = toDecimal(item.amount).minus(reduction);
+            if (debt.lte(0)) continue;
+            const reduction = remainingReduction.lt(debt) ? remainingReduction : debt;
             await tx.financeBillItem.update({
               where: { id: item.id },
-              data: { amount: toMoneyStr(nextAmount.isNegative() ? 0 : nextAmount) },
+              data: {
+                couponMoney: addMoney(item.couponMoney, reduction),
+                ...(rentBalance.amountsAlreadyNet ? { amount: toMoneyStr(toDecimal(item.amount).minus(reduction)) } : {}),
+              },
             });
             remainingReduction = remainingReduction.minus(reduction);
           }

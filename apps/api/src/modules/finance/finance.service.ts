@@ -44,6 +44,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from './bill-balance';
+import { billItemAmountsAlreadyNet, billItemSettlementAmount } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
@@ -954,53 +955,6 @@ export class FinanceService {
   } satisfies Prisma.FinanceFlowRecordInclude;
 
   /** 账单明细里可作为分摊基数的金额字段；amount 可能已是扣券净额，也可能仍是未扣券原额。 */
-  private billItemNetAmount(item: {
-    amount: { toString(): string };
-    couponMoney?: { toString(): string } | null;
-    earnestMoney?: { toString(): string } | null;
-    discountMoney?: { toString(): string } | null;
-    rentFreeMoney?: { toString(): string } | null;
-  }): ReturnType<typeof toDecimal> {
-    return toDecimal(item.amount)
-      .minus(toDecimal(item.couponMoney ?? 0))
-      .minus(toDecimal(item.earnestMoney ?? 0))
-      .minus(toDecimal(item.discountMoney ?? 0))
-      .minus(toDecimal(item.rentFreeMoney ?? 0));
-  }
-
-  /**
-   * 合同建账和代金券批准写回会把抵扣后的净额直接写进 amount；手工建账的 amount 仍是未扣券原额。
-   * 各行原额之和更接近账单应收时，说明 amount 已含抵扣，分摊不能再减一次券/定金/减免/免租。
-   */
-  private billItemAmountsAlreadyNet(bill: {
-    receivableAmount: { toString(): string };
-    items: Array<{
-      amount: { toString(): string };
-      couponMoney?: { toString(): string } | null;
-      earnestMoney?: { toString(): string } | null;
-      discountMoney?: { toString(): string } | null;
-      rentFreeMoney?: { toString(): string } | null;
-    }>;
-  }): boolean {
-    const receivable = toDecimal(bill.receivableAmount);
-    const amountSum = bill.items.reduce((sum, item) => sum.plus(toDecimal(item.amount)), toDecimal(0));
-    const netSum = bill.items.reduce((sum, item) => sum.plus(this.billItemNetAmount(item)), toDecimal(0));
-    return amountSum.minus(receivable).abs().lte(netSum.minus(receivable).abs());
-  }
-
-  private billItemSettlementAmount(
-    item: {
-      amount: { toString(): string };
-      couponMoney?: { toString(): string } | null;
-      earnestMoney?: { toString(): string } | null;
-      discountMoney?: { toString(): string } | null;
-      rentFreeMoney?: { toString(): string } | null;
-    },
-    amountsAlreadyNet: boolean,
-  ): ReturnType<typeof toDecimal> {
-    return amountsAlreadyNet ? toDecimal(item.amount) : this.billItemNetAmount(item);
-  }
-
   private async applySettleAllocationsInTx(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
@@ -1015,7 +969,7 @@ export class FinanceService {
     const hasOffsetItems = orderedItems.some((item) => item.tradeDirection === offsetDirection);
     const currentDebt = toDecimal(bill.debtAmount);
     const isFullSettlement = payAmt.gte(currentDebt);
-    const amountsAlreadyNet = this.billItemAmountsAlreadyNet(bill);
+    const amountsAlreadyNet = billItemAmountsAlreadyNet(bill);
 
     if (hasOffsetItems && isFullSettlement) {
       const primary = orderedItems.filter((item) => item.tradeDirection === bill.tradeDirection);
@@ -1023,7 +977,7 @@ export class FinanceService {
       let primaryAlloc = toDecimal(0);
       let offsetAlloc = toDecimal(0);
       for (const item of primary) {
-        const outstanding = this.billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
+        const outstanding = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
         if (outstanding.lte(0)) continue;
         primaryAlloc = primaryAlloc.plus(outstanding);
         await tx.financeFlowAllocation.create({
@@ -1037,11 +991,11 @@ export class FinanceService {
         });
         await tx.financeBillItem.update({
           where: { id: item.id },
-          data: { realAmount: toMoneyStr(this.billItemSettlementAmount(item, amountsAlreadyNet)) },
+          data: { realAmount: toMoneyStr(billItemSettlementAmount(item, amountsAlreadyNet)) },
         });
       }
       for (const item of offset) {
-        const outstanding = this.billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
+        const outstanding = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
         if (outstanding.lte(0)) continue;
         offsetAlloc = offsetAlloc.plus(outstanding);
         await tx.financeFlowAllocation.create({
@@ -1055,7 +1009,7 @@ export class FinanceService {
         });
         await tx.financeBillItem.update({
           where: { id: item.id },
-          data: { realAmount: toMoneyStr(this.billItemSettlementAmount(item, amountsAlreadyNet)) },
+          data: { realAmount: toMoneyStr(billItemSettlementAmount(item, amountsAlreadyNet)) },
         });
       }
       const netAlloc = primaryAlloc.minus(offsetAlloc);
@@ -1073,7 +1027,7 @@ export class FinanceService {
     for (const item of orderedItems) {
       if (remaining.lte(0)) break;
       if (hasOffsetItems && item.tradeDirection !== bill.tradeDirection) continue;
-      const itemOutstanding = this.billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
+      const itemOutstanding = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
       if (itemOutstanding.lte(0)) continue;
       const alloc = remaining.gt(itemOutstanding) ? itemOutstanding : remaining;
       remaining = remaining.minus(alloc);
@@ -1684,10 +1638,10 @@ export class FinanceService {
     }
 
     let remaining = payAmt;
-    const amountsAlreadyNet = this.billItemAmountsAlreadyNet(bill);
+    const amountsAlreadyNet = billItemAmountsAlreadyNet(bill);
     for (const item of bill.items) {
       if (remaining.lte(0)) break;
-      const itemAmount = this.billItemSettlementAmount(item, amountsAlreadyNet);
+      const itemAmount = billItemSettlementAmount(item, amountsAlreadyNet);
       const itemDebt = itemAmount.minus(item.realAmount);
       if (itemDebt.lte(0)) continue;
       const alloc = remaining.gt(itemDebt) ? itemDebt : remaining;

@@ -1586,7 +1586,7 @@ export function PropertyContent() {
           receivableAmount?: string;
           realAmount?: string;
           debtAmount?: string;
-          hasRentItem?: boolean;
+          rentDebtAmount?: string;
         }>;
       }>(`/api/v1/rooms/${room.id}/profile`);
       const bills = (res.data.tenantBills || []).flatMap((bill): CouponTargetBill[] => {
@@ -1594,7 +1594,7 @@ export function PropertyContent() {
         if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') return [];
         // 只抵当前租客当前合同的租金账单；合同押金、定金和旧租客欠款都不是默认可抵目标。
         if (!room.activeContractId || bill.contractId !== room.activeContractId) return [];
-        if (!bill.hasRentItem || bill.billTerm === '押金') return [];
+        if (bill.billTerm === '押金' || !(Number(bill.rentDebtAmount) > 0)) return [];
         if (
           bill.receivableAmount === '***' ||
           bill.realAmount === '***' ||

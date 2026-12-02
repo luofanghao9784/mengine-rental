@@ -68,6 +68,7 @@ import {
 } from './earnest-deposit.helper';
 import { RoomMediaService } from './room-media.service';
 import { FinanceService } from '../finance/finance.service';
+import { getCouponRentBalance } from '../finance/bill-item-balance';
 import {
   collectionStatusLabel,
   formatBillValidityPeriod,
@@ -4081,7 +4082,13 @@ export class PropertyService {
                 id: true,
                 billItemCode: true,
                 level2Code: true,
+                tradeDirection: true,
                 amount: true,
+                realAmount: true,
+                couponMoney: true,
+                earnestMoney: true,
+                discountMoney: true,
+                rentFreeMoney: true,
                 remark: true,
                 feeSubject: { select: { subjectName: true } },
               },
@@ -4536,6 +4543,7 @@ export class PropertyService {
       };
 
       const formatBillRow = (b: (typeof bills)[number]) => {
+        const rentBalance = getCouponRentBalance(b);
         const maskBillAmount =
           b.sourceType === 'DEPOSIT_EARNEST'
             ? !canSeeDepositEarnestBillAmount(b)
@@ -4565,7 +4573,8 @@ export class PropertyService {
           isOverdue: b.isOverdue,
           overdueDays: b.overdueDays,
           helperMemberId: b.helperMemberId ?? null,
-          hasRentItem: b.items.some((item) => item.level2Code === 'rent' || item.level2Code === 'overdue_rent'),
+          hasRentItem: rentBalance.hasRentItem,
+          rentDebtAmount: maskBillAmount ? '***' : toMoneyStr(rentBalance.debt),
           itemSummary: b.items.map((i) => i.remark || i.feeSubject?.subjectName || i.level2Code).join(' / '),
         };
       };
