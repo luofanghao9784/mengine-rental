@@ -22,6 +22,35 @@ export interface TenantCheckoutSettlementLine {
   level2Code: string | null;
 }
 
+type CheckoutLineIdentity = Pick<TenantCheckoutSettlementLine, 'feeName'> &
+  Partial<Pick<TenantCheckoutSettlementLine, 'key' | 'comment' | 'manuallyEdited'>>;
+
+export const TENANT_CHECKOUT_FUTURE_REFUND = {
+  feeName: '未住账期已收',
+  comment: '退房日后未开始账期已收部分整期退还（内部约定，待与全房通核对）',
+} as const;
+
+export function isTenantCheckoutFutureBillRefund(line: CheckoutLineIdentity): boolean {
+  // extra-refund-0 也可能是经办人的调整行；只有系统生成的未来账期退款使用这段注释。
+  const { feeName, comment } = TENANT_CHECKOUT_FUTURE_REFUND;
+  return line.key === 'extra-refund-0' && line.feeName === feeName &&
+    (line.comment === comment || (line.manuallyEdited === true && line.comment === `${comment}（手改）`));
+}
+
+export function hasStaleTenantCheckoutLineKeys(
+  submitted: readonly CheckoutLineIdentity[] | undefined,
+  current: readonly TenantCheckoutSettlementLine[],
+): boolean {
+  return submitted?.some((line) => {
+    // 无 key 的旧式追加行和弹窗的 custom- 新增行独立于试算。
+    if (!line.key || line.key.startsWith('custom-')) return false;
+    const isFutureRefund = isTenantCheckoutFutureBillRefund(line);
+    // 房源页的调整项由经办人添加；退款侧唯一复用此格式的系统行是未来账期退款。
+    if (!isFutureRefund && /^extra-(refund|deduct)-\d+$/.test(line.key)) return false;
+    return !current.some((row) => row.key === line.key && isTenantCheckoutFutureBillRefund(row) === isFutureRefund);
+  }) ?? false;
+}
+
 export interface ProratedFeeInput {
   collectedAmount: string;
   periodStart: string;
