@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
+import * as jwt from 'jsonwebtoken';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -28,12 +29,15 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
   let tenantPrisma: TenantPrismaService;
   let contractService: ContractService;
   let adminToken = '';
+  let adminSessionId: string | undefined;
   let communityId = '';
   let seq = 0;
   let readOnlyDepositToken = '';
   let fullMoneyToken = '';
   const createdHousingIds: string[] = [];
-  const createdContractIds: string[] = [];
+  const createdPositionIds: string[] = [];
+  const createdUserIds: string[] = [];
+  const createdMemberIds: string[] = [];
 
   async function req(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -135,6 +139,7 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     });
     expect(pos.status, JSON.stringify(pos.json)).toBe(201);
     const positionId = pos.json.data?.id as string;
+    createdPositionIds.push(positionId);
     const userId = randomUUID();
     const memberId = randomUUID();
     await tenantPrisma.runtime.userAccount.create({
@@ -149,6 +154,7 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
         status: 'ACTIVE',
       },
     });
+    createdUserIds.push(userId);
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.companyMember.create({
         data: {
@@ -164,6 +170,7 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
         },
       });
     });
+    createdMemberIds.push(memberId);
     const login = await req('POST', '/api/v1/auth/login', {
       body: {
         account: `${input.roleCode.toLowerCase()}@demo.local`,
@@ -227,9 +234,7 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
       body: tenantBody(room, overrides),
     });
     expect(res.status, JSON.stringify(res.json)).toBe(201);
-    const id = res.json.data?.id as string;
-    createdContractIds.push(id);
-    return id;
+    return res.json.data?.id as string;
   }
 
   async function signContract(contractId: string) {
@@ -291,6 +296,8 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     });
     expect(login.status, JSON.stringify(login.json)).toBe(200);
     adminToken = login.json.data?.tokens?.accessToken as string;
+    const claims = jwt.decode(adminToken);
+    if (claims && typeof claims === 'object' && typeof claims.sid === 'string') adminSessionId = claims.sid;
 
     const community = await req('POST', '/api/v1/properties/communities', {
       token: adminToken,
@@ -318,16 +325,74 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
   });
 
   afterAll(async () => {
-    // 软删除本文件造的房源，避免空置房进入其他用例的工作台/统计列表。
-    if (createdHousingIds.length > 0) {
+    try {
+      if (!tenantPrisma) return;
+
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
-        await tx.housing.updateMany({
-          where: { id: { in: createdHousingIds } },
-          data: { deletedAt: new Date() },
+        // 只从本文件创建的房源追踪关联 ID，包括续约、重算作废和无合同的定金账单。
+        const housingIds = { in: createdHousingIds };
+        const rooms = await tx.room.findMany({ where: { housingId: housingIds }, select: { id: true } });
+        const contracts = await tx.contractTreaty.findMany({ where: { housingId: housingIds }, select: { id: true } });
+        const roomIds = { in: rooms.map(({ id }) => id) };
+        const contractIds = { in: contracts.map(({ id }) => id) };
+        const bills = await tx.financeBill.findMany({
+          where: { OR: [{ housingId: housingIds }, { roomId: roomIds }, { contractId: contractIds }] },
+          select: { id: true },
         });
+        const billIds = { in: bills.map(({ id }) => id) };
+        const flows = await tx.financeFlowRecord.findMany({
+          where: { allocations: { some: { billId: billIds }, every: { billId: billIds } } },
+          select: { id: true },
+        });
+        const flowIds = { in: flows.map(({ id }) => id) };
+
+        // 审计日志是 append-only；只清理测试数据关联的 outbox 和审批。
+        await tx.domainOutboxEvent.deleteMany({
+          where: {
+            OR: [
+              { aggregateType: 'Housing', aggregateId: housingIds },
+              { aggregateType: 'Room', aggregateId: roomIds },
+              { aggregateType: 'ContractTreaty', aggregateId: contractIds },
+              { aggregateType: 'FinanceBill', aggregateId: billIds },
+              { aggregateType: 'FinanceFlowRecord', aggregateId: flowIds },
+            ],
+          },
+        });
+        await tx.approvalInstance.deleteMany({
+          where: { bizEntityType: 'ContractTreaty', bizEntityId: contractIds },
+        });
+        await tx.financeFlowAllocation.deleteMany({ where: { billId: billIds } });
+        await tx.financeFlowRecord.deleteMany({ where: { id: flowIds } });
+        // 账单明细和合同租金阶段由外键级联删除。
+        await tx.financeBill.deleteMany({ where: { id: billIds } });
+        await tx.contractTreaty.deleteMany({ where: { id: contractIds } });
+        await tx.room.deleteMany({ where: { id: roomIds } });
+        await tx.housing.deleteMany({ where: { id: housingIds } });
+
+        // 录房消耗共用配额；只退回这些房源的扣减。
+        const quotaDebitWhere = { bizRefType: 'Housing', bizRefId: housingIds, delta: { lt: 0 } };
+        const quotaDebits = await tx.tenantQuotaTransaction.groupBy({
+          by: ['ledgerId'],
+          where: quotaDebitWhere,
+          _sum: { delta: true },
+        });
+        for (const { ledgerId, _sum } of quotaDebits) {
+          await tx.tenantQuotaLedger.update({
+            where: { id: ledgerId },
+            data: { usedAmount: { decrement: Math.abs(_sum.delta ?? 0) } },
+          });
+        }
+        await tx.tenantQuotaTransaction.deleteMany({ where: quotaDebitWhere });
+
+        if (communityId) await tx.propertyCommunity.deleteMany({ where: { id: communityId } });
+        await tx.companyMember.deleteMany({ where: { id: { in: createdMemberIds } } });
+        await tx.positionRole.deleteMany({ where: { id: { in: createdPositionIds } } });
+        await tx.userAccount.deleteMany({ where: { id: { in: createdUserIds } } });
+        if (adminSessionId) await tx.refreshSession.deleteMany({ where: { id: adminSessionId } });
       });
+    } finally {
+      await app?.close();
     }
-    await app.close();
   });
 
   it('登记租客 RC-01 月付：押金单列、13 张账单、预览/落库/权限逐一一致', async () => {
@@ -513,7 +578,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
 
     const zero = await createLandlordHousing('zero', '0.00');
     const zeroContractId = zero.landlordContractId;
-    createdContractIds.push(zeroContractId);
     const zeroBills = await loadBills(zeroContractId);
     expect(zeroBills).toHaveLength(12);
     expect(zeroBills.every((bill) => bill.billTerm !== '押金')).toBe(true);
@@ -531,7 +595,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
 
     const withDeposit = await createLandlordHousing('dep', '2000.00');
     const depContractId = withDeposit.landlordContractId;
-    createdContractIds.push(depContractId);
     const depBills = await loadBills(depContractId);
     expect(depBills).toHaveLength(13);
     const depositBill = depBills.find((bill) => bill.billTerm === '押金');
@@ -592,7 +655,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     });
     expect(res.status, JSON.stringify(res.json)).toBe(201);
     const contractId = res.json.data?.id as string;
-    createdContractIds.push(contractId);
     const bills = await loadBills(contractId);
     expect(bills).toHaveLength(13);
     const depositBill = bills.find((bill) => bill.billTerm === '押金')!;
@@ -639,7 +701,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     expect(res.status, JSON.stringify(res.json)).toBe(201);
     const housingId = res.json.data?.id as string;
     createdHousingIds.push(housingId);
-    createdContractIds.push(res.json.data?.landlordContractId as string);
 
     const detail = await req('GET', `/api/v1/housings/${housingId}/landlord-detail`, { token: adminToken });
     expect(detail.status, JSON.stringify(detail.json)).toBe(200);
@@ -681,7 +742,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     });
     expect(res.status, JSON.stringify(res.json)).toBe(201);
     const contractId = res.json.data?.id as string;
-    createdContractIds.push(contractId);
     const stages = await loadStages(contractId);
     expect(stages).toHaveLength(12);
     const expected = generateContractRentStages({
@@ -720,7 +780,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     });
     expect(renew.status, JSON.stringify(renew.json)).toBe(201);
     const renewedId = renew.json.data.id as string;
-    createdContractIds.push(renewedId);
     const renewedBills = await loadBills(renewedId);
     expect(renewedBills).toHaveLength(12);
     expect(renewedBills.every((bill) => bill.billTerm !== '押金')).toBe(true);
@@ -808,7 +867,6 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     });
     expect(renew.status, JSON.stringify(renew.json)).toBe(201);
     const renewedId = renew.json.data.id as string;
-    createdContractIds.push(renewedId);
     const renewedBills = await loadBills(renewedId);
     expect(renewedBills).toHaveLength(13);
     expect(renewedBills[0]?.billTerm).toBe('押金');
