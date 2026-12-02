@@ -474,6 +474,16 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     };
 
     const secondRoom = { ...leasedRoom, id: 'room-deliv-2', roomNumber: '202' };
+    async function openDeliveryFromRoomCard(roomNumber: string) {
+      const moreButton = Array.from(host.querySelectorAll<HTMLButtonElement>('button[title="更多"]')).find((button) => {
+        const card = button.closest('[role="button"]');
+        return Array.from(card?.querySelectorAll('span') ?? []).some((label) => label.textContent === roomNumber);
+      });
+      expect(moreButton).toBeDefined();
+      await act(async () => { moreButton!.click(); });
+      await act(async () => { buttonByText(host, '创建交割单').click(); });
+    }
+
     let finishRead!: () => void;
     const reading = new Promise<void>((resolve) => { finishRead = resolve; });
     let deliveryReadAllowed = true;
@@ -559,9 +569,19 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     await act(async () => {
       buttonByText(host, '更多').click();
     });
+    const listMenu = host.querySelector('[aria-label="更多行操作"]')!;
+    expect(listMenu.textContent).not.toContain('创建交割单');
+    mockState.apiRequest.mockClear();
     await act(async () => {
-      buttonByText(host, '创建交割单').click();
+      buttonByText(listMenu, '列表功能设置').click();
     });
+    expect(host.textContent).toContain('列表功能设置待核');
+    expect(host.querySelector('[aria-label="更多行操作"]')).toBeNull();
+    expect(host.querySelector('dialog, [role="dialog"]')).toBeNull();
+    expect(mockState.apiRequest).not.toHaveBeenCalled();
+
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="房态图"]')!.click(); });
+    await openDeliveryFromRoomCard(leasedRoom.roomNumber);
     expect(buttonByText(host, '仅保存交割单').disabled).toBe(true);
     expect(buttonByText(host, '保存并提交交割单审批').disabled).toBe(true);
     await act(async () => finishRead());
@@ -612,12 +632,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     expect(putDeliveryCalls).toHaveLength(0);
 
     // 重新打开弹窗点「仅保存交割单」时仍走 PUT delivery-assets
-    await act(async () => {
-      buttonByText(host, '更多').click();
-    });
-    await act(async () => {
-      buttonByText(host, '创建交割单').click();
-    });
+    await openDeliveryFromRoomCard(leasedRoom.roomNumber);
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
@@ -677,12 +692,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     expect(putCallsAfterSaveOnly[0]?.[1]?.body.items[0].itemName).toBe('核验后空调');
     expect(submitCallsAfterSaveOnly).toHaveLength(0);
 
-    const secondRow = Array.from(host.querySelectorAll('tr')).find((row) =>
-      Array.from(row.cells).some((cell) => cell.textContent === secondRoom.roomNumber),
-    );
-    expect(secondRow).toBeDefined();
-    await act(async () => { buttonByText(secondRow!, '更多').click(); });
-    await act(async () => { buttonByText(host, '创建交割单').click(); });
+    await openDeliveryFromRoomCard(secondRoom.roomNumber);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(host.textContent).toContain('交割清单读取失败');
     expect(buttonByText(host, '仅保存交割单').disabled).toBe(true);

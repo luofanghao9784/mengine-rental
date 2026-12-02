@@ -176,4 +176,45 @@ describe('QFT 储备房源对齐全房通', () => {
     },
     120_000,
   );
+
+  it('更多筛选和录入的业务员下拉显示员工显示名和归属店面，查看后关闭不保存', async () => {
+    const browser = await CdpBrowser.launch();
+    try {
+      await browser.loginWebUi();
+      await browser.goto(`${WEB_BASE_URL}/crm?tab=housings`);
+      await browser.waitForSelector('button[aria-label="储备房源店面"]');
+
+      const clickButtonByText = (text: string) => browser.evaluate((label: string) => {
+        const button = Array.from(document.querySelectorAll('.mw-saas-sheet button')).find(
+          (item) => item.textContent?.trim() === label,
+        ) as HTMLButtonElement | undefined;
+        if (!button) throw new Error(`找不到按钮：${label}`);
+        button.click();
+      }, text);
+
+      const expectSalesmanOption = async (ariaLabel: string) => {
+        const trigger = `button[role="combobox"][aria-label="${ariaLabel}"]`;
+        // 员工和店名均为 seed-demo 的虚构示例；选项仍按成员 id 定位。
+        const option = `[role="listbox"] button[role="option"][data-value="${DEMO_IDS.memberAlphaAgent}"]`;
+        await browser.click(trigger);
+        await browser.waitForSelector(option);
+        const label = await browser.evaluate(
+          (selector: string) => document.querySelector(selector)?.textContent?.trim(),
+          option,
+        );
+        expect(label).toBe('浦东示例管家-浦东张江示范店');
+        await browser.click(trigger);
+      };
+
+      await clickButtonByText('展开');
+      await expectSalesmanOption('更多筛选业务员');
+
+      await clickButtonByText('录入房源');
+      await expectSalesmanOption('业务员');
+      await browser.click('form[aria-label="录入房源"] button[aria-label="关闭录入房源"]');
+      expect(await browser.evaluate(() => Boolean(document.querySelector('form[aria-label="录入房源"]')))).toBe(false);
+    } finally {
+      await browser.close();
+    }
+  });
 });
