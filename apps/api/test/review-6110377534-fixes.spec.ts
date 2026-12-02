@@ -1723,11 +1723,13 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     }
 
     it.each([
-      { businessType: 'WHOLE', audit: true, coupon: true, previewMethod: 'POST' },
-      { businessType: 'JOINT', audit: false, coupon: true, previewMethod: 'GET' },
-      { businessType: 'WHOLE', audit: false, coupon: false, previewMethod: 'POST' },
-    ] as const)('#248 $businessType 旧版合同（退房审批=$audit，试算后批券=$coupon）', async ({
-      businessType, audit, coupon, previewMethod,
+      { businessType: 'WHOLE', audit: true, coupon: true, previewMethod: 'POST', payWhilePending: true },
+      { businessType: 'JOINT', audit: true, coupon: true, previewMethod: 'GET', payWhilePending: true },
+      { businessType: 'WHOLE', audit: true, coupon: true, previewMethod: 'POST', payWhilePending: false },
+      { businessType: 'JOINT', audit: false, coupon: true, previewMethod: 'GET', payWhilePending: false },
+      { businessType: 'WHOLE', audit: false, coupon: false, previewMethod: 'POST', payWhilePending: false },
+    ] as const)('#248 $businessType 旧版合同（退房审批=$audit，试算后批券=$coupon，待审时核销=$payWhilePending）', async ({
+      businessType, audit, coupon, previewMethod, payWhilePending,
     }) => {
       const { contract, roomId, roomVersion, bill, date, name } = await createLegacyCheckoutFixture(businessType);
       const previousGates = await setContractGates({ tenantCheckout: audit });
@@ -1743,10 +1745,10 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         expect(response.body.data).not.toHaveProperty('settlement');
         return response.body.data as { previewBillLineKeys: string; netRefundOrCollect: string };
       }
-      function submit(previewBillLineKeys: string) {
+      function submit(previewBillLineKeys: string, version = contract.version) {
         const query = new URLSearchParams({ previewBillLineKeys });
         return request('POST', `${route}/checkout?${query}`, {
-          actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: contract.version,
+          actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version,
           adjustments: [], refundAccountName: name,
         });
       }
@@ -1784,29 +1786,80 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
         expect(accepted.body.data.contractStatus).toBe(audit ? 'CHECKING_OUT' : 'SETTLED_CLOSED');
         if (audit) {
-          const approval = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({ where: approvalWhere }));
+          const pendingWhere = { ...approvalWhere, auditStatus: 'PENDING' } as const;
+          const approval = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({ where: pendingWhere }));
           expect(approval.payloadSnapshot).toMatchObject({
-            netRefundOrCollect: '5.00', preview: { netRefundOrCollect: '5.00', unpaidBillsTotal: '90.00' },
+            legacyTenantBillLineKeys: baseline.previewBillLineKeys,
+            netRefundOrCollect: '5.00', preview: { netRefundOrCollect: '5.00', unpaidBillsTotal: '90.00', proratedRentAmount: '0.00' },
           });
-          const beforePayment = await loadBillWithItems(bill.id);
-          const paid = await request('POST', `/finance/bills/${bill.id}/settle`, {
-            ...payment, tradeAmount: '5.00', transactionAt: `${date}T12:00:00.000Z`, version: beforePayment.version,
-          });
-          expect(paid.status, JSON.stringify(paid.body)).toBe(200);
-          expect((await loadBillWithItems(bill.id)).debtAmount.toFixed(2)).toBe('85.00');
-          expect((await decide(approval.id)).status).toBe(200);
+          let approvalId = approval.id;
+          if (payWhilePending) {
+            const beforePayment = await loadBillWithItems(bill.id);
+            const paid = await request('POST', `/finance/bills/${bill.id}/settle`, {
+              ...payment, tradeAmount: '5.00', transactionAt: `${date}T12:00:00.000Z`, version: beforePayment.version,
+            });
+            expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+            expect((await loadBillWithItems(bill.id)).debtAmount.toFixed(2)).toBe('85.00');
+
+            const blocked = await decide(approval.id);
+            expect(blocked.status).toBe(409);
+            expect(blocked.body.error).toMatchObject({
+              code: 'CONFLICT', message: expect.stringContaining('请重新试算'),
+            });
+            const stillPending = await request('GET', `/approvals/${approval.id}`);
+            expect(stillPending.status).toBe(200);
+            expect(stillPending.body.data).toMatchObject({
+              auditStatus: 'PENDING', version: approval.version, currentStepNo: approval.currentStepNo, decidedAt: null,
+            });
+            expect(stillPending.body.data.payloadSnapshot).not.toHaveProperty('legacyTenantBillLineKeys');
+            expect(stillPending.body.data.steps).toHaveLength(0);
+            const pendingContract = await request('GET', route);
+            expect(pendingContract.status).toBe(200);
+            expect(pendingContract.body.data).toMatchObject({
+              contractStatus: 'CHECKING_OUT', version: accepted.body.data.version,
+            });
+            await prisma.withTenant(companyId, async (tx) => {
+              expect(await tx.financeBill.count({ where: settlementWhere })).toBe(0);
+              expect(await tx.room.findUniqueOrThrow({ where: { id: roomId } })).toMatchObject({
+                activeContractId: contract.id, leaseState: 'LEASED', treatCheckOut: true, version: roomVersion + 1,
+              });
+            });
+
+            expect((await decide(approval.id, 'REJECT')).status).toBe(200);
+            const restored = await request('GET', route);
+            expect(restored.status).toBe(200);
+            expect(restored.body.data.contractStatus).toBe('ACTIVE');
+            const fresh = await trial();
+            expect(fresh).toMatchObject({
+              unpaidBillsTotal: '85.00', netRefundOrCollect: '10.00', settlementDirection: 'PAY_TO_COUNTERPARTY',
+            });
+            expect(fresh.previewBillLineKeys).not.toBe(baseline.previewBillLineKeys);
+            const resubmitted = await submit(fresh.previewBillLineKeys, restored.body.data.version);
+            expect(resubmitted.status, JSON.stringify(resubmitted.body)).toBe(200);
+            expect(resubmitted.body.data.contractStatus).toBe('CHECKING_OUT');
+            const replacement = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({ where: pendingWhere }));
+            expect(replacement.id).not.toBe(approval.id);
+            expect(replacement.payloadSnapshot).toMatchObject({
+              legacyTenantBillLineKeys: fresh.previewBillLineKeys,
+              netRefundOrCollect: '10.00', preview: { netRefundOrCollect: '10.00', unpaidBillsTotal: '85.00' },
+            });
+            approvalId = replacement.id;
+          }
+          expect((await decide(approvalId)).status).toBe(200);
           expect((await request('GET', route)).body.data.contractStatus).toBe('SETTLED_CLOSED');
         }
         const bills = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
           where: settlementWhere, include: { items: true },
         }));
         const direction = coupon ? 'PAYABLE' : 'RECEIVABLE';
+        const amount = payWhilePending ? '10.00' : '5.00';
         expect(bills).toHaveLength(1);
         expect(bills[0].tradeDirection).toBe(direction);
-        expect(bills[0].debtAmount.toFixed(2)).toBe('5.00');
+        expect(bills[0].receivableAmount.toFixed(2)).toBe(amount);
+        expect(bills[0].debtAmount.toFixed(2)).toBe(amount);
         expect(bills[0].items).toHaveLength(1);
         expect(bills[0].items[0].tradeDirection).toBe(direction);
-        expect(bills[0].items[0].amount.toFixed(2)).toBe('5.00');
+        expect(bills[0].items[0].amount.toFixed(2)).toBe(amount);
       } finally {
         await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
           where: gateWhere, data: { rulePayload: previousGates },

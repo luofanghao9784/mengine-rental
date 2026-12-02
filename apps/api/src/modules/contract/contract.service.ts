@@ -3971,8 +3971,11 @@ export class ContractService {
               unpaidBillDebtSum: debtSum,
               extraAdjustments: input.adjustments,
             });
-        if (!isTenantV2 && c.rentType === 'TENANT_RECEIVABLE') {
-          assertLegacyTenantCheckoutBaseline(input.previewBillLineKeys, c.id, input.actualCheckoutDate, unpaidBills, preview);
+        const legacyBillLineKeys = !isTenantV2 && c.rentType === 'TENANT_RECEIVABLE'
+          ? legacyTenantCheckoutBillLineKeys(c.id, input.actualCheckoutDate, unpaidBills, preview)
+          : undefined;
+        if (legacyBillLineKeys !== undefined) {
+          assertLegacyTenantCheckoutBaseline(input.previewBillLineKeys, legacyBillLineKeys);
         }
 
         const approvalNo = `SP-TF-${Date.now().toString().slice(-6)}-${randomUUID().slice(0, 3).toUpperCase()}`;
@@ -3990,6 +3993,7 @@ export class ContractService {
           refundAccountMasked: input.refundAccountNo ? maskBankAccount(input.refundAccountNo) : null,
           netRefundOrCollect: preview.netRefundOrCollect,
           preview,
+          ...(legacyBillLineKeys !== undefined ? { legacyTenantBillLineKeys: legacyBillLineKeys } : {}),
         };
         if (isTenantV2) {
           payloadSnapshot.checkoutNature = input.checkoutNature ?? 'NORMAL';

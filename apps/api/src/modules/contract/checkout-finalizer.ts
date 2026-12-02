@@ -60,7 +60,8 @@ export interface FinalizeCheckoutParams {
   checkoutRemark?: string | null;
   /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
   frozenTenantV2Settlement?: import('@mengine/domain-rules').TenantCheckoutSettlementResult;
-  frozenLegacyTenantPreview?: CheckoutPreviewResult;
+  /** undefined 为直接退房；null 为无法核对基线的历史审批。 */
+  frozenLegacyTenantBillLineKeys?: string | null;
 }
 
 /**
@@ -208,13 +209,16 @@ export function legacyTenantCheckoutBillLineKeys(
 }
 
 export function assertLegacyTenantCheckoutBaseline(
-  submitted: string | undefined,
-  ...current: Parameters<typeof legacyTenantCheckoutBillLineKeys>
+  submitted: string | null | undefined,
+  current: string,
+  action: 'submit' | 'approve' = 'submit',
 ): void {
   // 与 v2 一样兼容没有回传基线的旧 API 调用方。
-  if (submitted !== undefined && submitted !== legacyTenantCheckoutBillLineKeys(...current)) {
-    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '结算账单已变化，请重新试算后再提交退房');
-  }
+  if (submitted === current || (action === 'submit' && submitted === undefined)) return;
+  const message = action === 'approve'
+    ? '退房试算基线已变化或缺失，请重新试算并提交退房（须先驳回原审批）'
+    : '结算账单已变化，请重新试算后再提交退房';
+  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, message);
 }
 
 /**
@@ -427,8 +431,7 @@ export async function finalizeCheckoutInTx(
     preview = tenantV2Resolved.preview;
     tenantV2Settlement = tenantV2Resolved.settlement;
   } else {
-    const isLegacyTenant = c.rentType === 'TENANT_RECEIVABLE';
-    preview = (isLegacyTenant ? params.frozenLegacyTenantPreview : undefined) ?? calculateCheckoutPreview({
+    preview = calculateCheckoutPreview({
       depositMoney: await computeCheckoutDeposit(tx, c),
       monthlyRent: toMoneyStr(c.rentPrice),
       contractStart: c.contractStart.toISOString().slice(0, 10),
@@ -436,8 +439,14 @@ export async function finalizeCheckoutInTx(
       unpaidBillDebtSum: debtSum,
       extraAdjustments: params.adjustments,
     });
-    if (isLegacyTenant) {
-      assertLegacyTenantCheckoutBaseline(params.previewBillLineKeys, c.id, params.actualCheckoutDate, unpaidBills, preview);
+    if (c.rentType === 'TENANT_RECEIVABLE') {
+      const approving = params.frozenLegacyTenantBillLineKeys !== undefined;
+      const submitted = approving ? params.frozenLegacyTenantBillLineKeys : params.previewBillLineKeys;
+      if (submitted !== undefined) {
+        // 摘要也绑定试算的各项金额，一致时才可按已确认金额落账。
+        const current = legacyTenantCheckoutBillLineKeys(c.id, params.actualCheckoutDate, unpaidBills, preview);
+        assertLegacyTenantCheckoutBaseline(submitted, current, approving ? 'approve' : 'submit');
+      }
     }
   }
 
