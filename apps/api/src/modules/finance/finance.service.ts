@@ -12,7 +12,6 @@ import {
   encryptPii,
   applyQftCashierAutoFinalSkip,
   evaluateFlowAuditTransition,
-  NEW_CONTRACT_LIFECYCLE_VERSION,
   TECHNOLOGY_SERVICE_FEE_NAME,
   maskBankAccount,
   REDACTED_MONEY,
@@ -45,7 +44,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from './bill-balance';
-import { billItemAmountsAlreadyNet, billItemSettlementAmount } from './bill-item-balance';
+import { billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
@@ -1481,11 +1480,9 @@ export class FinanceService {
       );
     }
 
-    const isTenantV2Checkout = bill.contract?.rentType === 'TENANT_RECEIVABLE' &&
-      bill.contract.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
     const checkoutRemark =
       bill.sourceType === 'CHECKOUT_SETTLEMENT'
-        ? buildCheckoutSettlementFlowRemark(bill.items, isTenantV2Checkout ? 'PAYABLE' : bill.tradeDirection)
+        ? buildCheckoutSettlementFlowRemark(bill.items, isTenantV2CheckoutBill(bill) ? 'PAYABLE' : bill.tradeDirection)
         : null;
     // D20：线上收款按收款总额 × 商户钱包费率（种子 3‰）计「信息技术服务费（商户）」，
     // 四舍五入到分。账单「已收金额」记原额（payAmt），流水「实收付金额」记扣费后净额。
@@ -2009,14 +2006,15 @@ export class FinanceService {
             ? 'PARTIAL'
             : bill.billStatus;
 
-      if (amountChanged && bill.items.length > 0) {
-        const delta = nextRecvDec.minus(oldRecv);
-        const firstItem = bill.items[0];
-        const nextItemAmt = toDecimal(firstItem.amount).plus(delta);
+      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec) : null;
+      if (adjustment && 'error' in adjustment) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, adjustment.error);
+      }
+      if (adjustment) {
         await tx.financeBillItem.update({
-          where: { id: firstItem.id },
+          where: { id: adjustment.id },
           data: {
-            amount: toMoneyStr(nextItemAmt.isNegative() ? '0.00' : nextItemAmt),
+            amount: adjustment.amount,
             ...(input.remark ? { remark: input.remark } : {}),
           },
         });
