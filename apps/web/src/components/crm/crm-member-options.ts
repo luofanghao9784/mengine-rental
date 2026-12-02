@@ -8,6 +8,11 @@ export interface CrmMemberOption {
   storeName?: string;
 }
 
+export function formatReserveHousingSalesmanLabel({ displayName, storeName }: CrmMemberOption): string {
+  const storeLabel = storeName?.trim();
+  return storeLabel ? `${displayName}-${storeLabel}` : displayName;
+}
+
 /**
  * 业务员下拉 / 录入候选只从 org/tree 的成员节点取数。
  * org/tree 不要求 SYSTEM_ORG_MANAGE，店长与业务员有客源权限也能读到；

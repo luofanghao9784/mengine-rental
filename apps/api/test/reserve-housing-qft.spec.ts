@@ -2516,6 +2516,18 @@ describe('储备房源对齐全房通（第3批 PR16）', () => {
     expect(after.salesmanMemberId).toBe(roleMemberIds['R2财务']);
   });
 
+  it('业务员候选分开返回成员 id、员工显示名和归属门店显示名', async () => {
+    const salesmen = await req('GET', '/api/v1/crm/reserve-housings/salesmen', { token: r4SelfToken });
+    expect(salesmen.status).toBe(200);
+    const memberId = roleMemberIds['R4业务员'];
+    const member = (salesmen.json.data as Array<{ id: string }>).find((item) => item.id === memberId);
+    expect(member).toMatchObject({
+      id: memberId,
+      displayName: '测试-勿用 R4业务员',
+      storeName: '浦东张江示范店', // seed-demo 的虚构门店显示名。
+    });
+  });
+
   it('公司角色切到单店后，业务员候选与写入校验都只认当前工作门店', async () => {
     const switchRes = await req('PUT', '/api/v1/auth/work-context', {
       token: r2FinanceToken,
