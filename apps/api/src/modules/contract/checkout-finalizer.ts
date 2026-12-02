@@ -208,34 +208,34 @@ async function applyTenantCheckoutDebtTransfer(
 ) {
   const { bill, amount } = transfer;
   const nextDebt = bill.debtAmount.minus(amount);
-  const cancelled = nextDebt.isZero();
-  const nextStatus = cancelled ? 'CANCELLED' : bill.billStatus;
-  const nextReceivable = cancelled ? bill.receivableAmount : bill.receivableAmount.minus(amount);
-  const adjustedItems: Array<{ id: string; before: string; after: string }> = [];
-  if (!cancelled) {
-    // 部分结转时同步减少同向明细的未收额，使剩余款仍可沿用原核销分摊。
-    const items = await tx.financeBillItem.findMany({ where: { billId: bill.id } });
-    const amountsAlreadyNet = billItemAmountsAlreadyNet({ receivableAmount: bill.receivableAmount, items });
-    let remaining = toDecimal(amount);
-    for (const item of sortBillItemsForSettlement({ tradeDirection: bill.tradeDirection, items })) {
-      if (remaining.isZero()) break;
-      if (item.tradeDirection !== bill.tradeDirection) continue;
-      const outstanding = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
-      if (outstanding.lte(0)) continue;
-      const reduction = remaining.lt(outstanding) ? remaining : outstanding;
-      const after = toMoneyStr(item.amount.minus(reduction));
-      await tx.financeBillItem.update({ where: { id: item.id }, data: { amount: after } });
-      adjustedItems.push({ id: item.id, before: toMoneyStr(item.amount), after });
-      remaining = remaining.minus(reduction);
-    }
-    if (remaining.gt(0)) {
-      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '原账单剩余明细不足以结转欠款，请核对后重新办理退房');
-    }
+  const fullyTransferred = nextDebt.isZero();
+  const nextStatus = fullyTransferred ? 'SETTLED' : bill.billStatus;
+  const nextReceivable = bill.receivableAmount.minus(amount);
+  const arrearsCarryItems: Array<{ id: string; before: string; after: string }> = [];
+  // 单头只留原单应继续核销的本金，明细单独记录结转额，保留历史应收、实收和抵扣。
+  const items = await tx.financeBillItem.findMany({ where: { billId: bill.id } });
+  const amountsAlreadyNet = billItemAmountsAlreadyNet({ receivableAmount: bill.receivableAmount, items });
+  let remaining = toDecimal(amount);
+  for (const item of sortBillItemsForSettlement({ tradeDirection: bill.tradeDirection, items })) {
+    if (remaining.isZero()) break;
+    if (item.tradeDirection !== bill.tradeDirection) continue;
+    const outstanding = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
+    if (outstanding.lte(0)) continue;
+    const reduction = remaining.lt(outstanding) ? remaining : outstanding;
+    const after = addMoney(item.arrearsCarryMoney, reduction);
+    await tx.financeBillItem.update({ where: { id: item.id }, data: { arrearsCarryMoney: after } });
+    arrearsCarryItems.push({ id: item.id, before: toMoneyStr(item.arrearsCarryMoney), after });
+    remaining = remaining.minus(reduction);
+  }
+  // 没有明细的历史账单仍可全额结转，由单头和审计保留变更金额。
+  if (remaining.gt(0) && !(fullyTransferred && items.length === 0)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '原账单剩余明细不足以结转欠款，请核对后重新办理退房');
   }
   await updateBillBalance(tx, bill, {
     billStatus: nextStatus,
     debtAmount: toMoneyStr(nextDebt),
-    ...(cancelled ? {} : { receivableAmount: toMoneyStr(nextReceivable) }),
+    receivableAmount: toMoneyStr(nextReceivable),
+    ...(fullyTransferred ? { isOverdue: false, overdueDays: 0 } : {}),
   });
   await appendAuditLog(tx, {
     companyId: audit.companyId,
@@ -258,7 +258,7 @@ async function applyTenantCheckoutDebtTransfer(
       receivableAmount: toMoneyStr(nextReceivable),
       debtAmount: toMoneyStr(nextDebt),
       realAmount: toMoneyStr(bill.realAmount),
-      adjustedItems,
+      arrearsCarryItems,
     },
   });
 }

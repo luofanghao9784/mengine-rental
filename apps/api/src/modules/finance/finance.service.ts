@@ -44,7 +44,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from './bill-balance';
-import { billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
+import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
@@ -738,6 +738,17 @@ export class FinanceService {
         toDecimal(feeAmount),
       );
       const activeFeeRealAmount = activeServiceFee.isZero() ? '0.00' : `-${toMoneyStr(activeServiceFee)}`;
+      let carriedAmount = billArrearsCarryAmount(bill.items);
+      if (bill.items.length === 0 && bill.billStatus === 'SETTLED') {
+        const carry = await tx.financialAuditLog.findFirst({
+          where: { companyId: tenant.companyId, entityType: 'FinanceBill', entityId: bill.id, actionCode: 'BILL_DEBT_MERGED_INTO_CHECKOUT' },
+          select: { deltaAmount: true },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (carry?.deltaAmount) carriedAmount = carry.deltaAmount.negated();
+      }
+      const hasCarriedDebt = carriedAmount.gt(0);
+      const amountsAlreadyNet = hasCarriedDebt && billItemAmountsAlreadyNet(bill);
       const detailItems = bill.items.map((it) => ({
         id: it.id,
         billItemCode: it.billItemCode,
@@ -749,6 +760,14 @@ export class FinanceService {
         level2Code: it.level2Code,
         level3Code: it.level3Code,
         amount: redactBillAmount(toMoneyStr(it.amount), amountVisible),
+        ...(hasCarriedDebt ? {
+          outstandingAmount: redactBillAmount(
+            bill.debtAmount.isZero() ? '0.00' : toMoneyStr(
+              Prisma.Decimal.max(0, billItemSettlementAmount(it, amountsAlreadyNet).minus(it.realAmount)),
+            ),
+            amountVisible,
+          ),
+        } : {}),
         realAmount: redactBillAmount(toMoneyStr(it.realAmount), amountVisible),
         couponMoney: redactBillAmount(toMoneyStr(it.couponMoney), amountVisible),
         earnestMoney: redactBillAmount(toMoneyStr(it.earnestMoney), amountVisible),
@@ -780,6 +799,9 @@ export class FinanceService {
       }
       return {
         ...redactBillAmounts(serializedBill, amountVisible),
+        ...(hasCarriedDebt ? {
+          originalReceivableAmount: redactBillAmount(addMoney(bill.receivableAmount, carriedAmount), amountVisible),
+        } : {}),
         items: detailItems,
         flows: bill.flowAllocations.map((al) => ({
           id: al.flow.id,
@@ -2334,6 +2356,7 @@ export class FinanceService {
           });
           continue;
         }
+        // 原单应收已扣除退房结转额，红冲只恢复仍归属于原单的收款。
         const nextDebt = toDecimal(bill.receivableAmount).minus(safeReal);
         await tx.financeBill.update({
           where: { id: bill.id },

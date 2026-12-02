@@ -7,6 +7,7 @@ type BillItemAmounts = {
   earnestMoney?: DecimalInput | null;
   discountMoney?: DecimalInput | null;
   rentFreeMoney?: DecimalInput | null;
+  arrearsCarryMoney?: DecimalInput | null;
 };
 
 function billItemNetAmount(item: BillItemAmounts) {
@@ -17,17 +18,23 @@ function billItemNetAmount(item: BillItemAmounts) {
     .minus(toDecimal(item.rentFreeMoney ?? 0));
 }
 
+export function billArrearsCarryAmount(items: BillItemAmounts[]) {
+  return items.reduce((total, item) => total.plus(toDecimal(item.arrearsCarryMoney ?? 0)), toDecimal(0));
+}
+
 // 合同账单通常已在明细原额中扣除优惠，手工账单可能另行记录优惠。
 // 原额合计更接近账单应收时，分摊和待收直接使用原额，避免重复扣减。
 export function billItemAmountsAlreadyNet(bill: { receivableAmount: DecimalInput; items: BillItemAmounts[] }) {
-  const receivable = toDecimal(bill.receivableAmount);
+  // 结转只从单头应收扣除，判断明细是否含优惠时先还原为同一口径。
+  const receivable = toDecimal(bill.receivableAmount).plus(billArrearsCarryAmount(bill.items));
   const amountSum = bill.items.reduce((sum, item) => sum.plus(toDecimal(item.amount)), toDecimal(0));
   const netSum = bill.items.reduce((sum, item) => sum.plus(billItemNetAmount(item)), toDecimal(0));
   return amountSum.minus(receivable).abs().lte(netSum.minus(receivable).abs());
 }
 
 export function billItemSettlementAmount(item: BillItemAmounts, amountsAlreadyNet: boolean) {
-  return amountsAlreadyNet ? toDecimal(item.amount) : billItemNetAmount(item);
+  const net = amountsAlreadyNet ? toDecimal(item.amount) : billItemNetAmount(item);
+  return net.minus(toDecimal(item.arrearsCarryMoney ?? 0));
 }
 
 type BillSource = { sourceType: string; contract: { rentType: string; lifecycleVersion: number } | null };
@@ -42,7 +49,7 @@ export function billPriceAdjustment(bill: BillSource & {
   receivableAmount: DecimalInput;
   realAmount: DecimalInput;
   tradeDirection: TradeDirection;
-  items: { id: string; amount: DecimalInput; realAmount: DecimalInput; tradeDirection: TradeDirection }[];
+  items: { id: string; amount: DecimalInput; realAmount: DecimalInput; tradeDirection: TradeDirection; arrearsCarryMoney?: DecimalInput }[];
 }, nextAmount: DecimalInput, remark?: string): { id: string; amount: string; remark?: string } | { error: string } | null {
   const checkout = isTenantV2CheckoutBill(bill);
   const target = checkout ? bill.items.find((item) => item.tradeDirection === bill.tradeDirection) : bill.items[0];
@@ -51,7 +58,8 @@ export function billPriceAdjustment(bill: BillSource & {
   const current = toDecimal(bill.receivableAmount);
   const next = toDecimal(nextAmount);
   const delta = next.minus(current);
-  const adjusted = toDecimal(target.amount).plus(delta);
+  const carry = toDecimal(target.arrearsCarryMoney ?? 0);
+  const adjusted = toDecimal(target.amount).minus(carry).plus(delta);
   if (checkout) {
     const net = bill.items.reduce((sum, item) => {
       const amount = toDecimal(item.amount);
@@ -65,7 +73,7 @@ export function billPriceAdjustment(bill: BillSource & {
   }
   return {
     id: target.id,
-    amount: toMoneyStr(adjusted.lt(0) ? 0 : adjusted),
+    amount: toMoneyStr((adjusted.lt(0) ? toDecimal(0) : adjusted).plus(carry)),
     // 新版退房明细的备注存放费用名，改价说明单独记入审计。
     ...(!checkout && remark ? { remark } : {}),
   };
