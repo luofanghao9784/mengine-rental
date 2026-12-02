@@ -83,8 +83,8 @@ jobs:
       - name: Web component unit tests
         run: pnpm exec vitest run --config apps/web/vitest.config.ts
 
-  db-tests:
-    name: Postgres tests
+  db-api:
+    name: Postgres tests (RLS + API)
     runs-on: ubuntu-latest
     needs: check
     timeout-minutes: 40
@@ -166,6 +166,87 @@ jobs:
       - name: API tests
         run: pnpm --filter @mengine/api test
 
+  db-e2e:
+    name: Postgres e2e (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: mengine_migrator
+          POSTGRES_PASSWORD: mengine_migrator_dev
+          POSTGRES_DB: mengine_rental
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mengine_migrator -d mengine_rental"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://mengine_app:mengine_app_dev@127.0.0.1:5432/mengine_rental
+      MIGRATOR_DATABASE_URL: postgresql://mengine_migrator:mengine_migrator_dev@127.0.0.1:5432/mengine_rental
+      REDIS_URL: redis://127.0.0.1:6379
+      JWT_SECRET: dev-clean-room-jwt-secret-change-in-production-32bytes
+      JWT_REFRESH_SECRET: dev-clean-room-refresh-secret-change-in-prod-32bytes
+      PII_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      PII_BLIND_INDEX_KEY: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      DEPLOYMENT_MODE: multi_tenant
+      API_PORT: "4000"
+      API_INTERNAL_URL: http://127.0.0.1:4000
+      E2E_SEED_PASSWORD: ${{ secrets.E2E_SEED_PASSWORD || 'DemoPass123!' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Cache Prisma engines
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/prisma
+          key: prisma-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Cache Next.js compile cache
+        uses: actions/cache@v4
+        with:
+          path: apps/web/.next/cache
+          key: next-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ hashFiles('apps/web/**/*.ts', 'apps/web/**/*.tsx', 'apps/web/**/*.css') }}
+          restore-keys: |
+            next-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            next-${{ runner.os }}-
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Write local env
+        run: cp .env.example .env
+
+      - name: Generate Prisma client
+        run: pnpm db:generate
+
+      - name: Build
+        run: pnpm build
+
+      - name: Bootstrap database
+        run: |
+          # Empty database: versioned SQL via prisma migrate deploy, then seed.
+          # Do not use bootstrap --reset here; that drops _prisma_migrations.
+          pnpm db:migrate
+          pnpm db:seed
+
       - name: Install Chrome
         id: chrome
         uses: browser-actions/setup-chrome@v1
@@ -246,4 +327,22 @@ jobs:
             fi
           fi
           echo "api=$api_code web=$web_code"
-          pnpm exec vitest run --config tests/e2e/vitest.config.ts
+          pnpm exec vitest run --config tests/e2e/vitest.config.ts --shard=${{ matrix.shard }}/3
+
+  db-tests:
+    name: Postgres tests
+    needs: [check, db-api, db-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Require all upstream jobs to succeed
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          DB_API_RESULT: ${{ needs.db-api.result }}
+          DB_E2E_RESULT: ${{ needs.db-e2e.result }}
+        run: |
+          if [ "$CHECK_RESULT" != success ] || [ "$DB_API_RESULT" != success ] || [ "$DB_E2E_RESULT" != success ]; then
+            printf 'check=%s db-api=%s db-e2e=%s\n' "$CHECK_RESULT" "$DB_API_RESULT" "$DB_E2E_RESULT"
+            exit 1
+          fi

@@ -1,1 +1,10 @@
-[]
+[
+  {
+    "path": ".github/workflows/ci.yml",
+    "rule": "frozen-file",
+    "reason": "老板 2026-12-02 t413s2937/t413s2947 批准：把 Postgres tests 的 e2e 拆成并行分片（issue#226），一次性放行",
+    "approvedBy": "luofanghao9784",
+    "prNumber": 227,
+    "expires": "2026-12-09"
+  }
+]
