@@ -41,7 +41,9 @@ function requireE2ESeedPassword(): string {
   return value;
 }
 
-const SEED_PASSWORD = requireE2ESeedPassword();
+const STAFF_PASSWORD = requireE2ESeedPassword();
+// seedCleanRoomDemo 使用固定演示密码；环境变量用于本 spec 新建的员工账号。
+const DEMO_ADMIN_PASSWORD = 'DemoPass123!';
 const SEASON_START = '2026-11-27';
 const SEASON_END = '2027-02-26';
 const CHECKOUT_DATE = '2026-11-27';
@@ -367,7 +369,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
         phoneEncrypted: `enc-${userId}`,
         phoneHash: `ph-${userId}`,
         phoneMasked: '138****0000',
-        passwordHash: hashPassword(SEED_PASSWORD),
+        passwordHash: hashPassword(STAFF_PASSWORD),
         status: 'ACTIVE',
       },
     });
@@ -387,7 +389,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       });
     });
     const login = await req('POST', '/api/v1/auth/login', {
-      body: { account: username, password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+      body: { account: username, password: STAFF_PASSWORD, companyId: DEMO_IDS.companyAlpha },
     });
     expect(login.status).toBe(200);
     return { token: previewOf(login).tokens?.accessToken as string, memberId };
@@ -775,8 +777,8 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   ];
 
   const CHECKOUT_SETTLEMENT_LINES_CASE5: SettlementItemExpect[] = [
-    { level1Code: '121', level2Code: 'deposit', tradeDirection: 'RECEIVABLE', amount: '600.00' },
-    { level1Code: '121', level2Code: 'late_fee', tradeDirection: 'PAYABLE', amount: '1000.00' },
+    { level1Code: '121', level2Code: 'deposit', tradeDirection: 'PAYABLE', amount: '600.00' },
+    { level1Code: '121', level2Code: 'late_fee', tradeDirection: 'RECEIVABLE', amount: '1000.00' },
   ];
 
   async function setTenantCheckoutGate(open: boolean) {
@@ -959,14 +961,14 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     tenantPrisma = app.get(TenantPrismaService);
 
     const adminLogin = await req('POST', '/api/v1/auth/login', {
-      body: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyAlpha },
+      body: { account: 'admin@demo.local', password: DEMO_ADMIN_PASSWORD, companyId: DEMO_IDS.companyAlpha },
     });
     expect(adminLogin.status).toBe(200);
     adminToken = previewOf(adminLogin).tokens?.accessToken as string;
     await switchContext(adminToken, { mode: 'COMPANY' });
 
     const betaLogin = await req('POST', '/api/v1/auth/login', {
-      body: { account: 'admin@demo.local', password: SEED_PASSWORD, companyId: DEMO_IDS.companyBeta },
+      body: { account: 'admin@demo.local', password: DEMO_ADMIN_PASSWORD, companyId: DEMO_IDS.companyBeta },
     });
     expect(betaLogin.status).toBe(200);
     betaToken = previewOf(betaLogin).tokens?.accessToken as string;

@@ -10,7 +10,6 @@ import {
   redactSettlementCommentNumbers,
   resolveFieldVisible,
   toDecimal,
-  toMoneyStr,
   type CheckoutAdjustmentItem,
   type CheckoutPreviewResult,
   type FieldRedactionActor,
@@ -124,7 +123,6 @@ export async function resolveTenantV2CheckoutSettlement(
       ...input,
       refundLinesOverride: params.settlementRefundLines,
       deductLinesOverride: params.settlementDeductLines,
-      honorEmptyOverrides: previewKeys !== undefined,
     });
   }
 
@@ -197,7 +195,7 @@ export async function createTenantV2CheckoutSettlementBill(
     },
   });
 
-  let signedNet = '0.00';
+  let netReceivable = '0.00';
   const itemCreates: Array<Promise<unknown>> = [];
   // 明细同一事务内 createdAt 默认相同；显式递增 1ms，保证 7.3 备注按系统行顺序稳定输出。
   const itemCreatedBase = Date.now();
@@ -214,21 +212,17 @@ export async function createTenantV2CheckoutSettlementBill(
           feeSubjectId: subj.id,
           level1Code: subj.groupCode,
           level2Code: subj.subjectCode,
-          tradeDirection,
+          tradeDirection: 'PAYABLE',
           itemTradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
           amount: line.amount,
-          costBearingParty: tradeDirection === 'PAYABLE' ? 'COMPANY' : counterpartyType,
+          costBearingParty: 'COMPANY',
           remark: `${line.feeName}：${line.comment}`.slice(0, 255),
           createdAt: new Date(itemCreatedBase + itemOrder++),
         },
       }),
     );
-    signedNet =
-      tradeDirection === 'PAYABLE'
-        ? addMoney(signedNet, line.amount)
-        : subMoney(signedNet, line.amount);
+    netReceivable = subMoney(netReceivable, line.amount);
   }
-  const deductDirection = tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
   for (const line of settlement.deductLines.filter((l) => toDecimal(l.amount).gt(0))) {
     const subj = await resolveFeeSubject(tx, line);
     if (!subj) throw new Error('缺少退房结算费用科目');
@@ -241,24 +235,22 @@ export async function createTenantV2CheckoutSettlementBill(
           feeSubjectId: subj.id,
           level1Code: subj.groupCode,
           level2Code: subj.subjectCode,
-          tradeDirection: deductDirection,
+          tradeDirection: 'RECEIVABLE',
           itemTradeDate: new Date(`${params.actualCheckoutDate}T00:00:00Z`),
           amount: line.amount,
-          costBearingParty: deductDirection === 'PAYABLE' ? 'COMPANY' : counterpartyType,
+          costBearingParty: counterpartyType,
           remark: `${line.feeName}：${line.comment}`.slice(0, 255),
           createdAt: new Date(itemCreatedBase + itemOrder++),
         },
       }),
     );
-    signedNet =
-      tradeDirection === 'PAYABLE'
-        ? subMoney(signedNet, line.amount)
-        : addMoney(signedNet, line.amount);
+    netReceivable = addMoney(netReceivable, line.amount);
   }
   await Promise.all(itemCreates);
 
-  if (compareMoneyMismatch(toMoneyStr(toDecimal(signedNet).abs()), absAmt)) {
-    throw new Error(`退房结算明细净值 ${signedNet} 与单据金额 ${absAmt} 不一致`);
+  const expectedNetReceivable = tradeDirection === 'RECEIVABLE' ? absAmt : subMoney('0.00', absAmt);
+  if (compareMoneyMismatch(netReceivable, expectedNetReceivable)) {
+    throw new Error(`退房结算明细净应收 ${netReceivable} 与单据净应收 ${expectedNetReceivable} 不一致`);
   }
 
   return bill;

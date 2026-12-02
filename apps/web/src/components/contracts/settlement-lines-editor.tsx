@@ -24,7 +24,7 @@ export interface SettlementLinesEditorProps {
   moneyVisible: boolean;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
-  onChangeLine: (key: string, patch: Partial<SettlementLineRow>) => void;
+  onChangeLine: (line: SettlementLineRow, patch: Partial<SettlementLineRow>) => void;
   onRemoveLine: (key: string) => void;
   onAddLine: () => void;
 }
@@ -42,6 +42,7 @@ export function SettlementLinesEditor({
   onAddLine,
 }: SettlementLinesEditorProps) {
   const displayTotal = moneyVisible ? total : REDACTED_MONEY;
+  const lastLine = lines.length === 1;
   return (
     <div className="rounded-[12px] border border-[#dce4ec]">
       <button
@@ -75,7 +76,7 @@ export function SettlementLinesEditor({
                 disabled={!moneyVisible}
                 value={moneyVisible ? line.amount : REDACTED_MONEY}
                 onChange={(e) =>
-                  onChangeLine(line.key, {
+                  onChangeLine(line, {
                     amount: e.target.value,
                     manuallyEdited: true,
                     comment: `${line.comment.replace(/（手改）$/, '')}（手改）`,
@@ -86,11 +87,20 @@ export function SettlementLinesEditor({
               <span className="truncate text-[#647189]" title={line.comment}>
                 {moneyVisible ? line.comment : line.comment.replace(/\d+(?:\.\d+)?/g, REDACTED_MONEY)}
               </span>
-              <button type="button" className="text-[#a43e42]" disabled={!moneyVisible} onClick={() => onRemoveLine(line.key)}>
+              <button
+                type="button"
+                aria-label={`删除结算行：${line.feeName}`}
+                className="text-[#a43e42] disabled:opacity-40"
+                disabled={!moneyVisible || lastLine}
+                onClick={() => onRemoveLine(line.key)}
+              >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>
           ))}
+          {moneyVisible && lastLine && (
+            <p className="text-[11px] text-[#647189]">最后一行不能删除，如不计入结算可将金额改为 0。</p>
+          )}
           <button
             type="button"
             disabled={!moneyVisible}

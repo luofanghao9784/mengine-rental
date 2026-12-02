@@ -712,8 +712,12 @@ describe('合同弹窗搬家后的请求等价', () => {
               settlementDisplayTotal: total,
               refundTotal: '2289.96',
               deductTotal: penalty === '600.00' ? '600.00' : '0.00',
-              refundLines: [],
-              deductLines: [],
+              refundLines: [{
+                key: 'deposit', feeName: '押金', side: 'REFUND', amount: '2289.96', periodLabel: null, comment: '',
+              }],
+              deductLines: penalty === '600.00' ? [{
+                key: 'penalty', feeName: '违约金', side: 'DEDUCT', amount: '600.00', periodLabel: null, comment: '',
+              }] : [],
             },
           },
         };

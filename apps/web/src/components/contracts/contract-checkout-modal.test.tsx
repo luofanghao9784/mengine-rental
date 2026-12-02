@@ -63,7 +63,7 @@ function makePreview(overrides: Record<string, unknown> = {}) {
       settlementDisplayTotal: '-2289.96',
       refundTotal: '2289.96',
       deductTotal: '0.00',
-      refundLines: [settlementLine('refund-rent', '100.00', 'REFUND')],
+      refundLines: [settlementLine('refund-rent', '2289.96', 'REFUND')],
       deductLines: [settlementLine('deduct-energy', '0.00', 'DEDUCT')],
     },
     ...overrides,
@@ -73,8 +73,8 @@ function makePreview(overrides: Record<string, unknown> = {}) {
 function previewSettlement(amount: string) {
   return {
     moneyVisible: true,
-    settlementDisplayTotal: '-2389.96',
-    refundTotal: '2389.96',
+    settlementDisplayTotal: `-${amount}`,
+    refundTotal: amount,
     deductTotal: '0.00',
     refundLines: [settlementLine('refund-rent', amount, 'REFUND')],
     deductLines: [settlementLine('deduct-energy', '0.00', 'DEDUCT')],
@@ -162,7 +162,7 @@ function dateInput(host: ParentNode): HTMLInputElement {
   return inputByLabel(host, '实际退房时间（必填）');
 }
 
-/** 结算区折叠标题（含服务端合计），例如「收 应退还租客：¥2289.96」。 */
+/** 结算区折叠标题，例如「收 应退还租客：¥2289.96」。 */
 function settlementSectionTitle(host: ParentNode, title: string): string {
   const button = Array.from(host.querySelectorAll('button')).find((el) =>
     el.textContent?.trim().startsWith(title),
@@ -258,6 +258,56 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     expect(host.textContent).toContain(message);
   });
 
+  it('可删除非最后一行；最后一行只能改额，两侧小计、净额方向与提交行一致', async () => {
+    const deposit = { ...settlementLine('deposit', '100.00', 'REFUND'), feeName: '押金' };
+    const prepaid = { ...settlementLine('prepaid_electricity', '5.00', 'REFUND'), feeName: '预存电费' };
+    const debt = { ...settlementLine('unpaid_debt', '90.00', 'DEDUCT'), feeName: '欠款' };
+    apiRequest.mockResolvedValueOnce({ data: makePreview({
+      previewBillLineKeys: 'unpaid_debt,deposit',
+      settlement: {
+        moneyVisible: true, refundLines: [deposit, prepaid], deductLines: [debt],
+        refundTotal: '105.00', deductTotal: '90.00', settlementDisplayTotal: '-15.00',
+      },
+    }) }).mockResolvedValueOnce({ data: { contractStatus: 'SETTLED_CLOSED' } });
+    await renderModal(CONTRACT_V2);
+    await settle();
+
+    function removeButton(feeName: string) {
+      const button = host.querySelector<HTMLButtonElement>(`button[aria-label="删除结算行：${feeName}"]`);
+      if (!button) throw new Error(`找不到删除按钮：${feeName}`);
+      return button;
+    }
+
+    expect(removeButton('欠款').disabled).toBe(true);
+    expect(removeButton('预存电费').disabled).toBe(false);
+    await act(async () => removeButton('预存电费').click());
+    expect(settlementSectionTitle(host, '收 应退还租客')).toBe('收 应退还租客：¥100.00');
+    expect(settlementTotalText(host)).toBe('退房结算合计 ⓘ：-10.00元（应退给租客10.00元）');
+    expect(removeButton('押金').disabled).toBe(true);
+    await act(async () => removeButton('押金').click());
+    expect(settlementRowCount(host)).toBe(2);
+    expect(settlementTotalText(host)).toBe('退房结算合计 ⓘ：-10.00元（应退给租客10.00元）');
+
+    const amount = settlementAmountInput(host, '押金');
+    await setInputValue(amount, '');
+    expect(buttonByText(host, '确定').disabled).toBe(true);
+    await setInputValue(amount, '0.00');
+    expect(settlementSectionTitle(host, '收 应退还租客')).toBe('收 应退还租客：¥0.00');
+    expect(settlementSectionTitle(host, '收 应扣除租客')).toBe('收 应扣除租客：¥90.00');
+    expect(settlementTotalText(host)).toBe('退房结算合计 ⓘ：90.00元（租客还需补交）');
+    await clickText(host, '确定');
+    expect(apiRequest).toHaveBeenLastCalledWith(
+      `/api/v1/contracts/${CONTRACT.id}/checkout?previewBillLineKeys=unpaid_debt%2Cdeposit`,
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.objectContaining({
+          settlementRefundLines: [{ ...deposit, amount: '0.00', manuallyEdited: true, comment: '（手改）' }],
+          settlementDeductLines: [debt],
+        }),
+      }),
+    );
+  });
+
   /**
    * 修改日期后新试算挂起期间，弹窗必须仍是 v2、日期输入框不能被卸载。
    * 分别覆盖「合同自带 lifecycleVersion」和「靠首次试算锁存」两种来源。
@@ -332,7 +382,7 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
         }
         return new Promise((resolve) => {
           releaseNextPreview = () =>
-            resolve({ data: makePreview({ settlement: previewSettlement('120.00') }) });
+            resolve({ data: makePreview({ settlement: previewSettlement('2389.96') }) });
         });
       }
       if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };

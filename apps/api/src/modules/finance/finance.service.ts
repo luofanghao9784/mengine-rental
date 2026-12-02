@@ -12,6 +12,7 @@ import {
   encryptPii,
   applyQftCashierAutoFinalSkip,
   evaluateFlowAuditTransition,
+  NEW_CONTRACT_LIFECYCLE_VERSION,
   TECHNOLOGY_SERVICE_FEE_NAME,
   maskBankAccount,
   REDACTED_MONEY,
@@ -971,6 +972,21 @@ export class FinanceService {
     const isFullSettlement = payAmt.gte(currentDebt);
     const amountsAlreadyNet = billItemAmountsAlreadyNet(bill);
 
+    if (bill.sourceType === 'CHECKOUT_SETTLEMENT' && bill.tradeDirection === 'RECEIVABLE') {
+      // 旧数据可能把应收退房明细方向写反；避免对方向错误或已失衡的单据继续核销。
+      const outstanding = orderedItems.reduce((net, item) => {
+        const amount = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
+        return item.tradeDirection === bill.tradeDirection ? net.plus(amount) : net.minus(amount);
+      }, toDecimal(0));
+      if (!outstanding.eq(currentDebt)) {
+        throw new DomainHttpException(
+          HttpStatus.CONFLICT,
+          ERROR_CODES.STATE_TRANSITION_INVALID,
+          '退房结算明细的净欠款与账单不一致，无法核销',
+        );
+      }
+    }
+
     if (hasOffsetItems && isFullSettlement) {
       const primary = orderedItems.filter((item) => item.tradeDirection === bill.tradeDirection);
       const offset = orderedItems.filter((item) => item.tradeDirection === offsetDirection);
@@ -1465,12 +1481,11 @@ export class FinanceService {
       );
     }
 
+    const isTenantV2Checkout = bill.contract?.rentType === 'TENANT_RECEIVABLE' &&
+      bill.contract.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
     const checkoutRemark =
       bill.sourceType === 'CHECKOUT_SETTLEMENT'
-        ? buildCheckoutSettlementFlowRemark(
-            bill.tradeDirection as 'PAYABLE' | 'RECEIVABLE',
-            bill.items,
-          )
+        ? buildCheckoutSettlementFlowRemark(bill.items, isTenantV2Checkout ? 'PAYABLE' : bill.tradeDirection)
         : null;
     // D20：线上收款按收款总额 × 商户钱包费率（种子 3‰）计「信息技术服务费（商户）」，
     // 四舍五入到分。账单「已收金额」记原额（payAmt），流水「实收付金额」记扣费后净额。
