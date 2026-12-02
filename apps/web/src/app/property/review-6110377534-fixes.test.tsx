@@ -717,6 +717,7 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       ownerFloorPrice: null,
       activeTenantNameMasked: '赵*',
       activeTenantPhoneMasked: '139****0000',
+      activeContractId: 'contract-current',
       vacantDays: null,
       version: 1,
     };
@@ -724,17 +725,33 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     const depositBill = {
       id: 'bill-deposit-1',
       billCode: 'DEP-001',
+      contractId: 'contract-current',
       tradeDirection: 'RECEIVABLE',
       billStatus: 'PENDING',
-      sourceType: 'DEPOSIT_EARNEST',
-      billTerm: '定金',
-      receivableAmount: '500.00',
+      sourceType: 'CONTRACT_CYCLE',
+      billTerm: '押金',
+      receivableAmount: '100.00',
       realAmount: '0.00',
-      debtAmount: '500.00',
+      debtAmount: '100.00',
+      hasRentItem: false,
+    };
+    const oldRentBill = {
+      id: 'bill-old-rent-1',
+      billCode: 'OLD-001',
+      contractId: 'contract-old',
+      tradeDirection: 'RECEIVABLE',
+      billStatus: 'PENDING',
+      sourceType: 'CONTRACT_CYCLE',
+      billTerm: '12/12',
+      receivableAmount: '100.00',
+      realAmount: '0.00',
+      debtAmount: '100.00',
+      hasRentItem: true,
     };
     const rentBill = {
       id: 'bill-coupon-1',
       billCode: 'BILL-001',
+      contractId: 'contract-current',
       tradeDirection: 'RECEIVABLE',
       billStatus: 'PENDING',
       sourceType: 'CONTRACT_CYCLE',
@@ -742,8 +759,9 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       receivableAmount: '100.00',
       realAmount: '0.00',
       debtAmount: '100.00',
+      hasRentItem: true,
     };
-    let profileBills = [depositBill, rentBill];
+    let profileBills = [depositBill, oldRentBill, rentBill];
 
     mockState.apiRequest.mockImplementation(async (path: string) => {
       if (path.startsWith('/api/v1/rooms/statistics?')) {
@@ -813,7 +831,8 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
     const inputs = couponForm.querySelectorAll<HTMLInputElement>('input');
     expect(inputs).toHaveLength(3);
     expect(couponForm.textContent).toContain('1/1 · 待收 ¥100.00');
-    expect(couponForm.textContent).not.toContain('定金 · 待收');
+    expect(couponForm.textContent).not.toContain('押金 · 待收');
+    expect(couponForm.textContent).not.toContain('12/12 · 待收');
     expect(buttonByText(couponForm, '确认发放抵扣券').disabled).toBe(false);
     await act(async () => { setInputValue(inputs[0]!, '现金直抵券'); });
     await act(async () => { setInputValue(inputs[1]!, '10.00'); });
@@ -831,8 +850,8 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       billId: 'bill-coupon-1',
     });
 
-    // 只有定金单、没有可抵租金账单时，不得再提交一笔没有 billId 的现金券。
-    profileBills = [depositBill];
+    // 只剩合同押金和旧租客欠款、没有当前租客租金时，不得再提交一笔没有正确 billId 的现金券。
+    profileBills = [depositBill, oldRentBill];
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
     await act(async () => { buttonByText(host, '更多').click(); });
     await act(async () => { buttonByText(host, '现金抵用券').click(); });

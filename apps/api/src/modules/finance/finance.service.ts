@@ -124,14 +124,14 @@ export interface SettleBillInput {
   version: number;
 }
 
-const contractAuditSelect = {
+export const contractAuditSelect = {
   lifecycleVersion: true, contractStatus: true, signStatus: true, rentType: true,
   isRenewed: true, signedAt: true, beforeAuditStatus: true, afterAuditStatus: true,
 } satisfies Prisma.ContractTreatySelect;
 
 const contractRentSubjects = ['rent', 'overdue_rent', 'landlord_rent'];
 
-function assertContractAllowsFinance(
+export function assertContractAllowsFinance(
   contract: Prisma.ContractTreatyGetPayload<{ select: typeof contractAuditSelect }> | null,
   subjectCodes: string[],
 ) {

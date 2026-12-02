@@ -5,6 +5,7 @@ import { Prisma } from '@mengine/database';
 import { addMoney, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, REDACTED_MONEY, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
+  buildFinanceBillScopeWhere,
   isStoreIdInTenantScope,
   isUnrestrictedScope,
   lockRoomForUpdate,
@@ -17,6 +18,7 @@ import { workOrderMoneyVisible } from '../operations/operations.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
+import { assertContractAllowsFinance, contractAuditSelect } from '../finance/finance.service';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import {
   applyEarnestRefundAccountingInTx,
@@ -620,46 +622,75 @@ export class GovernanceService {
         if (billId && toDecimal(couponAmtStr).greaterThan(0)) {
           await lockBillBalance(tx, billId);
           const bill = await tx.financeBill.findFirst({
-            where: { id: billId, deletedAt: null },
-            include: { items: { orderBy: { createdAt: 'asc' } } },
+            where: { id: billId, AND: [buildFinanceBillScopeWhere(tenant)] },
+            include: {
+              items: {
+                orderBy: { createdAt: 'asc' },
+                include: { feeSubject: { select: { subjectCode: true } } },
+              },
+              contract: { select: contractAuditSelect },
+            },
           });
-          if (
-            bill &&
-            bill.billStatus !== 'SETTLED' &&
-            bill.billStatus !== 'CANCELLED' &&
-            (!snapRoomId || bill.roomId === snapRoomId)
-          ) {
-            const debtDec = toDecimal(bill.debtAmount);
-            const couponDec = toDecimal(couponAmtStr);
-            const applied = couponDec.gt(debtDec) ? debtDec : couponDec;
-            const nextRecv = toDecimal(bill.receivableAmount).minus(applied);
-            const nextDebt = debtDec.minus(applied);
-            if (bill.items.length > 0) {
-              // 券额记在首条明细，明细原额同步扣到扣券后的应收，保证各行原额之和等于账单应收。
-              await tx.financeBillItem.update({
-                where: { id: bill.items[0].id },
-                data: { couponMoney: addMoney(bill.items[0].couponMoney, applied) },
-              });
-              let remainingReduction = applied;
-              for (const item of bill.items) {
-                if (remainingReduction.lte(0)) break;
-                const reducible = toDecimal(item.amount).minus(item.realAmount);
-                if (reducible.lte(0)) continue;
-                const reduction = remainingReduction.gt(reducible) ? reducible : remainingReduction;
-                const nextAmount = toDecimal(item.amount).minus(reduction);
-                await tx.financeBillItem.update({
-                  where: { id: item.id },
-                  data: { amount: toMoneyStr(nextAmount.isNegative() ? 0 : nextAmount) },
-                });
-                remainingReduction = remainingReduction.minus(reduction);
-              }
-            }
-            await updateBillBalance(tx, bill, {
-              receivableAmount: toMoneyStr(nextRecv.isNegative() ? 0 : nextRecv),
-              debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
-              billStatus: nextDebt.lte(0) ? 'SETTLED' : bill.billStatus,
-            });
+          if (!bill) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '目标账单已不在当前门店范围或已删除，无法抵扣代金券',
+            );
           }
+          if (snapRoomId && bill.roomId !== snapRoomId) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '目标账单已不再属于发券房间，无法抵扣代金券',
+            );
+          }
+          if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '目标账单已结清或作废，无法抵扣代金券',
+            );
+          }
+          if (bill.items.length === 0) {
+            throw new DomainHttpException(
+              HttpStatus.CONFLICT,
+              ERROR_CODES.STATE_TRANSITION_INVALID,
+              '目标账单没有可抵扣明细，无法抵扣代金券',
+            );
+          }
+          assertContractAllowsFinance(
+            bill.contract,
+            bill.items.map((item) => item.feeSubject.subjectCode),
+          );
+          const debtDec = toDecimal(bill.debtAmount);
+          const couponDec = toDecimal(couponAmtStr);
+          const applied = couponDec.gt(debtDec) ? debtDec : couponDec;
+          const nextRecv = toDecimal(bill.receivableAmount).minus(applied);
+          const nextDebt = debtDec.minus(applied);
+          // 券额记在首条明细，明细原额同步扣到扣券后的应收，保证各行原额之和等于账单应收。
+          await tx.financeBillItem.update({
+            where: { id: bill.items[0].id },
+            data: { couponMoney: addMoney(bill.items[0].couponMoney, applied) },
+          });
+          let remainingReduction = applied;
+          for (const item of bill.items) {
+            if (remainingReduction.lte(0)) break;
+            const reducible = toDecimal(item.amount).minus(item.realAmount);
+            if (reducible.lte(0)) continue;
+            const reduction = remainingReduction.gt(reducible) ? reducible : remainingReduction;
+            const nextAmount = toDecimal(item.amount).minus(reduction);
+            await tx.financeBillItem.update({
+              where: { id: item.id },
+              data: { amount: toMoneyStr(nextAmount.isNegative() ? 0 : nextAmount) },
+            });
+            remainingReduction = remainingReduction.minus(reduction);
+          }
+          await updateBillBalance(tx, bill, {
+            receivableAmount: toMoneyStr(nextRecv.isNegative() ? 0 : nextRecv),
+            debtAmount: toMoneyStr(nextDebt.isNegative() ? 0 : nextDebt),
+            billStatus: nextDebt.lte(0) ? 'SETTLED' : bill.billStatus,
+          });
         }
       } else if (a.bizScene === 'REPAIR_PRE_AUDIT' && a.bizEntityType === 'RepairWorkOrder') {
         // 前审快照保存登记时的类型和描述；审批前按当前工单复核，防止按旧内容放行已改写的工单。

@@ -1569,7 +1569,7 @@ export function PropertyContent() {
     setStatusNotice(notice);
   };
 
-  const loadCouponTargetBills = async (roomId: string) => {
+  const loadCouponTargetBills = async (room: RoomRow) => {
     setCouponBillsLoading(true);
     setCouponBillOptions([]);
     setCouponBillId('');
@@ -1578,6 +1578,7 @@ export function PropertyContent() {
         tenantBills?: Array<{
           id: string;
           billCode?: string;
+          contractId?: string | null;
           tradeDirection?: string;
           billStatus?: string;
           sourceType?: string;
@@ -1585,13 +1586,15 @@ export function PropertyContent() {
           receivableAmount?: string;
           realAmount?: string;
           debtAmount?: string;
+          hasRentItem?: boolean;
         }>;
-      }>(`/api/v1/rooms/${roomId}/profile`);
+      }>(`/api/v1/rooms/${room.id}/profile`);
       const bills = (res.data.tenantBills || []).flatMap((bill): CouponTargetBill[] => {
         if (bill.tradeDirection !== 'RECEIVABLE') return [];
         if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') return [];
-        // 定金单不是现金券直抵租金账单的默认可抵目标。
-        if (bill.sourceType === 'DEPOSIT_EARNEST') return [];
+        // 只抵当前租客当前合同的租金账单；合同押金、定金和旧租客欠款都不是默认可抵目标。
+        if (!room.activeContractId || bill.contractId !== room.activeContractId) return [];
+        if (!bill.hasRentItem || bill.billTerm === '押金') return [];
         if (
           bill.receivableAmount === '***' ||
           bill.realAmount === '***' ||
@@ -1884,7 +1887,7 @@ export function PropertyContent() {
       case 'cash_coupon':
         setCouponForm((prev) => ({ ...prev, couponType: 'CASH' }));
         setCouponModalRoom(targetRoom);
-        void loadCouponTargetBills(targetRoom.id);
+        void loadCouponTargetBills(targetRoom);
         break;
       case 'first_month_coupon':
         setCouponForm((prev) => ({ ...prev, couponType: 'FIRST_MONTH' }));
@@ -4954,7 +4957,7 @@ export function PropertyContent() {
                       const nextType = e.target.value as 'CASH' | 'FIRST_MONTH';
                       setCouponForm({ ...couponForm, couponType: nextType });
                       if (nextType === 'CASH' && couponModalRoom && couponBillOptions.length === 0 && !couponBillsLoading) {
-                        void loadCouponTargetBills(couponModalRoom.id);
+                        void loadCouponTargetBills(couponModalRoom);
                       }
                     }}
                     className="mt-1 w-full"

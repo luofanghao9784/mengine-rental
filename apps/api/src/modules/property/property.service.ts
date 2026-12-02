@@ -4547,6 +4547,7 @@ export class PropertyService {
         return {
           id: b.id,
           billCode: b.billCode,
+          contractId: b.contractId,
           sourceType: b.sourceType,
           tradeDirection: b.tradeDirection,
           counterpartyType: b.counterpartyType,
@@ -4564,6 +4565,7 @@ export class PropertyService {
           isOverdue: b.isOverdue,
           overdueDays: b.overdueDays,
           helperMemberId: b.helperMemberId ?? null,
+          hasRentItem: b.items.some((item) => item.level2Code === 'rent' || item.level2Code === 'overdue_rent'),
           itemSummary: b.items.map((i) => i.remark || i.feeSubject?.subjectName || i.level2Code).join(' / '),
         };
       };
