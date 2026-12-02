@@ -168,6 +168,7 @@ interface QftRoomDetailModalProps {
 export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: QftRoomDetailModalProps) {
   const queryClient = useQueryClient();
   const { hasPermission, profile } = useAuth();
+  const canWriteHousing = hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE);
   const canEditTenantIntent = hasPermission(AUTH_CODES.LEASE_ROOM_STATE_CHANGE);
   const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const [activeTab, setActiveTab] = useState<QftRoomDetailTabKey>(initialTab);
@@ -455,7 +456,10 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
       )}
 
       {data && activeTab === 'follow_ups' && (
-        <QftFollowUpsPanel rows={data.followUps} onAdd={() => setFormDialog('follow_up')} />
+        <QftFollowUpsPanel
+          rows={data.followUps}
+          onAdd={canWriteHousing ? () => setFormDialog('follow_up') : undefined}
+        />
       )}
 
       {data && activeTab === 'deposits' && (
@@ -465,7 +469,7 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
       {data && activeTab === 'contracts' && <QftContractsPanel rows={data.contracts ?? []} />}
 
       {data && activeTab === 'memos' && (
-        <QftMemosPanel rows={data.memos} onAdd={() => setFormDialog('memo')} />
+        <QftMemosPanel rows={data.memos} onAdd={canWriteHousing ? () => setFormDialog('memo') : undefined} />
       )}
 
       {data && activeTab === 'meters' && (
@@ -526,7 +530,7 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
         <PlaceholderPane tabLabel={activeTabLabel} />
       )}
 
-      {data && formDialog === 'follow_up' && (
+      {canWriteHousing && data && formDialog === 'follow_up' && (
         <QftAddFollowUpDialog
           open
           roomId={roomId}
@@ -536,7 +540,7 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
           onSuccess={() => void refresh()}
         />
       )}
-      {data && formDialog === 'memo' && (
+      {canWriteHousing && data && formDialog === 'memo' && (
         <QftAddMemoDialog
           open
           roomId={roomId}

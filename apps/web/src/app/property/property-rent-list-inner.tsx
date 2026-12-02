@@ -358,6 +358,7 @@ export function PropertyRentListContent() {
 export function PropertyContent() {
   const apiRequest = useSessionRequest();
   const { profile, sessionEpoch: profileSessionEpoch, hasPermission } = useAuth();
+  const canWriteHousing = hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE);
   const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const router = useRouter();
   const pathname = usePathname();
@@ -1832,10 +1833,10 @@ export function PropertyContent() {
         setBillModalRoom(targetRoom);
         break;
       case 'follow_up':
-        setAddFollowRoom(targetRoom);
+        if (canWriteHousing) setAddFollowRoom(targetRoom);
         break;
       case 'remark':
-        setAddMemoRoom(targetRoom);
+        if (canWriteHousing) setAddMemoRoom(targetRoom);
         break;
       case 'batch_salesman':
         setBatchSalesmanInit({
@@ -2869,7 +2870,8 @@ export function PropertyContent() {
                                                     r,
                                                     {
                                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                      canDeleteRoom: canWriteHousing,
+                                                      canWriteHousing,
                                                     },
                                                     { right: rect.right, bottom: rect.bottom },
                                                     {
@@ -2943,7 +2945,8 @@ export function PropertyContent() {
                                               r,
                                               {
                                                 canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                                canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                canDeleteRoom: canWriteHousing,
+                                                canWriteHousing,
                                               },
                                               { right: rect.right, bottom: rect.bottom },
                                               {
@@ -3053,7 +3056,8 @@ export function PropertyContent() {
                                     r,
                                     {
                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                      canDeleteRoom: canWriteHousing,
+                                      canWriteHousing,
                                     },
                                     { right: rect.right, bottom: rect.bottom },
                                     {
@@ -3640,7 +3644,8 @@ export function PropertyContent() {
                                           r,
                                           {
                                             canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                            canDeleteRoom: canWriteHousing,
+                                            canWriteHousing,
                                             canManageWorkOrders,
                                             isListRow: true,
                                           },
@@ -3668,7 +3673,8 @@ export function PropertyContent() {
           const mr = roomActionMenu.room;
           const menuOptions = {
             canEditSalesman: canEditSalesmanForBiz(mr.businessType),
-            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+            canDeleteRoom: canWriteHousing,
+            canWriteHousing,
             canManageWorkOrders,
             isListRow: roomActionMenu.isListRow,
           };
@@ -3861,7 +3867,7 @@ export function PropertyContent() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
               >
-                <span>添加跟进</span>
+                <span>查看跟进</span>
               </button>
               <button
                 type="button"
@@ -3872,7 +3878,7 @@ export function PropertyContent() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
               >
-                <span>添加备忘</span>
+                <span>查看备忘</span>
               </button>
               {hasPermission(AUTH_CODES.LEASE_HOUSING_TRANSFER_STORE) && (
                 <>
@@ -4290,7 +4296,7 @@ export function PropertyContent() {
             onSuccess={handleRoomFormSuccess}
           />
         )}
-        {addFollowRoom && (
+        {canWriteHousing && addFollowRoom && (
           <QftAddFollowUpDialog
             open
             roomId={addFollowRoom.id}
@@ -4300,7 +4306,7 @@ export function PropertyContent() {
             onSuccess={handleRoomFormSuccess}
           />
         )}
-        {addMemoRoom && (
+        {canWriteHousing && addMemoRoom && (
           <QftAddMemoDialog
             open
             roomId={addMemoRoom.id}
@@ -5141,4 +5147,3 @@ export function PropertyContent() {
     </AppShell>
   );
 }
-

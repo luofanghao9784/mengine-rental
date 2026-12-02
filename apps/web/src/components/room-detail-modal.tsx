@@ -806,7 +806,7 @@ export function RoomDetailModal({
 
   const handleCreateFollowUp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!followForm.content.trim()) return;
+    if (!canWrite || !followForm.content.trim()) return;
     setFollowError(null);
     setSavingFollow(true);
     try {
@@ -828,7 +828,7 @@ export function RoomDetailModal({
 
   const handleCreateMemo = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!memoForm.title.trim()) return;
+    if (!canWrite || !memoForm.title.trim()) return;
     setMemoError(null);
     setSavingMemo(true);
     try {
@@ -860,6 +860,7 @@ export function RoomDetailModal({
   };
 
   const handleToggleMemoComplete = async (memoId: string, isCompleted: boolean) => {
+    if (!canWrite) return;
     setMemoError(null);
     try {
       await apiRequest(`/api/v1/rooms/${room.id}/memos/${memoId}`, {
@@ -1668,6 +1669,7 @@ export function RoomDetailModal({
                           <MwSelect
                             size="sm"
                             aria-label="跟进类型"
+                            disabled={!canWrite}
                             value={followForm.followType}
                             onChange={(e) => setFollowForm((p) => ({ ...p, followType: e.target.value }))}
                             options={Object.entries(ROOM_FOLLOW_TYPE_LABELS).map(([value, label]) => ({ value, label }))}
@@ -1680,6 +1682,7 @@ export function RoomDetailModal({
                         required
                         minLength={2}
                         placeholder="输入跟进内容（至少2个字）..."
+                        disabled={!canWrite}
                         value={followForm.content}
                         onChange={(e) => setFollowForm((p) => ({ ...p, content: e.target.value }))}
                         className="w-full rounded-[10px] border border-[#dce4ec] px-3 py-2 text-[12.5px] text-[#191b2e] focus:border-[#245ce5] focus:outline-none"
@@ -1687,7 +1690,7 @@ export function RoomDetailModal({
                       <div className="flex justify-end">
                         <button
                           type="submit"
-                          disabled={savingFollow || followForm.content.trim().length < 2}
+                          disabled={!canWrite || savingFollow || followForm.content.trim().length < 2}
                           className="mw-btn-primary inline-flex items-center gap-1 px-3.5 py-1.5 text-[12px] disabled:opacity-50"
                         >
                           <Plus className="h-3.5 w-3.5" />
@@ -1717,8 +1720,9 @@ export function RoomDetailModal({
                             </div>
                             <button
                               type="button"
+                              disabled={!canWrite}
                               onClick={() => setDeleteFollowTarget({ id: f.id, preview: f.content.slice(0, 32) })}
-                              className="shrink-0 rounded-[8px] p-1.5 text-[#a43e42] hover:bg-[#fff1f0]"
+                              className="shrink-0 rounded-[8px] p-1.5 text-[#a43e42] enabled:hover:bg-[#fff1f0] disabled:opacity-50"
                               aria-label="删除跟进记录"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -1779,6 +1783,7 @@ export function RoomDetailModal({
                           type="text"
                           required
                           placeholder="提醒事项标题（如：提醒租客签约/检修门锁）"
+                          disabled={!canWrite}
                           value={memoForm.title}
                           onChange={(e) => setMemoForm((p) => ({ ...p, title: e.target.value }))}
                           className="sm:col-span-2 rounded-[10px] border border-[#dce4ec] px-3 py-1.5 text-[12.5px] focus:border-[#245ce5] focus:outline-none"
@@ -1786,6 +1791,7 @@ export function RoomDetailModal({
                         <MwSelect
                           size="sm"
                           aria-label="备忘优先级"
+                          disabled={!canWrite}
                           value={memoForm.priority}
                           onChange={(e) => setMemoForm((p) => ({ ...p, priority: e.target.value }))}
                           options={Object.entries(ROOM_MEMO_PRIORITY_LABELS).map(([value, label]) => ({ value, label }))}
@@ -1794,6 +1800,7 @@ export function RoomDetailModal({
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                         <input
                           type="datetime-local"
+                          disabled={!canWrite}
                           required
                           value={memoForm.remindAt}
                           onChange={(e) => setMemoForm((p) => ({ ...p, remindAt: e.target.value }))}
@@ -1802,6 +1809,7 @@ export function RoomDetailModal({
                         <input
                           type="text"
                           placeholder="备注详情（选填）"
+                          disabled={!canWrite}
                           value={memoForm.content}
                           onChange={(e) => setMemoForm((p) => ({ ...p, content: e.target.value }))}
                           className="sm:col-span-2 rounded-[10px] border border-[#dce4ec] px-3 py-1.5 text-[12.5px] focus:border-[#245ce5] focus:outline-none"
@@ -1810,7 +1818,7 @@ export function RoomDetailModal({
                       <div className="flex justify-end">
                         <button
                           type="submit"
-                          disabled={savingMemo || !memoForm.title.trim()}
+                          disabled={!canWrite || savingMemo || !memoForm.title.trim()}
                           className="mw-btn-primary inline-flex items-center gap-1 px-3.5 py-1.5 text-[12px] disabled:opacity-50"
                         >
                           <Plus className="h-3.5 w-3.5" />
@@ -1833,10 +1841,11 @@ export function RoomDetailModal({
                             <div className="flex items-start gap-2.5">
                               <button
                                 type="button"
+                                disabled={!canWrite}
                                 onClick={() => void handleToggleMemoComplete(m.id, !m.isCompleted)}
                                 aria-label={m.isCompleted ? `标为未完成 ${m.title}` : `标记完成 ${m.title}`}
-                                className={`mt-0.5 rounded-full p-0.5 transition ${
-                                  m.isCompleted ? 'text-[#216c54]' : 'text-[#8b8fa3] hover:text-[#245ce5]'
+                                className={`mt-0.5 rounded-full p-0.5 transition disabled:opacity-50 ${
+                                  m.isCompleted ? 'text-[#216c54]' : 'text-[#8b8fa3] enabled:hover:text-[#245ce5]'
                                 }`}
                               >
                                 <CheckCircle2 className="h-4 w-4" />
@@ -1870,8 +1879,9 @@ export function RoomDetailModal({
                             </div>
                             <button
                               type="button"
+                              disabled={!canWrite}
                               onClick={() => setDeleteMemoTarget({ id: m.id, title: m.title })}
-                              className="shrink-0 rounded-[8px] p-1.5 text-[#a43e42] hover:bg-[#fff1f0]"
+                              className="shrink-0 rounded-[8px] p-1.5 text-[#a43e42] enabled:hover:bg-[#fff1f0] disabled:opacity-50"
                               aria-label={`删除备忘 ${m.title}`}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -2341,7 +2351,7 @@ export function RoomDetailModal({
 
       {/* Delete Follow-Up Confirm */}
       <MwConfirmDialog
-        open={Boolean(deleteFollowTarget)}
+        open={canWrite && Boolean(deleteFollowTarget)}
         title="确认删除跟进记录"
         description={
           deleteFollowTarget ? `确认删除跟进内容「${deleteFollowTarget.preview}…」吗？删除后不可恢复。` : ''
@@ -2353,7 +2363,7 @@ export function RoomDetailModal({
           if (!deletingSubRecord) setDeleteFollowTarget(null);
         }}
         onConfirm={async () => {
-          if (!deleteFollowTarget) return;
+          if (!canWrite || !deleteFollowTarget) return;
           setDeletingSubRecord(true);
           try {
             await apiRequest(`/api/v1/rooms/${room.id}/follow-ups/${deleteFollowTarget.id}`, { method: 'DELETE' });
@@ -2367,7 +2377,7 @@ export function RoomDetailModal({
 
       {/* Delete Memo Confirm */}
       <MwConfirmDialog
-        open={Boolean(deleteMemoTarget)}
+        open={canWrite && Boolean(deleteMemoTarget)}
         title="确认删除备忘提醒"
         description={deleteMemoTarget ? `确认删除备忘提醒「${deleteMemoTarget.title}」吗？` : ''}
         confirmText="确认删除"
@@ -2377,7 +2387,7 @@ export function RoomDetailModal({
           if (!deletingSubRecord) setDeleteMemoTarget(null);
         }}
         onConfirm={async () => {
-          if (!deleteMemoTarget) return;
+          if (!canWrite || !deleteMemoTarget) return;
           setDeletingSubRecord(true);
           try {
             await apiRequest(`/api/v1/rooms/${room.id}/memos/${deleteMemoTarget.id}`, { method: 'DELETE' });

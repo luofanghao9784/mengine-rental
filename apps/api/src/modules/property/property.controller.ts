@@ -1110,7 +1110,7 @@ export class PropertyController {
   }
 
   @Post('rooms/:roomId/follow-ups')
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_WRITE)
   createRoomFollowUp(
     @CurrentTenant() tenant: TenantContext,
     @Param('roomId', ParseUUIDPipe) roomId: string,
@@ -1122,7 +1122,7 @@ export class PropertyController {
 
   @Delete('rooms/:roomId/follow-ups/:followUpId')
   @HttpCode(HttpStatus.NO_CONTENT)
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_WRITE)
   async deleteRoomFollowUp(
     @CurrentTenant() tenant: TenantContext,
     @Param('roomId', ParseUUIDPipe) roomId: string,
@@ -1132,7 +1132,7 @@ export class PropertyController {
   }
 
   @Post('rooms/:roomId/memos')
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_WRITE)
   createRoomMemo(
     @CurrentTenant() tenant: TenantContext,
     @Param('roomId', ParseUUIDPipe) roomId: string,
@@ -1143,7 +1143,7 @@ export class PropertyController {
   }
 
   @Patch('rooms/:roomId/memos/:memoId')
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_WRITE)
   updateRoomMemo(
     @CurrentTenant() tenant: TenantContext,
     @Param('roomId', ParseUUIDPipe) roomId: string,
@@ -1156,7 +1156,7 @@ export class PropertyController {
 
   @Delete('rooms/:roomId/memos/:memoId')
   @HttpCode(HttpStatus.NO_CONTENT)
-  @RequirePermission(AUTH_CODES.LEASE_HOUSING_VIEW)
+  @RequirePermission(AUTH_CODES.LEASE_HOUSING_WRITE)
   async deleteRoomMemo(
     @CurrentTenant() tenant: TenantContext,
     @Param('roomId', ParseUUIDPipe) roomId: string,
