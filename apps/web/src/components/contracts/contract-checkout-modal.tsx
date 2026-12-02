@@ -7,6 +7,7 @@ import { nonNegativeMoneySchema } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { MwSelect } from '@/components/mw-select';
 import { apiRequest } from '@/lib/api';
+import { contractCheckoutPath, type CheckoutPreview } from '@/lib/contract-checkout';
 import { normalizeMoneyInput } from '@/lib/format';
 import { useDebouncedValue } from '@/lib/use-debounced-value';
 import {
@@ -32,46 +33,6 @@ export interface ContractCheckoutTarget {
 }
 
 type CheckoutTab = 'checkout' | 'tenant' | 'photos' | 'econtract';
-
-interface CheckoutPreview {
-  contractId: string;
-  depositHeld: string;
-  proratedRentAmount: string;
-  unpaidBillsTotal: string;
-  extraDeductTotal?: string;
-  extraRefundTotal?: string;
-  netRefundOrCollect: string;
-  lifecycleVersion?: number;
-  contractEnd?: string;
-  propertyAddress?: string;
-  canConfirmCheckout?: boolean;
-  previewBillLineKeys?: string;
-  splitFeeNotice?: string;
-  settlement?: {
-    refundLines: SettlementLineRow[];
-    deductLines: SettlementLineRow[];
-    moneyVisible: boolean;
-  };
-  unpaidBills?: Array<{
-    id: string;
-    billCode: string;
-    billTerm: string;
-    tradeDirection: string;
-    debtAmount: string;
-    tradeDate: string;
-  }>;
-  latestWechatCheckout?: {
-    id: string;
-    requestType: string;
-    expectedDate: string;
-    reason: string | null;
-    refundAccountName: string | null;
-    refundBankName: string | null;
-    refundBranchName: string | null;
-    refundAccountMasked: string | null;
-  } | null;
-  checkoutAuditRequired?: boolean;
-}
 
 export function ContractCheckoutModal({
   contract,
@@ -243,9 +204,8 @@ export function ContractCheckoutModal({
     setModalError(null);
     onBeforeSubmit?.();
     try {
-      const keys = activePreview?.previewBillLineKeys;
-      const query = isV2Tenant && keys !== undefined ? `?${new URLSearchParams({ previewBillLineKeys: keys })}` : '';
-      const res = await apiRequest<{ contractStatus: string }>(`/api/v1/contracts/${contract.id}/checkout${query}`, {
+      const path = contractCheckoutPath(contract.id, isV2Tenant ? activePreview?.previewBillLineKeys : undefined);
+      const res = await apiRequest<{ contractStatus: string }>(path, {
         method: 'POST',
         withIdempotency: true,
         body: {

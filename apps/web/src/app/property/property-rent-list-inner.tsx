@@ -30,7 +30,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { AUTH_CODES, isContactDisplayPlaceholder, type DeliveryAssetsSnapshot } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, ExecuteCheckoutRequestSchema, isContactDisplayPlaceholder, type DeliveryAssetsSnapshot } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -137,8 +137,9 @@ import { RoomImportModal } from '@/components/property/room-import-modal';
 import { SearchableMemberSelect, type SearchableOption } from '@/components/property/searchable-member-select';
 import { TransferStoreModal } from '@/components/property/transfer-store-modal';
 import { useSessionRequest } from '@/lib/use-session-request';
-import { apiDownloadFile, getAuthSessionEpoch, isStoredAuthSessionCurrent } from '@/lib/api';
-import { normalizeMoneyInput } from '@/lib/format';
+import { ApiClientError, apiDownloadFile, getAuthSessionEpoch, isStoredAuthSessionCurrent } from '@/lib/api';
+import { contractCheckoutPath, type CheckoutPreview } from '@/lib/contract-checkout';
+import { formatMoneyCell, isMoneyRedacted, normalizeMoneyInput } from '@/lib/format';
 import {
   appendRoomListPaging,
   buildRoomListFilterParams,
@@ -239,6 +240,15 @@ interface RoomRow {
 interface CouponTargetBill {
   id: string;
   label: string;
+}
+
+type RoomCheckoutAdjustment = { label: string; direction: 'DEDUCT' | 'REFUND'; amount: string };
+
+interface RoomCheckoutConfirmation {
+  preview: CheckoutPreview;
+  adjustments: RoomCheckoutAdjustment[];
+  date: string;
+  contractVersion: number;
 }
 
 interface DeliveryDraftItem {
@@ -764,8 +774,9 @@ export function PropertyContent() {
   const [checkoutRoom, setCheckoutRoom] = useState<RoomRow | null>(null);
   const [checkoutDate, setCheckoutDate] = useState(new Date().toISOString().slice(0, 10));
   const [checkoutTypeCode, setCheckoutTypeCode] = useState('normal_expire');
-  const [checkoutAdjustments, setCheckoutAdjustments] = useState<Array<{ label: string; direction: 'DEDUCT' | 'REFUND'; amount: string }>>([]);
-  const [checkoutStep, setCheckoutStep] = useState<1 | 2>(1);
+  const [checkoutAdjustments, setCheckoutAdjustments] = useState<RoomCheckoutAdjustment[]>([]);
+  const [checkoutConfirmation, setCheckoutConfirmation] = useState<RoomCheckoutConfirmation | null>(null);
+  const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
   const [checkoutBank, setCheckoutBank] = useState({ accountName: '', bankName: '中国工商银行', accountNo: '' });
 
   // Additional QFT Room Drawer Modals
@@ -1228,28 +1239,55 @@ export function PropertyContent() {
     if (deliverySource) setDeliveryEdits({ ...deliverySource, items });
   };
 
-  const { data: checkoutPreview } = useQuery({
-    queryKey: ['room-checkout-preview', personalViewIdentityKey, matchedContract?.id, checkoutDate],
-    enabled: Boolean(checkoutRoom && matchedContract),
+  const checkoutContract = matchedContract?.id === checkoutRoom?.activeContractId ? matchedContract : undefined;
+  const checkoutAdjustmentInputs = useMemo(() => (
+    checkoutAdjustments
+      .map((row) => ({ ...row, label: row.label.trim(), amount: normalizeMoneyInput(row.amount) }))
+      .filter((row) => row.label && row.amount !== '0.00')
+  ), [checkoutAdjustments]);
+  const checkoutPreviewAdjustments = useDebouncedValue(checkoutAdjustmentInputs, 400);
+  const checkoutInputsPending = checkoutPreviewAdjustments !== checkoutAdjustmentInputs;
+  const checkoutAdjustmentsValid = ExecuteCheckoutRequestSchema.shape.adjustments.safeParse(checkoutAdjustmentInputs).success;
+  const canPreviewCheckout = Boolean(checkoutContract && checkoutDate && checkoutAdjustmentsValid && !checkoutInputsPending);
+  const checkoutPreviewQuery = useQuery({
+    queryKey: ['room-checkout-preview', personalViewIdentityKey, checkoutContract?.id, checkoutDate, checkoutPreviewAdjustments],
+    enabled: canPreviewCheckout,
+    staleTime: 0,
+    retry: false,
     queryFn: async () =>
       (
-        await apiRequest<{
-          depositHeld: string;
-          proratedRentAmount: string;
-          unpaidBillsTotal: string;
-          netRefundOrCollect: string;
-          unpaidBills?: Array<{ id: string; billCode: string; debtAmount: string }>;
-          latestWechatCheckout?: {
-            id: string;
-            expectedDate: string;
-            refundAccountName: string | null;
-            refundBankName: string | null;
-            refundAccountMasked: string | null;
-          } | null;
-          checkoutAuditRequired?: boolean;
-        }>(`/api/v1/contracts/${matchedContract!.id}/checkout-preview?actualCheckoutDate=${checkoutDate}`)
+        await apiRequest<CheckoutPreview>(`/api/v1/contracts/${checkoutContract!.id}/checkout-preview`, {
+          method: 'POST',
+          body: { actualCheckoutDate: checkoutDate, adjustments: checkoutPreviewAdjustments },
+        })
       ).data,
   });
+  const checkoutPreview = canPreviewCheckout && checkoutPreviewQuery.isSuccess && checkoutPreviewQuery.fetchStatus === 'idle'
+    && checkoutPreviewQuery.data.contractId === checkoutContract?.id ? checkoutPreviewQuery.data : undefined;
+  const checkoutResult = checkoutConfirmation?.preview ?? checkoutPreview;
+  const checkoutTotal = checkoutResult?.netRefundOrCollect;
+  const checkoutDirection = checkoutResult?.settlementDirection;
+  const checkoutDirectionLabel = checkoutDirection === 'PAY_TO_COUNTERPARTY' ? '应退 ' :
+    checkoutDirection === 'COLLECT_FROM_COUNTERPARTY' ? '应收 ' : '';
+  const checkoutTotalLabel = checkoutTotal != null && !isMoneyRedacted(checkoutTotal)
+    ? `${checkoutDirectionLabel}${formatMoneyCell(checkoutTotal.replace(/^-/, ''))}`
+    : checkoutTotal;
+  const checkoutRequiresBaseline = checkoutPreview?.lifecycleVersion === 2;
+  const checkoutBaselineReady = checkoutPreview?.settlement && checkoutPreview.previewBillLineKeys !== undefined;
+  const reviewableCheckoutPreview = checkoutPreview?.canConfirmCheckout === false ||
+    (checkoutRequiresBaseline && !checkoutBaselineReady) ? undefined : checkoutPreview;
+
+  const reviewRoomCheckout = () => {
+    if (!checkoutContract || !reviewableCheckoutPreview) return;
+    setModalError(null);
+    // 核对账户期间即使后台刷新，也继续提交经办人刚刚核对过的试算。
+    setCheckoutConfirmation({
+      preview: reviewableCheckoutPreview,
+      adjustments: checkoutPreviewAdjustments,
+      date: checkoutDate,
+      contractVersion: checkoutContract.version,
+    });
+  };
 
   const refreshRooms = async () => {
     await queryClient.invalidateQueries({ queryKey: ['rooms'] });
@@ -1434,26 +1472,31 @@ export function PropertyContent() {
   };
 
   const handleConfirmRoomCheckout = async () => {
-    if (!matchedContract) return;
+    if (!checkoutContract || !checkoutConfirmation || checkoutSubmitting) return;
+    const { preview, adjustments, date, contractVersion } = checkoutConfirmation;
+    if (preview.contractId !== checkoutContract.id) return;
     setModalError(null);
+    setCheckoutSubmitting(true);
     try {
-      const res = await apiRequest<{ contractStatus: string }>(`/api/v1/contracts/${matchedContract.id}/checkout`, {
+      const res = await apiRequest<{ contractStatus: string }>(contractCheckoutPath(preview.contractId, preview.previewBillLineKeys), {
         method: 'POST',
         withIdempotency: true,
         body: {
-          actualCheckoutDate: checkoutDate,
+          actualCheckoutDate: date,
           checkoutTypeCode,
-          refundAccountName: checkoutBank.accountName || matchedContract.counterpartyNameSnapshot,
+          refundAccountName: checkoutBank.accountName || checkoutContract.counterpartyNameSnapshot,
           refundBankName: checkoutBank.bankName || null,
           refundAccountNo: checkoutBank.accountNo || null,
-          adjustments: checkoutAdjustments
-            .filter((a) => a.label.trim() && Number(a.amount) > 0)
-            .map((a) => ({ label: a.label.trim(), direction: a.direction, amount: normalizeMoneyInput(a.amount) })),
-          version: matchedContract.version,
+          adjustments,
+          ...(preview.settlement && {
+            settlementRefundLines: preview.settlement.refundLines,
+            settlementDeductLines: preview.settlement.deductLines,
+          }),
+          version: contractVersion,
         },
       });
       setCheckoutRoom(null);
-      setCheckoutStep(1);
+      setCheckoutConfirmation(null);
       setCheckoutAdjustments([]);
       setStatusNotice(
         res.data.contractStatus === 'CHECKING_OUT'
@@ -1463,6 +1506,12 @@ export function PropertyContent() {
       await refreshRooms();
     } catch (err) {
       setModalError((err as Error).message);
+      if (err instanceof ApiClientError && err.status === 409 && err.code === ERROR_CODES.CONFLICT) {
+        setCheckoutConfirmation(null);
+        void checkoutPreviewQuery.refetch();
+      }
+    } finally {
+      setCheckoutSubmitting(false);
     }
   };
 
@@ -1864,8 +1913,8 @@ export function PropertyContent() {
         openRoomDetailById(targetRoom.id, { initialTab: 'tenant_bills' });
         break;
       case 'checkout':
-        setCheckoutStep(1);
-        setCheckoutAdjustments([]);
+        setCheckoutConfirmation(null);
+        setCheckoutAdjustments((rows) => rows.length ? [] : rows);
         setCheckoutTypeCode('normal_expire');
         setCheckoutRoom(targetRoom);
         break;
@@ -4430,11 +4479,11 @@ export function PropertyContent() {
             <div className="w-full max-w-md space-y-4 rounded-[20px] bg-white p-6 shadow-2xl">
               <div className="flex items-center justify-between">
                 <h3 className="text-[16px] font-semibold text-[#191b2e]">
-                  {checkoutStep === 1 ? '步骤 1/2：退房清算试算' : '步骤 2/2：确认退款银行账户'} — {checkoutRoom.houseCode} · {checkoutRoom.roomNumber}
+                  {checkoutConfirmation ? '步骤 2/2：确认退款银行账户' : '步骤 1/2：退房清算试算'} — {checkoutRoom.houseCode} · {checkoutRoom.roomNumber}
                 </h3>
               </div>
               {renderModalError()}
-              {checkoutStep === 1 ? (
+              {!checkoutConfirmation ? (
                 <>
                   {checkoutPreview?.latestWechatCheckout && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[#bfd6ff] bg-[#e4eeff] p-2.5 text-[12px] text-[#185bb1]">
@@ -4490,16 +4539,18 @@ export function PropertyContent() {
                       </div>
                       <div className="flex justify-between border-t border-[#dce4ec] pt-2 font-semibold">
                         <span>最终净退/应收 (含调整项)</span>
-                        <span className="font-mono text-[#245ce5]">
-                          ¥
-                          {(
-                            Number(checkoutPreview.netRefundOrCollect) -
-                            checkoutAdjustments.filter((a) => a.direction === 'DEDUCT').reduce((s, a) => s + Number(a.amount || 0), 0) +
-                            checkoutAdjustments.filter((a) => a.direction === 'REFUND').reduce((s, a) => s + Number(a.amount || 0), 0)
-                          ).toFixed(2)}
-                        </span>
+                        <span className="font-mono text-[#245ce5]">{checkoutTotalLabel}</span>
                       </div>
                     </div>
+                  )}
+                  {canPreviewCheckout && checkoutPreviewQuery.isError && (
+                    <p role="alert" className="text-[12px] text-[#a43e42]">试算失败，请重新打开退房弹窗。</p>
+                  )}
+                  {checkoutAdjustmentsValid && (checkoutInputsPending || checkoutPreviewQuery.isFetching) && (
+                    <p role="status" className="text-[12px] text-[#647189]">正在试算退房金额…</p>
+                  )}
+                  {checkoutPreview?.canConfirmCheckout === false && (
+                    <p role="alert" className="text-[12px] text-[#a43e42]">无金额权限不可确认退房</p>
                   )}
                   <div className="rounded-[10px] border border-[#dce4ec] p-2.5 text-[12px]">
                     <div className="mb-1.5 flex items-center justify-between font-medium text-[#4f5368]">
@@ -4515,6 +4566,7 @@ export function PropertyContent() {
                     {checkoutAdjustments.map((adj, idx) => (
                       <div key={idx} className="mb-1 flex items-center gap-1.5">
                         <input
+                          aria-label="费用名称"
                           value={adj.label}
                           onChange={(e) => {
                             const next = [...checkoutAdjustments];
@@ -4547,6 +4599,12 @@ export function PropertyContent() {
                         />
                       </div>
                     ))}
+                    {checkoutAdjustments.some((row) => !row.label.trim()) && (
+                      <p className="text-[#647189]">费用名称为空的加减项不计入结算，也不会提交。</p>
+                    )}
+                    {!checkoutAdjustmentsValid && (
+                      <p role="alert" className="text-[#a43e42]">费用名称最多 120 字，金额须为非负数字且最多两位小数。</p>
+                    )}
                   </div>
                   {checkoutPreview?.checkoutAuditRequired && (
                     <div className="rounded bg-[#fef7ec] px-2.5 py-1.5 text-[11px] text-[#9a5b10]">
@@ -4559,8 +4617,8 @@ export function PropertyContent() {
                     </button>
                     <button
                       type="button"
-                      disabled={!matchedContract}
-                      onClick={() => setCheckoutStep(2)}
+                      disabled={!reviewableCheckoutPreview}
+                      onClick={reviewRoomCheckout}
                       className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
                     >
                       下一步：核对退款账户
@@ -4569,6 +4627,10 @@ export function PropertyContent() {
                 </>
               ) : (
                 <>
+                  <div className="flex justify-between rounded-[10px] bg-[#f8fbff] p-3 text-[13px] font-semibold">
+                    <span>最终净退/应收 (含调整项)</span>
+                    <span className="font-mono text-[#245ce5]">{checkoutTotalLabel}</span>
+                  </div>
                   <div className="space-y-2.5">
                     <div>
                       <label className="text-[12px] font-medium text-[#526077]">收款人户名</label>
@@ -4598,12 +4660,12 @@ export function PropertyContent() {
                     </div>
                   </div>
                   <div className="flex justify-end gap-2">
-                    <button type="button" onClick={() => setCheckoutStep(1)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
+                    <button type="button" disabled={checkoutSubmitting} onClick={() => setCheckoutConfirmation(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
                       上一步
                     </button>
                     <button
                       type="button"
-                      disabled={!matchedContract}
+                      disabled={!checkoutContract || checkoutSubmitting}
                       onClick={() => void handleConfirmRoomCheckout()}
                       className="inline-flex items-center gap-1 rounded-[8px] bg-[#a43e42] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#8d3337] disabled:opacity-50"
                     >
