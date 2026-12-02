@@ -276,7 +276,7 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { resolveAllowedStoreIds, workStoreWhere } from '../../common/work-context';
+import { resolveAllowedStoreIds, workStoresInContext, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
@@ -334,6 +334,7 @@ interface ContractListQuery {
   contractType?: string;
   contractNature?: string;
   storeId?: string;
+  storeIds?: string[];
   startDate?: string;
   endDate?: string;
   keyword?: string;
@@ -517,6 +518,12 @@ function contractListWhere(
   coreCtx: ContractCoreFieldContext,
 ): Prisma.ContractTreatyWhereInput {
   const and: Prisma.ContractTreatyWhereInput[] = [];
+  if (filters.storeIds?.length) {
+    const options = tenant.workContextOptions;
+    const workStoreIds = options && new Set(workStoresInContext(options).map((store) => store.id));
+    const selectedStoreIds = [...new Set(filters.storeIds)].filter((id) => !workStoreIds || workStoreIds.has(id));
+    and.push({ storeId: { in: selectedStoreIds } });
+  }
   if (filters.tabStatus) and.push(contractTabWhere(filters.tabStatus, filters.rentType));
   const keywordWhere = contractKeywordWhere(tenant, coreCtx, filters.rentType, filters.keyword);
   if (keywordWhere.OR) and.push(keywordWhere);

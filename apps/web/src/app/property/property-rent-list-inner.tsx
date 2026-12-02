@@ -58,6 +58,7 @@ import { QftAddDepositDialog } from '@/components/qft/qft-add-deposit-dialog';
 import { QftAddFollowUpDialog } from '@/components/qft/qft-add-follow-up-dialog';
 import { QftAddMemoDialog } from '@/components/qft/qft-add-memo-dialog';
 import { QftQuickAccountingDialog } from '@/components/qft/qft-quick-accounting-dialog';
+import { formatDateTimeText } from '@/components/qft/qft-room-action-forms';
 import { CleaningRegisterDialog, VacantRepairDialog } from '@/components/work-orders/work-order-create-forms';
 import { buildExtendFormFromContract, buildRenewFormFromContract } from '@/lib/room-contract-renew-form';
 import { resolveInitialRefundDepositAmount } from './refund-deposit-default';
@@ -362,6 +363,7 @@ export function PropertyRentListContent() {
 export function PropertyContent() {
   const apiRequest = useSessionRequest();
   const { profile, sessionEpoch: profileSessionEpoch, hasPermission } = useAuth();
+  const canWriteHousing = hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE);
   const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const router = useRouter();
   const pathname = usePathname();
@@ -507,7 +509,8 @@ export function PropertyContent() {
   const [extFilters, setExtFilters] = useState<ExtendedRoomFilters>(INITIAL_EXTENDED_FILTERS);
   const [prefModalOpen, setPrefModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [qrOpen, setQrOpen] = useState(false);
+  const [qrExpiresAt, setQrExpiresAt] = useState<Date | null>(null);
+  const [qrDetailsOpen, setQrDetailsOpen] = useState(false);
   const [qrNotice, setQrNotice] = useState<string | null>(null);
   const [frozenColCount, setFrozenColCount] = useState(2);
   const [rowDensity, setRowDensity] = useState<'COMPACT' | 'DEFAULT' | 'RELAXED'>('COMPACT');
@@ -1905,10 +1908,10 @@ export function PropertyContent() {
         setBillModalRoom(targetRoom);
         break;
       case 'follow_up':
-        setAddFollowRoom(targetRoom);
+        if (canWriteHousing) setAddFollowRoom(targetRoom);
         break;
       case 'remark':
-        setAddMemoRoom(targetRoom);
+        if (canWriteHousing) setAddMemoRoom(targetRoom);
         break;
       case 'batch_salesman':
         setBatchSalesmanInit({
@@ -2277,8 +2280,9 @@ export function PropertyContent() {
               <button
                 type="button"
                 onClick={() => {
+                  setQrExpiresAt(new Date(Date.now() + 24 * 60 * 60 * 1000));
+                  setQrDetailsOpen(false);
                   setQrNotice(null);
-                  setQrOpen(true);
                 }}
                 title={QFT_QR_REGISTER_COPY.title}
                 aria-label={QFT_QR_REGISTER_COPY.title}
@@ -2941,7 +2945,8 @@ export function PropertyContent() {
                                                     r,
                                                     {
                                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                      canDeleteRoom: canWriteHousing,
+                                                      canWriteHousing,
                                                     },
                                                     { right: rect.right, bottom: rect.bottom },
                                                     {
@@ -3015,7 +3020,8 @@ export function PropertyContent() {
                                               r,
                                               {
                                                 canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                                canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                canDeleteRoom: canWriteHousing,
+                                                canWriteHousing,
                                               },
                                               { right: rect.right, bottom: rect.bottom },
                                               {
@@ -3125,7 +3131,8 @@ export function PropertyContent() {
                                     r,
                                     {
                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                      canDeleteRoom: canWriteHousing,
+                                      canWriteHousing,
                                     },
                                     { right: rect.right, bottom: rect.bottom },
                                     {
@@ -3712,7 +3719,8 @@ export function PropertyContent() {
                                           r,
                                           {
                                             canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                            canDeleteRoom: canWriteHousing,
+                                            canWriteHousing,
                                             canManageWorkOrders,
                                             isListRow: true,
                                           },
@@ -3740,7 +3748,8 @@ export function PropertyContent() {
           const mr = roomActionMenu.room;
           const menuOptions = {
             canEditSalesman: canEditSalesmanForBiz(mr.businessType),
-            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+            canDeleteRoom: canWriteHousing,
+            canWriteHousing,
             canManageWorkOrders,
             isListRow: roomActionMenu.isListRow,
           };
@@ -3933,7 +3942,7 @@ export function PropertyContent() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
               >
-                <span>添加跟进</span>
+                <span>查看跟进</span>
               </button>
               <button
                 type="button"
@@ -3944,7 +3953,7 @@ export function PropertyContent() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
               >
-                <span>添加备忘</span>
+                <span>查看备忘</span>
               </button>
               {hasPermission(AUTH_CODES.LEASE_HOUSING_TRANSFER_STORE) && (
                 <>
@@ -4362,7 +4371,7 @@ export function PropertyContent() {
             onSuccess={handleRoomFormSuccess}
           />
         )}
-        {addFollowRoom && (
+        {canWriteHousing && addFollowRoom && (
           <QftAddFollowUpDialog
             open
             roomId={addFollowRoom.id}
@@ -4372,7 +4381,7 @@ export function PropertyContent() {
             onSuccess={handleRoomFormSuccess}
           />
         )}
-        {addMemoRoom && (
+        {canWriteHousing && addMemoRoom && (
           <QftAddMemoDialog
             open
             roomId={addMemoRoom.id}
@@ -5187,29 +5196,23 @@ export function PropertyContent() {
           onResolve={() => void resolveFrozenRegister()}
         />
 
-        {qrOpen && (
+        {qrExpiresAt && (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4"
-            onClick={() => {
-              setQrNotice(null);
-              setQrOpen(false);
-            }}
+            onClick={() => setQrExpiresAt(null)}
           >
             <div
               role="dialog"
               aria-label={QFT_QR_REGISTER_COPY.title}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-sm space-y-4 rounded-[16px] bg-white p-5 text-center shadow-2xl"
+              className="max-h-full w-full max-w-sm space-y-4 overflow-y-auto rounded-[16px] bg-white p-5 text-center shadow-2xl"
             >
               <div className="flex items-center justify-between">
                 <h3 className="text-[15px] font-semibold text-[#191b2e]">{QFT_QR_REGISTER_COPY.title}</h3>
                 <button
                   type="button"
                   aria-label="关闭租客扫码登记"
-                  onClick={() => {
-                    setQrNotice(null);
-                    setQrOpen(false);
-                  }}
+                  onClick={() => setQrExpiresAt(null)}
                   className="text-[#8b8fa3] hover:text-[#191b2e]"
                 >
                   <X className="h-4 w-4" />
@@ -5218,21 +5221,29 @@ export function PropertyContent() {
               <div className="rounded-[10px] border border-[#dce4ec] bg-[#f8fafc] px-3 py-2 text-[12.5px] font-medium text-[#191b2e]">
                 {QFT_QR_REGISTER_COPY.cardTitle}
               </div>
-              <div className="mx-auto flex h-44 w-44 items-center justify-center rounded-[12px] border border-[#dce4ec] bg-[#f8fafc]">
-                <QrCode className="h-32 w-32 text-[#245ce5]" aria-label="租客登记二维码" />
-              </div>
-              <p className="text-[11.5px] text-[#8b8fa3]" data-testid="qft-qr-expiry">
-                {QFT_QR_REGISTER_COPY.expiryLabel} 待采集（本系统未生成失效时间）
-              </p>
+              <figure className="mx-auto flex h-44 w-44 flex-col items-center justify-center gap-1 rounded-[12px] border border-[#dce4ec] bg-[#f8fafc]">
+                <QrCode className="h-28 w-28 text-[#245ce5]" aria-label="租客登记二维码" />
+                <figcaption className="text-[11.5px] text-[#526077]" data-testid="qft-qr-expiry">
+                  <span className="block">{QFT_QR_REGISTER_COPY.expiryLabel}</span>
+                  <time dateTime={qrExpiresAt.toISOString()}>{formatDateTimeText(qrExpiresAt)}</time>
+                </figcaption>
+              </figure>
               <p className="text-[12px] text-[#526077]">{QFT_QR_REGISTER_COPY.tip}</p>
               <button
                 type="button"
-                title="待采集：功能说明链接未采集"
-                onClick={() => setQrNotice('待采集：二维码功能说明链接尚未采集')}
+                aria-expanded={qrDetailsOpen}
+                onClick={() => setQrDetailsOpen((open) => !open)}
                 className="text-[12px] font-medium text-[#d97706] hover:underline"
               >
                 {QFT_QR_REGISTER_COPY.detailLink}
               </button>
+              {qrDetailsOpen && (
+                <ol className="list-decimal space-y-1 rounded-[8px] bg-[#f8fafc] py-2 pl-7 pr-3 text-left text-[12px] text-[#526077]">
+                  {QFT_QR_REGISTER_COPY.detailLines.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ol>
+              )}
               {qrNotice && (
                 <p role="status" className="rounded-[8px] bg-[#fef7ec] px-3 py-1.5 text-[11.5px] text-[#9a5b10]">
                   {qrNotice}
@@ -5252,4 +5263,3 @@ export function PropertyContent() {
     </AppShell>
   );
 }
-

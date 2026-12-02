@@ -147,7 +147,7 @@ export function QftFollowUpsPanel({
   onAdd,
 }: {
   rows: QftRoomDetailModalData['followUps'];
-  onAdd: () => void;
+  onAdd?: () => void;
 }) {
   return (
     <div className="space-y-3" data-qft-earlier-panel="follow_ups">
@@ -236,7 +236,7 @@ export function QftMemosPanel({
   onAdd,
 }: {
   rows: QftRoomDetailModalData['memos'];
-  onAdd: () => void;
+  onAdd?: () => void;
 }) {
   return (
     <div className="space-y-3" data-qft-earlier-panel="memos">

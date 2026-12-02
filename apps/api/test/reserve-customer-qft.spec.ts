@@ -7,7 +7,12 @@ import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import { Prisma } from '@mengine/database';
 import {
+  RESERVE_CUSTOMER_BUY_EXPORT_HEADERS,
+  RESERVE_CUSTOMER_EXPORT_COUNT_HEADER,
+  RESERVE_CUSTOMER_EXPORT_HEADERS,
+  RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER,
   RESERVE_CUSTOMER_MIXED_EXPORT_HEADERS,
   RESERVE_CUSTOMER_PENDING_COLLECT_LABEL,
   RESERVE_CUSTOMER_SOURCE_ALL_LABEL,
@@ -2234,7 +2239,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(String(buyLine[6])).toBe('100.00-150.00 万元');
   });
 
-  it('9.2 只带 ids 的导出不依赖 onlyMine：单求购与混合均为中性列头并标注万元 / 元', async () => {
+  it('9.2 只按姓氏筛选导出不依赖 onlyMine：单求购与混合均为中性列头并标注万元 / 元', async () => {
     const base = `测试-勿用 按ID导出${tag}`;
     const rent = await createCustomer(adminToken, { clientSurname: `${base}租` });
     const buySent = buyBody({ clientSurname: `${base}购` });
@@ -2243,7 +2248,11 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     const buyId = buy.json.data.id as string;
     createdCustomerIds.push(buyId);
 
-    const onlyBuy = await req('GET', `/api/v1/crm/reserve-customers/export?ids=${buyId}`, { token: adminToken });
+    const onlyBuy = await req(
+      'GET',
+      `/api/v1/crm/reserve-customers/export?${new URLSearchParams({ clientSurname: String(buySent.clientSurname) })}`,
+      { token: adminToken },
+    );
     expect(onlyBuy.status).toBe(200);
     const onlyBuyRows = sheetRows(onlyBuy.raw);
     const onlyBuyHeaders = onlyBuyRows[0].map((c) => String(c));
@@ -2255,7 +2264,7 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
 
     const mixed = await req(
       'GET',
-      `/api/v1/crm/reserve-customers/export?ids=${buyId},${rent.id}`,
+      `/api/v1/crm/reserve-customers/export?${new URLSearchParams({ clientSurname: base })}`,
       { token: adminToken },
     );
     expect(mixed.status).toBe(200);
@@ -2266,20 +2275,193 @@ describe('储备客源对齐全房通（第3批 PR17）', () => {
     expect(String(mixedRentLine[6])).toBe('1000.00-2000.00 元');
   });
 
-  it('9.2 导出只导出当前列表可见行：ids 限制不超子集，空 ids 导出零行', async () => {
+  it('9.2 普通筛选导出命中的子集，筛不到结果导出零行，非法 ids 返回 400', async () => {
     const base = `测试-勿用 导出子集${tag}`;
     const first = await createCustomer(adminToken, { clientSurname: `${base}甲` });
     const second = await createCustomer(adminToken, { clientSurname: `${base}乙` });
 
-    const subset = await exportSurnames(adminToken, `ids=${first.id}`);
+    const subset = await exportSurnames(adminToken, new URLSearchParams({
+      clientSurname: String(first.sent.clientSurname),
+    }).toString());
     expect(subset).toEqual([first.sent.clientSurname]);
     expect(subset.includes(String(second.sent.clientSurname))).toBe(false);
 
-    const none = await exportSurnames(adminToken, 'ids=');
+    const none = await exportSurnames(adminToken, new URLSearchParams({ clientSurname: `${base}无匹配` }).toString());
     expect(none).toEqual([]);
 
     const invalid = await req('GET', '/api/v1/crm/reserve-customers/export?ids=not-a-uuid', { token: adminToken });
     expect(invalid.status).toBe(400);
+  });
+
+  it('#205 导出 150 条并与列表逐页同序；全部更多筛选在分页前生效', async () => {
+    const base = `导出分页${tag}`;
+    const phone = newPhone();
+    // 北京时间 11 月 30 日 00:30；150 行同一登记时间，验证翻页不会重复或漏行。
+    const createdAt = new Date('2026-11-29T16:30:00.000Z');
+    const match: Prisma.ReserveCustomerCreateManyInput = {
+      companyId: DEMO_IDS.companyAlpha,
+      storeId: DEMO_IDS.storePudong,
+      clientSurname: '',
+      demandKind: 'BUY',
+      demandTypeCode: '1室1厅',
+      decorationDemand: '精装房',
+      minArea: '30.00',
+      maxArea: '50.00',
+      minMoney: '150.00',
+      maxMoney: null,
+      contactType: 'WECHAT',
+      urgencyLevel: 'HIGH',
+      sourceChannelCode: '58',
+      salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+      createdAt,
+      followUpAt: new Date(),
+      followUpLogs: [{ content: '测试-勿用 跟进记录' }],
+      phoneEncrypted: encryptPii(phone),
+      phoneHash: hmacBlindIndex(phone),
+      phoneMasked: maskPhone(phone),
+      publicOrPrivate: 2,
+    };
+    const misses: Array<Partial<Prisma.ReserveCustomerCreateManyInput>> = [
+      { demandKind: 'RENT' },
+      { demandTypeCode: 'join_demand' },
+      { decorationDemand: '毛坯房' },
+      { minArea: null, maxArea: null },
+      { maxArea: '49.99' },
+      { minMoney: '150.01' },
+      { contactType: 'PHONE' },
+      { contactType: null },
+      { urgencyLevel: 'LOW' },
+      { sourceChannelCode: '闲鱼' },
+      { salesmanMemberId: DEMO_IDS.memberAlphaAgent },
+      { createdAt: new Date('2026-11-29T15:59:59.999Z') },
+      { createdAt: new Date('2026-11-30T16:00:00.000Z') },
+      { followUpLogs: [] },
+      { followUpLogs: { content: '测试-勿用 历史非数组' } },
+      { followUpLogs: Prisma.JsonNull },
+      { followUpAt: null },
+      { followUpAt: new Date(Date.now() - 9 * 86_400_000) },
+    ];
+    const matching = Array.from({ length: 150 }, (_, index) => ({
+      ...match, id: randomUUID(), clientSurname: `测试-勿用 ${base}-${index}`,
+    }));
+    const excluded = misses.map((miss, index) => ({
+      ...match, ...miss, id: randomUUID(), clientSurname: `测试-勿用 ${base}-排除${index}`,
+    }));
+    const fixtures = [...matching, ...excluded];
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveCustomer.createMany({ data: fixtures }));
+    createdCustomerIds.push(...fixtures.map((row) => row.id));
+
+    const query = new URLSearchParams({
+      clientSurname: base,
+      demandKind: 'BUY',
+      layoutRooms: '1室1厅',
+      decorationDemand: '精装房',
+      areaBand: '50-100',
+      priceBand: '100-150',
+      contactType: 'WECHAT',
+      urgencyLevel: 'HIGH',
+      sourceChannelCode: '58同城',
+      salesmanMemberId: DEMO_IDS.memberAlphaAdmin,
+      createdFrom: '2026-11-30',
+      createdTo: '2026-11-30',
+      followUpCycle: '0-7天',
+    });
+    const first = await req('GET', `/api/v1/crm/reserve-customers?${query}&pageSize=100&page=1&withSummary=true`, { token: adminToken });
+    const second = await listCustomers(adminToken, `${query}&page=2`);
+    expect(first.status).toBe(200);
+    expect(first.json.meta.pagination).toEqual({
+      page: 1, pageSize: 100, total: 150,
+      summary: { privateCount: 0, publicCount: 150, urgentCount: 150, bookedCount: 0 },
+    });
+    expect(first.json.data).toHaveLength(100);
+    expect(second).toHaveLength(50);
+    const list = [...(first.json.data as CustomerRow[]), ...second].map((row) => row.clientSurname);
+    expect([...list].sort()).toEqual(matching.map((row) => row.clientSurname).sort());
+
+    const result = await req('GET', `/api/v1/crm/reserve-customers/export?${query}&page=2&pageSize=20`, { token: adminToken });
+    expect(result.status).toBe(200);
+    expect(result.headers[RESERVE_CUSTOMER_EXPORT_COUNT_HEADER.toLowerCase()]).toBe('150');
+    expect(result.headers[RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER.toLowerCase()]).toBe('false');
+    const [headers, ...rows] = sheetRows(result.raw);
+    expect(headers).toEqual([...RESERVE_CUSTOMER_BUY_EXPORT_HEADERS]);
+    expect(rows.map((row) => row[1])).toEqual(list);
+    expect(rows.flat()).not.toContain(phone);
+    expect(rows.flat()).not.toContain(maskPhone(phone));
+
+    query.delete('demandKind');
+    query.delete('layoutRooms');
+    expect(await exportSurnames(adminToken, query.toString())).not.toContain(excluded[0].clientSurname);
+    query.set('followUpCycle', '未跟进');
+    expect((await exportSurnames(adminToken, query.toString())).sort())
+      .toEqual(excluded.slice(13, 16).map((row) => row.clientSurname).sort());
+  });
+
+  it('#205 保持门店、私客和租户范围；拒绝手拼 ids', async () => {
+    const base = `导出范围${tag}`;
+    const mine = await createCustomer(r4SelfToken, { clientSurname: `测试-勿用 ${base}我的` });
+    const hidden = await createCustomer(adminToken, { clientSurname: `测试-勿用 ${base}他人私客` });
+    await createCustomer(adminToken, { storeId: DEMO_IDS.storeXuhui, clientSurname: `测试-勿用 ${base}他店公客`, publicOrPrivate: 2 });
+    const query = new URLSearchParams({ clientSurname: base, rentScope: 'WHOLE' });
+    expect(await exportSurnames(r4SelfToken, query.toString())).toEqual([mine.sent.clientSurname]);
+    expect(await exportSurnames(betaAdminToken, query.toString())).toEqual([]);
+    for (const ids of [mine.id, `${mine.id},${hidden.id}`, hidden.id, '', 'not-a-uuid']) {
+      query.set('ids', ids);
+      const res = await req('GET', `/api/v1/crm/reserve-customers/export?${query}`, { token: r4SelfToken });
+      expect(res.status).toBe(400);
+      expect(res.json.error.message).toContain('导出不接受 ids 参数');
+    }
+    query.delete('ids');
+    query.set('rentScope', 'JOINT');
+    expect(await exportSurnames(r4SelfToken, query.toString())).toEqual([]);
+  });
+
+  it('#205 联系方式类型缺失的旧行仅在超管用完整号码命中后导出', async () => {
+    const phone = newPhone();
+    const base = `导出旧号码${tag}`;
+    const customer = await createCustomer(adminToken, {
+      clientSurname: `测试-勿用 ${base}`, phone, publicOrPrivate: 2,
+    });
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveCustomer.update({
+      where: { id: customer.id }, data: { contactType: null },
+    }));
+    const query = new URLSearchParams({ clientSurname: base, contactType: 'QQ' });
+    expect(await exportSurnames(adminToken, query.toString())).toEqual([]);
+    query.set('phone', phone.slice(0, 7));
+    expect(await exportSurnames(adminToken, query.toString())).toEqual([]);
+    query.set('phone', phone);
+    expect(await exportSurnames(r4SelfToken, query.toString())).toEqual([]);
+    expect(await exportSurnames(adminToken, query.toString())).toEqual([customer.sent.clientSurname]);
+  });
+
+  it('#205 5001 条只导出排序后的前 5000 条；恰好 5000 条不提示截断', async () => {
+    const base = `导出上限${tag}`;
+    const fixtures = Array.from({ length: 5001 }, (_, index) => ({
+      id: randomUUID(),
+      companyId: DEMO_IDS.companyAlpha,
+      storeId: DEMO_IDS.storePudong,
+      clientSurname: `测试-勿用 ${base}-${index}`,
+      createdAt: new Date(1_800_000_000_000 + index * 1000),
+    }));
+    for (let start = 0; start < fixtures.length; start += 1000) {
+      const chunk = fixtures.slice(start, start + 1000);
+      await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveCustomer.createMany({ data: chunk }));
+      createdCustomerIds.push(...chunk.map((row) => row.id));
+    }
+    const query = new URLSearchParams({ clientSurname: base, demandKind: 'RENT' });
+    const first = await req('GET', `/api/v1/crm/reserve-customers/export?${query}`, { token: adminToken });
+    expect(first.status).toBe(200);
+    expect(first.headers[RESERVE_CUSTOMER_EXPORT_COUNT_HEADER.toLowerCase()]).toBe('5000');
+    expect(first.headers[RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER.toLowerCase()]).toBe('true');
+    expect(first.headers['access-control-expose-headers']).toContain(RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER);
+    const [headers, ...rows] = sheetRows(first.raw);
+    expect(headers).toEqual([...RESERVE_CUSTOMER_EXPORT_HEADERS]);
+    expect(rows.map((row) => row[1])).toEqual(fixtures.slice(1).reverse().map((row) => row.clientSurname));
+
+    await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.reserveCustomer.delete({ where: { id: fixtures[0].id } }));
+    const exact = await req('GET', `/api/v1/crm/reserve-customers/export?${query}`, { token: adminToken });
+    expect(exact.status).toBe(200);
+    expect(exact.headers[RESERVE_CUSTOMER_EXPORT_COUNT_HEADER.toLowerCase()]).toBe('5000');
+    expect(exact.headers[RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER.toLowerCase()]).toBe('false');
   });
 
   it('迁移默认：不带 demandKind 直接落库的旧行读出 RENT 且新列为空，接口折成「手动录入」', async () => {

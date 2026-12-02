@@ -34,11 +34,12 @@ import { useAuth } from './auth-provider';
 import { useWorkspaceTabs } from './workspace-tabs-provider';
 import { MengineLogo } from '@/components/mengine-logo';
 import { MwSelect } from '@/components/mw-select';
+import { QftDetailModal } from './qft-detail-modal';
 import { StoreCitySwitcher } from './store-city-switcher';
 import { WorkspaceFooter } from './workspace/workspace-footer';
 import { WorkspaceNavigation, type WorkspaceModule } from './workspace/workspace-navigation';
 import { canShowLeaseModule, patrolMenuSubItems } from './patrol/patrol-nav';
-import { QFT_HELP_DIRECTORY_URL, QFT_HELP_MENU_ITEMS } from './qft/qft-rent-shell-config';
+import { QFT_HELP_CHANGELOG_URL, QFT_HELP_DIRECTORY_URL, QFT_HELP_MENU_ITEMS } from './qft/qft-rent-shell-config';
 
 interface AuditAlertItem {
   id: string;
@@ -73,6 +74,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
   const [qrSaveNotice, setQrSaveNotice] = useState<string | null>(null);
   const [walletMenuOpen, setWalletMenuOpen] = useState(false);
   const [helpMenuOpen, setHelpMenuOpen] = useState(false);
+  const [complaintDialogOpen, setComplaintDialogOpen] = useState(false);
   const [tabActionsOpen, setTabActionsOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ key: string; x: number; y: number } | null>(null);
@@ -786,11 +788,11 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                   className="mw-popover absolute right-0 top-9 z-50 w-44 p-1.5 text-[12px]"
                 >
                   {QFT_HELP_MENU_ITEMS.map((item) => {
-                    if (item === '帮助中心') {
+                    if (item !== '400投诉电话') {
                       return (
                         <a
                           key={item}
-                          href={QFT_HELP_DIRECTORY_URL}
+                          href={item === '帮助中心' ? QFT_HELP_DIRECTORY_URL : QFT_HELP_CHANGELOG_URL}
                           target="_blank"
                           rel="noreferrer"
                           onClick={() => setHelpMenuOpen(false)}
@@ -804,12 +806,13 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                       <button
                         key={item}
                         type="button"
-                        title="待采集"
-                        onClick={() => setHelpMenuOpen(false)}
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
+                        onClick={() => {
+                          setHelpMenuOpen(false);
+                          setComplaintDialogOpen(true);
+                        }}
+                        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[#4f5368] hover:bg-[#f3f6fa]"
                       >
-                        <span>{item}</span>
-                        <span className="text-[10px] text-[#8b8fa3]">待采集</span>
+                        {item}
                       </button>
                     );
                   })}
@@ -833,16 +836,18 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               </button>
             )}
 
-            <button
-              type="button"
+            <a
+              href={`https://chat.quanfangtongvip.com/chat/?visitorId=${encodeURIComponent(profile.userId)}&product=qft`}
+              target="_blank"
+              rel="noreferrer"
               aria-label="客服"
-              title="待采集"
+              title="在线客服"
               onClick={() => setHelpMenuOpen(false)}
               className="inline-flex h-[30px] items-center gap-1 rounded-[7px] px-2 text-[12px] font-medium text-[#4f5368] transition hover:bg-[#eef4ff] hover:text-[#245ce5]"
             >
               <Headphones className="h-3.5 w-3.5 text-[#245ce5]" />
               <span className="hidden xl:inline">客服</span>
-            </button>
+            </a>
 
             <div className="mx-0.5 hidden h-4 w-px bg-[#dce4ec] lg:block" />
 
@@ -993,6 +998,16 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           </button>
         </div>
       )}
+
+      <QftDetailModal
+        open={complaintDialogOpen}
+        title="400投诉电话"
+        maxWidthClass="max-w-sm"
+        onClose={() => setComplaintDialogOpen(false)}
+      >
+        <p className="text-[13px] leading-relaxed text-[#526077]">您可以拨打投诉热线反馈您的问题以获得帮助，我们期待您的宝贵意见！</p>
+        <p className="mt-3 text-[14px] font-semibold text-[#191b2e]">400 640 1818 (周一~周日 9：00-20：00)</p>
+      </QftDetailModal>
 
       {/* Online Collection QR Modal（batch-A「公寓专属在线收款码」） */}
       {qrModalOpen && (

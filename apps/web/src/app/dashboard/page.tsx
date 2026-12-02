@@ -3,6 +3,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AUTH_CODES } from '@mengine/contracts';
 import {
   ArrowUp,
   Briefcase,
@@ -62,7 +63,7 @@ const DEFAULT_HOME_SETTINGS: HomepageSettingsData = {
 };
 
 function DashboardWorkbenchContent() {
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
@@ -626,7 +627,8 @@ function DashboardWorkbenchContent() {
             />
             <TodoListModal
               open={todosModalOpen}
-              data={overview}
+              todos={overview.todos}
+              canWriteRoomMemos={hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE)}
               onClose={() => setTodosModalOpen(false)}
               onMarkRead={async (id, source) => {
                 await apiRequest(`/api/v1/workbench/todos/${id}/read?source=${source}`, { method: 'POST' });

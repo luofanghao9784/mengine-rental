@@ -1,9 +1,12 @@
 import {
   RESERVE_CUSTOMER_BUY_DEMAND_LAYOUT_FILTER_OPTIONS,
+  RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS,
   RESERVE_CUSTOMER_BUY_PURPOSE_OPTIONS,
   RESERVE_CUSTOMER_BUY_STATE_OPTIONS,
   RESERVE_CUSTOMER_DECORATION_DEMAND_OPTIONS,
+  RESERVE_CUSTOMER_FOLLOW_UP_DAYS,
   RESERVE_CUSTOMER_RENT_DECORATION_DEMAND_OPTIONS,
+  RESERVE_CUSTOMER_RENT_PRICE_FILTER_OPTIONS,
   RESERVE_CUSTOMER_RENT_STATE_OPTIONS,
 } from '@mengine/contracts';
 
@@ -200,25 +203,7 @@ export const RESERVE_CUSTOMER_BUY_AREA_FILTER_OPTIONS = [
   '300以上',
 ] as const;
 
-/** 求租更多筛选：价格（请选择、1000以下、1000-2000…20000以上）。 */
-export const RESERVE_CUSTOMER_RENT_PRICE_FILTER_OPTIONS = [
-  '1000以下',
-  '1000-2000',
-  '2000-5000',
-  '5000-10000',
-  '10000-20000',
-  '20000以上',
-] as const;
-
-/** 求购更多筛选：价格（请选择、50以下、50-100…300以上），单位万元。 */
-export const RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS = [
-  '50以下',
-  '50-100',
-  '100-150',
-  '150-200',
-  '200-300',
-  '300以上',
-] as const;
+export { RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS, RESERVE_CUSTOMER_RENT_PRICE_FILTER_OPTIONS };
 
 /** 「我的客源」混合页价格档位：求租用元档、求购用万元档，按行只匹配对应单位。 */
 export const RESERVE_CUSTOMER_MINE_PRICE_FILTER_OPTIONS = [
@@ -226,27 +211,13 @@ export const RESERVE_CUSTOMER_MINE_PRICE_FILTER_OPTIONS = [
   ...RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS,
 ] as const;
 
-/** 根据所选价格档位判断它属于求租（元）还是求购（万元），未知档位返回 null。 */
-export function reserveCustomerPriceBandKind(label: string): 'RENT' | 'BUY' | null {
-  const text = label.trim();
-  if (!text) return null;
-  if ((RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS as readonly string[]).includes(text)) return 'BUY';
-  if ((RESERVE_CUSTOMER_RENT_PRICE_FILTER_OPTIONS as readonly string[]).includes(text)) return 'RENT';
-  return null;
-}
-
 /** 求购更多筛选：需求户型，原文「1室1厅」重复出现，按采集保留。 */
 export const RESERVE_CUSTOMER_BUY_LAYOUT_FILTER_OPTIONS = RESERVE_CUSTOMER_BUY_DEMAND_LAYOUT_FILTER_OPTIONS;
 
 /** 跟进周期（求租 / 求购相同）。 */
 export const RESERVE_CUSTOMER_FOLLOW_UP_CYCLE_OPTIONS = [
   '未跟进',
-  '0-7天',
-  '8-15天',
-  '16-20天',
-  '21-30天',
-  '31-50天',
-  '50天以上',
+  ...RESERVE_CUSTOMER_FOLLOW_UP_DAYS.keys(),
 ] as const;
 
 /** 求购购买用途筛选（请选择、自住、投资）。 */

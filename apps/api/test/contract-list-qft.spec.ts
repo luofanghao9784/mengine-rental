@@ -130,8 +130,9 @@ describe('全房通租客合同列表', () => {
     expectOk(res, 200);
   }
 
-  async function list(token: string, query: Record<string, string>) {
+  async function list(token: string, query: Record<string, string>, storeIds: string[] = []) {
     const params = new URLSearchParams({ rentType: 'TENANT_RECEIVABLE', pageSize: '100', ...query });
+    for (const id of storeIds) params.append('storeIds', id);
     return req('GET', `/api/v1/contracts?${params.toString()}`, { token });
   }
 
@@ -139,8 +140,9 @@ describe('全房通租客合同列表', () => {
     return res.json.data.map((item) => item.id);
   }
 
-  async function exportRows(token: string, query: Record<string, string>) {
+  async function exportRows(token: string, query: Record<string, string>, storeIds: string[] = []) {
     const params = new URLSearchParams({ rentType: 'TENANT_RECEIVABLE', ...query });
+    for (const id of storeIds) params.append('storeIds', id);
     const res = await app.inject({
       method: 'GET',
       url: `/api/v1/contracts/export?${params.toString()}`,
@@ -611,6 +613,52 @@ describe('全房通租客合同列表', () => {
     expect(counts.json.data.settledCount).toBe(0);
   });
 
+  it('多店列表是各单店的并集，翻页总数一致，并与业务类型等条件取交集', async () => {
+    await switchWork(adminToken, { mode: 'COMPANY' });
+    try {
+      const stores = [storeA, storeB];
+      const [firstStore, secondStore, both] = await Promise.all([
+        list(adminToken, {}, [storeA]),
+        list(adminToken, {}, [storeB]),
+        list(adminToken, {}, [...stores, storeA]),
+      ]);
+      for (const result of [firstStore, secondStore, both]) expectOk(result, 200);
+      expect(idsOf(firstStore).sort()).toEqual([moneyId, paperId, v1Id].sort());
+      expect(idsOf(secondStore)).toEqual([storeBContractId]);
+      expect(idsOf(both).sort()).toEqual([...idsOf(firstStore), ...idsOf(secondStore)].sort());
+      expect(both.json.meta.pagination.total).toBe(firstStore.json.meta.pagination.total + secondStore.json.meta.pagination.total);
+
+      const [page1, page2] = await Promise.all([
+        list(adminToken, { page: '1', pageSize: '2' }, stores),
+        list(adminToken, { page: '2', pageSize: '2' }, stores),
+      ]);
+      expectOk(page1, 200);
+      expectOk(page2, 200);
+      expect(page1.json.meta.pagination).toMatchObject({ page: 1, pageSize: 2, total: 4 });
+      expect(page2.json.meta.pagination).toMatchObject({ page: 2, pageSize: 2, total: 4 });
+      expect([...idsOf(page1), ...idsOf(page2)]).toEqual(idsOf(both));
+
+      const paper = await list(adminToken, { businessType: 'WHOLE', contractType: 'PAPER_ARCHIVE' }, stores);
+      expectOk(paper, 200);
+      expect(idsOf(paper)).toEqual([paperId]);
+      expect(paper.json.meta.pagination.total).toBe(1);
+      const centralized = await list(adminToken, { businessType: 'CENTRALIZED' }, stores);
+      expectOk(centralized, 200);
+      expect(idsOf(centralized)).toEqual([]);
+      expect(centralized.json.meta.pagination.total).toBe(0);
+
+      const exported = await exportRows(adminToken, {}, stores);
+      expect(exported.status).toBe(200);
+      const storeColumn = exported.rows[0]?.indexOf('店面') ?? -1;
+      expect(storeColumn).toBeGreaterThanOrEqual(0);
+      expect(exported.rows.slice(1).map((record) => record[storeColumn]).sort()).toEqual([
+        '测试-勿用 门店A', '测试-勿用 门店A', '测试-勿用 门店A', '测试-勿用 门店B',
+      ]);
+    } finally {
+      await switchWork(adminToken, { mode: 'STORE', storeId: storeA });
+    }
+  });
+
   it('R2 公司财务切到单店后列表和计数不含他店', async () => {
     await switchWork(r2Token, { mode: 'COMPANY' });
     const both = await list(r2Token, { keyword: moneyName });
@@ -656,6 +704,31 @@ describe('全房通租客合同列表', () => {
     expect(counts.json.data.allCount).toBe(own.json.meta.pagination.total);
     const other = await req('GET', `/api/v1/contracts/${paperId}`, { token: r4Token });
     expect(other.status).toBe(404);
+  });
+
+  it('多店筛选不扩大工作范围或房间可见范围，拒绝非法 ID', async () => {
+    await switchWork(r2Token, { mode: 'STORE', storeId: storeA });
+    const stores = [storeA, storeB];
+    const [unfiltered, mixed, otherStore, ownRows, forged, invalid] = await Promise.all([
+      list(r3Token, {}),
+      list(r3Token, {}, stores),
+      list(r3Token, {}, [storeB]),
+      list(r4Token, {}, stores),
+      list(r2Token, {}, stores),
+      list(r3Token, {}, [storeA, 'not-a-store-id']),
+    ]);
+    for (const result of [unfiltered, mixed, otherStore, ownRows, forged]) expectOk(result, 200);
+    expect(idsOf(unfiltered).sort()).toEqual([moneyId, paperId, v1Id].sort());
+    expect(unfiltered.json.meta.pagination.total).toBe(3);
+    expect(idsOf(mixed)).toEqual(idsOf(unfiltered));
+    expect(mixed.json.meta.pagination.total).toBe(unfiltered.json.meta.pagination.total);
+    expect(idsOf(otherStore)).toEqual([]);
+    expect(otherStore.json.meta.pagination.total).toBe(0);
+    expect(idsOf(ownRows)).toEqual([moneyId]);
+    expect(ownRows.json.meta.pagination.total).toBe(1);
+    expect(idsOf(forged)).toEqual(idsOf(unfiltered));
+    expect(forged.json.meta.pagination.total).toBe(unfiltered.json.meta.pagination.total);
+    expect(invalid.status).toBe(400);
   });
 
   it('R6 无租金押金权限时列表和导出是 ***，详情是 null，期限仍可见', async () => {

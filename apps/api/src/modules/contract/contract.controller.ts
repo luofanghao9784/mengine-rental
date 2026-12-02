@@ -23,7 +23,7 @@ import {
 import { sendExcelReply } from '../../common/excel.util';
 import { paginated } from '../../common/http-envelope';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
-import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
+import { ParseOptionalUuidPipe, UUID_REGEX, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { ContractService } from './contract.service';
 
 const FlexibleContractBodySchema = z.object({}).passthrough();
@@ -76,6 +76,11 @@ const MergeContractGatesRequestSchema = z
 
 const emptyQueryToUndefined = (value: unknown) => (value === '' || value === undefined ? undefined : value);
 
+const ContractStoreIdsQuerySchema = z.preprocess(
+  (value) => typeof value === 'string' ? [value] : value,
+  z.array(z.string().trim().toLowerCase().regex(UUID_REGEX)).nonempty().optional(),
+);
+
 const TemplateListQuerySchema = z.object({
   businessType: z.preprocess(emptyQueryToUndefined, BusinessTypeSchema.optional()),
   rentType: z.preprocess(emptyQueryToUndefined, RentTypeSchema.optional()),
@@ -101,6 +106,7 @@ export class ContractController {
     @Query('contractType') contractType?: string,
     @Query('contractNature') contractNature?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('storeIds', new ZodValidationPipe(ContractStoreIdsQuerySchema)) storeIds?: string[],
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('dateType') dateType?: string,
@@ -125,6 +131,7 @@ export class ContractController {
         contractType,
         contractNature,
         storeId,
+        storeIds,
         startDate,
         endDate,
         dateType,
@@ -154,6 +161,7 @@ export class ContractController {
     @Query('contractType') contractType?: string,
     @Query('contractNature') contractNature?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
+    @Query('storeIds', new ZodValidationPipe(ContractStoreIdsQuerySchema)) storeIds?: string[],
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
     @Query('dateType') dateType?: string,
@@ -172,6 +180,7 @@ export class ContractController {
       contractType,
       contractNature,
       storeId,
+      storeIds,
       startDate,
       endDate,
       dateType,
