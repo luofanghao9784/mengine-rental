@@ -10,6 +10,7 @@ import { normalizeMoneyInput } from '@/lib/format';
 import { buildBatchSalesmanBody } from './reserve-housing-requests';
 import type { ReserveCustomerScopeTab } from './reserve-customer-columns';
 import type { ReserveCustomerRow } from './crm-types';
+import type { ReserveCustomerMoreFilters } from './reserve-customer-more-filters';
 
 export { buildBatchSalesmanBody };
 
@@ -29,6 +30,9 @@ export interface ReserveCustomerQftListQueryInput {
   clientSurname: string;
   /** 更多筛选「联系方式」里的号码；接口仅对超管按完整号码精确命中。 */
   phone?: string;
+  moreFilters?: ReserveCustomerMoreFilters;
+  page?: number;
+  pageSize?: number;
 }
 
 /**
@@ -36,7 +40,7 @@ export interface ReserveCustomerQftListQueryInput {
  * 「我的客源」= 业务员或跟进人是当前用户（onlyMine），不限求租 / 求购。
  */
 export function buildReserveCustomerQftListQuery(input: ReserveCustomerQftListQueryInput): string {
-  const p = new URLSearchParams({ pageSize: '100' });
+  const p = new URLSearchParams({ pageSize: String(input.pageSize ?? 100) });
   if (input.scopeTab === 'MINE') p.set('onlyMine', 'true');
   else p.set('demandKind', input.scopeTab);
   if (input.storeId) p.set('storeId', input.storeId);
@@ -45,16 +49,23 @@ export function buildReserveCustomerQftListQuery(input: ReserveCustomerQftListQu
   if (input.clientState) p.set('clientState', input.clientState);
   if (input.clientSurname.trim()) p.set('clientSurname', input.clientSurname.trim());
   if (input.phone) p.set('phone', input.phone);
+  for (const [key, value] of Object.entries(input.moreFilters ?? {})) {
+    if (value) p.set(key, value);
+  }
+  if (input.page !== undefined) {
+    p.set('page', String(input.page));
+    p.set('withSummary', 'true');
+  }
   return p.toString();
 }
 
-/**
- * 导出查询串：在列表查询基础上带上当前可见行 ID（含更多筛选后的结果），
- * 后端再按权限作用域取交集，避免导出未在当前列表可见的集合。
- */
-export function buildReserveCustomerExportQuery(listQuery: string, visibleIds: string[]): string {
+/** 复用全部列表筛选；导出不带分页、列表小计或行 ID。 */
+export function buildReserveCustomerExportQuery(listQuery: string): string {
   const p = new URLSearchParams(listQuery);
-  p.set('ids', visibleIds.join(','));
+  p.delete('page');
+  p.delete('pageSize');
+  p.delete('withSummary');
+  p.delete('ids');
   return p.toString();
 }
 

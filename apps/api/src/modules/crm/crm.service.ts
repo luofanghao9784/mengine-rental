@@ -31,6 +31,7 @@ import {
   reserveCustomerUpdateHasForbiddenStorage,
   UNSUPPORTED_PHONE_UPDATE_MESSAGE,
   type CreateReserveCustomerRequest,
+  type ReserveCustomerListSummary,
   type ReserveHousingBatchTransferFilters,
   type ReserveHousingQftFields,
   type UpdateReserveCustomerRequest,
@@ -81,6 +82,11 @@ import {
   lockReserveCustomerTransfer,
   reserveCustomerTransferOptions,
 } from './reserve-customer-transfer';
+import {
+  reserveCustomerMoreFilterConditions,
+  reserveCustomerNotFollowedCondition,
+  type ReserveCustomerMoreFilterQuery,
+} from './reserve-customer-filters';
 
 function reserveCustomerPhone(raw: string, value = normalizeReserveCustomerStorageCompareValue(raw)) {
   const hash = hmacBlindIndex(value);
@@ -320,7 +326,7 @@ export const RESERVE_HOUSING_EXPORT_HEADERS = [
   '房源状态',
 ] as const;
 
-export interface ReserveCustomerListFilters {
+export interface ReserveCustomerListFilters extends ReserveCustomerMoreFilterQuery {
   demandKind?: string;
   purposeCode?: string;
   groupId?: string;
@@ -333,9 +339,13 @@ export interface ReserveCustomerListFilters {
   demandTypeCode?: string;
   salesmanMemberId?: string;
   storeId?: string;
-  /** 导出时只导出当前列表可见行；undefined 表示不按 ID 限制，空数组表示无可见行。 */
-  ids?: string[];
 }
+
+const RESERVE_CUSTOMER_ORDER = [
+  { createdAt: 'desc' },
+  { id: 'desc' },
+] satisfies Prisma.ReserveCustomerOrderByWithRelationInput[];
+const RESERVE_CUSTOMER_EXPORT_LIMIT = 5000;
 
 interface BatchTransferWorkScopeSnapshot {
   mode: string;
@@ -2295,11 +2305,11 @@ export class CrmService {
       ...(filters.clientState ? [{ clientState: filters.clientState }] : []),
       ...(filters.urgencyLevel ? [{ urgencyLevel: filters.urgencyLevel }] : []),
       ...(filters.demandTypeCode ? [{ demandTypeCode: filters.demandTypeCode }] : []),
-      ...(filters.ids !== undefined ? [{ id: { in: filters.ids } }] : []),
       ...(filters.salesmanMemberId ? [{ salesmanMemberId: filters.salesmanMemberId }] : []),
       ...(filters.onlyMine
         ? [{ OR: [{ salesmanMemberId: tenant.memberId }, { followerMemberId: tenant.memberId }] }]
         : []),
+      ...reserveCustomerMoreFilterConditions(filters),
     ];
   }
 
@@ -2369,8 +2379,17 @@ export class CrmService {
     };
   }
 
-  private async buildReserveCustomerWhere(tx: Prisma.TransactionClient, tenant: TenantContext, filters: ReserveCustomerListFilters) {
+  private async buildReserveCustomerWhere(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    filters: ReserveCustomerListFilters,
+    listIds?: string[],
+  ) {
     const conditions = [buildReserveCustomerScopeWhere(tenant), ...this.buildReserveCustomerFilterConditions(tenant, filters)];
+    if (listIds !== undefined) conditions.push({ id: { in: listIds } });
+    if (filters.followUpCycle === '未跟进') {
+      conditions.push(await reserveCustomerNotFollowedCondition(tx, tenant.companyId));
+    }
     const surname = normalizeReserveCustomerStorageCompareValue(filters.clientSurname ?? '');
     if (surname) {
       // contains 使用 SQL LIKE。先按有序字面字符缩小范围，再用与写入相同的规范化精确核对旧姓氏。
@@ -2420,106 +2439,132 @@ export class CrmService {
     });
   }
 
-  async listReserveCustomers(tenant: TenantContext, filters: ReserveCustomerListFilters, page = 1, pageSize = 20) {
+  async listReserveCustomers(
+    tenant: TenantContext,
+    filters: ReserveCustomerListFilters,
+    page = 1,
+    pageSize = 20,
+    options?: { ids?: string[]; withSummary?: boolean },
+  ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const where = await this.buildReserveCustomerWhere(tx, tenant, filters);
+      const where = await this.buildReserveCustomerWhere(tx, tenant, filters, options?.ids);
 
-      const [items, total] = await Promise.all([
+      const [items, counts] = await Promise.all([
         tx.reserveCustomer.findMany({
           where,
           include: { store: { select: { storeName: true } } },
-          orderBy: { createdAt: 'desc' },
+          orderBy: RESERVE_CUSTOMER_ORDER,
           skip: (page - 1) * pageSize,
           take: pageSize,
         }),
-        tx.reserveCustomer.count({ where }),
+        options?.withSummary
+          ? tx.reserveCustomer.groupBy({
+            by: ['publicOrPrivate', 'urgencyLevel', 'clientState'],
+            where,
+            _count: { _all: true },
+          })
+          : tx.reserveCustomer.count({ where }),
       ]);
 
       const memberName = await this.loadMemberNames(
         tx,
         items.flatMap((c) => [c.createdByMemberId, c.salesmanMemberId]),
       );
-      return { items: items.map((c) => this.serializeReserveCustomerRow(c, memberName)), total };
-    });
+      const rows = items.map((c) => this.serializeReserveCustomerRow(c, memberName));
+      if (typeof counts === 'number') return { items: rows, total: counts };
+
+      const summary: ReserveCustomerListSummary = { privateCount: 0, publicCount: 0, urgentCount: 0, bookedCount: 0 };
+      for (const group of counts) {
+        const count = group._count._all;
+        if (group.publicOrPrivate === 1) summary.privateCount += count;
+        else summary.publicCount += count;
+        if (group.urgencyLevel === 'HIGH') summary.urgentCount += count;
+        if (group.clientState === 'BOOKED') summary.bookedCount += count;
+      }
+      return { items: rows, total: summary.privateCount + summary.publicCount, summary };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   /** 导出与列表同口径：同一套作用域、同一套筛选、不含电话（含掩码）。 */
-  async exportReserveCustomersXlsx(tenant: TenantContext, filters: ReserveCustomerListFilters): Promise<Buffer> {
-    return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const rows = await tx.reserveCustomer.findMany({
+  async exportReserveCustomersXlsx(tenant: TenantContext, filters: ReserveCustomerListFilters) {
+    const { rows, memberName, truncated } = await this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const matches = await tx.reserveCustomer.findMany({
         where: await this.buildReserveCustomerWhere(tx, tenant, filters),
         include: { store: { select: { storeName: true } } },
-        orderBy: { createdAt: 'desc' },
-        take: 5000,
+        orderBy: RESERVE_CUSTOMER_ORDER,
+        take: RESERVE_CUSTOMER_EXPORT_LIMIT + 1,
       });
+      const rows = matches.slice(0, RESERVE_CUSTOMER_EXPORT_LIMIT);
       const memberName = await this.loadMemberNames(
         tx,
         rows.flatMap((c) => [c.createdByMemberId, c.salesmanMemberId]),
       );
+      return { rows, memberName, truncated: matches.length > RESERVE_CUSTOMER_EXPORT_LIMIT };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
-      const buyExport = filters.demandKind === 'BUY';
-      /** 凡未指定 demandKind，结果集可能含求购行：列头不带单位，单元格按行标注元 / 万元。 */
-      const mixedExport = !filters.demandKind;
-      const matrix: Array<Array<string | number>> = rows.map((c) => {
-        const row = this.serializeReserveCustomerRow(c, memberName);
-        const urgencyLabel = row.urgencyLevel
-          ? CrmService.RESERVE_CUSTOMER_URGENCY_LABEL[row.urgencyLevel] ?? row.urgencyLevel
-          : '';
-        const stateLabel = CrmService.RESERVE_CUSTOMER_STATE_LABEL[row.clientState] ?? row.clientState;
-        const moneyRange = CrmService.formatRange(c.minMoney, c.maxMoney);
-        const moneyCell = mixedExport && moneyRange
-          ? `${moneyRange} ${c.demandKind === 'BUY' ? '万元' : '元'}`
-          : moneyRange;
-        if (buyExport) {
-          return [
-            row.storeName,
-            row.clientSurname,
-            row.seekRentAddress ?? '',
-            row.layoutLabel,
-            row.buyHouseTypeLabel ?? '',
-            CrmService.formatRange(c.minArea, c.maxArea),
-            CrmService.formatRange(c.minMoney, c.maxMoney),
-            row.sourceChannelLabel,
-            row.purposeLabel,
-            row.salesmanName ?? '',
-            urgencyLabel,
-            row.paymentMethod ?? '',
-            row.followUpCount,
-            stateLabel,
-            row.createdByName ?? '',
-            formatReserveCustomerShanghaiDate(row.createdAt),
-          ];
-        }
+    const buyExport = filters.demandKind === 'BUY';
+    /** 凡未指定 demandKind，结果集可能含求购行：列头不带单位，单元格按行标注元 / 万元。 */
+    const mixedExport = !filters.demandKind;
+    const matrix: Array<Array<string | number>> = rows.map((c) => {
+      const row = this.serializeReserveCustomerRow(c, memberName);
+      const urgencyLabel = row.urgencyLevel
+        ? CrmService.RESERVE_CUSTOMER_URGENCY_LABEL[row.urgencyLevel] ?? row.urgencyLevel
+        : '';
+      const stateLabel = CrmService.RESERVE_CUSTOMER_STATE_LABEL[row.clientState] ?? row.clientState;
+      const moneyRange = CrmService.formatRange(c.minMoney, c.maxMoney);
+      const moneyCell = mixedExport && moneyRange
+        ? `${moneyRange} ${c.demandKind === 'BUY' ? '万元' : '元'}`
+        : moneyRange;
+      if (buyExport) {
         return [
           row.storeName,
           row.clientSurname,
           row.seekRentAddress ?? '',
-          row.rentTypeLabel,
           row.layoutLabel,
+          row.buyHouseTypeLabel ?? '',
           CrmService.formatRange(c.minArea, c.maxArea),
-          moneyCell,
+          moneyRange,
           row.sourceChannelLabel,
           row.purposeLabel,
           row.salesmanName ?? '',
           urgencyLabel,
+          row.paymentMethod ?? '',
           row.followUpCount,
           stateLabel,
-          row.dataSource,
           row.createdByName ?? '',
           formatReserveCustomerShanghaiDate(row.createdAt),
         ];
-      });
-      return buildQftExcelBuffer(
-        [
-          ...(buyExport
-            ? RESERVE_CUSTOMER_BUY_EXPORT_HEADERS
-            : mixedExport
-              ? RESERVE_CUSTOMER_MIXED_EXPORT_HEADERS
-              : RESERVE_CUSTOMER_EXPORT_HEADERS),
-        ],
-        matrix,
-      );
+      }
+      return [
+        row.storeName,
+        row.clientSurname,
+        row.seekRentAddress ?? '',
+        row.rentTypeLabel,
+        row.layoutLabel,
+        CrmService.formatRange(c.minArea, c.maxArea),
+        moneyCell,
+        row.sourceChannelLabel,
+        row.purposeLabel,
+        row.salesmanName ?? '',
+        urgencyLabel,
+        row.followUpCount,
+        stateLabel,
+        row.dataSource,
+        row.createdByName ?? '',
+        formatReserveCustomerShanghaiDate(row.createdAt),
+      ];
     });
+    const buffer = buildQftExcelBuffer(
+      [
+        ...(buyExport
+          ? RESERVE_CUSTOMER_BUY_EXPORT_HEADERS
+          : mixedExport
+            ? RESERVE_CUSTOMER_MIXED_EXPORT_HEADERS
+            : RESERVE_CUSTOMER_EXPORT_HEADERS),
+      ],
+      matrix,
+    );
+    return { buffer, exportedCount: matrix.length, truncated };
   }
 
   /**

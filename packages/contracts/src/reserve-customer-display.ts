@@ -11,6 +11,60 @@ export const RESERVE_CUSTOMER_PENDING_COLLECT_LABEL = '待采集';
 
 export const RESERVE_CUSTOMER_SOURCE_ALL_LABEL = '全部';
 
+/** 求租以元、求购以万元；混合列表按档位对应的客源类型匹配。 */
+export const RESERVE_CUSTOMER_RENT_PRICE_FILTER_OPTIONS = [
+  '1000以下', '1000-2000', '2000-5000', '5000-10000', '10000-20000', '20000以上',
+] as const;
+
+export const RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS = [
+  '50以下', '50-100', '100-150', '150-200', '200-300', '300以上',
+] as const;
+
+export function reserveCustomerPriceBandKind(label: string): 'RENT' | 'BUY' | null {
+  const text = label.trim();
+  if ((RESERVE_CUSTOMER_BUY_PRICE_FILTER_OPTIONS as readonly string[]).includes(text)) return 'BUY';
+  if ((RESERVE_CUSTOMER_RENT_PRICE_FILTER_OPTIONS as readonly string[]).includes(text)) return 'RENT';
+  return null;
+}
+
+/** 面积、价格筛选档位是闭区间，空档位或未识别的值不筛。 */
+export function parseReserveCustomerBand(label: string): { min: number; max: number } | null {
+  const text = label.trim();
+  const bound = text.match(/^(\d+(?:\.\d+)?)(以下|以上)$/);
+  if (bound) {
+    const amount = Number(bound[1]);
+    if (!Number.isFinite(amount)) return null;
+    return bound[2] === '以下' ? { min: 0, max: amount } : { min: amount, max: Number.POSITIVE_INFINITY };
+  }
+  const bounds = text.match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/);
+  if (bounds) {
+    const min = Number(bounds[1]);
+    const max = Number(bounds[2]);
+    if (Number.isFinite(min) && Number.isFinite(max)) return { min, max };
+  }
+  return null;
+}
+
+/** 已跟进按经过的整天数分档；「未跟进」单独按零条记录判断。 */
+export const RESERVE_CUSTOMER_FOLLOW_UP_DAYS: ReadonlyMap<string, readonly [number, number]> = new Map([
+  ['0-7天', [0, 7]],
+  ['8-15天', [8, 15]],
+  ['16-20天', [16, 20]],
+  ['21-30天', [21, 30]],
+  ['31-50天', [31, 50]],
+  ['50天以上', [51, Infinity]],
+]);
+
+export interface ReserveCustomerListSummary {
+  privateCount: number;
+  publicCount: number;
+  urgentCount: number;
+  bookedCount: number;
+}
+
+export const RESERVE_CUSTOMER_EXPORT_COUNT_HEADER = 'X-Exported-Count';
+export const RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER = 'X-Export-Truncated';
+
 /** 旧系统英文客户来源码 → 中文（与 labels.ts 对齐并补种子常用码）。 */
 export const RESERVE_CUSTOMER_LEGACY_SOURCE_LABELS: Record<string, string> = {
   mini_program: '微信小程序',
