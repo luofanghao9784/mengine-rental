@@ -49,6 +49,7 @@ vi.mock('@tanstack/react-query', () => ({
       roomInfo: state.roomInfoMissing
         ? undefined
         : {
+            tenantContract: null,
             basic: {},
             tenant: { tenantNature: 'PERSONAL', tenantName: '张三' },
             billReminder: { nextRentCollectionDate: '—' },
