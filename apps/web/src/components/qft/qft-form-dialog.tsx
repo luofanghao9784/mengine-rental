@@ -1,7 +1,7 @@
 'use client';
 
 import React, { type ReactNode, useEffect, useId, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 import { getFormCloseAction } from './qft-list-interactions';
 
 interface QftFormDialogProps {
@@ -20,6 +20,7 @@ interface QftFormDialogProps {
   closeConfirmMessage?: string;
   closeConfirmContinueLabel?: string;
   closeConfirmDiscardLabel?: string;
+  closeConfirmVariant?: 'warning';
   /** 叠在 dialog 内部的二级弹窗（产权信息、同住人、确认框等） */
   overlays?: ReactNode;
 }
@@ -42,14 +43,17 @@ function QftFormDialogSession({
   closeConfirmMessage = '关闭后，本次填写的内容将丢失。',
   closeConfirmContinueLabel = '继续编辑',
   closeConfirmDiscardLabel = '放弃更改',
+  closeConfirmVariant,
   overlays,
 }: QftFormDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const continueRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const confirmTitleId = useId();
+  const confirmMessageId = useId();
   const lastFocusRef = useRef<HTMLElement | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const warningConfirm = closeConfirmVariant === 'warning';
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -82,6 +86,7 @@ function QftFormDialogSession({
     <dialog
       ref={dialogRef}
       aria-labelledby={confirming ? confirmTitleId : titleId}
+      aria-describedby={confirming && warningConfirm ? confirmMessageId : undefined}
       onCancel={(event) => {
         event.preventDefault();
         if (confirming) setConfirming(false);
@@ -107,12 +112,28 @@ function QftFormDialogSession({
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">{children}</div>
           {actions && <footer className="flex shrink-0 justify-end gap-2 border-t border-[var(--mw-border)] px-5 py-3">{actions(requestClose)}</footer>}
         </div>
-        {overlays}
+        {warningConfirm ? <div inert={confirming}>{overlays}</div> : overlays}
         {confirming && (
-          <div className="absolute inset-0 grid place-items-center bg-[#191b2e]/30 p-4">
-            <div className="mw-card w-full max-w-md space-y-3 bg-white p-5">
-              <h3 id={confirmTitleId} className="font-semibold">{closeConfirmTitle}</h3>
-              <p className="text-sm text-[var(--mw-ink-2)]">{closeConfirmMessage}</p>
+          <div className={`absolute inset-0 grid place-items-center bg-[#191b2e]/30 p-4${warningConfirm ? ' z-50' : ''}`}>
+            <div className={`mw-card w-full max-w-md space-y-3 bg-white p-5${warningConfirm ? ' relative' : ''}`}>
+              <h3 id={confirmTitleId} className={`font-semibold${warningConfirm ? ' pr-8' : ''}`}>{closeConfirmTitle}</h3>
+              {warningConfirm && (
+                <button
+                  type="button"
+                  aria-label="关闭确认提示"
+                  onClick={() => setConfirming(false)}
+                  className="absolute right-4 top-4 !m-0 rounded-lg p-1 hover:bg-[var(--mw-canvas)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+              <p
+                id={warningConfirm ? confirmMessageId : undefined}
+                className={`text-sm text-[var(--mw-ink-2)]${warningConfirm ? ' flex items-center gap-2' : ''}`}
+              >
+                {warningConfirm && <AlertTriangle aria-hidden="true" className="h-5 w-5 shrink-0 text-amber-500" />}
+                {closeConfirmMessage}
+              </p>
               <div className="flex justify-end gap-2 text-sm">
                 <button ref={continueRef} type="button" onClick={() => setConfirming(false)} className="mw-btn-secondary px-3 py-1.5">{closeConfirmContinueLabel}</button>
                 <button type="button" disabled={busy} onClick={onClose} className="mw-btn-primary px-3 py-1.5 disabled:opacity-40">{closeConfirmDiscardLabel}</button>
