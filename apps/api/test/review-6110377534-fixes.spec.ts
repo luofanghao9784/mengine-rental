@@ -9,7 +9,7 @@ import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { encryptPii, hashPassword, hmacBlindIndex, NEW_CONTRACT_LIFECYCLE_VERSION } from '@mengine/domain-rules';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../src/app.module';
 import { resolveTenantFromBearer } from '../src/common/resolve-tenant-bearer';
 import { FinanceService } from '../src/modules/finance/finance.service';
@@ -811,6 +811,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       },
     } satisfies Prisma.BusinessRuleConfigWhereUniqueInput;
     let originalGates: Prisma.JsonValue;
+    const couponFixtures: Array<{ roomId: string; housingId?: string }> = [];
 
     beforeAll(async () => {
       await selectWorkContext({ mode: 'STORE', storeId: storeA });
@@ -836,11 +837,50 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       }
     });
 
+    afterEach(async () => {
+      if (!couponFixtures.length) return;
+      const fixtures = couponFixtures.splice(0);
+      const roomIds = { in: fixtures.map(({ roomId }) => roomId) };
+      const housingIds = fixtures.flatMap(({ housingId }) => housingId ? [housingId] : []);
+      // API spec 共用数据库，退房后留下的空置房也会进入后续工作台统计。
+      await prisma.withTenant(companyId, async (tx) => {
+        const contracts = await tx.contractTreaty.findMany({ where: { roomId: roomIds }, select: { id: true } });
+        const contractIds = { in: contracts.map(({ id }) => id) };
+        const bills = await tx.financeBill.findMany({
+          where: { OR: [{ roomId: roomIds }, { contractId: contractIds }] },
+          select: { id: true },
+        });
+        const billIds = { in: bills.map(({ id }) => id) };
+        await tx.approvalInstance.deleteMany({
+          where: { OR: [
+            { bizEntityType: 'FinanceBill', bizEntityId: billIds },
+            { bizEntityType: 'ContractTreaty', bizEntityId: contractIds },
+            { bizEntityType: 'Room', bizEntityId: roomIds },
+          ] },
+        });
+        await tx.financeFlowRecord.deleteMany({
+          where: { allocations: { some: { billId: billIds }, every: { billId: billIds } } },
+        });
+        await tx.financeFlowAllocation.deleteMany({ where: { billId: billIds } });
+        await tx.financeBill.deleteMany({ where: { id: billIds } });
+        await tx.room.updateMany({ where: { id: roomIds }, data: { activeContractId: null } });
+        await tx.contractTreaty.deleteMany({ where: { id: contractIds } });
+        await tx.room.deleteMany({ where: { id: roomIds } });
+        await tx.housing.deleteMany({ where: { id: { in: housingIds } } });
+      });
+    });
+
     function createRoom(code: string, leaseState: 'RESERVED' | 'VACANT' = 'VACANT') {
       return prisma.withTenant(companyId, (tx) => tx.room.create({
         data: { companyId, storeId: storeA, housingId: housingA, businessType: 'WHOLE',
           houseCode: `${tag}-${code}`, roomNumber: code, pricingAmount: '2800.00', leaseState },
       }));
+    }
+
+    async function createCouponRoom(code: string) {
+      const room = await createRoom(code);
+      couponFixtures.push({ roomId: room.id });
+      return room;
     }
 
     function createCouponContract(roomId: string, code: string, housingId = housingA, storeId = storeA) {
@@ -880,7 +920,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     }
 
     it('同一账单的两张 10 元券并发通过，欠款从 100 元减到 80 元', async () => {
-      const room = await createRoom('COUPON-DUP');
+      const room = await createCouponRoom('COUPON-DUP');
       const contractId = await createCouponContract(room.id, 'COUPON-DUP');
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
@@ -993,7 +1033,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     }
 
     async function createCouponBill(code: string) {
-      const room = await createRoom(code);
+      const room = await createCouponRoom(code);
       const contractId = await createCouponContract(room.id, code);
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
@@ -1181,7 +1221,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(saved.other.auditStatus).toBe(mode === 'single' ? 'PENDING' : 'CANCELLED');
     });
   async function createMultiItemCouponBill(code: string) {
-      const room = await createRoom(code);
+      const room = await createCouponRoom(code);
       const contractId = await createCouponContract(room.id, code);
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
@@ -1306,7 +1346,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     });
 
     it('手工建账明细原额未扣券时，收款分摊仍按扣券后应收计算', async () => {
-      const room = await createRoom('COUPON-ALLOC-GROSS');
+      const room = await createCouponRoom('COUPON-ALLOC-GROSS');
       const bill = await prisma.withTenant(companyId, async (tx) => {
         const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
         const tradeDate = new Date('2033-02-01');
@@ -1353,7 +1393,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     ) {
       let roomId = extra?.roomId;
       if (!roomId) {
-        const room = await createRoom(code);
+        const room = await createCouponRoom(code);
         roomId = room.id;
       }
       const storeId = extra?.storeId ?? storeA;
@@ -1421,7 +1461,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     }
 
     it('退房待审期间不能批准现金券，退房通过后按未改动的 100 元欠款结算', async () => {
-      const room = await createRoom('COUPON-CHECKOUT');
+      const room = await createCouponRoom('COUPON-CHECKOUT');
       const previousGates = await prisma.withTenant(companyId, async (tx) => {
         const { rulePayload } = await tx.businessRuleConfig.findUniqueOrThrow({ where: gateWhere });
         await tx.businessRuleConfig.update({
@@ -1501,7 +1541,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     });
 
     it('退房再签入新租客后，待审现金券不能抵扣原租客的到期欠款', async () => {
-      const room = await createRoom('COUPON-NEW-TENANT');
+      const room = await createCouponRoom('COUPON-NEW-TENANT');
       const firstContract = await registerAndSignCouponTenant(room.id, '测试-勿用 甲租客');
       const bill = await loadFirstRentBill(firstContract.id);
       const approvalId = await approveCouponForBill(room.id, bill.id, '甲租客现金券');
@@ -1580,7 +1620,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       { code: 'ZERO', firstCoupon: '100.00', rentDebt: '0.00', receivable: '50.00' },
       { code: 'LIMIT', firstCoupon: '95.00', rentDebt: '5.00', receivable: '55.00' },
     ])('首期租金只剩 $rentDebt 元时，现金券不占用同单 50 元门禁卡押金', async ({ code, firstCoupon, rentDebt, receivable }) => {
-      const room = await createRoom(`COUPON-DEPOSIT-${code}`);
+      const room = await createCouponRoom(`COUPON-DEPOSIT-${code}`);
       const contract = await registerAndSignCouponTenant(room.id, '测试-勿用 门禁卡押金', {
         couponAmount: firstCoupon,
         otherDeposits: [{ costName: '门禁卡押金', costMethod: 1, costMoney: '50.00' }],
@@ -1663,20 +1703,30 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         });
         return { housingId: housing.id, roomId: room.id };
       });
+      couponFixtures.push(transferSetup);
       const { bill } = await createCouponOnlyBill('COUPON-TRANSFER', transferSetup);
       const approvalId = await approveCouponForBill(transferSetup.roomId, bill.id, '转店前现金券');
-      await prisma.withTenant(companyId, (tx) => tx.storeFront.update({
-        where: { id: storeB }, data: { houseCodePrefix: `${tag}B` },
-      }));
-
-      const transfer = await request('POST', '/housings/transfer-store', {
-        transferType: 1,
-        businessType: 'WHOLE',
-        beforeStoreId: storeA,
-        afterStoreId: storeB,
-        housingIds: [transferSetup.housingId],
+      const originalPrefix = await prisma.withTenant(companyId, async (tx) => {
+        const { houseCodePrefix } = await tx.storeFront.findUniqueOrThrow({
+          where: { id: storeB }, select: { houseCodePrefix: true },
+        });
+        await tx.storeFront.update({ where: { id: storeB }, data: { houseCodePrefix: `${tag}B` } });
+        return houseCodePrefix;
       });
-      expect(transfer.status).toBe(200);
+      try {
+        const transfer = await request('POST', '/housings/transfer-store', {
+          transferType: 1,
+          businessType: 'WHOLE',
+          beforeStoreId: storeA,
+          afterStoreId: storeB,
+          housingIds: [transferSetup.housingId],
+        });
+        expect(transfer.status).toBe(200);
+      } finally {
+        await prisma.withTenant(companyId, (tx) => tx.storeFront.update({
+          where: { id: storeB }, data: { houseCodePrefix: originalPrefix },
+        }));
+      }
       await selectWorkContext({ mode: 'STORE', storeId: storeA });
 
       const decision = await decide(approvalId);
@@ -1694,7 +1744,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     });
 
     it('抵券批准遵守目标账单合同的租前审核限制', async () => {
-      const room = await createRoom('COUPON-AUDIT');
+      const room = await createCouponRoom('COUPON-AUDIT');
       const contract = await prisma.withTenant(companyId, async (tx) => {
         const created = await tx.contractTreaty.create({ data: {
           companyId,
