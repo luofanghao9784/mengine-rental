@@ -14,6 +14,9 @@ function randomMobile(): string {
   return `138${suffix}`;
 }
 
+// 年龄校验以合同开始日为 referenceDate，身份证生日必须相对同一天生成。
+const CONTRACT_START_2026_12_01 = new Date('2026-12-01T00:00:00Z');
+
 function extractItems(data: unknown): Array<Record<string, any>> {
   if (Array.isArray(data)) return data as Array<Record<string, any>>;
   if (data && typeof data === 'object' && Array.isArray((data as Record<string, unknown>).items)) {
@@ -331,7 +334,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('冻结拦截'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(24, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(24, 'M', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2027-11-30',
         rentPrice: '2800.00',
@@ -361,7 +364,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('解冻可签'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(24, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(24, 'M', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2027-11-30',
         rentPrice: '2800.00',
@@ -386,7 +389,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
           counterpartyName: uniqueTag('在租原租客'),
           counterpartyPhone: randomMobile(),
           counterpartyIdType: 'ID_CARD',
-          counterpartyIdNumber: generateChineseIdCard(28, 'F'),
+          counterpartyIdNumber: generateChineseIdCard(28, 'F', CONTRACT_START_2026_12_01),
           contractStart: '2026-12-01',
           contractEnd: '2027-11-30',
           rentPrice: '3200.00',
@@ -418,7 +421,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('退房审批拦截'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(28, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(28, 'M', new Date('2026-12-21T00:00:00Z')),
         contractStart: '2026-12-21',
         contractEnd: '2027-12-20',
         rentPrice: '3200.00',
@@ -486,9 +489,9 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag(`年龄${age}`),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(age, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(age, 'M', CONTRACT_START_2026_12_01),
         identityType: 'ID_CARD',
-        idCard: generateChineseIdCard(age, 'M'),
+        idCard: generateChineseIdCard(age, 'M', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2027-11-30',
         rentPrice: '2600.00',
@@ -533,7 +536,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('超期费用'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(25, 'F'),
+        counterpartyIdNumber: generateChineseIdCard(25, 'F', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2027-02-28',
         limitYear: 0,
@@ -568,7 +571,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('完善锁定'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(27, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(27, 'M', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2027-11-30',
         rentPrice: '2900.00',
@@ -659,7 +662,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('同住人边界'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(26, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(26, 'M', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2027-05-31',
         rentPrice: '2800.00',
@@ -686,7 +689,7 @@ describe('Tier 2 Boundaries — F6–F8 Landlord/Tenant Registration & Property 
         counterpartyName: uniqueTag('超托管期'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(26, 'F'),
+        counterpartyIdNumber: generateChineseIdCard(26, 'F', CONTRACT_START_2026_12_01),
         contractStart: '2026-12-01',
         contractEnd: '2028-11-30',
         alignLandlord: false,

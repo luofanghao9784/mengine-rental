@@ -76,7 +76,7 @@ describe('Tier 1 — F1: Helper Staff Field & RBAC Field Masking (6 tests)', () 
     const { client } = await clientFor('adminAlpha');
     const { housing, primaryRoom } = await createTempHousingAndRoom(client, tracker);
 
-    const idCard = generateChineseIdCard(26, 'F');
+    const idCard = generateChineseIdCard(26, 'F', new Date('2026-12-01T00:00:00Z'));
     const contractRes = await client.post<Record<string, any>>('/api/v1/contracts', {
       rentType: 'TENANT_RECEIVABLE',
       businessType: 'WHOLE',
@@ -232,7 +232,7 @@ describe('Tier 1 — F1: Helper Staff Field & RBAC Field Masking (6 tests)', () 
       counterpartyName: `脱敏测试租客_${uniqueTag('M')}`,
       counterpartyPhone: randomMobile(),
       counterpartyIdType: 'ID_CARD',
-      counterpartyIdNumber: generateChineseIdCard(24, 'M'),
+      counterpartyIdNumber: generateChineseIdCard(24, 'M', new Date('2026-12-01T00:00:00Z')),
       contractStart: '2026-12-01',
       contractEnd: '2027-11-30',
       rentPrice: '2800.00',
@@ -394,7 +394,7 @@ describe('Tier 1 — F2: Takeover vs Lease-Out Role Split & Data Scope (6 tests)
       counterpartyName: `收房房东_${uniqueTag('L')}`,
       counterpartyPhone: randomMobile(),
       counterpartyIdType: 'ID_CARD',
-      counterpartyIdNumber: generateChineseIdCard(40, 'M'),
+      counterpartyIdNumber: generateChineseIdCard(40, 'M', new Date('2026-11-01T00:00:00Z')),
       contractStart: '2026-11-01',
       contractEnd: '2028-10-31',
       rentPrice: '2200.00',
@@ -416,7 +416,7 @@ describe('Tier 1 — F2: Takeover vs Lease-Out Role Split & Data Scope (6 tests)
       counterpartyName: `出房租客_${uniqueTag('T')}`,
       counterpartyPhone: randomMobile(),
       counterpartyIdType: 'ID_CARD',
-      counterpartyIdNumber: generateChineseIdCard(25, 'F'),
+      counterpartyIdNumber: generateChineseIdCard(25, 'F', new Date('2026-12-01T00:00:00Z')),
       contractStart: '2026-12-01',
       contractEnd: '2027-11-30',
       rentPrice: '2900.00',

@@ -3250,10 +3250,12 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
 
   it('R2 Remediation (Items 9-16): FILED verify gate, RENTAL_DEFAULT age limit, preview-bills giveDays netRent, periodic otherFees fallback, IN_PROGRESS/contract checkout guard, activeHelperName masking, frozen housing VisibleRangePolicy & canonical CoreField keys', async () => {
     const genIdCard = (ageYears: number): string => {
-      const now = new Date();
-      const yyyy = String(now.getUTCFullYear() - ageYears).padStart(4, '0');
-      const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-      const dd = String(now.getUTCDate()).padStart(2, '0');
+      // 年龄校验的 referenceDate 是本用例固定的合同开始日 2026-12-01，
+      // 生日必须相对同一天生成，否则 UTC 日期跨过合同开始日后年龄会少 1 岁。
+      const reference = new Date('2026-12-01T00:00:00Z');
+      const yyyy = String(reference.getUTCFullYear() - ageYears).padStart(4, '0');
+      const mm = String(reference.getUTCMonth() + 1).padStart(2, '0');
+      const dd = String(reference.getUTCDate()).padStart(2, '0');
       const body17 = `310115${yyyy}${mm}${dd}001`;
       const w = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
       const chk = ['1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'];

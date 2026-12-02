@@ -376,7 +376,7 @@ describe('Tier 2 Boundaries — F9–F11 CRM, Operations, IoT & Leasing Submenus
         counterpartyName: uniqueTag('未核验签约'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(25, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(25, 'M', new Date('2026-12-01T00:00:00Z')),
         contractStart: '2026-12-01',
         contractEnd: '2027-11-30',
         rentPrice: '2800.00',
