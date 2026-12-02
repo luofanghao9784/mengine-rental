@@ -14,10 +14,10 @@ export const overdueBillWhere = {
 } satisfies Prisma.FinanceBillWhereInput;
 
 export function carriedBillOverdueFields(tradeDate: Date, debtAmount: DecimalInput, asOf: Date) {
+  // 与核销结清一致：没有剩余欠款时不写逾期字段，保留已发生的逾期历史。
+  if (toDecimal(debtAmount).lte(0)) return null;
   const today = shanghaiContractToday(asOf);
-  const overdueDays = toDecimal(debtAmount).gt(0)
-    ? Math.max(0, (today.getTime() - tradeDate.getTime()) / 86_400_000)
-    : 0;
+  const overdueDays = Math.max(0, (today.getTime() - tradeDate.getTime()) / 86_400_000);
   return { isOverdue: overdueDays > 0, overdueDays };
 }
 

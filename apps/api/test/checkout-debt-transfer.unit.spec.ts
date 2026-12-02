@@ -61,6 +61,6 @@ describe('租客退房欠款结转', () => {
     const afterMidnight = new Date('2026-11-30T16:00:00Z');
     expect(carriedBillOverdueFields(due, '30.00', beforeMidnight)).toEqual({ isOverdue: false, overdueDays: 0 });
     expect(carriedBillOverdueFields(due, '30.00', afterMidnight)).toEqual({ isOverdue: true, overdueDays: 1 });
-    expect(carriedBillOverdueFields(due, '0.00', afterMidnight)).toEqual({ isOverdue: false, overdueDays: 0 });
+    expect(carriedBillOverdueFields(due, '0.00', afterMidnight)).toBeNull();
   });
 });

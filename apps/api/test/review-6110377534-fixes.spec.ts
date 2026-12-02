@@ -1874,12 +1874,10 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(await checkoutExportRows(`bills/export?keyword=${keyword}&quickFilter=OVERDUE`)).toEqual([]);
     });
 
-    it('退房结转 70 元后红冲原单 30 元，只重开原单的这 30 元', async () => {
-      const room = await createCouponRoom('ISSUE220-REVERSAL');
-      const name = `测试-勿用 退房后红冲 ${tag}`;
-      const date = '2026-11-30';
+    async function reopenRentAfterCheckout(roomCode: string, name: string, date: string) {
+      const room = await createCouponRoom(roomCode);
       const contract = await registerAndSignCouponTenant(room.id, name, {
-        leaseEndtime: date, limitYear: 0, limitMonth: 1,
+        leaseStarttime: `${date.slice(0, 7)}-01`, leaseEndtime: date, limitYear: 0, limitMonth: 1,
       });
       const original = await loadFirstRentBill(contract.id);
       const originalRoute = `/finance/bills/${original.id}`;
@@ -1921,12 +1919,18 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(await loadBillWithItems(settlement.id)).toMatchObject({
         realAmount: settlement.realAmount, debtAmount: original.debtAmount.minus('30.00'), version: settlement.version,
       });
+      return { original, originalRoute, settlement, version: reopened.body.data.version as number };
+    }
+
+    it('退房结转 70 元后红冲原单 30 元，只重开原单的这 30 元', async () => {
+      const name = `测试-勿用 退房后红冲 ${tag}`;
+      const { originalRoute, settlement, version } = await reopenRentAfterCheckout('ISSUE220-REVERSAL', name, '2026-11-30');
       const summary = await request('GET', `/finance/bills/balance-summary?keyword=${encodeURIComponent(name)}`);
       expect(summary.status).toBe(200);
       expect(summary.body.data.income).toMatchObject({ pendingRecv: '100.00', received: '0.00' });
 
       const recollected = await request('POST', `${originalRoute}/settle`, {
-        ...payment, version: reopened.body.data.version,
+        ...payment, version,
       });
       expect(recollected.status).toBe(200);
       expect(recollected.body.data.tradeAmount).toBe('30.00');
@@ -2073,6 +2077,65 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(remaining.status).toBe(200);
       expect(remaining.body.data).toMatchObject([{ sourceType: 'CHECKOUT_SETTLEMENT', debtAmount: '70.00' }]);
     });
+
+    it.each([['核销', '改价'], ['改价', '核销']] as const)(
+      '红冲重开的原单昨天到期，今天先%s再%s结清后，已还完统计和导出仍记逾期 1 天',
+      async (first, second) => {
+        const today = shanghaiContractToday(new Date());
+        const checkoutDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 0)).toISOString().slice(0, 10);
+        const name = `测试-勿用 逾期先${first} ${tag}`;
+        const { original, originalRoute, settlement, version } = await reopenRentAfterCheckout(
+          `测试-勿用-220-先${first}`, name, checkoutDate,
+        );
+        const restorePolicy = await allowBillPriceChanges();
+        const now = new Date();
+        const yesterday = new Date(shanghaiContractToday(now).getTime() - 86_400_000).toISOString().slice(0, 10);
+        try {
+          vi.useFakeTimers({ toFake: ['Date'], now });
+          const pastDue = await request('PATCH', originalRoute, { tradeDate: yesterday, version });
+          expect(pastDue.status).toBe(200);
+          expect(pastDue.body.data).toMatchObject({ debtAmount: '30.00', isOverdue: true, overdueDays: 1 });
+          for (const step of [first, second]) {
+            const bill = await loadBillWithItems(original.id);
+            const result = step === '核销'
+              ? await request('POST', `${originalRoute}/settle`, {
+                  ...payment, tradeAmount: '10.00', transactionAt: now.toISOString(), version: bill.version,
+                })
+              : await request('PATCH', originalRoute, { receivableAmount: '10.00', tradeDate: yesterday, version: bill.version });
+            expect(result.status, JSON.stringify(result.body)).toBe(200);
+          }
+        } finally {
+          vi.useRealTimers();
+          await restorePolicy();
+        }
+
+        const keyword = `keyword=${encodeURIComponent(original.billCode)}`;
+        const arrearsQuery = `${keyword}&repaymentFilter=SETTLED&overdueTerm=OVERDUE`;
+        const records = await request('GET', `/finance/arrears-records?${arrearsQuery}`);
+        expect(records.status).toBe(200);
+        expect(records.body.data).toMatchObject({
+          summary: { totalCount: 1, unpaidDebtTotal: '0.00' },
+          items: [{
+            id: original.id, tradeDate: yesterday, repaymentStatus: 'SETTLED', isOverdue: true, overdueDays: 1,
+            receivableAmount: '10.00', realAmount: '10.00', debtAmount: '0.00',
+          }],
+        });
+        expect(await checkoutExportRows(`arrears-records/export?${arrearsQuery}`)).toMatchObject([{
+          姓名: name, 欠款时间: yesterday, 欠款总金额: '10.00', 剩余欠款: '0.00', 还款状态: '已还完',
+        }]);
+        expect(await checkoutExportRows(`bills/export?${keyword}&viewMode=items`)).toMatchObject([{
+          账单编号: original.billCode, 是否逾期: '是', 实收金额: '10.00', 欠款抵扣: '70.00',
+        }]);
+        const currentOverdue = await request('GET', `/finance/bills?${keyword}&quickFilter=OVERDUE`);
+        expect(currentOverdue.status).toBe(200);
+        expect(currentOverdue.body.data).toEqual([]);
+        const remaining = await request('GET', `/finance/bills?keyword=${encodeURIComponent(name)}&quickFilter=PENDING_RECV`);
+        expect(remaining.status).toBe(200);
+        expect(remaining.body.data).toMatchObject([{
+          id: settlement.id, sourceType: 'CHECKOUT_SETTLEMENT', receivableAmount: '70.00', realAmount: '0.00', debtAmount: '70.00',
+        }]);
+      },
+    );
 
     it('同月结转 60 元后，各账单汇总和报表仍计入原单实收 30 元及已抵券 10 元', async () => {
       const today = new Intl.DateTimeFormat('en-CA', {
