@@ -63,4 +63,15 @@ describe('租客退房欠款结转', () => {
     expect(carriedBillOverdueFields(due, '30.00', afterMidnight)).toEqual({ isOverdue: true, overdueDays: 1 });
     expect(carriedBillOverdueFields(due, '0.00', afterMidnight)).toBeNull();
   });
+
+  it('测试-勿用：改期时有待收按编辑日，已结清按末笔有效收款的上海日历日', () => {
+    const due = new Date('2026-11-30T00:00:00Z');
+    const editedAt = new Date('2026-12-04T10:00:00Z');
+    const onTime = { lastReceiptAt: new Date('2026-11-30T15:59:59Z') };
+    const oneDayLate = { lastReceiptAt: new Date('2026-11-30T16:00:00Z') };
+    expect(carriedBillOverdueFields(due, '20.00', editedAt, onTime)).toEqual({ isOverdue: true, overdueDays: 4 });
+    expect(carriedBillOverdueFields(due, '0.00', editedAt, oneDayLate)).toEqual({ isOverdue: true, overdueDays: 1 });
+    expect(carriedBillOverdueFields(due, '0.00', editedAt, onTime)).toEqual({ isOverdue: false, overdueDays: 0 });
+    expect(carriedBillOverdueFields(due, '0.00', editedAt, { lastReceiptAt: null })).toEqual({ isOverdue: false, overdueDays: 0 });
+  });
 });

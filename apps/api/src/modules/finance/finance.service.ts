@@ -43,7 +43,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { carriedBillItemWhere, carriedBillOverdueFields, lockBillBalance, overdueBillWhere, updateBillBalance } from './bill-balance';
+import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt, lockBillBalance, overdueBillWhere, updateBillBalance } from './bill-balance';
 import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
@@ -2026,9 +2026,18 @@ export class FinanceService {
       const debtAfterEdit = amountChanged ? safeDebt : bill.debtAmount;
       const tradeDate = input.tradeDate ? new Date(`${input.tradeDate}T00:00:00Z`) : undefined;
       const hasCarry = bill.items.some((item) => item.arrearsCarryMoney.gt(0));
-      const overdue = hasCarry && (tradeDate || amountChanged) && !bill.isInvalid && bill.billStatus !== 'CANCELLED'
-        ? carriedBillOverdueFields(tradeDate ?? bill.tradeDate, debtAfterEdit, new Date())
-        : null;
+      let overdue = null;
+      if (hasCarry && (tradeDate || amountChanged) && !bill.isInvalid && bill.billStatus !== 'CANCELLED') {
+        let dateChange;
+        if (debtAfterEdit.isZero() && tradeDate && tradeDate.getTime() !== bill.tradeDate.getTime()) {
+          const last = await tx.financeFlowAllocation.findFirst({
+            ...lastCarriedBillReceipt,
+            where: { billId, ...lastCarriedBillReceipt.where },
+          });
+          dateChange = { lastReceiptAt: last?.flow.transactionAt ?? null };
+        }
+        overdue = carriedBillOverdueFields(tradeDate ?? bill.tradeDate, debtAfterEdit, new Date(), dateChange);
+      }
       // 部分结转可能保留 OVERDUE 状态；改期后它与逾期标记必须同时退出逾期筛选。
       const clearsOverdueStatus = bill.billStatus === 'OVERDUE' && overdue?.isOverdue === false;
       const unpaidStatus = clearsOverdueStatus ? 'PENDING' : bill.billStatus;

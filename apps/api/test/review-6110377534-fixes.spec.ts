@@ -2078,7 +2078,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(await checkoutExportRows(`bills/export?keyword=${keyword}&quickFilter=OVERDUE`)).toEqual([]);
     });
 
-    async function reopenRentAfterCheckout(roomCode: string, name: string, date: string) {
+    async function reopenRentAfterCheckout(roomCode: string, name: string, date: string, transactionAt = `${date}T12:00:00.000Z`) {
       const room = await createCouponRoom(roomCode);
       const contract = await registerAndSignCouponTenant(room.id, name, {
         leaseStarttime: `${date.slice(0, 7)}-01`, leaseEndtime: date, limitYear: 0, limitMonth: 1,
@@ -2086,7 +2086,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       const original = await loadFirstRentBill(contract.id);
       const originalRoute = `/finance/bills/${original.id}`;
       const receipt = await request('POST', `${originalRoute}/settle`, {
-        ...payment, transactionAt: `${date}T12:00:00.000Z`, version: original.version,
+        ...payment, transactionAt, version: original.version,
       });
       expect(receipt.status).toBe(200);
       expect(receipt.body.data.tradeAmount).toBe('30.00');
@@ -2340,6 +2340,87 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         }]);
       },
     );
+
+    it.each([
+      { direction: '今天改昨天', late: true },
+      { direction: '昨天改今天', late: false },
+    ])('结转原单今天收 10.00，应收日$direction并降价结清，一次与两次保存的历史相同', async ({ direction, late }) => {
+      const now = new Date();
+      const today = shanghaiContractToday(now);
+      const todayStr = today.toISOString().slice(0, 10);
+      const yesterday = new Date(today.getTime() - 86_400_000).toISOString().slice(0, 10);
+      const checkoutDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 0)).toISOString().slice(0, 10);
+      const due = late ? yesterday : todayStr;
+      const name = `测试-勿用 ${direction} ${tag}`;
+      // 原 30.00 的入账日曾误填为明天；红冲后这条分摊不再代表结清日。
+      const reversedReceiptAt = new Date(today.getTime() + 86_400_000).toISOString();
+
+      const saveAndRead = async (mode: '一次' | '两次') => {
+        const { original, originalRoute, settlement, version } = await reopenRentAfterCheckout(
+          `测试-勿用-${direction}-${mode}`, name, checkoutDate, reversedReceiptAt,
+        );
+        vi.useFakeTimers({ toFake: ['Date'], now });
+        try {
+          const start = await request('PATCH', originalRoute, { tradeDate: late ? todayStr : yesterday, version });
+          expect(start.status).toBe(200);
+          expect(start.body.data).toMatchObject({ debtAmount: '30.00', isOverdue: !late, overdueDays: late ? 0 : 1 });
+          const receipt = await request('POST', `${originalRoute}/settle`, {
+            ...payment, tradeAmount: '10.00', transactionAt: now.toISOString(), version: start.body.data.version,
+          });
+          expect(receipt.status).toBe(200);
+          let editVersion = (await loadBillWithItems(original.id)).version;
+          if (mode === '两次') {
+            const dateOnly = await request('PATCH', originalRoute, { tradeDate: due, version: editVersion });
+            expect(dateOnly.status).toBe(200);
+            editVersion = dateOnly.body.data.version;
+          }
+          const saved = await request('PATCH', originalRoute, { tradeDate: due, receivableAmount: '10.00', version: editVersion });
+          expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+        } finally {
+          vi.useRealTimers();
+        }
+
+        const keyword = `keyword=${encodeURIComponent(original.billCode)}`;
+        const readBucket = async (term: 'OVERDUE' | 'NOT_OVERDUE') => {
+          const query = `${keyword}&repaymentFilter=SETTLED&overdueTerm=${term}`;
+          const records = await request('GET', `/finance/arrears-records?${query}`);
+          expect(records.status).toBe(200);
+          const included = late && term === 'OVERDUE';
+          expect(records.body.data.items).toMatchObject(included ? [{
+            id: original.id, tradeDate: due, repaymentStatus: 'SETTLED', isOverdue: true, overdueDays: 1,
+          }] : []);
+          const rows = await checkoutExportRows(`arrears-records/export?${query}`);
+          expect(rows).toMatchObject(included ? [{
+            姓名: name, 欠款时间: due, 欠款总金额: '10.00', 剩余欠款: '0.00', 还款状态: '已还完',
+          }] : []);
+          return records.body.data.summary;
+        };
+        const rows = await checkoutExportRows(`bills/export?${keyword}&viewMode=items`);
+        expect(rows).toMatchObject([{ 账单编号: original.billCode, 实收金额: '10.00', 欠款抵扣: '70.00' }]);
+        const bill = await loadBillWithItems(original.id);
+        return {
+          tradeDate: bill.tradeDate.toISOString().slice(0, 10), status: bill.billStatus,
+          receivable: bill.receivableAmount.toFixed(2), received: bill.realAmount.toFixed(2), debt: bill.debtAmount.toFixed(2),
+          checkoutDebt: (await loadBillWithItems(settlement.id)).debtAmount.toFixed(2),
+          isOverdue: bill.isOverdue, days: bill.overdueDays, excelOverdue: rows[0]['是否逾期'],
+          overdue: await readBucket('OVERDUE'), notOverdue: await readBucket('NOT_OVERDUE'),
+        };
+      };
+
+      const restorePolicy = await allowBillPriceChanges();
+      try {
+        const separate = await saveAndRead('两次');
+        expect(separate).toEqual({
+          tradeDate: due, status: 'SETTLED', receivable: '10.00', received: '10.00', debt: '0.00', checkoutDebt: '70.00',
+          isOverdue: late, days: late ? 1 : 0, excelOverdue: late ? '是' : '否',
+          overdue: { totalCount: late ? 1 : 0, unpaidDebtTotal: '0.00' },
+          notOverdue: { totalCount: 0, unpaidDebtTotal: '0.00' },
+        });
+        expect(await saveAndRead('一次')).toEqual(separate);
+      } finally {
+        await restorePolicy();
+      }
+    });
 
     it('同月结转 60 元后，各账单汇总和报表仍计入原单实收 30 元及已抵券 10 元', async () => {
       const today = new Intl.DateTimeFormat('en-CA', {

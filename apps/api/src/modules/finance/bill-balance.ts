@@ -6,6 +6,13 @@ import { DomainHttpException } from '../../common/http-envelope';
 
 export const carriedBillItemWhere = { arrearsCarryMoney: { gt: 0 } } satisfies Prisma.FinanceBillItemWhereInput;
 
+// 红冲保留原分摊；只有仍有效的流水可以作为结转原单的末笔收款。
+export const lastCarriedBillReceipt = {
+  where: { flow: { isReversed: false, natureCode: { not: 'REVERSAL' } } },
+  orderBy: { flow: { transactionAt: 'desc' } },
+  select: { flow: { select: { transactionAt: true } } },
+} satisfies Prisma.FinanceFlowAllocationFindFirstArgs;
+
 export const overdueBillWhere = {
   billStatus: { not: 'CANCELLED' },
   OR: [{ billStatus: 'OVERDUE' }, { isOverdue: true }],
@@ -13,11 +20,17 @@ export const overdueBillWhere = {
   NOT: { debtAmount: { lte: 0 }, items: { some: carriedBillItemWhere } },
 } satisfies Prisma.FinanceBillWhereInput;
 
-export function carriedBillOverdueFields(tradeDate: Date, debtAmount: DecimalInput, asOf: Date) {
-  // 与核销结清一致：没有剩余欠款时不写逾期字段，保留已发生的逾期历史。
-  if (toDecimal(debtAmount).lte(0)) return null;
-  const today = shanghaiContractToday(asOf);
-  const overdueDays = Math.max(0, (today.getTime() - tradeDate.getTime()) / 86_400_000);
+export function carriedBillOverdueFields(
+  tradeDate: Date, debtAmount: DecimalInput, asOf: Date, dateChange?: { lastReceiptAt: Date | null },
+) {
+  let reference = asOf;
+  if (toDecimal(debtAmount).lte(0)) {
+    if (!dateChange) return null; // 未改期的结清原单保留逾期历史。
+    if (!dateChange.lastReceiptAt) return { isOverdue: false, overdueDays: 0 };
+    reference = dateChange.lastReceiptAt;
+  }
+  const day = shanghaiContractToday(reference);
+  const overdueDays = Math.max(0, (day.getTime() - tradeDate.getTime()) / 86_400_000);
   return { isOverdue: overdueDays > 0, overdueDays };
 }
 
