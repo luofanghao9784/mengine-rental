@@ -635,10 +635,24 @@ export class GovernanceService {
             const nextRecv = toDecimal(bill.receivableAmount).minus(applied);
             const nextDebt = debtDec.minus(applied);
             if (bill.items.length > 0) {
+              // 券额记在首条明细，明细原额同步扣到扣券后的应收，保证各行原额之和等于账单应收。
               await tx.financeBillItem.update({
                 where: { id: bill.items[0].id },
                 data: { couponMoney: addMoney(bill.items[0].couponMoney, applied) },
               });
+              let remainingReduction = applied;
+              for (const item of bill.items) {
+                if (remainingReduction.lte(0)) break;
+                const reducible = toDecimal(item.amount).minus(item.realAmount);
+                if (reducible.lte(0)) continue;
+                const reduction = remainingReduction.gt(reducible) ? reducible : remainingReduction;
+                const nextAmount = toDecimal(item.amount).minus(reduction);
+                await tx.financeBillItem.update({
+                  where: { id: item.id },
+                  data: { amount: toMoneyStr(nextAmount.isNegative() ? 0 : nextAmount) },
+                });
+                remainingReduction = remainingReduction.minus(reduction);
+              }
             }
             await updateBillBalance(tx, bill, {
               receivableAmount: toMoneyStr(nextRecv.isNegative() ? 0 : nextRecv),

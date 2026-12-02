@@ -1156,6 +1156,172 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(saved.duplicate.auditStatus).toBe('PENDING');
       expect(saved.other.auditStatus).toBe(mode === 'single' ? 'PENDING' : 'CANCELLED');
     });
+  async function createMultiItemCouponBill(code: string) {
+      const room = await createRoom(code);
+      const bill = await prisma.withTenant(companyId, async (tx) => {
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
+        const tradeDate = new Date('2033-02-01');
+        return tx.financeBill.create({
+          data: {
+            companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-${code}`,
+            sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyName: '测试-勿用 抵券分摊',
+            counterpartyType: 'TENANT', tradeDate, receivableAmount: '100.00', realAmount: '0.00', debtAmount: '100.00',
+            items: {
+              create: [
+                {
+                  companyId, billItemCode: `${tag}-${code}-1`, feeSubjectId: subject.id, level1Code: subject.groupCode,
+                  level2Code: subject.subjectCode, tradeDirection: 'RECEIVABLE', itemTradeDate: tradeDate, amount: '50.00',
+                },
+                {
+                  companyId, billItemCode: `${tag}-${code}-2`, feeSubjectId: subject.id, level1Code: subject.groupCode,
+                  level2Code: subject.subjectCode, tradeDirection: 'RECEIVABLE', itemTradeDate: tradeDate, amount: '50.00',
+                },
+              ],
+            },
+          },
+        });
+      });
+      const coupon = await request('POST', `/rooms/${room.id}/coupons`, {
+        billId: bill.id, couponName: `${code}-十元券`, couponType: 'CASH', amount: '10.00',
+      });
+      expect(coupon.status).toBe(200);
+      return { bill, couponId: coupon.body.data.approvalId as string };
+    }
+
+    function loadBillWithItems(billId: string) {
+      return prisma.withTenant(companyId, (tx) => tx.financeBill.findUniqueOrThrow({
+        where: { id: billId },
+        include: { items: { orderBy: { createdAt: 'asc' } }, flowAllocations: true },
+      }));
+    }
+
+    it('抵券后多行明细原额与账单应收一致', async () => {
+      const { bill, couponId } = await createMultiItemCouponBill('COUPON-AMOUNT-MULTI');
+      expect((await decide(couponId)).status).toBe(200);
+      const saved = await loadBillWithItems(bill.id);
+      expect(saved.receivableAmount.toFixed(2)).toBe('90.00');
+      expect(saved.debtAmount.toFixed(2)).toBe('90.00');
+      expect(saved.realAmount.toFixed(2)).toBe('0.00');
+      expect(saved.items.map((item) => item.amount.toFixed(2))).toEqual(['40.00', '50.00']);
+      expect(saved.items.map((item) => item.couponMoney.toFixed(2))).toEqual(['10.00', '0.00']);
+      expect(saved.items.reduce((sum, item) => sum + Number(item.amount), 0).toFixed(2)).toBe('90.00');
+    });
+
+    it('抵券后单行明细原额等于账单应收', async () => {
+      const { bill, couponId } = await createCouponBill('C-AMOUNT-SINGLE');
+      expect((await decide(couponId)).status).toBe(200);
+      const saved = await loadBillWithItems(bill.id);
+      expect(saved.receivableAmount.toFixed(2)).toBe('90.00');
+      expect(saved.debtAmount.toFixed(2)).toBe('90.00');
+      expect(saved.items).toHaveLength(1);
+      expect(saved.items[0].amount.toFixed(2)).toBe('90.00');
+      expect(saved.items[0].couponMoney.toFixed(2)).toBe('10.00');
+    });
+
+    it('足额无手续费收款后余额汇总实收等于实收，不再重复减券', async () => {
+      const { bill, couponId } = await createCouponBill('C-SUM');
+      expect((await decide(couponId)).status).toBe(200);
+      const afterCoupon = await loadBillWithItems(bill.id);
+      const settled = await request('POST', `/finance/bills/${bill.id}/settle`, {
+        paymentMethodCode: 'cash', tradeAmount: '90.00',
+        evidencePictureUrls: ['https://example.invalid/receipt'],
+        transactionAt: '2033-03-01T12:00:00.000Z', version: afterCoupon.version,
+      });
+      expect(settled.status).toBe(200);
+      const saved = await loadBillWithItems(bill.id);
+      expect(saved.realAmount.toFixed(2)).toBe('90.00');
+      expect(saved.debtAmount.toFixed(2)).toBe('0.00');
+      expect(saved.billStatus).toBe('SETTLED');
+      expect(saved.items[0].amount.toFixed(2)).toBe('90.00');
+      expect(saved.items[0].realAmount.toFixed(2)).toBe('90.00');
+
+      const summary = await request(
+        'GET',
+        `/finance/bills/balance-summary?keyword=${encodeURIComponent(bill.billCode)}`,
+      );
+      expect(summary.status).toBe(200);
+      expect(summary.body.data.income.receivable).toBe('90.00');
+      expect(summary.body.data.income.coupon).toBe('10.00');
+      expect(summary.body.data.income.received).toBe('90.00');
+      expect(summary.body.data.income.pendingRecv).toBe('0.00');
+      expect(summary.body.data.income.serviceFee).toBe('0.00');
+      expect(summary.body.data.income.summaryReceived).toBe('90.00');
+    });
+
+    it.each(['settle', 'batch'] as const)('抵券后 %s 按扣券后应收分摊为 40/50', async (entry) => {
+      const { bill, couponId } = await createMultiItemCouponBill(`COUPON-ALLOC-${entry}`);
+      expect((await decide(couponId)).status).toBe(200);
+      const afterCoupon = await loadBillWithItems(bill.id);
+      expect(afterCoupon.items.map((item) => item.amount.toFixed(2))).toEqual(['40.00', '50.00']);
+
+      if (entry === 'settle') {
+        const settled = await request('POST', `/finance/bills/${bill.id}/settle`, {
+          paymentMethodCode: 'cash', tradeAmount: '90.00',
+          evidencePictureUrls: ['https://example.invalid/receipt'],
+          transactionAt: '2033-03-02T12:00:00.000Z', version: afterCoupon.version,
+        });
+        expect(settled.status).toBe(200);
+      } else {
+        const settled = await request('POST', '/finance/bills/batch-settle', {
+          billIds: [bill.id], paymentMethodCode: 'cash', transactionAt: '2033-03-02T12:00:00.000Z',
+        });
+        expect(settled.status).toBe(200);
+        expect(settled.body.data.settledCount).toBe(1);
+      }
+
+      const saved = await loadBillWithItems(bill.id);
+      expect(saved.realAmount.toFixed(2)).toBe('90.00');
+      expect(saved.debtAmount.toFixed(2)).toBe('0.00');
+      expect(saved.billStatus).toBe('SETTLED');
+      expect(saved.items.map((item) => item.realAmount.toFixed(2))).toEqual(['40.00', '50.00']);
+      expect(saved.items.map((item) => saved.flowAllocations
+        .filter((allocation) => allocation.billItemId === item.id)
+        .reduce((sum, allocation) => sum + Number(allocation.allocatedAmount), 0)
+        .toFixed(2))).toEqual(['40.00', '50.00']);
+    });
+
+    it('手工建账明细原额未扣券时，收款分摊仍按扣券后应收计算', async () => {
+      const room = await createRoom('COUPON-ALLOC-GROSS');
+      const bill = await prisma.withTenant(companyId, async (tx) => {
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'rent' } });
+        const tradeDate = new Date('2033-02-01');
+        return tx.financeBill.create({
+          data: {
+            companyId, storeId: storeA, housingId: housingA, roomId: room.id, billCode: `${tag}-COUPON-ALLOC-GROSS`,
+            sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', counterpartyName: '测试-勿用 抵券分摊原额',
+            counterpartyType: 'TENANT', tradeDate, receivableAmount: '90.00', realAmount: '0.00', debtAmount: '90.00',
+            items: {
+              create: [
+                {
+                  companyId, billItemCode: `${tag}-COUPON-ALLOC-GROSS-1`, feeSubjectId: subject.id, level1Code: subject.groupCode,
+                  level2Code: subject.subjectCode, tradeDirection: 'RECEIVABLE', itemTradeDate: tradeDate,
+                  amount: '50.00', couponMoney: '10.00',
+                },
+                {
+                  companyId, billItemCode: `${tag}-COUPON-ALLOC-GROSS-2`, feeSubjectId: subject.id, level1Code: subject.groupCode,
+                  level2Code: subject.subjectCode, tradeDirection: 'RECEIVABLE', itemTradeDate: tradeDate, amount: '50.00',
+                },
+              ],
+            },
+          },
+        });
+      });
+      const settled = await request('POST', `/finance/bills/${bill.id}/settle`, {
+        paymentMethodCode: 'cash', tradeAmount: '90.00',
+        evidencePictureUrls: ['https://example.invalid/receipt'],
+        transactionAt: '2033-03-02T12:00:00.000Z', version: bill.version,
+      });
+      expect(settled.status).toBe(200);
+      const saved = await loadBillWithItems(bill.id);
+      expect(saved.realAmount.toFixed(2)).toBe('90.00');
+      expect(saved.debtAmount.toFixed(2)).toBe('0.00');
+      expect(saved.items.map((item) => item.realAmount.toFixed(2))).toEqual(['40.00', '50.00']);
+      expect(saved.items.map((item) => saved.flowAllocations
+        .filter((allocation) => allocation.billItemId === item.id)
+        .reduce((sum, allocation) => sum + Number(allocation.allocatedAmount), 0)
+        .toFixed(2))).toEqual(['40.00', '50.00']);
+    });
+
   });
 
 });
