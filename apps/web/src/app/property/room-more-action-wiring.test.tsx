@@ -11,12 +11,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildQftRoomMoreGroups,
   type QftRoomMoreAction,
+  type QftRoomMoreRoom,
   QftRoomMoreMenuGroups,
 } from '@/components/qft/qft-room-more-menu';
 import { resolveInitialRefundDepositAmount } from './refund-deposit-default';
 
 const PAGE_SOURCE = readFileSync(path.join(__dirname, 'property-rent-list-inner.tsx'), 'utf8');
 const OPTIONS = { canEditSalesman: true, canDeleteRoom: true };
+const LIST_OPTIONS = { ...OPTIONS, isListRow: true };
+const LEASED_ROOM = { businessType: 'WHOLE', leaseState: 'LEASED' };
 
 /** 取从某个 case 标签到其后第一个 break; 的源码片段。 */
 function caseBodyThroughBreak(action: string): string {
@@ -28,23 +31,17 @@ function caseBodyThroughBreak(action: string): string {
   return PAGE_SOURCE.slice(start, end);
 }
 
-/** 空置与已租菜单里所有 action 项的 id，带全部可选权限。 */
+/** 已采房间列表里所有 action 项的 id，带全部可选权限。 */
 function allMenuActionIds(): QftRoomMoreAction[] {
   const groups = [
-    ...buildQftRoomMoreGroups({ leaseState: 'VACANT' }, OPTIONS),
-    ...buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS),
+    ...buildQftRoomMoreGroups({ businessType: 'JOINT', leaseState: 'VACANT' }, LIST_OPTIONS),
+    ...buildQftRoomMoreGroups({ businessType: 'JOINT', leaseState: 'EXPIRED' }, LIST_OPTIONS),
   ];
   const ids = new Set<QftRoomMoreAction>();
   for (const item of groups.flatMap((group) => group.items)) {
     if (item.kind === 'action') ids.add(item.action);
   }
   return [...ids];
-}
-
-function leasedActionItems(): Array<{ action: QftRoomMoreAction; label: string }> {
-  return buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS).flatMap((group) =>
-    group.items.flatMap((item) => (item.kind === 'action' ? [{ action: item.action, label: item.label }] : [])),
-  );
 }
 
 function clickButton(text: string) {
@@ -64,28 +61,29 @@ describe('房间「更多」菜单 action 接线', () => {
     document.body.innerHTML = '';
   });
 
-  function renderLeasedMenu() {
+  function renderListMenu(room: QftRoomMoreRoom) {
     const onAction = vi.fn();
+    const groups = buildQftRoomMoreGroups(room, LIST_OPTIONS);
     const host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
     act(() => {
       root?.render(
         <QftRoomMoreMenuGroups
-          room={{ leaseState: 'LEASED' }}
-          groups={buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS)}
-          deliveryApprovalEnabled={false}
+          room={room}
+          groups={groups}
+          deliveryApprovalEnabled
           onAction={onAction}
           onNotice={vi.fn()}
           onToggleFlag={vi.fn()}
         />,
       );
     });
-    return onAction;
+    return { onAction, groups };
   }
 
   it('已租菜单「转租」点击后发出 sublease，且 runRoomAction 该分支打开转租办理弹窗', () => {
-    const onAction = renderLeasedMenu();
+    const { onAction } = renderListMenu(LEASED_ROOM);
     act(() => {
       clickButton('转租');
     });
@@ -122,12 +120,15 @@ describe('房间「更多」菜单 action 接线', () => {
     expect(body).not.toContain('openRoomDetail');
   });
 
-  it('已租菜单每个 action 项点击后都发出自己的 action id', () => {
-    const onAction = renderLeasedMenu();
-    for (const item of leasedActionItems()) {
-      act(() => {
-        clickButton(item.label);
-      });
+  it.each([
+    LEASED_ROOM,
+    { businessType: 'JOINT', leaseState: 'VACANT' },
+    { businessType: 'JOINT', leaseState: 'EXPIRED' },
+  ])('$businessType $leaseState 列表菜单每个 action 项点击后都发出自己的 action id', (room) => {
+    const { onAction, groups } = renderListMenu(room);
+    const items = groups.flatMap((group) => group.items).filter((item) => item.kind === 'action');
+    for (const item of items) {
+      act(() => clickButton(item.label));
       expect(onAction).toHaveBeenLastCalledWith(item.action);
     }
   });
