@@ -7,7 +7,7 @@ import { nonNegativeMoneySchema } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { MwSelect } from '@/components/mw-select';
 import { apiRequest } from '@/lib/api';
-import { contractCheckoutPath, type CheckoutPreview } from '@/lib/contract-checkout';
+import { contractCheckoutPath, formatCheckoutPreviewTotal, isCheckoutPreviewConflict, type CheckoutPreview } from '@/lib/contract-checkout';
 import { normalizeMoneyInput } from '@/lib/format';
 import { useDebouncedValue } from '@/lib/use-debounced-value';
 import {
@@ -52,6 +52,11 @@ export function ContractCheckoutModal({
   const [prepaidQty, setPrepaidQty] = useState('');
   const [prepaidUnitPrice, setPrepaidUnitPrice] = useState('0.60');
   const [checkoutStep, setCheckoutStep] = useState<1 | 2>(1);
+  const [legacyConfirmation, setLegacyConfirmation] = useState<{
+    preview: CheckoutPreview;
+    date: string;
+    version: number;
+  } | null>(null);
   const [activeTab, setActiveTab] = useState<CheckoutTab>('checkout');
   const [checkoutBank, setCheckoutBank] = useState({ accountName: '', bankName: '中国工商银行', accountNo: '' });
   const [refundCollapsed, setRefundCollapsed] = useState(false);
@@ -76,6 +81,7 @@ export function ContractCheckoutModal({
     if (open && !wasOpen.current) {
       setModalError(null);
       setCheckoutStep(1);
+      setLegacyConfirmation(null);
       setActiveTab('checkout');
       setCheckoutNature('NORMAL');
       setPenaltyAmount('');
@@ -174,6 +180,10 @@ export function ContractCheckoutModal({
   const v2Preview = v2PreviewData?.contractId === contract?.id ? v2PreviewData : undefined;
 
   const activePreview = isV2Tenant ? v2Preview ?? preview : preview;
+  const isLegacyTenant = !isV2Tenant && contract?.rentType !== 'LANDLORD_PAYABLE';
+  const reviewableLegacyPreview = previewQuery.isSuccess && !previewQuery.isFetching &&
+    !previewQuery.isPlaceholderData && debouncedCheckoutDate === checkoutDate && preview?.previewBillLineKeys !== undefined
+    ? preview : undefined;
 
   // 试算跟上最后一次输入后，才使用当前结果回显默认行或提交。
   const settlementInputsPending =
@@ -200,16 +210,28 @@ export function ContractCheckoutModal({
     edit(key, { key, feeName, side, amount: '0.00', periodLabel: null, comment: '' });
   }
 
+  const reviewLegacyCheckout = () => {
+    if (isLegacyTenant) {
+      if (!reviewableLegacyPreview) return;
+      // 核对账户期间即使后台刷新，也继续提交经办人刚刚核对过的试算。
+      setLegacyConfirmation({ preview: reviewableLegacyPreview, date: checkoutDate, version: contract.version });
+    }
+    setCheckoutStep(2);
+  };
+
   const handleConfirmCheckout = async () => {
+    if (isLegacyTenant && legacyConfirmation?.preview.contractId !== contract.id) return;
     setModalError(null);
     onBeforeSubmit?.();
     try {
-      const path = contractCheckoutPath(contract.id, isV2Tenant ? activePreview?.previewBillLineKeys : undefined);
+      const confirmation = isLegacyTenant ? legacyConfirmation : null;
+      const billLineKeys = isV2Tenant ? activePreview?.previewBillLineKeys : confirmation?.preview.previewBillLineKeys;
+      const path = contractCheckoutPath(contract.id, billLineKeys);
       const res = await apiRequest<{ contractStatus: string }>(path, {
         method: 'POST',
         withIdempotency: true,
         body: {
-          actualCheckoutDate: checkoutDate,
+          actualCheckoutDate: confirmation?.date ?? checkoutDate,
           checkoutTypeCode,
           ...(isV2Tenant
             ? {
@@ -230,7 +252,7 @@ export function ContractCheckoutModal({
           refundAccountName: checkoutBank.accountName || contract.counterpartyNameSnapshot,
           refundBankName: checkoutBank.bankName || null,
           refundAccountNo: checkoutBank.accountNo || null,
-          version: contract.version,
+          version: confirmation?.version ?? contract.version,
         },
       });
       onCompleted(
@@ -242,6 +264,11 @@ export function ContractCheckoutModal({
       onClose();
     } catch (err) {
       setModalError((err as Error).message);
+      if (isLegacyTenant && isCheckoutPreviewConflict(err)) {
+        setLegacyConfirmation(null);
+        setCheckoutStep(1);
+        void previewQuery.refetch();
+      }
     }
   };
 
@@ -250,6 +277,9 @@ export function ContractCheckoutModal({
     setShowSplitNotice(false);
   };
 
+  const legacyPreview = isLegacyTenant ? reviewableLegacyPreview : activePreview;
+  const legacyTotalLabel = isLegacyTenant && legacyPreview?.settlementDirection
+    ? formatCheckoutPreviewTotal(legacyPreview) : undefined;
   const renderLegacy = () => (
     <>
       {checkoutStep === 1 ? (
@@ -274,15 +304,15 @@ export function ContractCheckoutModal({
               </MwSelect>
             </div>
           </div>
-          {activePreview && (
+          {legacyPreview && (
             <div className="space-y-1.5 rounded-[12px] border border-[#dce4ec] bg-[#f8fbff] p-4 text-[13px]">
               <div className="flex justify-between">
                 <span className="text-[#647189]">已持押金：</span>
-                <span className="font-mono font-medium">¥{activePreview.depositHeld}</span>
+                <span className="font-mono font-medium">¥{legacyPreview.depositHeld}</span>
               </div>
               <div className="flex justify-between font-semibold">
                 <span>最终净退/应收：</span>
-                <span className="font-mono text-[#245ce5]">¥{activePreview.netRefundOrCollect}</span>
+                <span className="font-mono text-[#245ce5]">{legacyTotalLabel ?? `¥${legacyPreview.netRefundOrCollect}`}</span>
               </div>
             </div>
           )}
@@ -290,7 +320,12 @@ export function ContractCheckoutModal({
             <button type="button" onClick={onClose} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
               取消
             </button>
-            <button type="button" onClick={() => setCheckoutStep(2)} className="mw-btn-primary px-4 py-2 text-[13px] font-medium">
+            <button
+              type="button"
+              disabled={isLegacyTenant && !reviewableLegacyPreview}
+              onClick={reviewLegacyCheckout}
+              className="mw-btn-primary px-4 py-2 text-[13px] font-medium disabled:opacity-50"
+            >
               下一步：填写退款银行卡
             </button>
           </div>
@@ -334,7 +369,8 @@ export function ContractCheckoutModal({
               className="inline-flex items-center gap-1 rounded-[8px] bg-[#a43e42] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#8d3337]"
             >
               <Check className="h-4 w-4" />
-              {activePreview?.checkoutAuditRequired ? '提交退房审批' : '确认退房平账并释放房源'}
+              {(isLegacyTenant ? legacyConfirmation?.preview : activePreview)?.checkoutAuditRequired
+                ? '提交退房审批' : '确认退房平账并释放房源'}
             </button>
           </div>
         </>
@@ -513,6 +549,7 @@ export function ContractCheckoutModal({
     </>
   );
 
+  const checkoutError = modalError ?? (isLegacyTenant && checkoutStep === 1 ? previewQuery.error?.message : undefined);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
       <div className="max-h-[92vh] w-full max-w-3xl space-y-3.5 overflow-y-auto rounded-[20px] bg-white p-6 shadow-2xl">
@@ -523,8 +560,8 @@ export function ContractCheckoutModal({
               ? `退房清算试算 — ${contract.contractNo}`
               : `步骤 ${checkoutStep}/2：${checkoutStep === 1 ? '退房清算试算' : '核对退款银行账户'} — ${contract.contractNo}`}
         </h3>
-        {modalError && (
-          <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{modalError}</div>
+        {checkoutError && (
+          <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">{checkoutError}</div>
         )}
         {isV2Tenant ? (
           renderV2()

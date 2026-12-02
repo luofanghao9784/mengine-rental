@@ -6,6 +6,7 @@ import {
   addMoney,
   calculateCheckoutPreview,
   encryptPii,
+  hmacBlindIndex,
   maskBankAccount,
   NEW_CONTRACT_LIFECYCLE_VERSION,
   redactMoney,
@@ -14,6 +15,7 @@ import {
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
+  type CheckoutPreviewResult,
   type FieldRedactionActor,
   type FieldRedactionSelfMatch,
 } from '@mengine/domain-rules';
@@ -58,6 +60,7 @@ export interface FinalizeCheckoutParams {
   checkoutRemark?: string | null;
   /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
   frozenTenantV2Settlement?: import('@mengine/domain-rules').TenantCheckoutSettlementResult;
+  frozenLegacyTenantPreview?: CheckoutPreviewResult;
 }
 
 /**
@@ -87,6 +90,7 @@ export async function computeAccruedUnpaidBills(
       tradeDirection: true,
       receivableAmount: true,
       debtAmount: true,
+      version: true,
       tradeDate: true,
       items: {
         select: {
@@ -187,6 +191,30 @@ export function computeCheckoutDebtSum(unpaidBills: ReadonlyArray<CheckoutDebtBi
       : toDecimal(bill.debtAmount);
     return debt.gt(0) ? addMoney(total, debt) : total;
   }, '0.00');
+}
+
+export function legacyTenantCheckoutBillLineKeys(
+  contractId: string,
+  actualCheckoutDate: string,
+  unpaidBills: ReadonlyArray<Pick<CheckoutDebtBillInput, 'tradeDirection' | 'debtAmount'> & { id: string; version: number }>,
+  preview: CheckoutPreviewResult,
+): string {
+  // 旧版没有可回传的系统行。在同一个查询参数里传不透明基线，避免暴露受限金额。
+  const billKeys = unpaidBills
+    .filter((bill) => bill.tradeDirection === 'RECEIVABLE')
+    .map((bill) => `${bill.id}:${bill.version}:${toMoneyStr(bill.debtAmount)}`)
+    .sort();
+  return hmacBlindIndex(JSON.stringify(['legacy-tenant-checkout', contractId, actualCheckoutDate, billKeys, preview]));
+}
+
+export function assertLegacyTenantCheckoutBaseline(
+  submitted: string | undefined,
+  ...current: Parameters<typeof legacyTenantCheckoutBillLineKeys>
+): void {
+  // 与 v2 一样兼容没有回传基线的旧 API 调用方。
+  if (submitted !== undefined && submitted !== legacyTenantCheckoutBillLineKeys(...current)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '结算账单已变化，请重新试算后再提交退房');
+  }
 }
 
 /**
@@ -399,7 +427,8 @@ export async function finalizeCheckoutInTx(
     preview = tenantV2Resolved.preview;
     tenantV2Settlement = tenantV2Resolved.settlement;
   } else {
-    preview = calculateCheckoutPreview({
+    const isLegacyTenant = c.rentType === 'TENANT_RECEIVABLE';
+    preview = (isLegacyTenant ? params.frozenLegacyTenantPreview : undefined) ?? calculateCheckoutPreview({
       depositMoney: await computeCheckoutDeposit(tx, c),
       monthlyRent: toMoneyStr(c.rentPrice),
       contractStart: c.contractStart.toISOString().slice(0, 10),
@@ -407,6 +436,9 @@ export async function finalizeCheckoutInTx(
       unpaidBillDebtSum: debtSum,
       extraAdjustments: params.adjustments,
     });
+    if (isLegacyTenant) {
+      assertLegacyTenantCheckoutBaseline(params.previewBillLineKeys, c.id, params.actualCheckoutDate, unpaidBills, preview);
+    }
   }
 
   // Cancel un-due future cycle bills whose period has not yet begun after checkout date

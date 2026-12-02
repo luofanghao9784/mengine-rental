@@ -957,12 +957,12 @@ describe('#219 房源页「更多 → 退房」', () => {
     businessType: 'WHOLE' | 'JOINT',
     trial: ReturnType<typeof vi.fn>,
     submit: ReturnType<typeof vi.fn>,
-    entry: 'card' | 'list' = 'list',
+    entry: 'card' | 'list' | 'quick' = 'list',
   ) {
     const room = {
       id: '测试-勿用-room', housingId: '测试-勿用-housing', storeId: 'store-a',
       communityName: '测试-勿用 小区', doorNumber: '测试-勿用 门牌', houseCode: '测试-勿用 房源',
-      roomNumber: '测试-勿用 房间', businessType, leaseState: entry === 'card' ? 'LEASED' : 'EXPIRED', pricingAmount: '100.00',
+      roomNumber: '测试-勿用 房间', businessType, leaseState: entry === 'list' ? 'EXPIRED' : 'LEASED', pricingAmount: '100.00',
       activeContractId: contractId, version: 1, availableActions: [], _fieldPermissions: {},
     };
     mockState.apiRequest.mockImplementation(async (path: string, init?: { body?: unknown }) => {
@@ -976,13 +976,15 @@ describe('#219 房源页「更多 → 退房」', () => {
     const RentPage = businessType === 'WHOLE' ? ExclusiveHouseRentPage : SharedHouseRentPage;
     await act(async () => root.render(<QueryClientProvider client={queryClient}><RentPage /></QueryClientProvider>));
     await advance();
-    if (entry === 'card') {
+    if (entry !== 'list') {
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="房态图"]')!.click());
+    }
+    if (entry === 'card') {
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
-    } else {
+    } else if (entry === 'list') {
       await click('更多');
     }
-    await click('退房');
+    await click(entry === 'quick' ? '退' : '退房');
     await advance(400);
     await advance();
   }
@@ -1037,15 +1039,57 @@ describe('#219 房源页「更多 → 退房」', () => {
   });
 
   it.each([
+    { businessType: 'WHOLE', entry: 'list' },
+    { businessType: 'JOINT', entry: 'quick' },
+  ] as const)('#248 $businessType 旧版退房（$entry）：409 后重试算并回传新基线', async ({ businessType, entry }) => {
+    const stale = 'a'.repeat(64);
+    const fresh = 'b'.repeat(64);
+    const message = '结算账单已变化，请重新试算后再提交退房';
+    const trial = vi.fn()
+      .mockReturnValueOnce({
+        contractId, depositHeld: '95.00', proratedRentAmount: '0.00', unpaidBillsTotal: '100.00',
+        netRefundOrCollect: '-5.00', settlementDirection: 'COLLECT_FROM_COUNTERPARTY', previewBillLineKeys: stale,
+      })
+      .mockReturnValueOnce({
+        contractId, depositHeld: '95.00', proratedRentAmount: '0.00', unpaidBillsTotal: '90.00',
+        netRefundOrCollect: '5.00', settlementDirection: 'PAY_TO_COUNTERPARTY', previewBillLineKeys: fresh,
+      });
+    const submit = vi.fn().mockRejectedValueOnce(new ApiClientError(409, 'CONFLICT', message))
+      .mockResolvedValueOnce({ contractStatus: 'SETTLED_CLOSED' });
+    await openCheckout(businessType, trial, submit, entry);
+    expect(host.textContent).toContain('最终净退/应收 (含调整项)应收 ¥5.00');
+    await click(next);
+    await click(confirm);
+    await advance();
+    expect(trialCalls()).toHaveLength(2);
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).toContain('步骤 1/2：退房清算试算');
+    expect(host.textContent).toContain('最终净退/应收 (含调整项)应退 ¥5.00');
+    await click(next);
+    await click(confirm);
+    expect(submitCalls()).toEqual([stale, fresh].map((key) => [
+      `${checkoutPath}?previewBillLineKeys=${key}`,
+      expect.objectContaining({
+        method: 'POST', withIdempotency: true, body: {
+          actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: 3, adjustments: [],
+          refundAccountName: '测试-勿用 租客', refundBankName: '中国工商银行', refundAccountNo: null,
+        },
+      }),
+    ]));
+  });
+
+  it.each([
     { businessType: 'JOINT', lifecycleVersion: 2 },
     { businessType: 'WHOLE', lifecycleVersion: 1 },
   ] as const)('$businessType v$lifecycleVersion：清空 50 元扣款名称后，页面和确认请求都排除该行', async ({ businessType, lifecycleVersion }) => {
+    const legacyKey = 'a'.repeat(64);
     const trial = vi.fn(({ adjustments }: { adjustments: unknown[] }) => ({
       contractId, depositHeld: '100.00', proratedRentAmount: '0.00', unpaidBillsTotal: '90.00',
       netRefundOrCollect: adjustments.length ? '-40.00' : '10.00',
       settlementDirection: adjustments.length ? 'COLLECT_FROM_COUNTERPARTY' : 'PAY_TO_COUNTERPARTY',
+      previewBillLineKeys: lifecycleVersion === 2 ? keys : legacyKey,
       ...(lifecycleVersion === 2 && {
-        lifecycleVersion, previewBillLineKeys: keys,
+        lifecycleVersion,
         settlement: {
           refundLines: [depositLine('100.00')],
           deductLines: adjustments.length ? [debtLine('90.00'), adjustmentLine] : [debtLine('90.00')],
@@ -1079,7 +1123,7 @@ describe('#219 房源页「更多 → 退房」', () => {
     expect(host.textContent).toContain('最终净退/应收 (含调整项)应退 ¥10.00');
     await click(confirm);
     expect(submitCalls()).toEqual([[
-      lifecycleVersion === 2 ? checkoutWithKeys : checkoutPath,
+      lifecycleVersion === 2 ? checkoutWithKeys : `${checkoutPath}?previewBillLineKeys=${legacyKey}`,
       expect.objectContaining({
         method: 'POST', body: {
           actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: 3, adjustments: [],

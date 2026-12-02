@@ -29,6 +29,7 @@ interface RecordedCall {
 }
 
 const calls: RecordedCall[] = [];
+const legacyCheckoutSuffix = `/checkout?previewBillLineKeys=${'a'.repeat(64)}`;
 
 const CONTRACT = {
   id: 'c-1',
@@ -138,6 +139,7 @@ describe('合同弹窗搬家后的请求等价', () => {
             proratedRentAmount: '0.00',
             unpaidBillsTotal: '0.00',
             netRefundOrCollect: '1500.00',
+            previewBillLineKeys: 'a'.repeat(64),
             unpaidBills: [],
             latestWechatCheckout: null,
             checkoutAuditRequired: false,
@@ -146,7 +148,7 @@ describe('合同弹窗搬家后的请求等价', () => {
       }
       if (path.startsWith('/api/v1/rooms')) return { data: ROOMS };
       if (path.includes('contract-templates')) return { data: [] };
-      if (path.endsWith('/checkout')) return { data: { contractStatus: 'SETTLED_CLOSED' } };
+      if (path.endsWith(legacyCheckoutSuffix)) return { data: { contractStatus: 'SETTLED_CLOSED' } };
       return { data: {} };
     });
     host = document.createElement('div');
@@ -160,6 +162,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     });
     host.remove();
     document.body.innerHTML = '';
+    vi.useRealTimers();
   });
 
   it('续约预览列表第一行显示「缴纳押金」；脱敏时金额显示 ***', async () => {
@@ -481,7 +484,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     );
   });
 
-  it('退房提交的路径、请求体和幂等标记与搬家前一致', async () => {
+  it('旧版退房提交回传基线，请求体和幂等标记与搬家前一致', async () => {
     await act(async () => {
       root.render(
         <Harness>
@@ -508,9 +511,9 @@ describe('合同弹窗搬家后的请求等价', () => {
     await clickText(host, '确认退房平账并释放房源');
     await settle();
 
-    expect(postCalls('/checkout')).toEqual([
+    expect(postCalls(legacyCheckoutSuffix)).toEqual([
       {
-        path: '/api/v1/contracts/c-1/checkout',
+        path: `/api/v1/contracts/c-1${legacyCheckoutSuffix}`,
         method: 'POST',
         withIdempotency: true,
         body: {
@@ -542,7 +545,9 @@ describe('合同弹窗搬家后的请求等价', () => {
       root.render(<CheckoutHarness />);
     });
     await settle();
+    vi.useFakeTimers();
     await setInputValue(inputByLabel(host, '实际退房日'), '2026-11-27');
+    expect(buttonByText(host, '下一步：填写退款银行卡').disabled).toBe(true);
     const reason = host.querySelectorAll('[role="combobox"]')[0];
     if (!(reason instanceof HTMLButtonElement)) throw new Error('找不到退租原因');
     await act(async () => {
@@ -553,6 +558,10 @@ describe('合同弹窗搬家后的请求等价', () => {
     await act(async () => {
       breach.click();
     });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    vi.useRealTimers();
+    expect(buttonByText(host, '下一步：填写退款银行卡').disabled).toBe(false);
     await clickText(host, '下一步：填写退款银行卡');
     await setInputValue(inputByLabel(host, '退款银行卡号'), '6222000000000000');
     await clickText(host, '上一步');

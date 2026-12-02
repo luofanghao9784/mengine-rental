@@ -459,6 +459,7 @@ export class GovernanceService {
                 : undefined,
               checkoutRemark: snap.checkoutRemark != null ? String(snap.checkoutRemark) : undefined,
               frozenTenantV2Settlement: frozen,
+              frozenLegacyTenantPreview: snap.preview as FinalizeCheckoutParams['frozenLegacyTenantPreview'],
             });
           } else if (isCurrentCheckout && nextStatus === 'REJECTED') {
             const previousStatus = ContractStatusSchema.safeParse(snap.previousContractStatus);

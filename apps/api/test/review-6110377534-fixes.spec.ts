@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import { AUTH_CODES, type SwitchWorkContextRequest, type WorkContextOptionsDto } from '@mengine/contracts';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { encryptPii, hashPassword, hmacBlindIndex, NEW_CONTRACT_LIFECYCLE_VERSION, type TenantCheckoutSettlementLine } from '@mengine/domain-rules';
+import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, type TenantCheckoutSettlementLine } from '@mengine/domain-rules';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -851,18 +851,23 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
           select: { id: true },
         });
         const billIds = { in: bills.map(({ id }) => id) };
-        await tx.approvalInstance.deleteMany({
+        const approvals = await tx.approvalInstance.findMany({
           where: { OR: [
             { bizEntityType: 'FinanceBill', bizEntityId: billIds },
             { bizEntityType: 'ContractTreaty', bizEntityId: contractIds },
             { bizEntityType: 'Room', bizEntityId: roomIds },
           ] },
+          select: { id: true },
         });
+        const approvalIds = { in: approvals.map(({ id }) => id) };
+        await tx.approvalInstance.deleteMany({ where: { id: approvalIds } });
         const flows = await tx.financeFlowRecord.findMany({
           where: { allocations: { some: { billId: billIds }, every: { billId: billIds } } },
           select: { id: true },
         });
         const flowIds = { in: flows.map(({ id }) => id) };
+        const fixtureEntityIds = { in: [...roomIds.in, ...contractIds.in, ...billIds.in, ...approvalIds.in, ...flowIds.in] };
+        await tx.domainOutboxEvent.deleteMany({ where: { aggregateId: fixtureEntityIds } });
         await tx.financeFlowRecord.deleteMany({ where: { reversedFromFlowId: flowIds } });
         await tx.financeFlowRecord.deleteMany({ where: { id: flowIds } });
         await tx.financeFlowAllocation.deleteMany({ where: { billId: billIds } });
@@ -1653,6 +1658,155 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         expect(bills).toHaveLength(1);
         expect(bills[0].tradeDirection).toBe('PAYABLE');
         expect(bills[0].debtAmount.toFixed(2)).toBe(net);
+      } finally {
+        await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
+          where: gateWhere, data: { rulePayload: previousGates },
+        }));
+      }
+    });
+
+    async function createLegacyCheckoutFixture(businessType: 'WHOLE' | 'JOINT') {
+      const date = '2034-01-01';
+      const code = `测试-勿用-248-${randomUUID().slice(0, 8)}`;
+      const name = '测试-勿用 旧版退房租客';
+      const phone = '13900000000';
+      const fixture = await prisma.withTenant(companyId, async (tx) => {
+        const { communityId } = await tx.housing.findUniqueOrThrow({ where: { id: housingA } });
+        const housing = await tx.housing.create({
+          data: { companyId, storeId: storeA, communityId, businessType, houseCode: code, doorNumber: code },
+        });
+        const room = await tx.room.create({
+          data: {
+            companyId, storeId: storeA, housingId: housing.id, businessType, houseCode: `${code}-R`,
+            roomNumber: code, pricingAmount: '100.00', leaseState: 'LEASED',
+          },
+        });
+        const contract = await tx.contractTreaty.create({
+          data: {
+            companyId, storeId: storeA, housingId: housing.id, roomId: room.id, contractNo: code,
+            businessType, rentType: 'TENANT_RECEIVABLE', contractType: 'PAPER_ARCHIVE',
+            lifecycleVersion: 1, contractStatus: 'ACTIVE', signStatus: 'SIGNED', signedAt: new Date(date),
+            propertyAddressSnapshot: code, houseCodeSnapshot: room.houseCode, counterpartyNameSnapshot: name,
+            counterpartyPhoneEncrypted: encryptPii(phone), counterpartyPhoneHash: hmacBlindIndex(phone),
+            counterpartyPhoneMasked: maskPhone(phone), contractStart: new Date(date), contractEnd: new Date('2034-12-31'),
+            rentPrice: '100.00', depositMoney: '95.00',
+          },
+        });
+        const roomVersion = await tx.room.update({
+          where: { id: room.id }, data: { activeContractId: contract.id }, select: { version: true },
+        });
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode: 'deposit' } });
+        const deposit = await tx.financeBill.create({
+          data: {
+            companyId, storeId: storeA, housingId: housing.id, roomId: room.id, contractId: contract.id,
+            billCode: `${code}-D`, sourceType: 'CONTRACT_CYCLE', billTerm: '押金', tradeDirection: 'RECEIVABLE',
+            counterpartyType: 'TENANT', counterpartyName: name, tradeDate: new Date(date),
+            receivableAmount: '95.00', realAmount: '0.00', debtAmount: '95.00',
+            items: { create: {
+              companyId, billItemCode: `${code}-D`, feeSubjectId: subject.id,
+              level1Code: subject.groupCode, level2Code: subject.subjectCode,
+              tradeDirection: 'RECEIVABLE', itemTradeDate: new Date(date), amount: '95.00',
+            } },
+          },
+        });
+        return { roomId: room.id, housingId: housing.id, contract, roomVersion: roomVersion.version, deposit };
+      });
+      couponFixtures.push(fixture);
+      const { bill } = await createCouponOnlyBill(code, {
+        ...fixture, contractId: fixture.contract.id,
+      });
+      const collected = await request('POST', `/finance/bills/${fixture.deposit.id}/settle`, {
+        ...payment, tradeAmount: '95.00', transactionAt: `${date}T12:00:00.000Z`, version: fixture.deposit.version,
+      });
+      expect(collected.status, JSON.stringify(collected.body)).toBe(200);
+      return { ...fixture, bill, date, name };
+    }
+
+    it.each([
+      { businessType: 'WHOLE', audit: true, coupon: true, previewMethod: 'POST' },
+      { businessType: 'JOINT', audit: false, coupon: true, previewMethod: 'GET' },
+      { businessType: 'WHOLE', audit: false, coupon: false, previewMethod: 'POST' },
+    ] as const)('#248 $businessType 旧版合同（退房审批=$audit，试算后批券=$coupon）', async ({
+      businessType, audit, coupon, previewMethod,
+    }) => {
+      const { contract, roomId, roomVersion, bill, date, name } = await createLegacyCheckoutFixture(businessType);
+      const previousGates = await setContractGates({ tenantCheckout: audit });
+      const route = `/contracts/${contract.id}`;
+      const approvalWhere = { bizEntityId: contract.id, bizScene: 'TENANT_CHECKOUT' } as const;
+      const settlementWhere = { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' } as const;
+      async function trial() {
+        const response = previewMethod === 'POST'
+          ? await request('POST', `${route}/checkout-preview`, { actualCheckoutDate: date, adjustments: [] })
+          : await request('GET', `${route}/checkout-preview?actualCheckoutDate=${date}`);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        expect(response.body.data.previewBillLineKeys).toMatch(/^[0-9a-f]{64}$/);
+        expect(response.body.data).not.toHaveProperty('settlement');
+        return response.body.data as { previewBillLineKeys: string; netRefundOrCollect: string };
+      }
+      function submit(previewBillLineKeys: string) {
+        const query = new URLSearchParams({ previewBillLineKeys });
+        return request('POST', `${route}/checkout?${query}`, {
+          actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: contract.version,
+          adjustments: [], refundAccountName: name,
+        });
+      }
+      try {
+        let baseline = await trial();
+        expect(baseline).toMatchObject({
+          depositHeld: '95.00', unpaidBillsTotal: '100.00',
+          netRefundOrCollect: '-5.00', settlementDirection: 'COLLECT_FROM_COUNTERPARTY',
+        });
+        if (coupon) {
+          const couponId = await approveCouponForBill(roomId, bill.id, '测试-勿用 旧版退房十元券');
+          expect((await decide(couponId)).status).toBe(200);
+          const rejected = await submit(baseline.previewBillLineKeys);
+          expect(rejected.status).toBe(409);
+          expect(rejected.body.error).toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('请重新试算') });
+          const detail = await request('GET', route);
+          expect(detail.status).toBe(200);
+          expect(detail.body.data).toMatchObject({ lifecycleVersion: 1, contractStatus: 'ACTIVE', version: contract.version });
+          await prisma.withTenant(companyId, async (tx) => {
+            expect(await tx.approvalInstance.count({ where: approvalWhere })).toBe(0);
+            expect(await tx.financeBill.count({ where: settlementWhere })).toBe(0);
+            expect(await tx.room.findUniqueOrThrow({ where: { id: roomId } })).toMatchObject({
+              activeContractId: contract.id, leaseState: 'LEASED', treatCheckOut: false, version: roomVersion,
+            });
+          });
+          const fresh = await trial();
+          expect(fresh).toMatchObject({
+            unpaidBillsTotal: '90.00', netRefundOrCollect: '5.00', settlementDirection: 'PAY_TO_COUNTERPARTY',
+          });
+          expect(fresh.previewBillLineKeys).not.toBe(baseline.previewBillLineKeys);
+          baseline = fresh;
+        }
+
+        const accepted = await submit(baseline.previewBillLineKeys);
+        expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+        expect(accepted.body.data.contractStatus).toBe(audit ? 'CHECKING_OUT' : 'SETTLED_CLOSED');
+        if (audit) {
+          const approval = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({ where: approvalWhere }));
+          expect(approval.payloadSnapshot).toMatchObject({
+            netRefundOrCollect: '5.00', preview: { netRefundOrCollect: '5.00', unpaidBillsTotal: '90.00' },
+          });
+          const beforePayment = await loadBillWithItems(bill.id);
+          const paid = await request('POST', `/finance/bills/${bill.id}/settle`, {
+            ...payment, tradeAmount: '5.00', transactionAt: `${date}T12:00:00.000Z`, version: beforePayment.version,
+          });
+          expect(paid.status, JSON.stringify(paid.body)).toBe(200);
+          expect((await loadBillWithItems(bill.id)).debtAmount.toFixed(2)).toBe('85.00');
+          expect((await decide(approval.id)).status).toBe(200);
+          expect((await request('GET', route)).body.data.contractStatus).toBe('SETTLED_CLOSED');
+        }
+        const bills = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
+          where: settlementWhere, include: { items: true },
+        }));
+        const direction = coupon ? 'PAYABLE' : 'RECEIVABLE';
+        expect(bills).toHaveLength(1);
+        expect(bills[0].tradeDirection).toBe(direction);
+        expect(bills[0].debtAmount.toFixed(2)).toBe('5.00');
+        expect(bills[0].items).toHaveLength(1);
+        expect(bills[0].items[0].tradeDirection).toBe(direction);
+        expect(bills[0].items[0].amount.toFixed(2)).toBe('5.00');
       } finally {
         await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
           where: gateWhere, data: { rulePayload: previousGates },

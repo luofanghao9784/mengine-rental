@@ -30,7 +30,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { AUTH_CODES, ERROR_CODES, ExecuteCheckoutRequestSchema, isContactDisplayPlaceholder, type DeliveryAssetsSnapshot } from '@mengine/contracts';
+import { AUTH_CODES, ExecuteCheckoutRequestSchema, isContactDisplayPlaceholder, type DeliveryAssetsSnapshot } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -137,9 +137,9 @@ import { RoomImportModal } from '@/components/property/room-import-modal';
 import { SearchableMemberSelect, type SearchableOption } from '@/components/property/searchable-member-select';
 import { TransferStoreModal } from '@/components/property/transfer-store-modal';
 import { useSessionRequest } from '@/lib/use-session-request';
-import { ApiClientError, apiDownloadFile, getAuthSessionEpoch, isStoredAuthSessionCurrent } from '@/lib/api';
-import { contractCheckoutPath, type CheckoutPreview } from '@/lib/contract-checkout';
-import { formatMoneyCell, isMoneyRedacted, normalizeMoneyInput } from '@/lib/format';
+import { apiDownloadFile, getAuthSessionEpoch, isStoredAuthSessionCurrent } from '@/lib/api';
+import { contractCheckoutPath, formatCheckoutPreviewTotal, isCheckoutPreviewConflict, type CheckoutPreview } from '@/lib/contract-checkout';
+import { normalizeMoneyInput } from '@/lib/format';
 import {
   appendRoomListPaging,
   buildRoomListFilterParams,
@@ -1265,17 +1265,11 @@ export function PropertyContent() {
   const checkoutPreview = canPreviewCheckout && checkoutPreviewQuery.isSuccess && checkoutPreviewQuery.fetchStatus === 'idle'
     && checkoutPreviewQuery.data.contractId === checkoutContract?.id ? checkoutPreviewQuery.data : undefined;
   const checkoutResult = checkoutConfirmation?.preview ?? checkoutPreview;
-  const checkoutTotal = checkoutResult?.netRefundOrCollect;
-  const checkoutDirection = checkoutResult?.settlementDirection;
-  const checkoutDirectionLabel = checkoutDirection === 'PAY_TO_COUNTERPARTY' ? '应退 ' :
-    checkoutDirection === 'COLLECT_FROM_COUNTERPARTY' ? '应收 ' : '';
-  const checkoutTotalLabel = checkoutTotal != null && !isMoneyRedacted(checkoutTotal)
-    ? `${checkoutDirectionLabel}${formatMoneyCell(checkoutTotal.replace(/^-/, ''))}`
-    : checkoutTotal;
-  const checkoutRequiresBaseline = checkoutPreview?.lifecycleVersion === 2;
-  const checkoutBaselineReady = checkoutPreview?.settlement && checkoutPreview.previewBillLineKeys !== undefined;
-  const reviewableCheckoutPreview = checkoutPreview?.canConfirmCheckout === false ||
-    (checkoutRequiresBaseline && !checkoutBaselineReady) ? undefined : checkoutPreview;
+  const checkoutTotalLabel = formatCheckoutPreviewTotal(checkoutResult);
+  const checkoutBaselineReady = checkoutPreview?.previewBillLineKeys !== undefined &&
+    (checkoutPreview.lifecycleVersion !== 2 || Boolean(checkoutPreview.settlement));
+  const reviewableCheckoutPreview = checkoutBaselineReady && checkoutPreview?.canConfirmCheckout !== false
+    ? checkoutPreview : undefined;
 
   const reviewRoomCheckout = () => {
     if (!checkoutContract || !reviewableCheckoutPreview) return;
@@ -1506,7 +1500,7 @@ export function PropertyContent() {
       await refreshRooms();
     } catch (err) {
       setModalError((err as Error).message);
-      if (err instanceof ApiClientError && err.status === 409 && err.code === ERROR_CODES.CONFLICT) {
+      if (isCheckoutPreviewConflict(err)) {
         setCheckoutConfirmation(null);
         void checkoutPreviewQuery.refetch();
       }
