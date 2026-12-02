@@ -17,6 +17,7 @@ import { assertWorkOrderDispatcherEligible } from '../src/common/data-scope.help
 import { cancelRoomCreditPostApprovals } from '../src/common/work-order-finance.helper';
 import type { TenantContext } from '../src/common/tenant.context';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import { OperationsService } from '../src/modules/operations/operations.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -1753,6 +1754,148 @@ describe('维修保洁对齐全房通', () => {
     expect(after.total).toBe(0);
     const gone = rowsOf(await listOrders(adminToken, `keyword=${encodeURIComponent(`测试-勿用 删除${stamp}`)}`));
     expect(gone).toEqual([]);
+  });
+
+  it('清单7a 工单随房源转店后原门店单删 404，工单不被软删或改成 CANCELLED', async () => {
+    const targetStore = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.storeFront.findUniqueOrThrow({
+        where: { id: DEMO_IDS.storeXuhui },
+        select: { houseCodePrefix: true },
+      }),
+    );
+    const originalPrefix = targetStore.houseCodePrefix;
+    const tag = `${formTag} 转店单删${stamp}`;
+    try {
+      if (!originalPrefix?.trim()) {
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+          await tx.storeFront.update({
+            where: { id: DEMO_IDS.storeXuhui },
+            data: { houseCodePrefix: 'XH' },
+          });
+        });
+      }
+      const housing = await createHousing(DEMO_IDS.storePudong, `测试-勿用 转店单删${stamp}`);
+      const id = await createOrder({
+        roomId: housing.roomId,
+        storeId: DEMO_IDS.storePudong,
+        description: tag,
+        collectCost: '12.00',
+      });
+      const before = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id },
+          select: { storeId: true, version: true, deletedAt: true, orderStatus: true },
+        }),
+      );
+      expect(before.storeId).toBe(DEMO_IDS.storePudong);
+
+      // 走真实房源转店路径，而不是只改工单门店字段。
+      const transferred = await req('POST', '/api/v1/housings/transfer-store', {
+        token: adminToken,
+        body: {
+          transferType: 1,
+          businessType: 'WHOLE',
+          beforeStoreId: DEMO_IDS.storePudong,
+          afterStoreId: DEMO_IDS.storeXuhui,
+          housingIds: [housing.housingId],
+        },
+      });
+      expect(transferred.status).toBe(200);
+      expect((transferred.json?.data as { migratedWorkOrderCount: number }).migratedWorkOrderCount).toBe(1);
+      const afterMove = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id },
+          select: { storeId: true, version: true, deletedAt: true, orderStatus: true },
+        }),
+      );
+      expect(afterMove.storeId).toBe(DEMO_IDS.storeXuhui);
+      expect(afterMove.version).toBe(before.version + 1);
+
+      // r3 是原门店（浦东）店长：工单已随房源迁到徐汇，原店单删必须失败。
+      const denied = await req('DELETE', `/api/v1/work-orders/${id}`, { token: tokens.r3 });
+      expect(denied.status).toBe(404);
+      const afterDenied = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id },
+          select: { storeId: true, version: true, deletedAt: true, orderStatus: true },
+        }),
+      );
+      expect(afterDenied.storeId).toBe(DEMO_IDS.storeXuhui);
+      expect(afterDenied.deletedAt).toBeNull();
+      expect(afterDenied.orderStatus).toBe(afterMove.orderStatus);
+      expect(afterDenied.orderStatus).not.toBe('CANCELLED');
+      expect(afterDenied.version).toBe(afterMove.version);
+
+      // 新门店（徐汇）操作人仍可按当前范围删除未入账工单。
+      const removed = await req('DELETE', `/api/v1/work-orders/${id}`, { token: tokens.r8 });
+      expect(removed.status).toBe(204);
+      const afterRemoved = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id },
+          select: { deletedAt: true, orderStatus: true },
+        }),
+      );
+      expect(afterRemoved.deletedAt).not.toBeNull();
+      expect(afterRemoved.orderStatus).toBe('CANCELLED');
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        await tx.storeFront.update({
+          where: { id: DEMO_IDS.storeXuhui },
+          data: { houseCodePrefix: originalPrefix },
+        });
+      });
+    }
+  });
+
+  it('清单7b 预检后房源迁店时，实际删除仍按最新门店范围拒绝', async () => {
+    const tag = `${formTag} 预检后迁店${stamp}`;
+    const id = await createOrder({
+      roomId: moneyRoomId,
+      storeId: DEMO_IDS.storePudong,
+      description: tag,
+      collectCost: '13.00',
+    });
+    const before = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+      tx.repairWorkOrder.findUniqueOrThrow({
+        where: { id },
+        select: { version: true, deletedAt: true, orderStatus: true },
+      }),
+    );
+    const operations = app.get(OperationsService);
+    const internal = operations as unknown as {
+      assertWorkOrderInScope: (tx: unknown, tenant: unknown, orderId: string) => Promise<void>;
+    };
+    const originalAssert = internal.assertWorkOrderInScope;
+    try {
+      // 在门店预检通过之后、实际 updateMany 之前把工单迁到徐汇，并保留旧版本，
+      // 专门模拟预检结果过期，验证最终删除条件本身必须复核门店范围。
+      internal.assertWorkOrderInScope = async (tx, tenant, orderId) => {
+        await originalAssert.call(operations, tx, tenant, orderId);
+        if (orderId !== id) return;
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (moveTx) => {
+          await moveTx.repairWorkOrder.update({
+            where: { id },
+            data: { storeId: DEMO_IDS.storeXuhui },
+          });
+        });
+      };
+
+      const denied = await req('DELETE', `/api/v1/work-orders/${id}`, { token: tokens.r3 });
+      expect(denied.status).toBe(409);
+      const after = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
+        tx.repairWorkOrder.findUniqueOrThrow({
+          where: { id },
+          select: { storeId: true, version: true, deletedAt: true, orderStatus: true },
+        }),
+      );
+      expect(after.storeId).toBe(DEMO_IDS.storeXuhui);
+      expect(after.deletedAt).toBeNull();
+      expect(after.orderStatus).toBe(before.orderStatus);
+      expect(after.orderStatus).not.toBe('CANCELLED');
+      expect(after.version).toBe(before.version);
+    } finally {
+      internal.assertWorkOrderInScope = originalAssert;
+    }
   });
 
   it('清单8 无财务账单创建权限不能入账，有权限入账账单是 200.00 而不是 280.00', async () => {

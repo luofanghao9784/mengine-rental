@@ -1284,14 +1284,22 @@ export class OperationsService {
         );
       }
 
+      // 门店范围必须进入最终删除条件：预检与实际写入之间工单可能随房源迁店，
+      // 只在预读时校验会让原门店继续删掉已迁走的工单。
+      const scopeWhere = this.buildWorkOrderScopeWhere(tenant);
       // 入账状态、账单与版本都进入最终删除条件：若申请入账在读取与写入之间提交，
       // 这里不会命中，整笔删除回滚，避免留下有效账单和已软删的 CANCELLED 工单。
       const removed = await tx.repairWorkOrder.updateMany({
         where: {
-          id: orderId,
-          version: existing.version,
-          deletedAt: null,
-          ...unpostedWorkOrderWhere,
+          AND: [
+            scopeWhere,
+            {
+              id: orderId,
+              version: existing.version,
+              deletedAt: null,
+              ...unpostedWorkOrderWhere,
+            },
+          ],
         },
         data: {
           deletedAt: new Date(),
@@ -1357,10 +1365,16 @@ export class OperationsService {
       for (const order of orders) {
         const removed = await tx.repairWorkOrder.updateMany({
           where: {
-            id: order.id,
-            version: order.version,
-            deletedAt: null,
-            ...unpostedWorkOrderWhere,
+            AND: [
+              // 与单删一致：实际写入时重新带上门店/数据范围，查找后迁店的工单不会被旧店删掉。
+              scopeWhere,
+              {
+                id: order.id,
+                version: order.version,
+                deletedAt: null,
+                ...unpostedWorkOrderWhere,
+              },
+            ],
           },
           data: {
             deletedAt: new Date(),
