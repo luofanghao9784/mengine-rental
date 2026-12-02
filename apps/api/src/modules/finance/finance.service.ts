@@ -2261,6 +2261,12 @@ export class FinanceService {
 
       // Reopen affected bills and items（保留分摊记录，汇总时排除 isReversed）
       const affectedBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))];
+      const affectedBills = await tx.financeBill.findMany({ where: { id: { in: affectedBillIds } } });
+      const billById = new Map(affectedBills.map((bill) => [bill.id, bill]));
+      // 账单已收按原分摊（毛额）冲回，不能按线上流水扣除服务费后的净额冲回：
+      // 线上收款 100.00 / 服务费 0.30 时，账单与明细记 100.00、流水记 99.70；
+      // 全额红冲若把账单只减 99.70，会留下 0.30 实收尾巴。
+      const reversedByBill = new Map<string, ReturnType<typeof toDecimal>>();
       for (const alloc of flow.allocations) {
         const item = await tx.financeBillItem.findUnique({ where: { id: alloc.billItemId } });
         if (item) {
@@ -2270,13 +2276,31 @@ export class FinanceService {
             data: { realAmount: toDecimal(itemNextReal).isNegative() ? '0.00' : itemNextReal },
           });
         }
+        const bill = billById.get(alloc.billId);
+        const signedAmount = bill
+          ? toDecimal(signedAllocationForBillItem(bill.tradeDirection, item?.tradeDirection ?? bill.tradeDirection, alloc.allocatedAmount))
+          : toDecimal(alloc.allocatedAmount);
+        reversedByBill.set(alloc.billId, (reversedByBill.get(alloc.billId) ?? toDecimal(0)).plus(signedAmount));
       }
 
       for (const billId of affectedBillIds) {
-        const bill = await tx.financeBill.findUnique({ where: { id: billId } });
+        const bill = billById.get(billId);
         if (!bill) continue;
-        const nextRealDec = toDecimal(bill.realAmount).minus(flow.tradeAmount);
+        const reversedAmount = reversedByBill.get(billId) ?? toDecimal(0);
+        const nextRealDec = toDecimal(bill.realAmount).minus(reversedAmount);
         const safeReal = nextRealDec.isNegative() ? toDecimal('0.00') : nextRealDec;
+        // 已退款作废的定金应收（CANCELLED / isInvalid）是终态：只按分摊冲回已收，
+        // 保留作废状态和欠款口径，不能因实收归零就重新写成 PENDING。
+        if (bill.billStatus === 'CANCELLED' || bill.isInvalid) {
+          await tx.financeBill.update({
+            where: { id: bill.id },
+            data: {
+              realAmount: toMoneyStr(safeReal),
+              version: { increment: 1 },
+            },
+          });
+          continue;
+        }
         const nextDebt = toDecimal(bill.receivableAmount).minus(safeReal);
         await tx.financeBill.update({
           where: { id: bill.id },
