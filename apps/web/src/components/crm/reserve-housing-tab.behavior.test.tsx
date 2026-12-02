@@ -145,6 +145,11 @@ const MEMBERS = [
   { id: MEMBER_B_ID, displayName: '测试-勿用 李四' },
 ];
 
+const SAME_NAME_SALESMEN = [
+  { id: MEMBER_ID, displayName: '测试-勿用 同名员工', storeName: '测试-勿用 门店A' },
+  { id: MEMBER_B_ID, displayName: '测试-勿用 同名员工', storeName: '测试-勿用 门店B' },
+];
+
 function buttonByText(scope: ParentNode, text: string): HTMLButtonElement {
   const found = Array.from(scope.querySelectorAll('button')).find((el) => el.textContent?.trim().includes(text));
   if (!found) throw new Error(`找不到按钮：${text}`);
@@ -254,6 +259,68 @@ describe('储备房源 tab 行为回归（jsdom）', () => {
     container?.remove();
     root = null;
     container = null;
+  });
+
+  it('更多筛选用店面区分同名业务员，缺店名时只显示姓名，筛选仍发送成员 id', async () => {
+    ({ container, root } = renderTab({
+      members: [
+        ...SAME_NAME_SALESMEN,
+        { id: 'no-store', displayName: '测试-勿用 无店名员工' },
+        { id: 'blank-store', displayName: '测试-勿用 空店名员工', storeName: ' ' },
+      ],
+    }));
+    await act(async () => buttonByText(container!, '展开').click());
+    const trigger = container!.querySelector<HTMLButtonElement>('button[aria-label="更多筛选业务员"]')!;
+    await act(async () => trigger.click());
+    const listbox = document.getElementById(trigger.getAttribute('aria-controls')!)!;
+    const options = Array.from(listbox.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+
+    expect(options.map((option) => [option.dataset.value, option.textContent?.trim()])).toEqual([
+      ['', '全部'],
+      [MEMBER_ID, '测试-勿用 同名员工-测试-勿用 门店A'],
+      [MEMBER_B_ID, '测试-勿用 同名员工-测试-勿用 门店B'],
+      ['no-store', '测试-勿用 无店名员工'],
+      ['blank-store', '测试-勿用 空店名员工'],
+    ]);
+
+    await act(async () => options.find((option) => option.dataset.value === MEMBER_B_ID)!.click());
+    const listQuery = observed.queryKeys.findLast(([key]) => key === 'reserve-housings')?.[2] as string;
+    expect(new URLSearchParams(listQuery).get('salesmanMemberId')).toBe(MEMBER_B_ID);
+  });
+
+  it('录入弹窗默认当前成员并按归属店面显示业务员，可以关闭而不保存', async () => {
+    ({ container, root } = renderTab({ members: SAME_NAME_SALESMEN }));
+    await act(async () => buttonByText(container!, '录入房源').click());
+    const form = document.body.querySelector<HTMLFormElement>('form[aria-label="录入房源"]')!;
+    const trigger = form.querySelector<HTMLButtonElement>('button[aria-label="业务员"]')!;
+    expect(trigger.textContent?.trim()).toBe('测试-勿用 同名员工-测试-勿用 门店A');
+
+    await pickSelectOption(form, '业务员', MEMBER_B_ID);
+    expect(trigger.textContent?.trim()).toBe('测试-勿用 同名员工-测试-勿用 门店B');
+    expect(trigger.closest('label')?.querySelector<HTMLInputElement>('input[required]')?.value).toBe(MEMBER_B_ID);
+
+    await act(async () => form.querySelector<HTMLButtonElement>('button[aria-label="关闭录入房源"]')!.click());
+    expect(document.body.querySelector('form[aria-label="录入房源"]')).toBeNull();
+    expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('编辑弹窗按成员 id 回显同名业务员及其店面，保存仍提交成员 id', async () => {
+    ({ container, root } = renderTab({ members: SAME_NAME_SALESMEN }));
+    const row = container!.querySelector('tbody tr')!;
+    await act(async () => buttonByText(row, '更多').click());
+    await act(async () => buttonByText(document.body, '编辑资料').click());
+    const form = document.body.querySelector<HTMLFormElement>('form[aria-label="编辑储备房源"]')!;
+    const trigger = form.querySelector<HTMLButtonElement>('button[aria-label="业务员"]')!;
+    expect(trigger.textContent?.trim()).toBe('测试-勿用 同名员工-测试-勿用 门店A');
+
+    await pickSelectOption(form, '业务员', MEMBER_B_ID);
+    expect(trigger.textContent?.trim()).toBe('测试-勿用 同名员工-测试-勿用 门店B');
+    await act(async () => buttonByText(form, '保存修改').click());
+
+    expect(apiRequest).toHaveBeenCalledWith(`/api/v1/crm/reserve-housings/${HOUSING_ID}`, {
+      method: 'PATCH',
+      body: expect.objectContaining({ salesmanMemberId: MEMBER_B_ID }),
+    });
   });
 
   it('B1：遮蔽底价编辑时表单可提交且 PATCH 不带 expectedPrice', async () => {
