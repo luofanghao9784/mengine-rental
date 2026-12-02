@@ -370,7 +370,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
     const { housing, primaryRoom } = await createTempHousingAndRoom(client, tracker);
 
     const tenantName = `个人租客_${uniqueTag('PT')}`;
-    const idCard = generateChineseIdCard(27, 'F');
+    const idCard = generateChineseIdCard(27, 'F', new Date('2026-12-01T00:00:00Z'));
     const res = await client.post<Record<string, any>>('/api/v1/contracts', {
       rentType: 'TENANT_RECEIVABLE',
       businessType: 'WHOLE',
@@ -411,7 +411,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
           name: '同住人张三',
           phone: randomMobile(),
           idType: 'ID_CARD',
-          idNumber: generateChineseIdCard(28, 'M'),
+          idNumber: generateChineseIdCard(28, 'M', new Date('2026-12-01T00:00:00Z')),
           checkTime: '2026-12-01',
           moveTime: '2027-11-30',
         },
@@ -454,10 +454,10 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
         businessLicenseNo: '91310115MA1K776655',
         legalPersonName: '赵法人',
         legalPersonIdType: 'ID_CARD',
-        legalPersonIdCard: generateChineseIdCard(45, 'M'),
+        legalPersonIdCard: generateChineseIdCard(45, 'M', new Date('2026-12-01T00:00:00Z')),
         operatorName: '钱经办',
         operatorIdType: 'ID_CARD',
-        operatorIdCard: generateChineseIdCard(30, 'F'),
+        operatorIdCard: generateChineseIdCard(30, 'F', new Date('2026-12-01T00:00:00Z')),
       },
       contractStart: '2026-12-01',
       contractEnd: '2027-11-30',
@@ -535,7 +535,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       counterpartyName: `修改租客_${uniqueTag('UT')}`,
       counterpartyPhone: randomMobile(),
       counterpartyIdType: 'ID_CARD',
-      counterpartyIdNumber: generateChineseIdCard(26, 'M'),
+      counterpartyIdNumber: generateChineseIdCard(26, 'M', new Date('2026-12-01T00:00:00Z')),
       contractStart: '2026-12-01',
       contractEnd: '2027-11-30',
       rentPrice: '2800.00',
@@ -584,7 +584,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       counterpartyName: `续约租客_${uniqueTag('RN')}`,
       counterpartyPhone: randomMobile(),
       counterpartyIdType: 'ID_CARD',
-      counterpartyIdNumber: generateChineseIdCard(29, 'F'),
+      counterpartyIdNumber: generateChineseIdCard(29, 'F', new Date('2026-11-01T00:00:00Z')),
       contractStart: '2026-11-01',
       contractEnd: '2027-10-31',
       rentPrice: '2800.00',
@@ -639,7 +639,7 @@ describe('Tier 1 — F7: Tenant Registration, Modify/Perfect, Preview, Renew & C
       counterpartyName: `退房租客_${uniqueTag('CO')}`,
       counterpartyPhone: randomMobile(),
       counterpartyIdType: 'ID_CARD',
-      counterpartyIdNumber: generateChineseIdCard(31, 'M'),
+      counterpartyIdNumber: generateChineseIdCard(31, 'M', new Date('2026-11-01T00:00:00Z')),
       contractStart: '2026-11-01',
       contractEnd: '2027-10-31',
       rentPrice: '2800.00',

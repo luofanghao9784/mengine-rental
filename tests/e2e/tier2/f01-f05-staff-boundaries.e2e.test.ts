@@ -103,7 +103,7 @@ describe('Tier 2 Boundaries — F1–F5 Staff, Butler, Batch Salesman & Store Tr
         counterpartyName: uniqueTag('租客'),
         counterpartyPhone: randomMobile(),
         counterpartyIdType: 'ID_CARD',
-        counterpartyIdNumber: generateChineseIdCard(26, 'M'),
+        counterpartyIdNumber: generateChineseIdCard(26, 'M', new Date('2026-12-01T00:00:00Z')),
         contractStart: '2026-12-01',
         contractEnd: '2027-11-30',
         rentPrice: '2800.00',
