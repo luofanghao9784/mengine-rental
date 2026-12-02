@@ -131,6 +131,12 @@ export class GovernanceService {
     bizScene: string,
     payloadSnapshot: Prisma.JsonValue | null,
   ): Prisma.JsonValue | null {
+    if (bizScene === 'TENANT_CHECKOUT' && payloadSnapshot && typeof payloadSnapshot === 'object' &&
+        !Array.isArray(payloadSnapshot) && 'debtTransferHash' in payloadSnapshot) {
+      const snapshot = { ...payloadSnapshot };
+      delete snapshot.debtTransferHash;
+      return snapshot;
+    }
     if (bizScene !== 'REPAIR_CREDIT_POST' || workOrderMoneyVisible(tenant) || payloadSnapshot === null) {
       return payloadSnapshot;
     }
@@ -432,6 +438,7 @@ export class GovernanceService {
           );
           if (isCurrentCheckout && nextStatus === 'APPROVED') {
             const frozen = snap.tenantV2Settlement as FinalizeCheckoutParams['frozenTenantV2Settlement'] | undefined;
+            const preview = snap.preview as { unpaidBillsTotal?: unknown } | undefined;
             await finalizeCheckoutInTx(tx, tenant.companyId, tenant.memberId, tenant.requestId, {
               contractId: a.bizEntityId,
               actualCheckoutDate: String(snap.actualCheckoutDate || new Date().toISOString().slice(0, 10)),
@@ -459,6 +466,8 @@ export class GovernanceService {
                 : undefined,
               checkoutRemark: snap.checkoutRemark != null ? String(snap.checkoutRemark) : undefined,
               frozenTenantV2Settlement: frozen,
+              frozenDebtTransferHash: typeof snap.debtTransferHash === 'string' ? snap.debtTransferHash : undefined,
+              frozenUnpaidBillsTotal: typeof preview?.unpaidBillsTotal === 'string' ? preview.unpaidBillsTotal : undefined,
             });
           } else if (isCurrentCheckout && nextStatus === 'REJECTED') {
             const previousStatus = ContractStatusSchema.safeParse(snap.previousContractStatus);

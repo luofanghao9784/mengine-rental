@@ -270,6 +270,7 @@ export class FinanceExcelService {
         quickWhere.tradeDirection = 'PAYABLE';
         quickWhere.billStatus = 'SETTLED';
       } else if (query.quickFilter === 'OVERDUE') {
+        quickWhere.billStatus = { not: 'CANCELLED' };
         quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
       }
 

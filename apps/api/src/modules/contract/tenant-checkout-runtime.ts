@@ -75,9 +75,10 @@ export async function resolveTenantV2CheckoutSettlement(
   tx: Prisma.TransactionClient,
   contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
   params: TenantCheckoutRuntimeParams,
+  unpaidDebt: string,
 ) {
   const depositHeld = await computeCheckoutDeposit(tx, contract);
-  const ctx = await loadTenantV2CheckoutContext(tx, contract, params.actualCheckoutDate, depositHeld);
+  const ctx = await loadTenantV2CheckoutContext(tx, contract.id, params.actualCheckoutDate);
 
   const extraRefundLines: Array<{ feeName: string; amount: string; comment: string; periodLabel: null }> = [];
   if (toDecimal(ctx.futureCollectedRefundTotal).gt(0)) {
@@ -103,7 +104,7 @@ export async function resolveTenantV2CheckoutSettlement(
     prepaidElectricity: params.prepaidElectricity
       ? { ...params.prepaidElectricity, checkoutDate: params.actualCheckoutDate }
       : null,
-    unpaidDebt: ctx.unpaidDebt,
+    unpaidDebt,
     penaltyAmount: params.penaltyAmount,
     energyDeductTotal: params.energyDeductTotal,
     extraRefundLines: [...extraRefundLines, ...adjRefund],
@@ -129,7 +130,7 @@ export async function resolveTenantV2CheckoutSettlement(
   const preview: CheckoutPreviewResult = {
     depositHeld,
     proratedRentAmount: settlement.occupiedRentAmount,
-    unpaidBillsTotal: ctx.unpaidDebt,
+    unpaidBillsTotal: unpaidDebt,
     extraDeductTotal: addMoney(
       addMoney(params.penaltyAmount ?? '0.00', params.energyDeductTotal ?? '0.00'),
       sumAdjustments(params.adjustments, 'DEDUCT'),

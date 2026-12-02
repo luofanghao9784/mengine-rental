@@ -278,6 +278,7 @@ export class FinanceService {
       quickWhere.tradeDirection = 'PAYABLE';
       quickWhere.billStatus = 'SETTLED';
     } else if (filters.quickFilter === 'OVERDUE') {
+      quickWhere.billStatus = { not: 'CANCELLED' };
       quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
     }
 
@@ -1978,6 +1979,9 @@ export class FinanceService {
       }
 
       const oldRecv = toMoneyStr(bill.receivableAmount);
+      if (bill.billStatus === 'CANCELLED' && input.isBadDebt === true) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '已作废账单不可标记为坏账');
+      }
       const amountChanged = input.receivableAmount !== undefined && input.receivableAmount !== oldRecv;
       if (amountChanged) {
         if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
@@ -2258,6 +2262,11 @@ export class FinanceService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, 'Flow is already reversed');
       }
 
+      // 退房结转与红冲共用余额锁，避免按旧账单状态写回欠款。
+      const affectedBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
+      for (const billId of affectedBillIds) {
+        await lockBillBalance(tx, billId);
+      }
       await tx.financeFlowRecord.update({
         where: { id: flow.id },
         data: { isReversed: true, reverseReason: input.reverseReason, version: { increment: 1 } },
@@ -2285,7 +2294,6 @@ export class FinanceService {
       });
 
       // Reopen affected bills and items（保留分摊记录，汇总时排除 isReversed）
-      const affectedBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))];
       const affectedBills = await tx.financeBill.findMany({ where: { id: { in: affectedBillIds } } });
       const billById = new Map(affectedBills.map((bill) => [bill.id, bill]));
       // 账单已收按原分摊（毛额）冲回，不能按线上流水扣除服务费后的净额冲回：
