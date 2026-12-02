@@ -4,6 +4,8 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { maskPersonName } from '@mengine/domain-rules';
+import type { ClassicSplitView } from '@/components/property/classic-split-view';
 
 const roomQueries = vi.hoisted(() => ({
   rooms: [] as unknown[],
@@ -49,6 +51,15 @@ vi.mock('@/components/qft/qft-room-detail-provider', () => ({
   }),
 }));
 
+vi.mock('@/components/property/classic-split-view', () => ({
+  // 经典分屏只转发房间动作；用回调覆盖没有单独菜单项的空置弹窗分支。
+  ClassicSplitView: ({ groupedHousings, onOpenRoomAction }: React.ComponentProps<typeof ClassicSplitView>) => (
+    <button type="button" onClick={() => onOpenRoomAction?.(groupedHousings[0].rooms[0].id, 'add_arrears')}>
+      添加欠费
+    </button>
+  ),
+}));
+
 vi.mock('@tanstack/react-query', () => {
   const emptyQuery = {
     data: undefined,
@@ -89,6 +100,7 @@ vi.mock('@/lib/api', () => ({
   isStoredAuthSessionCurrent: () => true,
 }));
 
+import CentralizedHouseRentPage from '@/app/renting/centralized-house/page';
 import ExclusiveHouseRentPage from '@/app/renting/exclusive-house/page';
 import SharedHouseRentPage from '@/app/renting/shared-house/page';
 import { apiRequest } from '@/lib/api';
@@ -176,12 +188,19 @@ describe('整租管理的租客扫码登记弹窗（#207）', () => {
 
 describe('房源页添加欠费（#258）', () => {
   it.each([
-    { name: '整租列表', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', grid: false },
-    { name: '合租房态卡', Page: SharedHouseRentPage, businessType: 'JOINT', grid: true },
-  ])('$name 只提交房间等账单信息，由服务端确定合同', async ({ Page, businessType, grid }) => {
+    { name: '整租在租列表', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'table', leaseState: 'LEASED' },
+    { name: '合租在租房态卡', Page: SharedHouseRentPage, businessType: 'JOINT', view: 'grid', leaseState: 'LEASED' },
+    { name: '集中式到期未退且姓名脱敏的房态卡', Page: CentralizedHouseRentPage, businessType: 'CENTRALIZED', view: 'grid', leaseState: 'EXPIRED' },
+    { name: '整租在租经典分屏回调', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'classic', leaseState: 'LEASED' },
+    { name: '整租空置经典分屏回调', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'classic', leaseState: 'VACANT' },
+  ])('$name 按租赁状态显示并提交收费对象', async ({ Page, businessType, view, leaseState }) => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2032-10-27T08:00:00Z'));
+    const inLease = leaseState !== 'VACANT';
+    const nameVisible = leaseState !== 'EXPIRED';
+    const tenantName = '测试-勿用-租客';
+    const manualName = '测试-勿用-手填对象';
     const room = {
       id: '测试-勿用-房间',
       housingId: '测试-勿用-房源',
@@ -189,12 +208,12 @@ describe('房源页添加欠费（#258）', () => {
       businessType,
       houseCode: '测试-勿用-房源编号',
       roomNumber: '测试-勿用-房间号',
-      leaseState: 'LEASED',
+      leaseState,
       pricingAmount: '1200.00',
-      activeTenantNameMasked: '测试-勿用-租客',
-      activeContractId: '测试-勿用-前端合同',
+      activeTenantNameMasked: inLease ? (nameVisible ? tenantName : maskPersonName(tenantName)) : null,
+      activeContractId: inLease ? '测试-勿用-前端合同' : null,
       availableActions: [],
-      _fieldPermissions: {},
+      _fieldPermissions: { viewTenantsName: nameVisible },
     };
     const subject = { id: '测试-勿用-其他费用', groupCode: '122', subjectCode: 'other_misc' };
     roomQueries.rooms = [room];
@@ -206,20 +225,30 @@ describe('房源页添加欠费（#258）', () => {
     const root = createRoot(host);
     try {
       await act(async () => root.render(<Page />));
-      if (grid) {
+      if (view === 'grid') {
         await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="房态图"]')!.click());
       }
-      const more = host.querySelector<HTMLButtonElement>(grid ? 'button[aria-label="更多"]' : 'button.mw-qft-btn-more')!;
-      await act(async () => more.click());
+      if (view === 'classic') {
+        await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="经典模式"]')!.click());
+      } else {
+        const more = host.querySelector<HTMLButtonElement>(view === 'grid' ? 'button[aria-label="更多"]' : 'button.mw-qft-btn-more')!;
+        await act(async () => more.click());
+      }
       const add = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim() === '添加欠费')!;
       await act(async () => add.click());
 
       const amountInput = host.querySelector<HTMLInputElement>('input[placeholder="例如 200 或 200.50"]')!;
       const form = amountInput.form!;
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(amountInput, '50');
-        amountInput.dispatchEvent(new Event('input', { bubbles: true }));
+      const counterpartyInput = form.querySelector<HTMLInputElement>('#room-arrears-counterparty')!;
+      expect(counterpartyInput.readOnly).toBe(inLease);
+      expect(counterpartyInput.required).toBe(!inLease);
+      expect(counterpartyInput.value).toBe(room.activeTenantNameMasked ?? '');
+      const enter = (input: HTMLInputElement, value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
       });
+      if (!inLease) await enter(counterpartyInput, manualName);
+      await enter(amountInput, '50');
       await act(async () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
 
       expect(apiRequest).toHaveBeenCalledTimes(1);
@@ -230,7 +259,7 @@ describe('房源页添加欠费（#258）', () => {
           storeId: room.storeId,
           housingId: room.housingId,
           roomId: room.id,
-          counterpartyName: room.activeTenantNameMasked,
+          ...(!inLease && { counterpartyName: manualName }),
           tradeDate: '2032-10-27',
           items: [{
             feeSubjectId: subject.id,

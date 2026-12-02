@@ -30,6 +30,7 @@ import { FinanceService } from './finance.service';
 
 const CreateRoomArrearsRequestSchema = CreateFinanceBillRequestSchema
   .pick({ storeId: true, housingId: true, counterpartyName: true, tradeDate: true, items: true })
+  .partial({ counterpartyName: true })
   .extend({ roomId: uuidSchema })
   .strict();
 

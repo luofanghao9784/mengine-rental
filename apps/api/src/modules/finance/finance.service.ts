@@ -14,6 +14,7 @@ import {
   evaluateFlowAuditTransition,
   TECHNOLOGY_SERVICE_FEE_NAME,
   maskBankAccount,
+  maskPersonName,
   NEW_CONTRACT_LIFECYCLE_VERSION,
   REDACTED_MONEY,
   redactAggregate,
@@ -118,8 +119,8 @@ export interface CreateBillInput {
 }
 
 type CreateRoomArrearsInput = Pick<
-  CreateBillInput, 'storeId' | 'housingId' | 'counterpartyName' | 'tradeDate' | 'items'
-> & { roomId: string };
+  CreateBillInput, 'storeId' | 'housingId' | 'tradeDate' | 'items'
+> & { roomId: string; counterpartyName?: string };
 
 export interface SettleBillInput {
   walletId?: string | null;
@@ -689,7 +690,7 @@ export class FinanceService {
   async getBillDetail(
     tenant: TenantContext,
     billId: string,
-    options: { redactAmounts?: boolean } = {},
+    options: { redactAmounts?: boolean; redactRoomTenantName?: boolean } = {},
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const scopeWhere = buildFinanceBillScopeWhere(tenant);
@@ -706,6 +707,9 @@ export class FinanceService {
           },
           salesman: { select: { displayName: true } },
           butler: { select: { displayName: true } },
+          room: options.redactRoomTenantName ? {
+            select: { businessType: true, creatorMemberId: true, salesmanMemberId: true, butlerMemberId: true },
+          } : false,
           contract: { select: { counterpartyPhoneMasked: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
@@ -724,6 +728,20 @@ export class FinanceService {
         includeCounterpartyPhone: true,
         includeReceivedWithoutFlow: true,
       });
+      if (actor && options.redactRoomTenantName) {
+        const room = bill.room;
+        const nameVisible = room && resolveFieldVisible(actor, {
+          businessType: room.businessType,
+          party: 'TENANT',
+          field: 'name',
+          selfMatch: {
+            isCreator: room.creatorMemberId === tenant.memberId,
+            isSalesman: room.salesmanMemberId === tenant.memberId,
+            isButler: room.butlerMemberId === tenant.memberId,
+          },
+        });
+        if (!nameVisible) serializedBill.counterpartyName = maskPersonName(bill.counterpartyName);
+      }
       if (!amountVisible) delete serializedBill.receivedWithoutFlow;
       const feeAmount = toMoneyStr(bill.serviceFeeAmount);
       // 手续费的「实收」只对应仍未红冲的线上收款流水。原收款被全额红冲后，
@@ -1094,12 +1112,13 @@ export class FinanceService {
     const bill = await this.prisma.withTenant(tenant.companyId, (tx) =>
       this.createBillInTx(tx, tenant, {
         ...input,
+        counterpartyName: input.counterpartyName ?? '',
         sourceType: 'MANUAL_ENTRY',
         tradeDirection: 'RECEIVABLE',
         counterpartyType: 'TENANT',
       }, { linkCurrentRoomTenant: true }),
     );
-    return this.getBillDetail(tenant, bill.id);
+    return this.getBillDetail(tenant, bill.id, { redactRoomTenantName: bill.contractId !== null });
   }
 
   private async resolveRoomArrearsContractInTx(
@@ -1328,6 +1347,7 @@ export class FinanceService {
       throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
     }
     let contractId = input.contractId ?? null;
+    let counterpartyName = input.counterpartyName;
     if (input.roomId) {
       const roomWhere = { id: input.roomId, ...linkedStore, deletedAt: null };
       const room = await tx.room.findFirst({
@@ -1355,13 +1375,16 @@ export class FinanceService {
       }
       await assertHousingOperationalInScope(tx, tenant, housing.id);
     }
+    if (options?.linkCurrentRoomTenant && !contractId && !counterpartyName) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '请输入收费对象姓名');
+    }
     const subjectIds = Array.from(new Set(input.items.map((i) => i.feeSubjectId)));
     const subjects = await tx.feeSubject.findMany({ where: { id: { in: subjectIds } } });
     const subjMap = new Map(subjects.map((s) => [s.id, s]));
     if (contractId) {
       const contract = await tx.contractTreaty.findFirst({
         where: { id: contractId, ...linkedStore, deletedAt: null },
-        select: { ...contractAuditSelect, storeId: true, roomId: true, housingId: true },
+        select: { ...contractAuditSelect, storeId: true, roomId: true, housingId: true, counterpartyNameSnapshot: true },
       });
       if (!contract) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '关联合同不存在');
@@ -1381,6 +1404,7 @@ export class FinanceService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '退房结算已冻结，请先处理退房审批再添加欠费');
       }
       assertContractAllowsFinance(contract, subjects.map((subject) => subject.subjectCode));
+      if (options?.linkCurrentRoomTenant) counterpartyName = contract.counterpartyNameSnapshot;
     }
 
     let totalReceivable = toDecimal('0.00');
@@ -1410,7 +1434,7 @@ export class FinanceService {
         sourceType: input.sourceType,
         tradeDirection: input.tradeDirection,
         counterpartyType: input.counterpartyType,
-        counterpartyName: input.counterpartyName,
+        counterpartyName,
         propertyAddressSnapshot: input.propertyAddressSnapshot ?? null,
         billPeriodStart: input.billPeriodStart ? new Date(`${input.billPeriodStart}T00:00:00Z`) : null,
         billPeriodEnd: input.billPeriodEnd ? new Date(`${input.billPeriodEnd}T00:00:00Z`) : null,

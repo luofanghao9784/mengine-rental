@@ -763,6 +763,7 @@ export function PropertyContent() {
   const [transferStoreDefaultStoreId, setTransferStoreDefaultStoreId] = useState<string>('');
 
   const [billModalRoom, setBillModalRoom] = useState<RoomRow | null>(null);
+  const billUsesCurrentTenant = billModalRoom?.leaseState === 'LEASED' || billModalRoom?.leaseState === 'EXPIRED';
   const [quickAccountingRoom, setQuickAccountingRoom] = useState<RoomRow | null>(null);
   const [addDepositRoom, setAddDepositRoom] = useState<RoomRow | null>(null);
   const [addFollowRoom, setAddFollowRoom] = useState<RoomRow | null>(null);
@@ -1444,7 +1445,7 @@ export function PropertyContent() {
           storeId: billModalRoom.storeId,
           housingId: billModalRoom.housingId,
           roomId: billModalRoom.id,
-          counterpartyName: billForm.counterpartyName.trim() || billModalRoom.activeTenantNameMasked || '房间账单对象',
+          ...(!billUsesCurrentTenant && { counterpartyName: billForm.counterpartyName.trim() || '房间账单对象' }),
           tradeDate: new Date().toISOString().slice(0, 10),
           items: [
             {
@@ -1946,7 +1947,7 @@ export function PropertyContent() {
         break;
       case 'add_arrears':
         setBillForm({
-          counterpartyName: targetRoom.activeTenantNameMasked || '',
+          counterpartyName: '',
           amount: '',
           remark: `${targetRoom.houseCode}-${targetRoom.roomNumber} 追加欠费账单`,
         });
@@ -4446,8 +4447,16 @@ export function PropertyContent() {
               </h3>
               {renderModalError()}
               <div>
-                <label className="text-[12px] font-medium text-[#526077]">收费对象</label>
-                <input required placeholder="请输入收费对象姓名" value={billForm.counterpartyName} onChange={(e) => setBillForm({ ...billForm, counterpartyName: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
+                <label htmlFor="room-arrears-counterparty" className="text-[12px] font-medium text-[#526077]">收费对象</label>
+                <input
+                  id="room-arrears-counterparty"
+                  readOnly={billUsesCurrentTenant}
+                  required={!billUsesCurrentTenant}
+                  placeholder={billUsesCurrentTenant ? '按当前租客合同入账' : '请输入收费对象姓名'}
+                  value={billUsesCurrentTenant ? (billModalRoom.activeTenantNameMasked ?? '') : billForm.counterpartyName}
+                  onChange={billUsesCurrentTenant ? undefined : (e) => setBillForm({ ...billForm, counterpartyName: e.target.value })}
+                  className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px] read-only:bg-[#f6f8fb]"
+                />
               </div>
               <div>
                 <label className="text-[12px] font-medium text-[#526077]">应收金额 (元)</label>

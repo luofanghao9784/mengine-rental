@@ -1182,7 +1182,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   });
 
   async function roomArrearsBody(
-    room: { storeId: string; housingId: string; roomId: string; name: string },
+    room: { storeId: string; housingId: string; roomId: string },
     tradeDate: string,
   ) {
     const subject = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
@@ -1192,7 +1192,6 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       storeId: room.storeId,
       housingId: room.housingId,
       roomId: room.roomId,
-      counterpartyName: room.name,
       tradeDate,
       items: [{
         feeSubjectId: subject.id, itemTradeDate: tradeDate, amount: '50.00',
@@ -1204,7 +1203,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   it.each([
     { businessType: 'WHOLE', lifecycleVersion: 2, date: PERIOD_END_CHECKOUT, previousDate: '2027-02-25' },
     { businessType: 'JOINT', lifecycleVersion: 1, date: '2026-11-28', previousDate: CHECKOUT_DATE },
-  ] as const)('#258 $businessType 在租房间的 50.00 欠费进入试算、审批冻结与开单（v$lifecycleVersion）', async ({
+  ] as const)('#258 $businessType 在租欠费以合同租客入账，50.00 进入试算、审批冻结与开单（v$lifecycleVersion）', async ({
     businessType, lifecycleVersion, date, previousDate,
   }) => {
     const current = await insertTenantSeasonV2Fixture({
@@ -1251,7 +1250,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       const before = await trial();
       expect(before.status).toBe(200);
       expect(previewOf(before)).toMatchObject({ unpaidBillsTotal: '0.00', netRefundOrCollect: '600.00' });
-      const body = await roomArrearsBody(current, date);
+      const body = { ...await roomArrearsBody(current, date), counterpartyName: '测试-勿用 非本合同租客' };
       if (sibling) {
         const forged = await req('POST', '/api/v1/finance/bills/room-arrears', {
           token: adminToken, body: { ...body, contractId: sibling.id },
@@ -1263,11 +1262,14 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       expect(added.status, JSON.stringify(added.json)).toBe(201);
       expect(added.json.data).toMatchObject({
         contractId: current.id, sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', debtAmount: '50.00',
+        counterpartyName: current.name,
       });
       const stored = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
         tx.financeBill.findUniqueOrThrow({ where: { id: previewOf(added).id! } }),
       );
-      expect(stored).toMatchObject({ roomId: current.roomId, housingId: current.housingId, contractId: current.id });
+      expect(stored).toMatchObject({
+        roomId: current.roomId, housingId: current.housingId, contractId: current.id, counterpartyName: current.name,
+      });
       const early = await tenantPreview(current.id, adminToken, { actualCheckoutDate: previousDate });
       expect(early.status).toBe(200);
       expect(previewOf(early)).toMatchObject({ unpaidBillsTotal: '0.00', unpaidBills: [] });
@@ -1327,21 +1329,52 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     }
   });
 
-  it('#258 空置房间的新增欠费仍不关联合同', async () => {
+  it('#258 无姓名可见权限时，在租欠费无需传姓名，创建响应脱敏且落库为合同租客', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '#258-姓名脱敏', lifecycleVersion: 1 });
+    roomArrearsFixtures.push(current);
+    const { token } = await createStaff({
+      code: 'ARREARS',
+      dataRange: 'STORE',
+      authCodes: [AUTH_CODES.FINANCE_BILL_CREATE],
+      money: 'all',
+      storeId: current.storeId,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      displayName: '测试-勿用 欠费录入',
+      fieldMaskingConfig: { viewTenantsName: false },
+      coreTenantFields: { tenantName: false },
+    });
+    expect((await switchContext(token, { mode: 'STORE', storeId: current.storeId })).status).toBe(200);
+    const added = await req('POST', '/api/v1/finance/bills/room-arrears', {
+      token, body: await roomArrearsBody(current, CHECKOUT_DATE),
+    });
+    expect(added.status, JSON.stringify(added.json)).toBe(201);
+    expect(added.json.data).toMatchObject({ contractId: current.id, counterpartyName: maskPersonName(current.name) });
+    const stored = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeBill.findUniqueOrThrow({ where: { id: previewOf(added).id! } }),
+    );
+    expect(stored).toMatchObject({ contractId: current.id, counterpartyName: current.name });
+  });
+
+  it('#258 空置房间以手填姓名入账，仍不关联合同', async () => {
     const former = await insertTenantSeasonV2Fixture({ label: '#258-空置', lifecycleVersion: 1, contractStatus: 'SETTLED_CLOSED' });
     roomArrearsFixtures.push(former);
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.room.update({ where: { id: former.roomId }, data: { leaseState: 'VACANT', activeContractId: null } }),
     );
+    const body = await roomArrearsBody(former, CHECKOUT_DATE);
+    const missingName = await req('POST', '/api/v1/finance/bills/room-arrears', { token: adminToken, body });
+    expect(missingName.status).toBe(400);
+    expect(missingName.json.error?.message).toContain('请输入收费对象姓名');
+    const counterpartyName = '测试-勿用 空置手填对象';
     const added = await req('POST', '/api/v1/finance/bills/room-arrears', {
-      token: adminToken, body: await roomArrearsBody(former, CHECKOUT_DATE),
+      token: adminToken, body: { ...body, counterpartyName },
     });
     expect(added.status, JSON.stringify(added.json)).toBe(201);
-    expect(added.json.data).toMatchObject({ contractId: null, debtAmount: '50.00' });
+    expect(added.json.data).toMatchObject({ contractId: null, debtAmount: '50.00', counterpartyName });
     const stored = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.financeBill.findUniqueOrThrow({ where: { id: previewOf(added).id! } }),
     );
-    expect(stored).toMatchObject({ roomId: former.roomId, contractId: null });
+    expect(stored).toMatchObject({ roomId: former.roomId, contractId: null, counterpartyName });
   });
 
   it('清单#2 R2财务与R3店长：浦东 v2 租客合同 preview+checkout 200；他店 404', async () => {
