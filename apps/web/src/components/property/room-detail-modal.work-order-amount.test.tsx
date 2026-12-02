@@ -7,9 +7,11 @@ import type { ReactElement } from 'react';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AUTH_CODES } from '@mengine/contracts';
 import { RoomDetailModal, type RoomModalSummary } from './room-detail-modal';
 
 const profileState = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+const permissions = vi.hoisted(() => ({ canWriteHousing: true }));
 
 vi.mock('next/link', () => ({
   default: ({ href, children }: { href: string; children?: unknown }) =>
@@ -27,7 +29,10 @@ vi.mock('@tanstack/react-query', () => ({
 }));
 
 vi.mock('@/components/auth-provider', () => ({
-  useAuth: () => ({ hasPermission: () => true, profile: null }),
+  useAuth: () => ({
+    hasPermission: (code: string) => code === AUTH_CODES.LEASE_HOUSING_WRITE ? permissions.canWriteHousing : true,
+    profile: null,
+  }),
 }));
 
 vi.mock('@/lib/api', () => ({
@@ -178,8 +183,9 @@ function noop() {
   return undefined;
 }
 
-function modal(initialTab: 'repairs' | 'cleanings') {
+function modal(initialTab: 'repairs' | 'cleanings' | 'follow_ups' | 'memos') {
   return createElement(RoomDetailModal, {
+    key: initialTab,
     room,
     companyId: '00000000-0000-4000-8000-000000000005',
     initialTab,
@@ -247,5 +253,51 @@ describe('房间详情弹窗的工单金额', () => {
     root = view.root;
     expect(amountCellsOf(view.host)).toEqual(['¥60.00']);
     expect((view.host.textContent ?? '').includes('***')).toBe(false);
+  });
+});
+
+describe('旧版房间详情的跟进和备忘权限', () => {
+  let root: Root | undefined;
+
+  afterEach(() => {
+    act(() => root?.unmount());
+    document.body.innerHTML = '';
+    permissions.canWriteHousing = true;
+  });
+
+  it.each([false, true])('房源写权限为 %s 时，新增、完成和删除按钮按权限启禁', (canWriteHousing) => {
+    permissions.canWriteHousing = canWriteHousing;
+    profileState.current = {
+      ...profileWithWorkOrders('0.00', '0.00'),
+      availableTabs: ['BASIC', 'FOLLOW_UP', 'MEMO'],
+      followUps: [{
+        id: 'follow-test',
+        followType: 'GENERAL',
+        content: '测试-勿用 跟进',
+        authorName: '测试-勿用 员工',
+        createdAt: '2026-11-20',
+      }],
+      memos: [{
+        id: 'memo-test',
+        title: '测试-勿用 备忘',
+        priority: 'NORMAL',
+        remindAt: '2026-11-20',
+        creatorName: '测试-勿用 员工',
+        isCompleted: false,
+      }],
+    };
+    const view = render(modal('follow_ups'));
+    root = view.root;
+    expect(view.host.textContent).toContain('测试-勿用 跟进');
+    expect(view.host.querySelector<HTMLButtonElement>('button[aria-label="删除跟进记录"]')?.disabled).toBe(!canWriteHousing);
+    expect(view.host.querySelector<HTMLTextAreaElement>('textarea[placeholder^="输入跟进内容"]')?.disabled).toBe(!canWriteHousing);
+
+    act(() => root?.render(modal('memos')));
+
+    expect(view.host.textContent).toContain('测试-勿用 备忘');
+    for (const label of ['标记完成 测试-勿用 备忘', '删除备忘 测试-勿用 备忘']) {
+      expect(view.host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)?.disabled).toBe(!canWriteHousing);
+    }
+    expect(view.host.querySelector<HTMLInputElement>('input[placeholder^="提醒事项标题"]')?.disabled).toBe(!canWriteHousing);
   });
 });

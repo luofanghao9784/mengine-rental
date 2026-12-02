@@ -5,6 +5,7 @@ import React from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AUTH_CODES } from '@mengine/contracts';
 import { QftRoomDetailModal } from './qft-room-detail-modal';
 import {
   QFT_CONTRACT_COLUMNS,
@@ -21,12 +22,15 @@ const apiRequest = vi.hoisted(() => vi.fn());
 const state = vi.hoisted(() => ({
   filled: true,
   roomInfoMissing: false,
+  canWriteHousing: true,
 }));
 
 vi.mock('@/lib/api', () => ({ apiRequest }));
 
 vi.mock('@/components/auth-provider', () => ({
-  useAuth: () => ({ hasPermission: () => true }),
+  useAuth: () => ({
+    hasPermission: (code: string) => code === AUTH_CODES.LEASE_HOUSING_WRITE ? state.canWriteHousing : true,
+  }),
 }));
 
 vi.mock('@tanstack/react-query', () => ({
@@ -150,6 +154,7 @@ let root: Root;
 function resetState() {
   state.filled = true;
   state.roomInfoMissing = false;
+  state.canWriteHousing = true;
 }
 
 function renderModal(initialTab: QftRoomDetailTabKey) {
@@ -177,6 +182,17 @@ function cellTexts(tableKey: string) {
 function emptyText() {
   return container.querySelector('[data-qft-earlier-empty="true"]')?.textContent?.trim();
 }
+
+it.each([
+  { tab: 'follow_ups', action: '添加跟进', existingRecord: '备注内容A' },
+  { tab: 'memos', action: '添加备忘', existingRecord: '备忘内容A' },
+] as const)('无房源写权限时仍可看 $tab 记录，且隐藏 $action', ({ tab, action, existingRecord }) => {
+  state.canWriteHousing = false;
+  renderModal(tab);
+  expect(cellTexts(tab)).toContain(existingRecord);
+  const buttons = [...container.querySelectorAll('button')];
+  expect(buttons.some((button) => button.textContent?.trim() === action)).toBe(false);
+});
 
 beforeEach(() => {
   resetState();

@@ -356,6 +356,7 @@ export function PropertyRentListContent() {
 export function PropertyContent() {
   const apiRequest = useSessionRequest();
   const { profile, sessionEpoch: profileSessionEpoch, hasPermission } = useAuth();
+  const canWriteHousing = hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE);
   const canManageWorkOrders = hasPermission(AUTH_CODES.WORKORDER_REPAIR_MANAGE);
   const router = useRouter();
   const pathname = usePathname();
@@ -1829,10 +1830,10 @@ export function PropertyContent() {
         setBillModalRoom(targetRoom);
         break;
       case 'follow_up':
-        setAddFollowRoom(targetRoom);
+        if (canWriteHousing) setAddFollowRoom(targetRoom);
         break;
       case 'remark':
-        setAddMemoRoom(targetRoom);
+        if (canWriteHousing) setAddMemoRoom(targetRoom);
         break;
       case 'batch_salesman':
         setBatchSalesmanInit({
@@ -2865,7 +2866,8 @@ export function PropertyContent() {
                                                     r,
                                                     {
                                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                      canDeleteRoom: canWriteHousing,
+                                                      canWriteRoomRecords: canWriteHousing,
                                                     },
                                                     { right: rect.right, bottom: rect.bottom },
                                                     {
@@ -2939,7 +2941,8 @@ export function PropertyContent() {
                                               r,
                                               {
                                                 canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                                canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                                canDeleteRoom: canWriteHousing,
+                                                canWriteRoomRecords: canWriteHousing,
                                               },
                                               { right: rect.right, bottom: rect.bottom },
                                               {
@@ -3049,7 +3052,8 @@ export function PropertyContent() {
                                     r,
                                     {
                                       canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                      canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                      canDeleteRoom: canWriteHousing,
+                                      canWriteRoomRecords: canWriteHousing,
                                     },
                                     { right: rect.right, bottom: rect.bottom },
                                     {
@@ -3635,7 +3639,8 @@ export function PropertyContent() {
                                           r,
                                           {
                                             canEditSalesman: canEditSalesmanForBiz(r.businessType),
-                                            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+                                            canDeleteRoom: canWriteHousing,
+                                            canWriteRoomRecords: canWriteHousing,
                                           },
                                           { right: rect.right, bottom: rect.bottom },
                                           {
@@ -3662,7 +3667,8 @@ export function PropertyContent() {
           const menuWidth = getQftRoomMoreMenuWidth(mr.leaseState);
           const groups = buildQftRoomMoreGroups(mr, {
             canEditSalesman: canEditSalesmanForBiz(mr.businessType),
-            canDeleteRoom: hasPermission(AUTH_CODES.LEASE_HOUSING_WRITE),
+            canDeleteRoom: canWriteHousing,
+            canWriteRoomRecords: canWriteHousing,
             canManageWorkOrders,
           });
           return (
@@ -4281,7 +4287,7 @@ export function PropertyContent() {
             onSuccess={handleRoomFormSuccess}
           />
         )}
-        {addFollowRoom && (
+        {canWriteHousing && addFollowRoom && (
           <QftAddFollowUpDialog
             open
             roomId={addFollowRoom.id}
@@ -4291,7 +4297,7 @@ export function PropertyContent() {
             onSuccess={handleRoomFormSuccess}
           />
         )}
-        {addMemoRoom && (
+        {canWriteHousing && addMemoRoom && (
           <QftAddMemoDialog
             open
             roomId={addMemoRoom.id}
@@ -5130,4 +5136,3 @@ export function PropertyContent() {
     </AppShell>
   );
 }
-

@@ -121,6 +121,17 @@ describe('房间「更多」菜单分组', () => {
     }
   });
 
+  it.each(['VACANT', 'LEASED'] as const)('%s：无房源写权限时隐藏跟进和备忘入口', (leaseState) => {
+    const room = { leaseState };
+    const groups = buildQftRoomMoreGroups(room, { ...OPTIONS, canWriteRoomRecords: false });
+    const rendered = renderMenu({ room, groups });
+    root = rendered.root;
+    const labels = [...rendered.host.querySelectorAll('button')].map((button) => button.textContent?.trim());
+    expect(labels).not.toContain('添加跟进');
+    expect(labels).not.toContain('添加备注');
+    expect(labels).toContain('快速做账');
+  });
+
   it('运营状态项渲染为复选框，并随房间标记显示勾选状态', () => {
     const html = renderToStaticMarkup(
       <QftRoomMoreMenuGroups

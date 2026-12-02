@@ -53,6 +53,7 @@ export interface QftRoomMoreRoom {
 export interface QftRoomMoreOptions {
   canEditSalesman: boolean;
   canDeleteRoom: boolean;
+  canWriteRoomRecords?: boolean;
   /** 与房间详情入口一致：没有工单管理权限时不显示登记维修/登记保洁。 */
   canManageWorkOrders?: boolean;
 }
@@ -94,7 +95,11 @@ export function buildVacantRoomMoreGroups(options: QftRoomMoreOptions = { canEdi
         ]),
     {
       title: '更多操作',
-      items: [action('follow_up', '添加跟进'), action('quick_bill', '快速做账'), action('remark', '添加备注')],
+      items: [
+        ...(options.canWriteRoomRecords === false ? [] : [action('follow_up', '添加跟进')]),
+        action('quick_bill', '快速做账'),
+        ...(options.canWriteRoomRecords === false ? [] : [action('remark', '添加备注')]),
+      ],
     },
     {
       title: '交割单',
@@ -135,9 +140,9 @@ export function buildLeasedRoomMoreGroups(options: QftRoomMoreOptions): QftRoomM
         ...(options.canEditSalesman ? [action('batch_salesman', '批量修改业务员')] : []),
         action('quick_bill', '快速做账'),
         action('add_arrears', '添加欠费'),
-        action('follow_up', '添加跟进'),
+        ...(options.canWriteRoomRecords === false ? [] : [action('follow_up', '添加跟进')]),
         ...(options.canDeleteRoom ? [action('delete_room', '删除房间')] : []),
-        action('remark', '添加备注'),
+        ...(options.canWriteRoomRecords === false ? [] : [action('remark', '添加备注')]),
         unwired('发送短信'),
       ],
     },
