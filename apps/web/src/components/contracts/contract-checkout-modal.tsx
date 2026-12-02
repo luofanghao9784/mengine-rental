@@ -21,6 +21,7 @@ const SPLIT_NOTICE_KEY = 'qft-tenant-checkout-split-notice-dismissed';
 const SETTLEMENT_INPUT_DEBOUNCE_MS = 400;
 const DEFAULT_PREPAID_UNIT_PRICE = '0.60';
 const PENALTY_LINE_KEY = 'penalty';
+const CUSTOM_LINE_KEY_PREFIX = 'custom-';
 
 export interface ContractCheckoutTarget {
   id: string;
@@ -210,8 +211,12 @@ function ContractCheckoutForm({
   const defaultDeductLines = previewPenaltyAmount
     ? settlement?.deductLines
     : settlement?.deductLines.filter((line) => line.key !== PENALTY_LINE_KEY);
-  const { lines: refundLines, edit: editRefund } = useSettlementLines(settlementReady, settlement?.refundLines, 'prepaid_electricity');
-  const { lines: deductLines, edit: editDeduct } = useSettlementLines(settlementReady, defaultDeductLines, PENALTY_LINE_KEY, !isBreach);
+  const { lines: refundLines, edit: editRefund } = useSettlementLines(settlementReady, settlement?.refundLines);
+  const { lines: deductLines, edit: editDeduct } = useSettlementLines(
+    settlementReady,
+    defaultDeductLines,
+    isBreach ? undefined : PENALTY_LINE_KEY,
+  );
   const moneyVisible = settlement?.moneyVisible !== false;
   const refundCents = moneyVisible ? sumSettlementCents(refundLines) : null;
   const deductCents = moneyVisible ? sumSettlementCents(deductLines) : null;
@@ -227,7 +232,7 @@ function ContractCheckoutForm({
   }
 
   function addSettlementLine(side: SettlementLineRow['side'], feeName: string) {
-    const key = `custom-${side.toLowerCase()}-${++customLineId.current}`;
+    const key = `${CUSTOM_LINE_KEY_PREFIX}${side.toLowerCase()}-${++customLineId.current}`;
     const edit = side === 'REFUND' ? editRefund : editDeduct;
     edit(key, { key, feeName, side, amount: '0.00', periodLabel: null, comment: '' });
   }
@@ -618,8 +623,7 @@ function motionlessP(text: string) {
 function useSettlementLines(
   settlementReady: boolean,
   serverLines: SettlementLineRow[] = [],
-  inputLineKey: string,
-  resetInputDraft = false,
+  resetLineKey?: string,
 ) {
   const [edits, setEdits] = useState(() => new Map<string, SettlementLineRow | null>());
 
@@ -632,22 +636,28 @@ function useSettlementLines(
     const edited = edits.get(line.key);
     return edited === null ? [] : [edited ?? line];
   });
+
+  const discardedKeys = new Set<string>();
+  // 退出违约时立即清除违约金草稿，含删除标记。
+  if (resetLineKey !== undefined && edits.has(resetLineKey)) discardedKeys.add(resetLineKey);
+  // 只有新增行可以独立于试算。有效试算缺少系统行时丢弃手改金额，删除标记仍按 key 保留。
   for (const [key, line] of edits) {
-    if (line && key !== inputLineKey && !serverKeys.has(key)) lines.push(line);
+    if (line === null || serverKeys.has(key)) continue;
+    if (key.startsWith(CUSTOM_LINE_KEY_PREFIX)) {
+      lines.push(line);
+    } else if (settlementReady) {
+      discardedKeys.add(key);
+    }
   }
 
-  // 输入生成的行消失后不能靠手改值补回；退出违约时连同该行的删除标记清掉。
-  const discardInputEdit = resetInputDraft
-    ? edits.has(inputLineKey)
-    : settlementReady && !serverKeys.has(inputLineKey) && Boolean(edits.get(inputLineKey));
   // 提交空数组时服务端会使用默认行。只在该侧确实需要回显时，清除回显行的删除标记。
   const restoreDefaults = settlementReady && lines.length === 0 && serverLines.length > 0;
-  if (discardInputEdit || restoreDefaults) {
+  if (restoreDefaults) {
+    for (const line of serverLines) discardedKeys.add(line.key);
+  }
+  if (discardedKeys.size > 0) {
     const next = new Map(edits);
-    if (discardInputEdit) next.delete(inputLineKey);
-    if (restoreDefaults) {
-      for (const line of serverLines) next.delete(line.key);
-    }
+    for (const key of discardedKeys) next.delete(key);
     setEdits(next);
   }
   return { lines: restoreDefaults ? serverLines : lines, edit };
