@@ -43,7 +43,7 @@ export function billPriceAdjustment(bill: BillSource & {
   realAmount: DecimalInput;
   tradeDirection: TradeDirection;
   items: { id: string; amount: DecimalInput; realAmount: DecimalInput; tradeDirection: TradeDirection }[];
-}, nextAmount: DecimalInput): { id: string; amount: string } | { error: string } | null {
+}, nextAmount: DecimalInput, remark?: string): { id: string; amount: string; remark?: string } | { error: string } | null {
   const checkout = isTenantV2CheckoutBill(bill);
   const target = checkout ? bill.items.find((item) => item.tradeDirection === bill.tradeDirection) : bill.items[0];
   if (!target) return checkout ? { error: '退房结算单没有同向明细，无法改价' } : null;
@@ -63,7 +63,12 @@ export function billPriceAdjustment(bill: BillSource & {
       return { error: '改价后的账单或同向明细金额不能低于已核销金额' };
     }
   }
-  return { id: target.id, amount: toMoneyStr(adjusted.lt(0) ? 0 : adjusted) };
+  return {
+    id: target.id,
+    amount: toMoneyStr(adjusted.lt(0) ? 0 : adjusted),
+    // 新版退房明细的备注存放费用名，改价说明单独记入审计。
+    ...(!checkout && remark ? { remark } : {}),
+  };
 }
 
 type CouponBillItem = BillItemAmounts & { level2Code: string; tradeDirection: string; realAmount: DecimalInput };

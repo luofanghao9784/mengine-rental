@@ -2006,18 +2006,13 @@ export class FinanceService {
             ? 'PARTIAL'
             : bill.billStatus;
 
-      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec) : null;
+      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec, input.remark) : null;
       if (adjustment && 'error' in adjustment) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, adjustment.error);
       }
       if (adjustment) {
-        await tx.financeBillItem.update({
-          where: { id: adjustment.id },
-          data: {
-            amount: adjustment.amount,
-            ...(input.remark ? { remark: input.remark } : {}),
-          },
-        });
+        const { id, ...data } = adjustment;
+        await tx.financeBillItem.update({ where: { id }, data });
       }
 
       // 写回条件必须复核预读时的版本，不能只按账单 ID 更新：

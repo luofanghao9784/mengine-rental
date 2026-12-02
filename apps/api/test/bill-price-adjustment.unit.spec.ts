@@ -46,4 +46,24 @@ describe('退房单改价', () => {
       expect(billPriceAdjustment(other, '60.00')).toEqual({ id: refund.id, amount: '0.00' });
     }
   });
+
+  it('新版租客退房的应收和应付明细改价都不写入修改备注', () => {
+    const remark = '协商补差';
+    expect(billPriceAdjustment(bill, '85.00', remark)).toStrictEqual({ id: debt.id, amount: '95.00' });
+    expect(billPriceAdjustment({
+      ...bill, tradeDirection: 'PAYABLE', receivableAmount: '10.00', items: [{ ...refund, amount: '100.00' }, debt],
+    }, '15.00', remark)).toStrictEqual({ id: refund.id, amount: '105.00' });
+  });
+
+  it('非退房、旧版退房和房东退房改价仍写入非空修改备注', () => {
+    const remark = '协商补差';
+    for (const other of [
+      { ...bill, sourceType: 'MANUAL_ENTRY' },
+      { ...bill, contract: { ...bill.contract, lifecycleVersion: 1 } },
+      { ...bill, contract: { ...bill.contract, rentType: 'LANDLORD_PAYABLE' } },
+    ]) {
+      expect(billPriceAdjustment(other, '85.00', remark)).toStrictEqual({ id: refund.id, amount: '15.00', remark });
+      expect(billPriceAdjustment(other, '85.00', '')).toStrictEqual({ id: refund.id, amount: '15.00' });
+    }
+  });
 });

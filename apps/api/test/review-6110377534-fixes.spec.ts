@@ -1648,7 +1648,9 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       const route = `/finance/bills/${bill.id}`;
       const restore = await allowBillPriceChanges();
       try {
-        const edit = await request('PATCH', route, { receivableAmount: total, version: bill.version });
+        const edit = await request('PATCH', route, {
+          receivableAmount: total, remark: '协商补差', version: bill.version,
+        });
         expect(edit.status, JSON.stringify(edit.body)).toBe(200);
         const saved = await loadBillWithItems(bill.id);
         expect(saved.tradeDirection).toBe('RECEIVABLE');
@@ -1658,10 +1660,12 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
           .toEqual([['PAYABLE', '10.00'], ['RECEIVABLE', debtLine]]);
         const [refund, debt] = saved.items;
         expect(debt.amount.minus(refund.amount).toFixed(2)).toBe(total);
+        expect(debt.remark).toBe('欠款：退房前未结清账单');
 
         const partial = await request('POST', `${route}/settle`, { ...payment, version: saved.version });
         expect(partial.status, JSON.stringify(partial.body)).toBe(200);
         expect(partial.body.data.tradeAmount).toBe('30.00');
+        expect(partial.body.data.remark).toBe(`1.【押金】-10.00;2.【欠款】${debtLine}`);
         const paid = await loadBillWithItems(bill.id);
         expect(paid.realAmount.toFixed(2)).toBe('30.00');
         expect(paid.debtAmount.toFixed(2)).toBe(remaining);
@@ -1678,6 +1682,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         const lastId = entry === '单笔' ? last.body.data.id : last.body.data.generatedFlowIds[0];
         const flow = await prisma.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: lastId } }));
         expect(flow.tradeAmount.toFixed(2)).toBe(remaining);
+        if (entry === '单笔') expect(flow.remark).toBe('1.【押金】-10.00;2.【欠款】95.00');
         const settled = await loadBillWithItems(bill.id);
         expect(settled.billStatus).toBe('SETTLED');
         expect(settled.debtAmount.toFixed(2)).toBe('0.00');
@@ -1700,7 +1705,9 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       const bill = await approveDepositCheckout('PRICE-REFUND', null, '10.00');
       const restore = await allowBillPriceChanges();
       try {
-        const edit = await request('PATCH', `/finance/bills/${bill.id}`, { receivableAmount: '15.00', version: bill.version });
+        const edit = await request('PATCH', `/finance/bills/${bill.id}`, {
+          receivableAmount: '15.00', remark: '协商补差', version: bill.version,
+        });
         expect(edit.status, JSON.stringify(edit.body)).toBe(200);
         const saved = await loadBillWithItems(bill.id);
         expect(saved.tradeDirection).toBe('PAYABLE');
@@ -1708,6 +1715,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         expect(saved.debtAmount.toFixed(2)).toBe('15.00');
         expect(saved.items.map((item) => [item.tradeDirection, item.amount.toFixed(2)]))
           .toEqual([['PAYABLE', '105.00'], ['RECEIVABLE', '90.00']]);
+        expect(saved.items.map((item) => item.remark)).toEqual(['押金：押金', '欠款：退房前未结清账单']);
       } finally {
         await restore();
       }

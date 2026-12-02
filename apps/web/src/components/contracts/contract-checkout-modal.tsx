@@ -214,9 +214,17 @@ export function ContractCheckoutModal({
 
   const activePreview = isV2Tenant ? v2Preview ?? preview : preview;
 
+  // 试算跟上最后一次输入后，才使用当前结果回显默认行或提交。
+  const settlementInputsPending =
+    debouncedCheckoutDate !== checkoutDate ||
+    debouncedPenaltyAmount !== penaltyAmount ||
+    debouncedPrepaidQty !== prepaidQty ||
+    debouncedPrepaidUnitPrice !== prepaidUnitPrice ||
+    v2PreviewFetching;
+  const settlementReady = Boolean(v2Preview?.settlement) && !v2PreviewPlaceholder && !settlementInputsPending;
   const settlement = activePreview?.settlement;
-  const { lines: refundLines, edit: editRefund } = useSettlementLines(contract?.id, settlement?.refundLines);
-  const { lines: deductLines, edit: editDeduct } = useSettlementLines(contract?.id, settlement?.deductLines);
+  const { lines: refundLines, edit: editRefund } = useSettlementLines(contract?.id, settlementReady, settlement?.refundLines);
+  const { lines: deductLines, edit: editDeduct } = useSettlementLines(contract?.id, settlementReady, settlement?.deductLines);
   const moneyVisible = settlement?.moneyVisible !== false;
   const refundCents = moneyVisible ? sumSettlementCents(refundLines) : null;
   const deductCents = moneyVisible ? sumSettlementCents(deductLines) : null;
@@ -375,16 +383,7 @@ export function ContractCheckoutModal({
   );
 
   function motionButtons() {
-    // 试算还没跟上用户最后一次输入时禁用「确定」，避免按旧试算结果提交；
-    // 提交请求体仍使用即时 state，保证提交的是用户最后输入的值。
-    const settlementInputsPending =
-      debouncedCheckoutDate !== checkoutDate ||
-      debouncedPenaltyAmount !== penaltyAmount ||
-      debouncedPrepaidQty !== prepaidQty ||
-      debouncedPrepaidUnitPrice !== prepaidUnitPrice ||
-      v2PreviewFetching;
-    const disabled = !v2Preview?.settlement || v2PreviewPlaceholder ||
-      activePreview?.canConfirmCheckout === false || totalCents === null || settlementInputsPending;
+    const disabled = !settlementReady || activePreview?.canConfirmCheckout === false || totalCents === null;
     return (
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onClose} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
@@ -621,25 +620,22 @@ function motionlessP(text: string) {
   return <p className="text-[13px] text-[#647189]">{text}</p>;
 }
 
-function useSettlementLines(contractId: string | undefined, serverLines: SettlementLineRow[] = []) {
-  // 同一侧的默认行内容没变（例如相同试算重新拉取）时，保留本次删除。
-  const baseline = JSON.stringify(serverLines);
+function useSettlementLines(
+  contractId: string | undefined,
+  settlementReady: boolean,
+  serverLines: SettlementLineRow[] = [],
+) {
   const [draft, setDraft] = useState(() => ({
-    contractId, baseline, edits: new Map<string, SettlementLineRow | null>(),
+    contractId, edits: new Map<string, SettlementLineRow | null>(),
   }));
-  if (draft.contractId !== contractId || draft.baseline !== baseline) {
-    // 新试算不继承旧删除标记；新增行和手改值仍属于同一份合同。
-    const edits = new Map<string, SettlementLineRow | null>();
-    if (draft.contractId === contractId) {
-      for (const [key, line] of draft.edits) {
-        if (line !== null) edits.set(key, line);
-      }
-    }
-    setDraft({ contractId, baseline, edits });
-  }
 
   function edit(key: string, line: SettlementLineRow | null) {
     setDraft((current) => ({ ...current, edits: new Map(current.edits).set(key, line) }));
+  }
+
+  if (draft.contractId !== contractId) {
+    setDraft({ contractId, edits: new Map() });
+    return { lines: serverLines, edit };
   }
 
   const serverKeys = new Set(serverLines.map((line) => line.key));
@@ -649,6 +645,14 @@ function useSettlementLines(contractId: string | undefined, serverLines: Settlem
   });
   for (const line of draft.edits.values()) {
     if (line && !serverKeys.has(line.key)) lines.push(line);
+  }
+
+  // 提交空数组时服务端会使用默认行。只在该侧确实需要回显时，清除回显行的删除标记。
+  if (settlementReady && lines.length === 0 && serverLines.length > 0) {
+    const edits = new Map(draft.edits);
+    for (const line of serverLines) edits.delete(line.key);
+    setDraft({ contractId, edits });
+    return { lines: serverLines, edit };
   }
   return { lines, edit };
 }
