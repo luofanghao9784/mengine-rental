@@ -194,16 +194,36 @@ describe('QFT 储备房源对齐全房通', () => {
 
       const expectSalesmanOption = async (ariaLabel: string) => {
         const trigger = `button[role="combobox"][aria-label="${ariaLabel}"]`;
+        const closedTrigger = `${trigger}[aria-expanded="false"]:enabled`;
+        await browser.waitForSelector(closedTrigger);
+        const listboxId = await browser.evaluate(async (selector: string) => {
+          const button = document.querySelector<HTMLButtonElement>(selector);
+          const listboxId = button?.getAttribute('aria-controls');
+          if (!button || !listboxId) throw new Error(`业务员下拉不可用：${selector}`);
+
+          // MwSelect 会在外部 scroll 时关闭；先完成滚动，等浏览器派发本次 scroll 后再点。
+          button.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          if (!button.isConnected || !button.matches(selector)) {
+            throw new Error(`业务员下拉不可用：${selector}`);
+          }
+          button.click();
+          return listboxId;
+        }, closedTrigger);
+
         // 员工和店名均为 seed-demo 的虚构示例；选项仍按成员 id 定位。
-        const option = `[role="listbox"] button[role="option"][data-value="${DEMO_IDS.memberAlphaAgent}"]`;
-        await browser.click(trigger);
+        const option = `[role="listbox"][id="${listboxId}"] button[role="option"][data-value="${DEMO_IDS.memberAlphaAgent}"]`;
         await browser.waitForSelector(option);
         const label = await browser.evaluate(
           (selector: string) => document.querySelector(selector)?.textContent?.trim(),
           option,
         );
         expect(label).toBe('浦东示例管家-浦东张江示范店');
-        await browser.click(trigger);
+        await browser.evaluate((selector: string) => {
+          const button = document.querySelector<HTMLButtonElement>(selector);
+          if (!button) throw new Error(`找不到已展开的业务员下拉：${selector}`);
+          button.click();
+        }, `${trigger}[aria-expanded="true"]`);
       };
 
       await clickButtonByText('展开');
