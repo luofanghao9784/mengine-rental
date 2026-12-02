@@ -17,7 +17,10 @@ import { FinanceService } from './finance.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
+  financeBillNameSearchScope,
   loadFinanceRedactionActor,
+  redactFinanceBillName,
+  redactOnlineCollectionRemark,
   resolveFinanceBillAmountVisible,
 } from './finance-bill-redaction';
 
@@ -274,6 +277,7 @@ export class FinanceExcelService {
         quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
       }
 
+      const actor = await loadFinanceRedactionActor(tx, tenant);
       const kw = (query.keyword || '').trim();
       const where: Prisma.FinanceBillWhereInput = {
         AND: [
@@ -285,7 +289,7 @@ export class FinanceExcelService {
                 {
                   OR: [
                     { billCode: { contains: kw, mode: 'insensitive' as const } },
-                    { counterpartyName: { contains: kw, mode: 'insensitive' as const } },
+                    { ...financeBillNameSearchScope(actor, tenant), counterpartyName: { contains: kw, mode: 'insensitive' as const } },
                     { propertyAddressSnapshot: { contains: kw, mode: 'insensitive' as const } },
                     { houseCodeSnapshot: { contains: kw, mode: 'insensitive' as const } },
                   ],
@@ -313,12 +317,11 @@ export class FinanceExcelService {
         take: 3000,
       });
 
-      const actor = await loadFinanceRedactionActor(tx, tenant);
-
       if (viewMode === 'items') {
         const rows: Array<Array<string | number>> = [];
         for (const b of bills) {
           const amountVisible = resolveFinanceBillAmountVisible(actor, tenant, b);
+          const name = redactFinanceBillName(actor, tenant, b);
           const houseCode = b.houseCodeSnapshot || b.room?.houseCode || b.housing?.houseCode || '';
           const areaName = b.housing?.community?.areaName || b.store.city?.cityName || '';
           const bizLabel = BIZ_LABELS[b.housing?.businessType || b.contract?.businessType || ''] || '其他';
@@ -345,7 +348,7 @@ export class FinanceExcelService {
               areaName,
               bizLabel,
               address,
-              b.counterpartyName,
+              name,
               phone,
               fmtDate(it.itemTradeDate || b.tradeDate),
               b.billTerm || '',
@@ -419,7 +422,7 @@ export class FinanceExcelService {
           areaName,
           bizLabel,
           address,
-          b.counterpartyName,
+          redactFinanceBillName(actor, tenant, b),
           phone,
           fmtDate(b.tradeDate),
           b.billTerm || '',
@@ -507,6 +510,7 @@ export class FinanceExcelService {
         orderBy: { transactionAt: 'desc' },
         take: 3000,
       });
+      const actor = await loadFinanceRedactionActor(tx, tenant);
 
       const fmtAudit = (status: string, name?: string | null, passWord = '通过', waitWord = '未审核') =>
         status === 'APPROVED' ? (name ? `${passWord}(${name})` : passWord) : waitWord;
@@ -525,6 +529,7 @@ export class FinanceExcelService {
                 : '未支出';
           const payoutNote = f.entrustPayoutOrders.map((p) => `${p.orderNo}(¥${p.finalNetAmount})`).join('; ');
           const allocs = f.allocations.length > 0 ? f.allocations : [null];
+          const remark = redactOnlineCollectionRemark(f.remark, actor, tenant, f.allocations.map(({ bill }) => bill));
 
           for (const alloc of allocs) {
             const bill = alloc?.bill;
@@ -551,7 +556,7 @@ export class FinanceExcelService {
               housing?.unitName || '',
               housing?.doorNumber || '',
               bill?.room?.roomNumber || '',
-              bill?.counterpartyName || '',
+              bill ? redactFinanceBillName(actor, tenant, bill) : '',
               bill ? formatBillSourceQft(bill.sourceType, bill.counterpartyType, bill.contract?.rentType) : '手动记账',
               fmtDate(f.transactionAt),
               fmtDate(bill?.tradeDate || f.transactionAt),
@@ -570,7 +575,7 @@ export class FinanceExcelService {
               PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
               f.wallet?.walletName || '',
               f.outTradeNo || '',
-              f.remark || item?.remark || '',
+              remark || item?.remark || '',
               fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
               fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
               cashierText,
@@ -611,7 +616,7 @@ export class FinanceExcelService {
           housing?.unitName || '',
           housing?.doorNumber || '',
           firstBill?.room?.roomNumber || '',
-          firstBill?.counterpartyName || '',
+          firstBill ? redactFinanceBillName(actor, tenant, firstBill) : '',
           firstBill
             ? formatBillSourceQft(firstBill.sourceType, firstBill.counterpartyType, firstBill.contract?.rentType)
             : '手动记账',
@@ -627,7 +632,7 @@ export class FinanceExcelService {
           PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
           f.wallet?.walletName || '',
           f.outTradeNo || '',
-          f.remark || '',
+          redactOnlineCollectionRemark(f.remark, actor, tenant, f.allocations.map(({ bill }) => bill)) || '',
           fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
           fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
           cashierText,

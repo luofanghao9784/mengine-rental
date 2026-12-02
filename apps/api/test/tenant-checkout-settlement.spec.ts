@@ -1127,7 +1127,16 @@ describe('租客退房 v2 权限清单与金额核对', () => {
             select: { id: true },
           });
           const billIds = manualBills.map(({ id }) => id);
-          await tx.domainOutboxEvent.deleteMany({ where: { aggregateId: { in: [...rooms, ...contracts, ...billIds] } } });
+          const allocations = await tx.financeFlowAllocation.findMany({
+            where: { billId: { in: billIds } },
+            select: { flowId: true },
+          });
+          const arrearsFlowIds = [...new Set(allocations.map(({ flowId }) => flowId))];
+          flowIds.push(...arrearsFlowIds);
+          await tx.domainOutboxEvent.deleteMany({
+            where: { aggregateId: { in: [...rooms, ...contracts, ...billIds, ...arrearsFlowIds] } },
+          });
+          await tx.financeFlowAllocation.deleteMany({ where: { billId: { in: billIds } } });
           await tx.financeBillItem.deleteMany({ where: { billId: { in: billIds } } });
           await tx.financeBill.deleteMany({ where: { id: { in: billIds } } });
         }
@@ -1198,6 +1207,59 @@ describe('租客退房 v2 权限清单与金额核对', () => {
         costBearingParty: 'TENANT', remark: '测试-勿用 其他费用',
       }],
     };
+  }
+
+  async function roomArrearsStaff(storeId: string, canViewTenantName: boolean) {
+    const { token } = await createStaff({
+      code: 'ARREARS-READ',
+      dataRange: 'STORE',
+      authCodes: [
+        AUTH_CODES.FINANCE_BILL_CREATE,
+        AUTH_CODES.FINANCE_BILL_VIEW,
+        AUTH_CODES.FINANCE_BILL_SETTLE,
+        AUTH_CODES.FINANCE_FLOW_VIEW,
+      ],
+      money: 'all',
+      storeId,
+      departmentId: DEMO_IDS.deptAlphaPudong,
+      displayName: `测试-勿用 欠费财务${canViewTenantName ? '可看姓名' : '不可看姓名'}`,
+      fieldMaskingConfig: { viewTenantsName: canViewTenantName },
+      coreTenantFields: { tenantName: canViewTenantName },
+    });
+    expect((await switchContext(token, { mode: 'STORE', storeId })).status).toBe(200);
+    return token;
+  }
+
+  async function financeExportRows(token: string, url: string) {
+    const exported = await app.inject({ method: 'GET', url, headers: { authorization: `Bearer ${token}` } });
+    expect(exported.statusCode).toBe(200);
+    const workbook = XLSX.read(exported.rawPayload, { type: 'buffer' });
+    return XLSX.utils.sheet_to_json<Record<string, string>>(workbook.Sheets[workbook.SheetNames[0]!]!);
+  }
+
+  async function expectRoomArrearsBillReads(
+    token: string,
+    bill: { id: string; billCode: string; contractId: string | null },
+    date: string,
+    counterpartyName: string,
+  ) {
+    const query = new URLSearchParams({ keyword: bill.billCode });
+    const list = await req('GET', `/api/v1/finance/bills?${query}`, { token });
+    expect(list.status).toBe(200);
+    expect(list.json.data).toEqual([
+      expect.objectContaining({ id: bill.id, contractId: bill.contractId, counterpartyName }),
+    ]);
+    const items = await req('GET', `/api/v1/finance/bill-items?startDate=${date}&endDate=${date}&pageSize=100`, { token });
+    expect(items.status).toBe(200);
+    expect(items.json.data).toContainEqual(expect.objectContaining({ billId: bill.id, counterpartyName }));
+    const detail = await req('GET', `/api/v1/finance/bills/${bill.id}`, { token });
+    expect(detail.status).toBe(200);
+    expect(detail.json.data).toMatchObject({ id: bill.id, contractId: bill.contractId, counterpartyName });
+
+    for (const viewMode of ['summary', 'items']) {
+      const rows = await financeExportRows(token, `/api/v1/finance/bills/export?${query}&viewMode=${viewMode}`);
+      expect(rows).toEqual([expect.objectContaining({ 账单编号: bill.billCode, 收付款人: counterpartyName })]);
+    }
   }
 
   it.each([
@@ -1355,6 +1417,90 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(stored).toMatchObject({ contractId: current.id, counterpartyName: current.name });
   });
 
+  it('#258 同一受限员工创建及收款后，财务账单和关联流水的读取及导出均遮蔽姓名', async () => {
+    const current = await insertTenantSeasonV2Fixture({ label: '#258-财务姓名遮蔽', lifecycleVersion: 1 });
+    roomArrearsFixtures.push(current);
+    const restrictedToken = await roomArrearsStaff(current.storeId, false);
+    const visibleToken = await roomArrearsStaff(current.storeId, true);
+    const date = '2027-02-24';
+    const added = await req('POST', '/api/v1/finance/bills/room-arrears', {
+      token: restrictedToken, body: await roomArrearsBody(current, date),
+    });
+    expect(added.status, JSON.stringify(added.json)).toBe(201);
+    const maskedName = maskPersonName(current.name);
+    expect(added.json.data).toMatchObject({ contractId: current.id, counterpartyName: maskedName });
+    const bill = await reloadCheckoutBill(previewOf(added).id!);
+    expect(bill).toMatchObject({ roomId: current.roomId, contractId: current.id, counterpartyName: current.name });
+
+    await expectRoomArrearsBillReads(restrictedToken, bill, date, maskedName);
+    await expectRoomArrearsBillReads(visibleToken, bill, date, current.name);
+
+    const nameQuery = new URLSearchParams({ keyword: current.name });
+    const hiddenByName = await req('GET', `/api/v1/finance/bills?${nameQuery}`, { token: restrictedToken });
+    expect(hiddenByName.status).toBe(200);
+    expect(hiddenByName.json.data).toEqual([]);
+    expect(await financeExportRows(restrictedToken, `/api/v1/finance/bills/export?${nameQuery}`)).toEqual([]);
+    const visibleByName = await req('GET', `/api/v1/finance/bills?${nameQuery}`, { token: visibleToken });
+    expect(visibleByName.status).toBe(200);
+    expect(visibleByName.json.data).toEqual([
+      expect.objectContaining({ id: bill.id, counterpartyName: current.name }),
+    ]);
+
+    // 种子商户钱包费率为 3‰，线上备注也会引用账单姓名。
+    const settled = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, {
+      token: restrictedToken,
+      headers: { 'Idempotency-Key': `test-258-${randomUUID()}` },
+      body: {
+        paymentMethodCode: 'online_collect',
+        tradeAmount: '50.00',
+        transactionAt: `${date}T12:00:00.000Z`,
+        evidencePictureUrls: [],
+        version: bill.version,
+      },
+    });
+    expect(settled.status, JSON.stringify(settled.json)).toBe(200);
+    const flow = settled.json.data as { id: string; serialNumber: string };
+    const linkedBill = { billId: bill.id, billCode: bill.billCode };
+    expect(settled.json.data).toMatchObject({
+      companyServiceFee: '0.15',
+      counterpartyName: maskedName,
+      linkedBills: [expect.objectContaining({ ...linkedBill, counterpartyName: maskedName })],
+      remark: expect.stringContaining(`收取${maskedName}49.85元`),
+    });
+
+    for (const [token, name] of [[restrictedToken, maskedName], [visibleToken, current.name]] as const) {
+      const remark = expect.stringContaining(`收取${name}49.85元`);
+      const bySerial = new URLSearchParams({ keyword: flow.serialNumber });
+      const list = await req('GET', `/api/v1/finance/flows?${bySerial}`, { token });
+      expect(list.status).toBe(200);
+      expect(list.json.data).toEqual([expect.objectContaining({
+        id: flow.id,
+        counterpartyName: name,
+        linkedBills: [expect.objectContaining({ ...linkedBill, counterpartyName: name })],
+        remark,
+      })]);
+      const detail = await req('GET', `/api/v1/finance/bills/${bill.id}`, { token });
+      expect(detail.status).toBe(200);
+      expect(detail.json.data).toMatchObject({
+        counterpartyName: name, flows: [expect.objectContaining({ id: flow.id, remark })],
+      });
+      for (const viewMode of ['summary', 'items']) {
+        const rows = await financeExportRows(token, `/api/v1/finance/flows/export?viewMode=${viewMode}&storeId=${current.storeId}`);
+        expect(rows.filter((row) => row.财务流水号 === flow.serialNumber)).toEqual([
+          expect.objectContaining({ 收付款人: name, 备注: remark }),
+        ]);
+      }
+    }
+    const hiddenFlowByName = await req('GET', `/api/v1/finance/flows?${nameQuery}`, { token: restrictedToken });
+    expect(hiddenFlowByName.status).toBe(200);
+    expect(hiddenFlowByName.json.data).toEqual([]);
+    const visibleFlowByName = await req('GET', `/api/v1/finance/flows?${nameQuery}`, { token: visibleToken });
+    expect(visibleFlowByName.status).toBe(200);
+    expect(visibleFlowByName.json.data).toEqual([
+      expect.objectContaining({ id: flow.id, counterpartyName: current.name }),
+    ]);
+  });
+
   it('#258 空置房间以手填姓名入账，仍不关联合同', async () => {
     const former = await insertTenantSeasonV2Fixture({ label: '#258-空置', lifecycleVersion: 1, contractStatus: 'SETTLED_CLOSED' });
     roomArrearsFixtures.push(former);
@@ -1375,6 +1521,8 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       tx.financeBill.findUniqueOrThrow({ where: { id: previewOf(added).id! } }),
     );
     expect(stored).toMatchObject({ roomId: former.roomId, contractId: null, counterpartyName });
+    const restrictedToken = await roomArrearsStaff(former.storeId, false);
+    await expectRoomArrearsBillReads(restrictedToken, stored, CHECKOUT_DATE, counterpartyName);
   });
 
   it('清单#2 R2财务与R3店长：浦东 v2 租客合同 preview+checkout 200；他店 404', async () => {
