@@ -40,8 +40,6 @@ const COLUMNS: IotColumn[] = [
 interface LockFilters {
   businessType: string;
   propertyKeyword: string;
-  building: string;
-  unitName: string;
   brandNo: string;
   butlerKeyword: string;
 }
@@ -49,8 +47,6 @@ interface LockFilters {
 const EMPTY_FILTERS: LockFilters = {
   businessType: '',
   propertyKeyword: '',
-  building: '',
-  unitName: '',
   brandNo: '',
   butlerKeyword: '',
 };
@@ -80,8 +76,6 @@ export function LockTab() {
     keyword: keyword || undefined,
     businessType: applied.businessType || undefined,
     propertyKeyword: canSeeHousing ? applied.propertyKeyword || undefined : undefined,
-    building: canSeeHousing ? applied.building || undefined : undefined,
-    unitName: canSeeHousing ? applied.unitName || undefined : undefined,
     brandNo: applied.brandNo || undefined,
     butlerKeyword: applied.butlerKeyword || undefined,
     onlineState: onlineState || undefined,
@@ -151,8 +145,6 @@ export function LockTab() {
         />
         <SelectFilter label="业务类型" value={draft.businessType} options={BUSINESS_OPTIONS} onChange={(value) => setDraft((prev) => ({ ...prev, businessType: value }))} />
         <TextFilter label="物业地址" disabled={!canSeeHousing} value={draft.propertyKeyword} placeholder="物业地址" onChange={(value) => setDraft((prev) => ({ ...prev, propertyKeyword: value }))} />
-        <TextFilter label="座栋" disabled={!canSeeHousing} value={draft.building} placeholder="座栋" onChange={(value) => setDraft((prev) => ({ ...prev, building: value }))} />
-        <TextFilter label="单元" disabled={!canSeeHousing} value={draft.unitName} placeholder="单元" onChange={(value) => setDraft((prev) => ({ ...prev, unitName: value }))} />
         <SelectFilter label="设备品牌" value={draft.brandNo} options={brandOptions(brands.data, true)} onChange={(value) => setDraft((prev) => ({ ...prev, brandNo: value }))} />
         <TextFilter label="管家" value={draft.butlerKeyword} placeholder="管家姓名" onChange={(value) => setDraft((prev) => ({ ...prev, butlerKeyword: value }))} />
         <FilterField label="搜索">

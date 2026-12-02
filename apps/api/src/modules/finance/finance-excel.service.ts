@@ -1,7 +1,7 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { ERROR_CODES, type WorkContextDto } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { toDecimal, toMoneyStr, REDACTED_MONEY } from '@mengine/domain-rules';
+import { redactMoney, toDecimal, toMoneyStr, REDACTED_MONEY } from '@mengine/domain-rules';
 import {
   buildFinanceBillScopeWhere,
   buildFinanceFlowScopeWhere,
@@ -15,6 +15,7 @@ import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { FinanceService } from './finance.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
+import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
   loadFinanceRedactionActor,
   resolveFinanceBillAmountVisible,
@@ -318,7 +319,6 @@ export class FinanceExcelService {
         const rows: Array<Array<string | number>> = [];
         for (const b of bills) {
           const amountVisible = resolveFinanceBillAmountVisible(actor, tenant, b);
-          const isRecv = b.tradeDirection === 'RECEIVABLE';
           const houseCode = b.houseCodeSnapshot || b.room?.houseCode || b.housing?.houseCode || '';
           const areaName = b.housing?.community?.areaName || b.store.city?.cityName || '';
           const bizLabel = BIZ_LABELS[b.housing?.businessType || b.contract?.businessType || ''] || '其他';
@@ -333,6 +333,10 @@ export class FinanceExcelService {
           const butlerName = b.butler?.displayName || '';
 
           for (const it of b.items) {
+            const { tradeLabel, receivedAmount, paidAmount } = billItemSettlementColumns(
+              it.tradeDirection,
+              redactMoney(it.realAmount, amountVisible) ?? '',
+            );
             rows.push([
               b.billCode,
               it.billItemCode,
@@ -347,13 +351,13 @@ export class FinanceExcelService {
               b.billTerm || '',
               fmtDate(it.periodStart || b.billPeriodStart),
               fmtDate(it.periodEnd || b.billPeriodEnd),
-              isRecv ? '收' : '付',
+              tradeLabel,
               it.feeSubject?.subjectName || it.level2Code,
               b.isOverdue ? '是' : '否',
               amountVisible ? toMoneyStr(it.lateMoney) : REDACTED_MONEY,
               amountVisible ? toMoneyStr(it.amount) : REDACTED_MONEY,
-              isRecv ? (amountVisible ? toMoneyStr(it.realAmount) : REDACTED_MONEY) : '',
-              !isRecv ? (amountVisible ? toMoneyStr(it.realAmount) : REDACTED_MONEY) : '',
+              receivedAmount,
+              paidAmount,
               statusText,
               amountVisible ? toMoneyStr(it.couponMoney) : REDACTED_MONEY,
               amountVisible ? toMoneyStr(it.earnestMoney) : REDACTED_MONEY,

@@ -3677,6 +3677,7 @@ export class ContractService {
       penaltyAmount?: string;
       prepaidElectricity?: { quantity: string; unitPrice: string } | null;
       energyDeductTotal?: string;
+      adjustments?: TenantCheckoutRuntimeParams['adjustments'];
     },
   ) {
     const companyId = tenant.companyId;
@@ -3695,6 +3696,7 @@ export class ContractService {
         contractId: c.id,
         actualCheckoutDate,
         checkoutTypeCode: 'preview',
+        adjustments: options?.adjustments,
         checkoutNature: options?.checkoutNature,
         penaltyAmount: options?.penaltyAmount,
         prepaidElectricity: options?.prepaidElectricity ?? null,
@@ -3710,6 +3712,7 @@ export class ContractService {
             contractStart: c.contractStart.toISOString().slice(0, 10),
             actualCheckoutDate,
             unpaidBillDebtSum: debtSum,
+            extraAdjustments: options?.adjustments,
           });
       const tenantV2Settlement = tenantV2Resolved?.settlement ?? null;
       const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
@@ -3767,7 +3770,10 @@ export class ContractService {
       const base = {
         contractId: c.id,
         ...redacted.preview,
-        settlementDirection: settlement.settlementDirection,
+        // 带调整项的试算可反复改变净额，金额不可见时也须隐藏方向。
+        settlementDirection: options?.adjustments && redacted.preview.netRefundOrCollect === REDACTED_MONEY
+          ? undefined
+          : settlement.settlementDirection,
         unpaidBills: redacted.unpaidBills,
         latestWechatCheckout: latestWechat
           ? {
