@@ -140,6 +140,15 @@ describe('智能硬件审核回归', () => {
           modalTitle: '测试-勿用 房间',
           tabCounts: { meters: 0 },
           tenantIntent: {},
+          roomInfo: {
+            tenantContract: null,
+            basic: {},
+            tenant: {},
+            billReminder: { nextRentCollectionDate: '—' },
+            lease: null,
+            remark: '—',
+            internalRemark: '—',
+          },
           rightRail: {
             media: { photos: [] },
             smartDevices: [{ deviceType: 'HOT_WATER_METER' }],

@@ -22,6 +22,7 @@ vi.mock('@tanstack/react-query', () => ({
         treatRenew: false,
       },
       roomInfo: {
+        tenantContract: { id: 'ctr-1', contractStatus: 'EFFECTIVE' },
         basic: {
           propertyAddress: '示例市示例路1号',
           doorNumber: '0101',

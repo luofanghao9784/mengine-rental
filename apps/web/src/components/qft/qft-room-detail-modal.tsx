@@ -8,6 +8,7 @@ import { QftDetailModal } from '@/components/qft-detail-modal';
 import { QftAddDepositDialog } from './qft-add-deposit-dialog';
 import { QftAddFollowUpDialog } from './qft-add-follow-up-dialog';
 import { QftAddMemoDialog } from './qft-add-memo-dialog';
+import { QftEditTenantMenu } from './qft-edit-tenant-menu';
 import {
   QftArrearsPanel,
   QftFinanceFlowsPanel,
@@ -290,9 +291,11 @@ export function QftRoomDetailModal({ roomId, initialTab = 'info', onClose }: Qft
           <section className="rounded-[14px] border border-[#e5ebf3] bg-white p-4">
             <div className="mb-3 flex items-center justify-between">
               <h3 className="text-[13.5px] font-semibold text-[#191b2e]">租客信息</h3>
-              <button type="button" className="mw-btn-secondary px-2.5 py-1 text-[11.5px]" disabled>
-                编辑租客
-              </button>
+              <QftEditTenantMenu
+                businessType={data.businessType}
+                tenantContract={data.roomInfo.tenantContract}
+                onSuccess={refresh}
+              />
             </div>
             <InfoGrid
               pairs={[

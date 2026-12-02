@@ -11,6 +11,7 @@ export interface QftRoomDetailModalData {
     treatRenew: boolean;
   };
   roomInfo: {
+    tenantContract: { id: string; contractStatus: string } | null;
     basic: Record<string, string>;
     tenant: Record<string, string>;
     billReminder: { nextRentCollectionDate: string };
