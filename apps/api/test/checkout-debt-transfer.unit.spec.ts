@@ -1,6 +1,7 @@
 import { calculateTenantCheckoutSettlement } from '@mengine/domain-rules';
 import { describe, expect, it } from 'vitest';
 import { hashCheckoutDebtTransfers, planTenantCheckoutDebtTransfers, tenantCheckoutDebtLineTotal } from '../src/modules/contract/tenant-checkout-context';
+import { carriedBillOverdueFields } from '../src/modules/finance/bill-balance';
 
 const bills = [
   { id: '测试-勿用-首期', tradeDirection: 'RECEIVABLE', debtAmount: '60.00' },
@@ -52,5 +53,14 @@ describe('租客退房欠款结转', () => {
     ], amount);
     expect(hashCheckoutDebtTransfers(original)).not.toBe(hashCheckoutDebtTransfers(changed));
     expect(hashCheckoutDebtTransfers(original)).toBe(hashCheckoutDebtTransfers(planTenantCheckoutDebtTransfers(bills, amount)));
+  });
+
+  it('测试-勿用：结转原单按上海日历日和编辑后的待收判断逾期', () => {
+    const due = new Date('2026-11-30T00:00:00Z');
+    const beforeMidnight = new Date('2026-11-30T15:59:59Z');
+    const afterMidnight = new Date('2026-11-30T16:00:00Z');
+    expect(carriedBillOverdueFields(due, '30.00', beforeMidnight)).toEqual({ isOverdue: false, overdueDays: 0 });
+    expect(carriedBillOverdueFields(due, '30.00', afterMidnight)).toEqual({ isOverdue: true, overdueDays: 1 });
+    expect(carriedBillOverdueFields(due, '0.00', afterMidnight)).toEqual({ isOverdue: false, overdueDays: 0 });
   });
 });

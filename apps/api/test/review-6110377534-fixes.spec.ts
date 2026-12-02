@@ -1935,7 +1935,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(remaining.body.data).toMatchObject([{ id: settlement.id, debtAmount: '70.00' }]);
     });
 
-    it('退房结转后红冲 30 元，原单按原应收日重返逾期列表、欠款统计和导出', async () => {
+    it('退房结转后红冲 30 元，逾期列表、欠款统计和导出恢复原单，改期后欠款与工作台同步', async ({ onTestFinished }) => {
       const room = await createCouponRoom('测试-勿用-ISSUE220-OVERDUE');
       const name = `测试-勿用 逾期退房红冲 ${tag}`;
       const today = shanghaiContractToday(new Date());
@@ -1966,13 +1966,20 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       const overdueQuery = `keyword=${keyword}&quickFilter=OVERDUE`;
       const arrearsQuery = `keyword=${keyword}&repaymentFilter=UNPAID`;
       const legacyRoute = '/finance/arrears?counterpartyType=TENANT';
-      const [closed, beforeArrears, beforeLegacy, beforeDashboard] = await Promise.all([
+      const workbenchRoute = '/workbench/overview?role=finance';
+      // 工作台基准和两次编辑使用同一个上海日历日，即使用例恰好跨过午夜。
+      vi.useFakeTimers({ toFake: ['Date'] });
+      onTestFinished(() => { vi.useRealTimers(); });
+      const [closed, beforeArrears, beforeLegacy, beforeDashboard, beforeWorkbench] = await Promise.all([
         request('GET', `/finance/bills?${overdueQuery}`),
         request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=OVERDUE`),
         request('GET', legacyRoute),
         request('GET', '/reports/dashboard'),
+        request('GET', workbenchRoute),
       ]);
       for (const response of [closed, beforeArrears, beforeLegacy, beforeDashboard]) expect(response.status).toBe(200);
+      expect(beforeWorkbench.status).toBe(200);
+      const otherOverdueDebt = beforeWorkbench.body.data.kpis.overdueTenantDebtAmount;
       expect(closed.body.data).toEqual([]);
       expect(beforeArrears.body.data).toMatchObject({ summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] });
 
@@ -2015,12 +2022,56 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       expect(Number(exported?.['逾期天数'])).toBe(overdueDays);
       expect(Number(exported?.['待结欠款'])).toBe(30);
 
+      const readEditedDebt = async () => {
+        const [overdue, current, workbench] = await Promise.all([
+          request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=OVERDUE`),
+          request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=NOT_OVERDUE`),
+          request('GET', workbenchRoute),
+        ]);
+        for (const response of [overdue, current, workbench]) expect(response.status).toBe(200);
+        return {
+          overdue: overdue.body.data,
+          current: current.body.data,
+          tenantOverdueDebt: workbench.body.data.kpis.overdueTenantDebtAmount,
+          reminders: workbench.body.data.financeAnalytics.reminderLists.overdueTenant.filter(
+            (row: { id: string }) => row.id === original.id,
+          ),
+        };
+      };
+      const editDay = shanghaiContractToday(new Date());
+      const todayStr = editDay.toISOString().slice(0, 10);
+      const dueToday = await request('PATCH', billRoute, {
+        receivableAmount: '30.00', tradeDate: todayStr, version: list.body.data[0].version,
+      });
+      expect(dueToday.status).toBe(200);
+      const noDebt = { summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] };
+      const thirtyYuan = { totalCount: 1, unpaidDebtTotal: '30.00' };
+      expect(await readEditedDebt()).toMatchObject({
+        overdue: noDebt,
+        current: { summary: thirtyYuan, items: [{ ...reopened, tradeDate: todayStr, isOverdue: false, overdueDays: 0 }] },
+        tenantOverdueDebt: otherOverdueDebt,
+        reminders: [],
+      });
+
+      const yesterday = new Date(editDay.getTime() - 86_400_000).toISOString().slice(0, 10);
+      const pastDue = await request('PATCH', billRoute, { tradeDate: yesterday, version: dueToday.body.data.version });
+      expect(pastDue.status).toBe(200);
+      expect(await readEditedDebt()).toMatchObject({
+        overdue: { summary: thirtyYuan, items: [{ ...reopened, tradeDate: yesterday, overdueDays: 1 }] },
+        current: noDebt,
+        tenantOverdueDebt: addMoney(otherOverdueDebt, '30.00'),
+        reminders: [{ id: original.id, amount: '30.00', tradeDate: yesterday, overdueDays: 1 }],
+      });
+
       expect((await request('POST', `${billRoute}/settle`, {
-        ...payment, version: list.body.data[0].version,
+        ...payment, version: pastDue.body.data.version,
       })).status).toBe(200);
       const collected = await request('GET', `/finance/bills?${overdueQuery}`);
       expect(collected.status).toBe(200);
       expect(collected.body.data).toEqual([]);
+      const remaining = await request('GET', `/finance/bills?quickFilter=PENDING_RECV&keyword=${encodeURIComponent(name)}`);
+      expect(remaining.status).toBe(200);
+      expect(remaining.body.data).toMatchObject([{ sourceType: 'CHECKOUT_SETTLEMENT', debtAmount: '70.00' }]);
     });
 
     it('同月结转 60 元后，各账单汇总和报表仍计入原单实收 30 元及已抵券 10 元', async () => {
