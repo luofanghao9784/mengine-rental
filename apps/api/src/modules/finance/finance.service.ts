@@ -1990,8 +1990,10 @@ export class FinanceService {
         });
       }
 
-      const updated = await tx.financeBill.update({
-        where: { id: bill.id },
+      // 写回条件必须复核预读时的版本，不能只按账单 ID 更新：
+      // 预读后若收款等操作已推高版本，旧应收/实收快照不得覆盖新余额，命中 0 行整笔回滚。
+      const written = await tx.financeBill.updateMany({
+        where: { id: bill.id, version: bill.version, deletedAt: null },
         data: {
           ...(input.tradeDate ? { tradeDate: new Date(`${input.tradeDate}T00:00:00Z`) } : {}),
           ...(amountChanged ? { receivableAmount: nextRecv, debtAmount: toMoneyStr(safeDebt), billStatus: nextStatus } : {}),
@@ -2003,6 +2005,10 @@ export class FinanceService {
           version: { increment: 1 },
         },
       });
+      if (written.count !== 1) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
+      }
+      const updated = await tx.financeBill.findUniqueOrThrow({ where: { id: bill.id } });
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
@@ -2070,10 +2076,15 @@ export class FinanceService {
         );
       }
 
-      await tx.financeBill.update({
-        where: { id: bill.id },
+      // 实际删除同样复核预读版本，并挡住预读后新产生的实收：
+      // 收款已推高版本或已写入实收时命中 0 行，整笔回滚，不得留下流水/分摊对应已软删账单。
+      const deleted = await tx.financeBill.updateMany({
+        where: { id: bill.id, version: bill.version, deletedAt: null, realAmount: { equals: '0.00' } },
         data: { deletedAt: new Date(), billStatus: 'CANCELLED', version: { increment: 1 } },
       });
+      if (deleted.count !== 1) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Bill version mismatch');
+      }
 
       await appendAuditLog(tx, {
         companyId: tenant.companyId,
