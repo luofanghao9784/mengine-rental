@@ -19,6 +19,7 @@ import {
   redactMoney,
   redactSettlementCommentNumbers,
   resolveFieldVisible,
+  shanghaiContractToday,
   subMoney,
   toDecimal,
   toMoneyStr,
@@ -43,7 +44,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { lockBillBalance, updateBillBalance } from './bill-balance';
+import { carriedBillItemWhere, lockBillBalance, overdueBillWhere, updateBillBalance } from './bill-balance';
 import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
@@ -262,7 +263,7 @@ export class FinanceService {
     filters: FinanceBillListFilters,
   ): Prisma.FinanceBillWhereInput {
     const scopeWhere = buildFinanceBillScopeWhere(tenant);
-    const quickWhere: Prisma.FinanceBillWhereInput = {};
+    let quickWhere: Prisma.FinanceBillWhereInput = {};
     if (filters.quickFilter === 'UNSETTLED') {
       quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
     } else if (filters.quickFilter === 'PENDING_RECV') {
@@ -278,8 +279,7 @@ export class FinanceService {
       quickWhere.tradeDirection = 'PAYABLE';
       quickWhere.billStatus = 'SETTLED';
     } else if (filters.quickFilter === 'OVERDUE') {
-      quickWhere.billStatus = { not: 'CANCELLED' };
-      quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
+      quickWhere = overdueBillWhere;
     }
 
     const tradeDirection =
@@ -2037,8 +2037,13 @@ export class FinanceService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, adjustment.error);
       }
       if (adjustment) {
-        const { id, ...data } = adjustment;
-        await tx.financeBillItem.update({ where: { id }, data });
+        if (bill.items.some((item) => item.arrearsCarryMoney.gt(0))) {
+          await lockBillBalance(tx, bill.id);
+        }
+        const { additionalAdjustments = [], ...first } = adjustment;
+        for (const { id, ...data } of [first, ...additionalAdjustments]) {
+          await tx.financeBillItem.update({ where: { id }, data });
+        }
       }
 
       // 写回条件必须复核预读时的版本，不能只按账单 ID 更新：
@@ -2294,6 +2299,7 @@ export class FinanceService {
         data: { isReversed: true, reverseReason: input.reverseReason, version: { increment: 1 } },
       });
 
+      const reversedAt = new Date();
       const reversalFlow = await tx.financeFlowRecord.create({
         data: {
           companyId: tenant.companyId,
@@ -2311,13 +2317,17 @@ export class FinanceService {
           cashierStatus: 'APPROVED',
           finalAuditStatus: 'APPROVED',
           idempotencyKey,
-          transactionAt: new Date(),
+          transactionAt: reversedAt,
         },
       });
 
       // Reopen affected bills and items（保留分摊记录，汇总时排除 isReversed）
-      const affectedBills = await tx.financeBill.findMany({ where: { id: { in: affectedBillIds } } });
+      const affectedBills = await tx.financeBill.findMany({
+        where: { id: { in: affectedBillIds } },
+        include: { items: { where: carriedBillItemWhere, select: { id: true }, take: 1 } },
+      });
       const billById = new Map(affectedBills.map((bill) => [bill.id, bill]));
+      const reversalDay = shanghaiContractToday(reversedAt);
       // 账单已收按原分摊（毛额）冲回，不能按线上流水扣除服务费后的净额冲回：
       // 线上收款 100.00 / 服务费 0.30 时，账单与明细记 100.00、流水记 99.70；
       // 全额红冲若把账单只减 99.70，会留下 0.30 实收尾巴。
@@ -2358,12 +2368,15 @@ export class FinanceService {
         }
         // 原单应收已扣除退房结转额，红冲只恢复仍归属于原单的收款。
         const nextDebt = toDecimal(bill.receivableAmount).minus(safeReal);
+        // 全额结转清除了逾期信息；重开时按未变的原应收日恢复，供各统计和导出共用。
+        const overdueDays = Math.max(0, (reversalDay.getTime() - bill.tradeDate.getTime()) / 86_400_000);
         await tx.financeBill.update({
           where: { id: bill.id },
           data: {
             realAmount: toMoneyStr(safeReal),
             debtAmount: toMoneyStr(nextDebt),
             billStatus: safeReal.isZero() ? 'PENDING' : 'PARTIAL',
+            ...(bill.items.length > 0 && nextDebt.gt(0) ? { isOverdue: overdueDays > 0, overdueDays } : {}),
             flowAuditStatus: 'PENDING',
             version: { increment: 1 },
           },
