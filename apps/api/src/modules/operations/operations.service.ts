@@ -1611,11 +1611,21 @@ export class OperationsService {
         data.confirmMemberId = tenant.memberId;
       }
 
-      // 版本和原状态进入同一条条件更新；并发流转未命中时整体回滚。
+      // 写回条件必须同时复核版本、原状态、门店和入账状态，不能只依赖预读。
+      // 除「只改状态的归档」外，工单一旦在预读后入账或挂上账单，旧流转不得再命中；
+      // 归档若携带费用或承担方，同样要求仍未入账，避免借归档改写已入账金额。
+      const requiresUnpostedWrite =
+        input.nextStatus !== 'CLOSED_ARCHIVED' ||
+        input.responsibility !== undefined ||
+        input.collectCost !== undefined ||
+        input.partsCost !== undefined;
       const transitioned = await tx.repairWorkOrder.updateMany({
         where: {
-          id: orderId, version: input.version, orderStatus: existing.orderStatus, storeId: existing.storeId,
-          ...(input.nextStatus === 'CANCELLED' ? { AND: [unpostedWorkOrderWhere] } : {}),
+          id: orderId,
+          version: input.version,
+          orderStatus: existing.orderStatus,
+          storeId: existing.storeId,
+          ...(requiresUnpostedWrite ? { AND: [unpostedWorkOrderWhere] } : {}),
         },
         data,
       });
