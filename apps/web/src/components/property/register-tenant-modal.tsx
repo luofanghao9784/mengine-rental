@@ -1,6 +1,6 @@
 'use client';
 
-import { isContactDisplayPlaceholder } from '@mengine/contracts';
+import { isContactDisplayPlaceholder, PriceUnitSchema } from '@mengine/contracts';
 import React, { useEffect, useMemo, useState } from 'react';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
@@ -28,6 +28,7 @@ import {
   flattenOrgTree,
   parseChineseIdCard,
   PAY_DAY_TYPE_LABELS,
+  PAYMENT_PERIOD_CODE_LABELS,
   PAYMENT_PERIOD_OPTIONS,
   PRICE_UNIT_LABELS,
   USE_TYPE_OPTIONS,
@@ -163,7 +164,9 @@ interface ContractDetailResp {
   contractStart: string;
   contractEnd: string;
   rentPrice: string | null;
+  priceUnit: string | null;
   depositMoney: string | null;
+  paymentMethodCode: string | null;
   salesmanMemberId?: string | null;
   helperMemberId?: string | null;
   helperName?: string | null;
@@ -177,6 +180,10 @@ interface ContractDetailResp {
   advanceDays?: number;
   fixedDay?: number | null;
   annualEscalationPct?: number;
+  escalationType?: number;
+  escalationValues?: number[];
+  irregularIncreaseList?: Array<{ startDate: string; endDate: string; amount: string | number }>;
+  rentStages?: Array<{ payCount: number; startDate: string; endDate: string; dueDate: string; stageAmount: string }>;
   cohabitants?: Array<{
     name: string;
     phone?: string | null;
@@ -199,6 +206,7 @@ interface ContractDetailResp {
     transferBank?: string | null;
   } | null;
   otherDeposits?: Array<{ costName: string; costMethod: number; costMoney: string; remark?: string }>;
+  otherFees?: Array<{ costName: string; costMethod: number; costMoney: string; remark?: string }>;
   otherInfo?: Array<{ dicName: string; infoValue: string }> | null;
   attachmentUrls?: string[];
   contractExtrasJson?: Record<string, unknown>;
@@ -222,6 +230,7 @@ interface CohabitantDraft {
 }
 
 interface InitialTenantEditSnapshot {
+  detail: ContractDetailResp;
   name: string;
   idAddress: string;
   salesmanMemberId: string;
@@ -232,6 +241,7 @@ interface InitialTenantEditSnapshot {
   leaseStarttime: string;
   leaseEndtime: string;
   leasePrice: string;
+  priceUnit: keyof typeof PRICE_UNIT_LABELS | '';
   depositMoney: string;
   refundAccounts: string;
   refundBank: string;
@@ -368,6 +378,7 @@ export function RegisterTenantModal({
   const [alignLandlord, setAlignLandlord] = useState(false);
   const [leasePrice, setLeasePrice] = useState('2800.00');
   const [priceUnit, setPriceUnit] = useState<'PER_MONTH' | 'PER_SQM_MONTH' | 'PER_HALF_MONTH' | 'PER_DAY'>('PER_MONTH');
+  const [editPriceUnit, setEditPriceUnit] = useState<InitialTenantEditSnapshot['priceUnit']>('');
   const [depositMoney, setDepositMoney] = useState('2800.00');
   const [paymentMethod, setPaymentMethod] = useState(1);
   const [useCustomIrregularPay, setUseCustomIrregularPay] = useState(false);
@@ -466,11 +477,28 @@ export function RegisterTenantModal({
       (await apiRequest<Record<string, unknown>>(`/api/v1/leasing/sets/default/${effectiveBizType}`)).data,
   });
 
-  const { data: contractDetail } = useQuery({
+  const { data: contractDetail, isError: contractDetailFailed } = useQuery({
     queryKey: ['tenant-edit-contract-detail', contractId],
     enabled: open && isEditOrPerfect && Boolean(contractId),
     queryFn: async () => (await apiRequest<ContractDetailResp>(`/api/v1/contracts/${contractId}`)).data,
   });
+  const contractReady = !isEditOrPerfect || Boolean(
+    initialTenantSnap && initialTenantSnap.detail === contractDetail && contractDetail.id === contractId,
+  );
+
+  // These terms are displayed from the contract; the existing tenant PUT does not edit them.
+  const displayedPaymentCode = isEditOrPerfect ? contractDetail?.paymentMethodCode?.trim() ?? '' : String(paymentMethod);
+  const displayedIrregularPay = isEditOrPerfect ? displayedPaymentCode === '-1' : useCustomIrregularPay;
+  const displayedRentStages = isEditOrPerfect ? contractDetail?.rentStages ?? [] : irregularPayList;
+  const displayedGiveDays = isEditOrPerfect ? contractDetail?.freeRentDays ?? contractDetail?.giveDays ?? '' : giveDays;
+  const displayedEscalationType = isEditOrPerfect ? contractDetail?.escalationType : addType;
+  const legacyEscalationPct = isEditOrPerfect && displayedEscalationType === 0
+    ? contractDetail?.annualEscalationPct
+    : undefined;
+  const displayedEscalationValues = isEditOrPerfect ? contractDetail?.escalationValues ?? [] : escalationValues;
+  const displayedIncreaseList = isEditOrPerfect ? contractDetail?.irregularIncreaseList ?? [] : irregularIncreaseList;
+  const displayedDeposits = isEditOrPerfect ? contractDetail?.otherDeposits ?? [] : otherDeposits;
+  const displayedFees = isEditOrPerfect ? contractDetail?.otherFees ?? [] : otherFees;
 
   const { members } = useMemo(() => flattenOrgTree(orgTree), [orgTree]);
   const memberOptions: SearchableOption[] = useMemo(
@@ -582,7 +610,12 @@ export function RegisterTenantModal({
 
   // Populate edit / perfect mode from contractDetail
   useEffect(() => {
-    if (!open || !isEditOrPerfect || !contractDetail) return;
+    if (!isEditOrPerfect) return;
+    if (!open) {
+      setInitialTenantSnap(null);
+      return;
+    }
+    if (!contractDetail) return;
     setSelectedRoomId(contractDetail.roomId || '');
     setEditHousingId(contractDetail.housingId || '');
     setEditBusinessType(contractDetail.businessType);
@@ -643,10 +676,8 @@ export function RegisterTenantModal({
         : '';
     setLeasePrice(initRent);
     setDepositMoney(initDeposit);
-    setGiveDays(typeof contractDetail.giveDays === 'number' ? contractDetail.giveDays : 0);
-    setBeforePostpone(contractDetail.advanceType || 'ADVANCE');
-    setAdvanceDay(contractDetail.advanceDays ?? 15);
-    if (contractDetail.fixedDay) setFixedDay(contractDetail.fixedDay);
+    const initPriceUnit = PriceUnitSchema.safeParse(contractDetail.priceUnit).data ?? '';
+    setEditPriceUnit(initPriceUnit);
     setCohabitants(
       (contractDetail.cohabitants || []).map((c, idx) => ({
         sourceIndex: idx,
@@ -703,6 +734,7 @@ export function RegisterTenantModal({
     setAttachmentUrlsText(initAttachmentsText);
     setContractVersion(contractDetail.version);
     setInitialTenantSnap({
+      detail: contractDetail,
       name: initName,
       idAddress: initIdAddr,
       salesmanMemberId: initSalesman,
@@ -713,6 +745,7 @@ export function RegisterTenantModal({
       leaseStarttime: initStart,
       leaseEndtime: initEnd,
       leasePrice: initRent,
+      priceUnit: initPriceUnit,
       depositMoney: initDeposit,
       refundAccounts: initRefundAccounts,
       refundBank: initRefundBankName,
@@ -914,6 +947,7 @@ export function RegisterTenantModal({
         contractDetail.depositMoney === null ||
         String(contractDetail.depositMoney).includes('*')),
   );
+  const isEditPriceUnavailable = isEditOrPerfect && !editPriceUnit;
   const isStartDateRestricted = Boolean(
     isEditOrPerfect &&
       contractDetail &&
@@ -944,7 +978,7 @@ export function RegisterTenantModal({
     Math.max(0, limitYear) * 12 + Math.max(0, limitMonth) + Math.max(0, limitDay) / 30;
 
   const validateBeforeSubmit = (): string | null => {
-    if (isEditOrPerfect && !contractDetail) return '正在加载合同详情，请稍候';
+    if (!contractReady) return '正在加载合同详情，请稍候';
     if (mode === 'create' && !activeRoomId) return '请先选择需要签约的房间';
     if (mode === 'create' && precheck && !precheck.canSign) {
       return precheck.blockers[0]?.message || '当前房间不满足签约前置条件';
@@ -978,6 +1012,9 @@ export function RegisterTenantModal({
     }
     if (!isEndDateRestricted && precheck?.landlordEndTime && !alignLandlord && leaseEndtime > precheck.landlordEndTime) {
       return `租客合同到期日(${leaseEndtime})不能晚于房东合同到期日(${precheck.landlordEndTime})，请缩短租期或勾选「对齐房东到期日」`;
+    }
+    if (isEdit && !isPriceRestricted && editPriceUnit !== initialTenantSnap?.priceUnit && !leasePrice.trim()) {
+      return '修改价格单位时请填写出房价格';
     }
     if (useCustomIrregularPay) {
       if (irregularPayList.length === 0) {
@@ -1340,10 +1377,13 @@ export function RegisterTenantModal({
     if (
       !isPerfect &&
       !isPriceRestricted &&
+      editPriceUnit &&
       leasePrice.trim() &&
-      normalizeMoneyInput(leasePrice, '0.00') !== normalizeMoneyInput(snap?.leasePrice || '0.00', '0.00')
+      (editPriceUnit !== snap?.priceUnit ||
+        normalizeMoneyInput(leasePrice, '0.00') !== normalizeMoneyInput(snap?.leasePrice || '0.00', '0.00'))
     ) {
       payload.leasePrice = normalizeMoneyInput(leasePrice, '0.00');
+      payload.priceUnit = editPriceUnit;
     }
     if (
       !isPerfect &&
@@ -1448,32 +1488,20 @@ export function RegisterTenantModal({
   };
 
   const handleCheckAndPreview = async () => {
+    if (mode !== 'create') return;
     const err = validateBeforeSubmit();
     if (err) {
       setErrorMsg(err);
-      return;
-    }
-    if (
-      isEditOrPerfect &&
-      (isPriceRestricted ||
-        isDepositRestricted ||
-        isStartDateRestricted ||
-        isEndDateRestricted ||
-        isGiveDaysRestricted)
-    ) {
-      await handleFinalSubmit();
       return;
     }
     setErrorMsg(null);
     setLoading(true);
     try {
       const payload = buildPayload(false);
-      if (mode === 'create') {
-        await apiRequest('/api/v1/contracts/register-tenant/check', {
-          method: 'POST',
-          body: payload,
-        });
-      }
+      await apiRequest('/api/v1/contracts/register-tenant/check', {
+        method: 'POST',
+        body: payload,
+      });
       if (useCustomIrregularPay && irregularPayList.length > 0) {
         setBillPreview(buildIrregularPreview());
         setBillPreviewOpen(true);
@@ -1509,13 +1537,12 @@ export function RegisterTenantModal({
         });
       } else if (contractId) {
         const payload = buildUpdatePayload();
-        await apiRequest(`/api/v1/contracts/${contractId}/tenant`, {
+        const { data } = await apiRequest<ContractDetailResp>(`/api/v1/contracts/${contractId}/tenant`, {
           method: 'PUT',
           body: payload,
         });
-        if (payload.helperMemberId !== undefined) {
-          await queryClient.invalidateQueries({ queryKey: ['tenant-edit-contract-detail', contractId] });
-        }
+        await queryClient.cancelQueries({ queryKey: ['tenant-edit-contract-detail', contractId] });
+        queryClient.setQueryData(['tenant-edit-contract-detail', contractId], data);
       }
 
       await Promise.all([
@@ -1582,7 +1609,6 @@ export function RegisterTenantModal({
   const toggleDraft = (list: string[], name: string): string[] =>
     list.includes(name) ? list.filter((item) => item !== name) : [...list, name];
 
-  const showHelperErrorInBillPreview = isPerfect && shouldSubmitHelper && billPreviewOpen && billPreview !== null;
   const errorBanner = errorMsg && (
     <div className="flex items-start gap-2 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
       <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1591,7 +1617,7 @@ export function RegisterTenantModal({
   );
 
   const billPreviewOverlay =
-    billPreviewOpen && billPreview ? (
+    mode === 'create' && billPreviewOpen && billPreview ? (
       <div
         className="absolute inset-0 z-40 flex items-start justify-center overflow-y-auto bg-[#191b2e]/45 p-4"
         role="dialog"
@@ -1610,7 +1636,6 @@ export function RegisterTenantModal({
               <X className="h-4 w-4" />
             </button>
           </div>
-          {showHelperErrorInBillPreview && errorBanner}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[#bfe5d2] bg-[#edf8f2] p-4">
             <div className="mt-1 flex flex-wrap gap-4 font-mono text-[12px] text-[#191b2e] tabular-nums">
               <span>租金总额：¥{billPreview.totalRentAmount}</span>
@@ -1712,20 +1737,15 @@ export function RegisterTenantModal({
       <button type="button" disabled={loading} onClick={requestClose} className="mw-btn-secondary px-4 py-1.5 text-[12.5px]">
         取消
       </button>
-      {isEditOrPerfect &&
-        (isPriceRestricted ||
-          isDepositRestricted ||
-          isStartDateRestricted ||
-          isEndDateRestricted ||
-          isGiveDaysRestricted) ? (
+      {isEditOrPerfect ? (
         <button
           type="button"
-          disabled={loading}
+          disabled={loading || !contractReady}
           onClick={() => void handleFinalSubmit()}
           className="mw-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 text-[12.5px] font-medium disabled:opacity-50"
         >
           <CheckCircle2 className="h-3.5 w-3.5" />
-          {loading ? '保存中...' : '确认保存修改'}
+          {loading ? '保存中...' : '保存'}
         </button>
       ) : (
         <button
@@ -2135,7 +2155,10 @@ export function RegisterTenantModal({
             </div>
           )}
 
-          {!showHelperErrorInBillPreview && errorBanner}
+          {errorBanner}
+          {!contractReady && (
+            <p role="status">{contractDetailFailed ? '合同详情加载失败' : '正在加载合同详情，请稍候'}</p>
+          )}
 
           {/* Room Picker when opened without fixed roomId (e.g., from /contracts or /crm redirect) */}
           {mode === 'create' && !propRoomId && !billPreviewOpen && (
@@ -2161,7 +2184,7 @@ export function RegisterTenantModal({
             </section>
           )}
 
-          <>
+          {contractReady && <>
               {/* Section 1: 租客主体与合同形式 */}
               <section className="space-y-3.5 rounded-[14px] border border-[#dce4ec] bg-white p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#edf1f7] pb-2">
@@ -2617,7 +2640,7 @@ export function RegisterTenantModal({
                     </label>
                     <div className="flex gap-1">
                       <input
-                        disabled={isPriceRestricted || isPerfect}
+                        disabled={isPriceRestricted || isEditPriceUnavailable || isPerfect}
                         readOnly={isPriceRestricted}
                         value={isPriceRestricted ? '无权查看' : leasePrice}
                         onChange={(e) => setLeasePrice(e.target.value)}
@@ -2625,9 +2648,14 @@ export function RegisterTenantModal({
                       />
                       <MwSelect
                         size="sm"
-                        value={priceUnit}
-                        disabled={isPriceRestricted || isPerfect}
-                        onChange={(e) => setPriceUnit(e.target.value as typeof priceUnit)}
+                        value={isEditOrPerfect ? editPriceUnit : priceUnit}
+                        disabled={isPriceRestricted || isEditPriceUnavailable || isPerfect}
+                        placeholder={isEditOrPerfect ? '—' : undefined}
+                        onChange={(e) => {
+                          const unit = e.target.value as typeof priceUnit;
+                          if (isEdit) setEditPriceUnit(unit);
+                          else setPriceUnit(unit);
+                        }}
                         className="w-28 shrink-0"
                       >
                         {Object.entries(PRICE_UNIT_LABELS).map(([k, v]) => (
@@ -2644,7 +2672,7 @@ export function RegisterTenantModal({
                       <div className="flex gap-1">
                         <button
                           type="button"
-                          disabled={isPriceRestricted || isDepositRestricted || isPerfect || useCustomIrregularPay}
+                          disabled={isPriceRestricted || isDepositRestricted || isEditOrPerfect || useCustomIrregularPay}
                           onClick={() => {
                             setDepositMoney(leasePrice);
                             setPaymentMethod(1);
@@ -2655,7 +2683,7 @@ export function RegisterTenantModal({
                         </button>
                         <button
                           type="button"
-                          disabled={isPriceRestricted || isDepositRestricted || isPerfect || useCustomIrregularPay}
+                          disabled={isPriceRestricted || isDepositRestricted || isEditOrPerfect || useCustomIrregularPay}
                           onClick={() => {
                             setDepositMoney(leasePrice);
                             setPaymentMethod(3);
@@ -2680,8 +2708,8 @@ export function RegisterTenantModal({
                       <label className="inline-flex cursor-pointer items-center gap-1 text-[10.5px] text-[#245ce5] has-[:disabled]:cursor-default has-[:disabled]:text-[#647189]">
                         <input
                           type="checkbox"
-                          disabled={isPerfect}
-                          checked={useCustomIrregularPay}
+                           disabled={isEditOrPerfect}
+                           checked={displayedIrregularPay}
                           onChange={(e) => setUseCustomIrregularPay(e.target.checked)}
                         />
                         不规则分期
@@ -2689,8 +2717,9 @@ export function RegisterTenantModal({
                     </div>
                     <MwSelect
                       size="sm"
-                      disabled={useCustomIrregularPay || isPerfect}
-                      value={String(paymentMethod)}
+                      disabled={useCustomIrregularPay || isEditOrPerfect}
+                      value={displayedPaymentCode}
+                      placeholder={isEditOrPerfect ? '—' : undefined}
                       onChange={(e) => setPaymentMethod(Number(e.target.value))}
                       className="w-full"
                     >
@@ -2699,6 +2728,14 @@ export function RegisterTenantModal({
                           {p.label}
                         </option>
                       ))}
+                      {isEditOrPerfect && displayedPaymentCode &&
+                        !PAYMENT_PERIOD_OPTIONS.some((p) => String(p.value) === displayedPaymentCode) && (
+                          <option value={displayedPaymentCode}>
+                            {Object.hasOwn(PAYMENT_PERIOD_CODE_LABELS, displayedPaymentCode)
+                              ? PAYMENT_PERIOD_CODE_LABELS[displayedPaymentCode]
+                              : /^\d+$/.test(displayedPaymentCode) ? `${displayedPaymentCode}月付` : displayedPaymentCode}
+                          </option>
+                        )}
                     </MwSelect>
                   </div>
                   <div>
@@ -2706,8 +2743,9 @@ export function RegisterTenantModal({
                     <div className="flex gap-1">
                       <MwSelect
                         size="sm"
-                        value={beforePostpone}
-                        disabled={isPerfect}
+                        value={isEditOrPerfect ? contractDetail?.advanceType : beforePostpone}
+                        disabled={isEditOrPerfect}
+                        placeholder={isEditOrPerfect ? '—' : undefined}
                         onChange={(e) => setBeforePostpone(e.target.value as typeof beforePostpone)}
                         className="flex-1"
                       >
@@ -2717,13 +2755,13 @@ export function RegisterTenantModal({
                           </option>
                         ))}
                       </MwSelect>
-                      {beforePostpone === 'FIXED' ? (
+                      {(isEditOrPerfect ? contractDetail?.advanceType : beforePostpone) === 'FIXED' ? (
                         <input
                           type="number"
                           min={1}
                           max={31}
-                          disabled={isPerfect}
-                          value={fixedDay}
+                          disabled={isEditOrPerfect}
+                          value={isEditOrPerfect ? contractDetail?.fixedDay ?? '' : fixedDay}
                           onChange={(e) => setFixedDay(Math.min(31, Math.max(1, Number(e.target.value))))}
                           className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                         />
@@ -2732,8 +2770,8 @@ export function RegisterTenantModal({
                           type="number"
                           min={0}
                           max={90}
-                          disabled={isPerfect}
-                          value={advanceDay}
+                          disabled={isEditOrPerfect}
+                          value={isEditOrPerfect ? contractDetail?.advanceDays ?? '' : advanceDay}
                           onChange={(e) => setAdvanceDay(Math.max(0, Number(e.target.value)))}
                           className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                         />
@@ -2742,8 +2780,8 @@ export function RegisterTenantModal({
                   </div>
                 </div>
 
-                {useCustomIrregularPay && (
-                  <fieldset disabled={isPerfect} className="min-w-0 space-y-2 rounded-[10px] border border-[#bfd6ff] bg-[#f4f8ff] p-3 disabled:opacity-55">
+                {displayedIrregularPay && (
+                  <fieldset disabled={isEditOrPerfect} className="min-w-0 space-y-2 rounded-[10px] border border-[#bfd6ff] bg-[#f4f8ff] p-3 disabled:opacity-55">
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="font-medium text-[#185bb1]">自定义不规则分期收款计划</span>
                       <button
@@ -2765,10 +2803,10 @@ export function RegisterTenantModal({
                         + 添加期次
                       </button>
                     </div>
-                    {irregularPayList.map((st, idx) => (
+                    {displayedRentStages.map((st, idx) => (
                       <div key={idx} className="grid grid-cols-5 items-center gap-1.5">
                         <input
-                          type="date"
+                          type={st.startDate === '***' ? 'text' : 'date'}
                           value={st.startDate}
                           onChange={(e) => {
                             const next = [...irregularPayList];
@@ -2778,7 +2816,7 @@ export function RegisterTenantModal({
                           className="h-[28px] rounded border border-[#dce4ec] bg-white px-1.5 font-mono text-[11px]"
                         />
                         <input
-                          type="date"
+                          type={st.endDate === '***' ? 'text' : 'date'}
                           value={st.endDate}
                           onChange={(e) => {
                             const next = [...irregularPayList];
@@ -2788,7 +2826,7 @@ export function RegisterTenantModal({
                           className="h-[28px] rounded border border-[#dce4ec] bg-white px-1.5 font-mono text-[11px]"
                         />
                         <input
-                          type="date"
+                          type={st.dueDate === '***' ? 'text' : 'date'}
                           value={st.dueDate}
                           onChange={(e) => {
                             const next = [...irregularPayList];
@@ -2824,22 +2862,23 @@ export function RegisterTenantModal({
                     <input
                       type={isGiveDaysRestricted ? 'text' : 'number'}
                       min={0}
-                      disabled={isGiveDaysRestricted || isPerfect}
+                      disabled={isGiveDaysRestricted || isEditOrPerfect}
                       readOnly={isGiveDaysRestricted}
-                      value={isGiveDaysRestricted ? '无权查看' : giveDays}
+                      value={isGiveDaysRestricted ? '无权查看' : displayedGiveDays}
                       onChange={(e) => setGiveDays(Math.max(0, Number(e.target.value)))}
                       className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                     />
                   </div>
-                  <div>
-                    <label className="mb-1 block text-[11.5px] text-[#526077]">代金券抵扣 (元)</label>
-                    <input
-                      disabled={isPerfect}
-                      value={couponAmount}
-                      onChange={(e) => setCouponAmount(e.target.value)}
-                      className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
-                    />
-                  </div>
+                  {mode === 'create' && (
+                    <div>
+                      <label className="mb-1 block text-[11.5px] text-[#526077]">代金券抵扣 (元)</label>
+                      <input
+                        value={couponAmount}
+                        onChange={(e) => setCouponAmount(e.target.value)}
+                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
+                      />
+                    </div>
+                  )}
                   {isEditOrPerfect && (
                     <label className="block text-[11.5px] text-[#526077]">
                       合同性质
@@ -2855,8 +2894,9 @@ export function RegisterTenantModal({
                     <label className="mb-1 block text-[11.5px] text-[#526077]">租金递增约定</label>
                     <MwSelect
                       size="sm"
-                      value={String(addType)}
-                      disabled={isPerfect}
+                      value={legacyEscalationPct ? 'legacy' : displayedEscalationType}
+                      disabled={isEditOrPerfect}
+                      placeholder={isEditOrPerfect ? '—' : undefined}
                       onChange={(e) => setAddType(Number(e.target.value) as typeof addType)}
                       className="w-full"
                     >
@@ -2865,19 +2905,24 @@ export function RegisterTenantModal({
                           {v}
                         </option>
                       ))}
+                      {legacyEscalationPct ? (
+                        <option value="legacy">
+                          每年递增 {isPriceRestricted ? '***' : `${legacyEscalationPct}%`}
+                        </option>
+                      ) : null}
                     </MwSelect>
                   </div>
                 </div>
 
-                {(addType === 1 || addType === 2) && (
+                {(displayedEscalationType === 1 || displayedEscalationType === 2) && (
                   <div className="flex flex-wrap gap-2 rounded-[8px] bg-[#fafbfd] p-2.5">
-                    {escalationValues.map((val, idx) => (
+                    {displayedEscalationValues.map((val, idx) => (
                       <label key={idx} className="flex items-center gap-1 text-[11.5px]">
                         <span>第{idx + 1}年</span>
                         <input
                           type="number"
                           value={val}
-                          disabled={idx === 0 || isPerfect}
+                          disabled={idx === 0 || isEditOrPerfect}
                           onChange={(e) => {
                             const next = [...escalationValues];
                             next[idx] = Number(e.target.value);
@@ -2885,14 +2930,14 @@ export function RegisterTenantModal({
                           }}
                           className="h-[26px] w-16 rounded border border-[#dce4ec] bg-white px-1.5 font-mono disabled:bg-[#f2f5fb]"
                         />
-                        <span>{addType === 1 ? '%' : '元'}</span>
+                        <span>{displayedEscalationType === 1 ? '%' : '元'}</span>
                       </label>
                     ))}
                   </div>
                 )}
 
-                {addType === 3 && (
-                  <fieldset disabled={isPerfect} className="min-w-0 space-y-1.5 rounded-[8px] bg-[#fafbfd] p-2.5 disabled:opacity-55">
+                {displayedEscalationType === 3 && (
+                  <fieldset disabled={isEditOrPerfect} className="min-w-0 space-y-1.5 rounded-[8px] bg-[#fafbfd] p-2.5 disabled:opacity-55">
                     <button
                       type="button"
                       onClick={() =>
@@ -2905,24 +2950,24 @@ export function RegisterTenantModal({
                     >
                       + 添加不规则递增段
                     </button>
-                    {irregularIncreaseList.map((seg, idx) => (
+                    {displayedIncreaseList.map((seg, idx) => (
                       <div key={idx} className="flex items-center gap-1.5">
                         <input
-                          type="date"
+                          type={seg.startDate === '***' ? 'text' : 'date'}
                           value={seg.startDate}
                           onChange={(e) => {
                             const next = [...irregularIncreaseList];
-                            next[idx] = { ...seg, startDate: e.target.value };
+                            next[idx] = { ...next[idx], startDate: e.target.value };
                             setIrregularIncreaseList(next);
                           }}
                           className="h-[28px] rounded border border-[#dce4ec] bg-white px-1.5 font-mono text-[11px]"
                         />
                         <input
-                          type="date"
+                          type={seg.endDate === '***' ? 'text' : 'date'}
                           value={seg.endDate}
                           onChange={(e) => {
                             const next = [...irregularIncreaseList];
-                            next[idx] = { ...seg, endDate: e.target.value };
+                            next[idx] = { ...next[idx], endDate: e.target.value };
                             setIrregularIncreaseList(next);
                           }}
                           className="h-[28px] rounded border border-[#dce4ec] bg-white px-1.5 font-mono text-[11px]"
@@ -2931,7 +2976,7 @@ export function RegisterTenantModal({
                           value={seg.amount}
                           onChange={(e) => {
                             const next = [...irregularIncreaseList];
-                            next[idx] = { ...seg, amount: e.target.value };
+                            next[idx] = { ...next[idx], amount: e.target.value };
                             setIrregularIncreaseList(next);
                           }}
                           className="h-[28px] w-24 rounded border border-[#dce4ec] bg-white px-2 font-mono text-[11px]"
@@ -2957,10 +3002,10 @@ export function RegisterTenantModal({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="rounded-[10px] border border-[#e2e8f0] bg-[#fafbfd] p-2.5">
                     <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-medium text-[#191b2e]">
-                      <span>租客其他押金 ({otherDeposits.length})</span>
+                      <span>租客其他押金 ({displayedDeposits.length})</span>
                       <button
                         type="button"
-                        disabled={isPerfect}
+                        disabled={isEditOrPerfect}
                         onClick={() =>
                           setOtherDeposits((p) => [
                             ...p,
@@ -2977,28 +3022,31 @@ export function RegisterTenantModal({
                         + 添加其他押金
                       </button>
                     </div>
-                    {otherDeposits.map((d, idx) => (
+                    {displayedDeposits.map((d, idx) => (
                       <div key={idx} className="mb-1.5 flex items-center gap-1.5">
                         <input
+                          disabled={isEditOrPerfect}
                           value={d.costName}
                           onChange={(e) => {
                             const next = [...otherDeposits];
-                            next[idx] = { ...d, costName: e.target.value };
+                            next[idx] = { ...next[idx], costName: e.target.value };
                             setOtherDeposits(next);
                           }}
                           className="h-[28px] flex-1 rounded border border-[#dce4ec] bg-white px-2 text-[11.5px]"
                         />
                         <input
+                          disabled={isEditOrPerfect}
                           value={d.costMoney}
                           onChange={(e) => {
                             const next = [...otherDeposits];
-                            next[idx] = { ...d, costMoney: e.target.value };
+                            next[idx] = { ...next[idx], costMoney: e.target.value };
                             setOtherDeposits(next);
                           }}
                           className="h-[28px] w-24 rounded border border-[#dce4ec] bg-white px-2 font-mono text-[11.5px]"
                         />
                         <button
                           type="button"
+                          disabled={isEditOrPerfect}
                           onClick={() => setOtherDeposits((p) => p.filter((_, i) => i !== idx))}
                           className="text-[#a43e42]"
                         >
@@ -3013,7 +3061,7 @@ export function RegisterTenantModal({
                       <span>租客其他付费信息</span>
                       <button
                         type="button"
-                        disabled={isPerfect}
+                        disabled={isEditOrPerfect}
                         onClick={() => {
                           setOtherFeeDraft(otherFees.map((f) => f.costName));
                           setOtherFeeChooserOpen(true);
@@ -3023,15 +3071,17 @@ export function RegisterTenantModal({
                         添加租客其他付费项目
                       </button>
                     </div>
-                    {otherFees.map((f, idx) => (
+                    {displayedFees.map((f, idx) => (
                       <div key={`${f.costName}-${idx}`} className="mb-1.5 flex items-center gap-1.5">
                         <span className="w-24 shrink-0 text-[11.5px] text-[#191b2e]">{f.costName}</span>
                         <MwSelect
                           size="xs"
-                          value={String(f.costMethod)}
+                          value={f.costMethod == null ? '' : String(f.costMethod)}
+                          disabled={isEditOrPerfect}
+                          placeholder={isEditOrPerfect ? '—' : undefined}
                           onChange={(e) => {
                             const next = [...otherFees];
-                            next[idx] = { ...f, costMethod: Number(e.target.value) };
+                            next[idx] = { ...next[idx], costMethod: Number(e.target.value) };
                             setOtherFees(next);
                           }}
                           className="flex-1"
@@ -3041,18 +3091,24 @@ export function RegisterTenantModal({
                               {o.label}
                             </option>
                           ))}
+                          {isEditOrPerfect && f.costMethod >= 4 &&
+                            !COST_METHOD_OPTIONS.some((option) => option.value === f.costMethod) && (
+                              <option value={String(f.costMethod)}>每{f.costMethod - 3}个月收取一次</option>
+                            )}
                         </MwSelect>
                         <input
+                          disabled={isEditOrPerfect}
                           value={f.costMoney}
                           onChange={(e) => {
                             const next = [...otherFees];
-                            next[idx] = { ...f, costMoney: e.target.value };
+                            next[idx] = { ...next[idx], costMoney: e.target.value };
                             setOtherFees(next);
                           }}
                           className="h-[28px] w-20 rounded border border-[#dce4ec] bg-white px-2 font-mono text-[11.5px]"
                         />
                         <button
                           type="button"
+                          disabled={isEditOrPerfect}
                           onClick={() => setOtherFees((p) => p.filter((_, i) => i !== idx))}
                           className="text-[#a43e42]"
                         >
@@ -3142,9 +3198,13 @@ export function RegisterTenantModal({
                   </div>
                 </div>
               </section>
-          </>
+          </>}
           <p className="text-[11.5px] text-[#647189]">
-            {isPerfect ? '完善模式：核心合同字段不可修改，可补充其他资料' : '提交前将进行核验门禁、年龄与周期合法性校验'}
+            {isPerfect
+              ? '完善模式：核心合同字段不可修改，可补充其他资料'
+              : isEdit
+                ? '付款方式、递增约定及其他费用按当前合同显示，仅供查看'
+                : '提交前将进行核验门禁、年龄与周期合法性校验'}
           </p>
         </div>
       </QftFormDialog>

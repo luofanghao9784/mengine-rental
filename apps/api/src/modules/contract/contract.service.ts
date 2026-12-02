@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { AUTH_CODES, ERROR_CODES, isContactDisplayPlaceholder, type ContractTabStatus } from '@mengine/contracts';
+import {
+  AUTH_CODES,
+  ERROR_CODES,
+  isContactDisplayPlaceholder,
+  PriceUnitSchema,
+  uuidSchema,
+  type ContractTabStatus,
+} from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   addMoney,
@@ -35,6 +42,7 @@ import {
   summarizeContractStatuses,
   displayLandlordRentStageAmounts,
   coerceStoredOtherFeeRows,
+  readFeeCostMethod,
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
@@ -1211,6 +1219,7 @@ export class ContractService {
       }
       await this.assertContractInScope(tx, tenant, c);
       const extras = (c.contractExtrasJson ?? {}) as Record<string, unknown>;
+      const escalation = c.escalationConfig as Record<string, unknown> | null;
       const access = this.computeContractFieldAccess(c, tenant, coreCtx);
       const summary = this.serializeContractSummary(c, tenant, coreCtx);
       const {
@@ -1227,6 +1236,24 @@ export class ContractService {
         canSeeLeaseEnd,
         canSeeGiveDays,
       } = access;
+
+      const storedFees = Array.isArray(c.otherExpensesSnapshot)
+        ? c.otherExpensesSnapshot.filter((row): row is Prisma.JsonObject =>
+            row !== null && typeof row === 'object' && !Array.isArray(row))
+        : [];
+      const legacySubjectIds = storedFees.flatMap((row) => {
+        if (typeof row.costName === 'string') return [];
+        const subjectId = uuidSchema.safeParse(row.feeSubjectId);
+        return subjectId.success ? [subjectId.data] : [];
+      });
+      const feeSubjects = c.rentType === 'TENANT_RECEIVABLE' && legacySubjectIds.length
+        ? await tx.feeSubject.findMany({
+            where: { companyId: tenant.companyId, id: { in: legacySubjectIds } },
+            select: { id: true, subjectName: true },
+          })
+        : [];
+      const feeSubjectNames = new Map(feeSubjects.map((subject) => [subject.id, subject.subjectName]));
+      const escalationValues = escalation?.escalationValues ?? extras.escalationValues;
 
       const maskEnterpriseRecord = (
         raw: unknown,
@@ -1378,6 +1405,38 @@ export class ContractService {
         advanceType: c.advanceType,
         advanceDays: c.advanceDays,
         fixedDay: c.fixedDay,
+        ...(c.rentType === 'TENANT_RECEIVABLE' ? {
+          priceUnit: c.priceUnit,
+          paymentMethodCode: c.paymentMethodCode,
+          escalationType: c.escalationType,
+          escalationValues: canSeePrice && Array.isArray(escalationValues)
+            ? escalationValues.filter((value): value is number => typeof value === 'number')
+            : [],
+          irregularIncreaseList: Array.isArray(escalation?.irregularIncreaseList)
+            ? (escalation.irregularIncreaseList as Array<Prisma.JsonObject | null>).flatMap((row) => {
+                if (!row || typeof row.startDate !== 'string' || typeof row.endDate !== 'string') return [];
+                return [{
+                  startDate: canSeeLeaseStart ? row.startDate : '***',
+                  endDate: canSeeLeaseEnd ? row.endDate : '***',
+                  amount: canSeePrice ? String(row.amount ?? '') : REDACTED_MONEY,
+                }];
+              })
+            : [],
+          otherFees: storedFees.flatMap((row) => {
+            const isLegacy = typeof row.costName !== 'string' && typeof row.feeSubjectId === 'string';
+            const costName = isLegacy
+              ? feeSubjectNames.get(String(row.feeSubjectId).toLowerCase()) ?? '其他付费'
+              : row.costName;
+            if (typeof costName !== 'string') return [];
+            const amount = isLegacy ? row.amount : row.costMoney;
+            return [{
+              costName,
+              // 旧接口的按科目录入费用计入首期。
+              costMethod: isLegacy ? 1 : readFeeCostMethod(row.costMethod),
+              costMoney: canSeePrice ? String(amount ?? '') : REDACTED_MONEY,
+            }];
+          }),
+        } : {}),
         useType: c.useType ?? null,
         annualEscalationPct: typeof extras.annualEscalationPct === 'number' ? extras.annualEscalationPct : 0,
         cohabitants: projectedCohabitants,
@@ -2427,6 +2486,7 @@ export class ContractService {
       const nextPhone = rawInput.phone ?? rawInput.counterpartyPhone;
       const nextIdCard = rawInput.idCard ?? rawInput.counterpartyIdNumber;
       const nextRentPrice = rawInput.leasePrice ?? rawInput.rentPrice;
+      const nextPriceUnit = rawInput.priceUnit;
       const nextStart = rawInput.leaseStarttime ?? rawInput.contractStart;
       const nextEnd = rawInput.leaseEndtime ?? rawInput.contractEnd;
 
@@ -2456,7 +2516,7 @@ export class ContractService {
         ['tenantAddress', rawInput.idAddress !== undefined],
         ['salesmanName', rawInput.salesmanMemberId !== undefined],
         ['assistantName', rawInput.helperMemberId !== undefined],
-        ['leasePrice', nextRentPrice !== undefined],
+        ['leasePrice', nextRentPrice !== undefined || nextPriceUnit !== undefined],
         ['tenantDeposit', rawInput.depositMoney !== undefined],
         ['startDate', nextStart !== undefined],
         ['endDate', nextEnd !== undefined || Boolean(alignLandlordFlag)],
@@ -2472,6 +2532,17 @@ export class ContractService {
             `无权修改核心租客字段: ${coreKey}`,
           );
         }
+      }
+
+      if (
+        nextPriceUnit !== undefined &&
+        (!PriceUnitSchema.safeParse(nextPriceUnit).success || nextRentPrice == null || nextRentPrice === '')
+      ) {
+        throw new DomainHttpException(
+          HttpStatus.BAD_REQUEST,
+          ERROR_CODES.VALIDATION_ERROR,
+          '出房价格与有效价格单位必须一并提交',
+        );
       }
 
       if (mode === 'PERFECT') {
@@ -2498,9 +2569,9 @@ export class ContractService {
           );
         }
         if (
-          nextRentPrice !== undefined &&
-          nextRentPrice !== null &&
-          !toDecimal(nextRentPrice as string | number).eq(toDecimal(existing.rentPrice))
+          (nextRentPrice != null &&
+            !toDecimal(nextRentPrice as string | number).eq(toDecimal(existing.rentPrice))) ||
+          (nextPriceUnit !== undefined && nextPriceUnit !== existing.priceUnit)
         ) {
           throw new DomainHttpException(
             HttpStatus.BAD_REQUEST,
@@ -2952,6 +3023,7 @@ export class ContractService {
           ...(nextRentPrice !== undefined && nextRentPrice !== null
             ? { rentPrice: assertNonNegativeMoney(nextRentPrice, 'rentPrice') }
             : {}),
+          ...(typeof nextPriceUnit === 'string' ? { priceUnit: nextPriceUnit } : {}),
           ...(rawInput.depositMoney !== undefined && rawInput.depositMoney !== null
             ? { depositMoney: assertNonNegativeMoney(rawInput.depositMoney, 'depositMoney') }
             : {}),

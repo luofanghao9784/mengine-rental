@@ -21,8 +21,17 @@ const contractDetail = {
   counterpartyNameSnapshot: '测试-勿用 租客',
   contractStart: '2026-12-01',
   contractEnd: '2027-11-30',
-  rentPrice: '1200.00',
+  rentPrice: '1000.00',
+  priceUnit: 'PER_HALF_MONTH',
   depositMoney: '1000.00',
+  paymentMethodCode: '3',
+  advanceType: 'FIXED',
+  advanceDays: 0,
+  fixedDay: 8,
+  giveDays: 7,
+  escalationType: 0,
+  otherDeposits: [{ costName: '测试-勿用 门禁卡押金', costMethod: 1, costMoney: '123.00' }],
+  otherFees: [{ costName: '物管费', costMethod: 3, costMoney: '86.00' }],
   version: 1,
 };
 const orgTree = [{
@@ -130,6 +139,25 @@ describe('修改／完善租客弹窗', () => {
     return element<HTMLInputElement>(`input[placeholder="${placeholder}"]`);
   }
 
+  function rentInput() {
+    const label = [...container.querySelectorAll('label')]
+      .find((el) => el.textContent?.trim().endsWith('出房价格'));
+    if (!label?.parentElement) throw new Error('未找到出房价格');
+    return element<HTMLInputElement>('input', label.parentElement);
+  }
+
+  function billingSelect(currentLabel: string) {
+    const control = [...container.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')]
+      .find((el) => el.textContent?.trim() === currentLabel);
+    if (!control) throw new Error(`未找到计费条件：${currentLabel}`);
+    return control;
+  }
+
+  function expectNoBillPreview() {
+    expect(vi.mocked(apiRequest).mock.calls.map(([path]) => path)).not.toContain('/api/v1/contracts/preview-bills');
+    expect(container.querySelector('[role="dialog"][aria-label="生成账单"]')).toBeNull();
+  }
+
   function confirmCard() {
     const heading = element<HTMLHeadingElement>('h3');
     expect(heading.textContent).toBe('系统提示');
@@ -212,7 +240,7 @@ describe('修改／完善租客弹窗', () => {
     const leaseSection = [...container.querySelectorAll('section')]
       .find((section) => section.querySelector('h4')?.textContent === '租期、租金与缴费约定');
     const leaseControls = [...(leaseSection?.querySelectorAll('input, button') ?? [])];
-    expect(leaseControls).toHaveLength(22);
+    expect(leaseControls).toHaveLength(21);
     for (const control of leaseControls) expect(control.matches(':disabled')).toBe(true);
 
     for (const placeholder of ['请输入其他电话', '请输入银行账号']) {
@@ -223,17 +251,105 @@ describe('修改／完善租客弹窗', () => {
     expect(select('退费开户行').disabled).toBe(false);
   });
 
-  it('完善租客可更换已有协助人员，以 PERFECT 提交并在账单弹窗显示拒绝原因', async () => {
-    vi.mocked(apiRequest)
-      .mockResolvedValueOnce(ok({
-        totalRentAmount: '1200.00',
-        depositAmount: '1000.00',
-        earnestDeduction: '0.00',
-        couponDeduction: '0.00',
-        totalAmount: '2200.00',
-        stages: [],
-      }))
-      .mockRejectedValueOnce(new Error(helperUpdateError));
+  it.each(['edit', 'perfect'] as const)('%s 回填半月单价、季付和已有费用，直接保存且不写回未改动的条款', async (mode) => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...contractDetail, version: 2 }));
+    renderModal(mode);
+
+    expect(rentInput().value).toBe('1000.00');
+    expect(rentInput().disabled).toBe(mode === 'perfect');
+    expect(billingSelect('元/半月').disabled).toBe(mode === 'perfect');
+    expect(billingSelect('季付').disabled).toBe(true);
+    expect(element<HTMLInputElement>('input[value="8"]').value).toBe('8');
+    expect(element<HTMLInputElement>('input[value="7"]').value).toBe('7');
+    expect(element<HTMLInputElement>('input[value="测试-勿用 门禁卡押金"]').disabled).toBe(true);
+    expect(element<HTMLInputElement>('input[value="123.00"]').value).toBe('123.00');
+    expect(billingSelect('每期随租金周期收取').disabled).toBe(true);
+    expect(element<HTMLInputElement>('input[value="86.00"]').value).toBe('86.00');
+    expect([...element('footer').querySelectorAll('button')].map((el) => el.textContent?.trim()))
+      .toEqual(['取消', '保存']);
+
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: { mode: mode === 'edit' ? 'UPDATE' : 'PERFECT', version: 1 },
+    }));
+    expectNoBillPreview();
+    expect(onSuccess).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { changed: '仅金额', newPrice: '1250', newUnit: null, savedPrice: '1250.00', savedUnit: 'PER_HALF_MONTH' },
+    { changed: '仅单位', newPrice: null, newUnit: '元/天', savedPrice: '1000.00', savedUnit: 'PER_DAY' },
+  ])('修改租客改$changed时，金额和单位一起保存', async ({ newPrice, newUnit, savedPrice, savedUnit }) => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...contractDetail, rentPrice: savedPrice, priceUnit: savedUnit, version: 2 }));
+    renderModal('edit');
+    if (newPrice) setNativeValue(rentInput(), newPrice);
+    if (newUnit) {
+      act(() => billingSelect('元/半月').click());
+      const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+        .find((el) => el.textContent?.trim() === newUnit);
+      if (!option) throw new Error(`未找到价格单位：${newUnit}`);
+      act(() => option.click());
+    }
+
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: { mode: 'UPDATE', version: 1, leasePrice: savedPrice, priceUnit: savedUnit },
+    }));
+    expectNoBillPreview();
+    renderModal('edit');
+    expect(rentInput().value).toBe(savedPrice);
+    expect(billingSelect(newUnit ?? '元/半月').disabled).toBe(false);
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 回显不规则分期账期和不规则递增，不提交这些只读条款', async (mode) => {
+    const detail = {
+      ...contractDetail,
+      paymentMethodCode: '-1',
+      escalationType: 3,
+      rentStages: [{
+        payCount: 1, startDate: '2026-12-01', endDate: '2027-03-31', dueDate: '2026-12-08', stageAmount: '8000.00',
+      }],
+      irregularIncreaseList: [{ startDate: '2027-04-01', endDate: '2027-11-30', amount: '100.00' }],
+    };
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...detail, version: 2 }));
+    renderModal(mode, detail);
+    expect(billingSelect('不规则缴费').disabled).toBe(true);
+    expect(billingSelect('不规则递增').disabled).toBe(true);
+    expect([...container.querySelectorAll<HTMLInputElement>('fieldset input')].map((field) => field.value))
+      .toEqual(['2026-12-01', '2027-03-31', '2026-12-08', '8000.00', '2027-04-01', '2027-11-30', '100.00']);
+    expect([...container.querySelectorAll('fieldset input')].every((field) => field.matches(':disabled'))).toBe(true);
+
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: { mode: mode === 'edit' ? 'UPDATE' : 'PERFECT', version: 1 },
+    }));
+    expectNoBillPreview();
+  });
+
+  it('合同缺少价格单位和付款方式时不回退到登记默认值', async () => {
+    const detail = { ...contractDetail, priceUnit: null, paymentMethodCode: null, giveDays: 0, freeRentDays: 9 };
+    renderModal('edit', detail);
+    expect(rentInput().value).toBe('1000.00');
+    expect(rentInput().disabled).toBe(true);
+    expect(element<HTMLInputElement>('input[value="9"]').value).toBe('9');
+    const selections = [...container.querySelectorAll('button[role="combobox"]')].map((el) => el.textContent);
+    expect(selections).not.toContain('元/月');
+    expect(selections).not.toContain('月付');
+
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...detail, version: 2 }));
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT', body: { mode: 'UPDATE', version: 1 },
+    }));
+    expectNoBillPreview();
+  });
+
+  it('完善租客可更换已有协助人员，以 PERFECT 提交并在表单显示拒绝原因', async () => {
+    vi.mocked(apiRequest).mockRejectedValueOnce(new Error(helperUpdateError));
     renderModal('perfect', { helperMemberId: 'member-1' });
 
     const helper = select('出房协助人员');
@@ -242,18 +358,13 @@ describe('修改／完善租客弹窗', () => {
     selectSecondHelper(helper);
     expect(helper.textContent).toContain('测试-勿用 协助乙');
 
-    await act(async () => button('核对账单').click());
-    expect(apiRequest).toHaveBeenNthCalledWith(1, '/api/v1/contracts/preview-bills', expect.objectContaining({
-      method: 'POST',
-    }));
-    const preview = element('[role="dialog"][aria-label="生成账单"]');
-    await act(async () => button('保存租客', preview).click());
-    expect(apiRequest).toHaveBeenCalledTimes(2);
-    expect(apiRequest).toHaveBeenNthCalledWith(2, `${contractPath}/tenant`, expect.objectContaining({
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
       method: 'PUT',
       body: { mode: 'PERFECT', version: 1, helperMemberId: 'member-2' },
     }));
-    expect(preview.textContent).toContain(helperUpdateError);
+    expectNoBillPreview();
+    expect(element('dialog').textContent).toContain(helperUpdateError);
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -267,12 +378,14 @@ describe('修改／完善租客弹窗', () => {
     act(() => clear.click());
     expect(helper.textContent).toBe('请选择');
 
-    await act(async () => button('确认保存修改').click());
+    expect(rentInput().value).toBe('无权查看');
+    await act(async () => button('保存').click());
     expect(apiRequest).toHaveBeenCalledOnce();
     expect(apiRequest).toHaveBeenCalledWith(`${contractPath}/tenant`, expect.objectContaining({
       method: 'PUT',
       body: { mode: 'PERFECT', version: 1, helperMemberId: null },
     }));
+    expectNoBillPreview();
     expect(element('dialog').textContent).toContain(helperUpdateError);
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
@@ -292,9 +405,7 @@ describe('修改／完善租客弹窗', () => {
 
   it('完善租客可补填原本为空的协助人员，保存后重开显示新值且仍可编辑', async () => {
     const helperMemberId = 'member-2';
-    vi.mocked(apiRequest)
-      .mockResolvedValueOnce(ok({ id: contractId, helperMemberId, version: 2 }))
-      .mockResolvedValueOnce(ok({ ...contractDetail, rentPrice: null, helperMemberId, version: 2 }));
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...contractDetail, rentPrice: null, helperMemberId, version: 2 }));
     renderModal('perfect', { rentPrice: null, helperMemberId: null });
 
     const helper = select('出房协助人员');
@@ -304,12 +415,12 @@ describe('修改／完善租客弹窗', () => {
     expect(helper.textContent).toContain('测试-勿用 协助乙');
     expect(helper.disabled).toBe(false);
 
-    await act(async () => button('确认保存修改').click());
-    expect(apiRequest).toHaveBeenNthCalledWith(1, `${contractPath}/tenant`, expect.objectContaining({
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
       method: 'PUT',
       body: { mode: 'PERFECT', version: 1, helperMemberId },
     }));
-    expect(apiRequest).toHaveBeenNthCalledWith(2, contractPath, expect.anything());
+    expectNoBillPreview();
     expect(onSuccess).toHaveBeenCalledExactlyOnceWith('已完善租客合同资料');
     expect(onClose).toHaveBeenCalledOnce();
 
@@ -322,7 +433,7 @@ describe('修改／完善租客弹窗', () => {
     const companyName = '测试-勿用 企业';
     const changedCompanyName = '测试-勿用 修改后企业';
     const legalPersonName = '测试-勿用 法定代表人';
-    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...contractDetail, version: 2 }));
     renderModal('perfect', {
       tenantNature: 'ENTERPRISE',
       counterpartyNameSnapshot: companyName,
@@ -344,7 +455,7 @@ describe('修改／完善租客弹窗', () => {
     setNativeValue(element<HTMLInputElement>('input', legalPersonGroup), legalPersonName);
     expect(companyField.value).toBe(changedCompanyName);
 
-    await act(async () => button('确认保存修改').click());
+    await act(async () => button('保存').click());
     expect(apiRequest).toHaveBeenCalledOnce();
     expect(apiRequest).toHaveBeenCalledWith(`${contractPath}/tenant`, expect.objectContaining({
       method: 'PUT',
@@ -354,6 +465,7 @@ describe('修改／完善租客弹窗', () => {
         enterpriseInfo: { legalPersonName, legalPersonIdType: 'ID_CARD', operatorIdType: 'ID_CARD' },
       },
     }));
+    expectNoBillPreview();
     expect(onSuccess).toHaveBeenCalledExactlyOnceWith('已完善租客合同资料');
   });
 
