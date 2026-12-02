@@ -911,6 +911,47 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(apiCallsTo('/api/v1/finance/bills/bill-1/settle')).toHaveLength(0);
   });
 
+  it('抵券已入账的单行明细待收等于扣券后金额，不再重复减券', async () => {
+    billCatalog = [fixtureBill({ receivableAmount: '90.00', debtAmount: '90.00' })];
+    detailOverrides = {
+      receivableAmount: '90.00',
+      debtAmount: '90.00',
+      items: [
+        fixtureBillItem({ id: 'item-rent', billItemCode: 'ITEM-RENT', amount: '90.00', couponMoney: '10.00' }),
+      ],
+      flows: [],
+      collectionRecords: [],
+    };
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+
+    const dialog = host.querySelector('[role="dialog"][aria-label="查看详情"]')!;
+    expect(dialog.querySelector('section[aria-label="基本信息"]')!.textContent?.includes('待平账金额：+¥90.00')).toBe(true);
+    expect(dialog.textContent?.includes('(实收0.00 待收90.00)')).toBe(true);
+    expect(dialog.textContent?.includes('(实收0.00 待收80.00)')).toBe(false);
+  });
+
+  it('抵券已入账的两行明细待收为 40.00、50.00，合计等于账单欠款 90.00', async () => {
+    billCatalog = [fixtureBill({ receivableAmount: '90.00', debtAmount: '90.00' })];
+    detailOverrides = {
+      receivableAmount: '90.00',
+      debtAmount: '90.00',
+      items: [
+        fixtureBillItem({ id: 'item-1', billItemCode: 'ITEM-001', amount: '40.00', couponMoney: '10.00' }),
+        fixtureBillItem({ id: 'item-2', billItemCode: 'ITEM-002', amount: '50.00' }),
+      ],
+      flows: [],
+      collectionRecords: [],
+    };
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+
+    const dialog = host.querySelector('[role="dialog"][aria-label="查看详情"]')!;
+    expect(dialog.textContent?.includes('(实收0.00 待收40.00)')).toBe(true);
+    expect(dialog.textContent?.includes('(实收0.00 待收50.00)')).toBe(true);
+    expect(dialog.textContent?.includes('(实收0.00 待收30.00)')).toBe(false);
+  });
+
   it('导入账单和流水备注时携带选文件时的工作范围，缺少工作范围时阻止提交（#1）', async () => {
     class MockFileReader {
       result: string | null = null;

@@ -94,24 +94,63 @@ function signedBillMoney(direction: 'RECEIVABLE' | 'PAYABLE', amount: string): s
   return direction === 'PAYABLE' ? `-¥${amount}` : `+¥${amount}`;
 }
 
-function billItemOutstanding(item: {
-  amount: string;
-  realAmount: string;
+function billItemDeductions(item: {
   couponMoney: string;
   earnestMoney: string;
   discountMoney: string;
   rentFreeMoney: string;
-}): string {
-  if (isMoneyRedacted(item.amount)) return '***';
-  const net = (
-    Number(item.amount) -
-    Number(item.realAmount) -
-    Number(item.couponMoney) -
-    Number(item.earnestMoney) -
-    Number(item.discountMoney) -
+}): number {
+  return (
+    Number(item.couponMoney) +
+    Number(item.earnestMoney) +
+    Number(item.discountMoney) +
     Number(item.rentFreeMoney)
   );
+}
+
+function billItemOutstanding(
+  item: {
+    amount: string;
+    realAmount: string;
+    couponMoney: string;
+    earnestMoney: string;
+    discountMoney: string;
+    rentFreeMoney: string;
+  },
+  amountsAlreadyNet = false,
+): string {
+  if (isMoneyRedacted(item.amount)) return '***';
+  const net = amountsAlreadyNet
+    ? Number(item.amount) - Number(item.realAmount)
+    : Number(item.amount) - Number(item.realAmount) - billItemDeductions(item);
   return Math.max(0, net).toFixed(2);
+}
+
+/**
+ * 合同建账和代金券批准写回会把抵扣后的净额直接写进明细 amount；手工建账的 amount 仍是未扣券原额。
+ * 明细原额之和更接近账单应收时，金额已含代金券等抵扣，待收不能再减一次。
+ */
+function billItemsAmountsAlreadyNet(
+  receivableAmount: string,
+  items: Array<{
+    billItemCode: string;
+    amount: string;
+    couponMoney: string;
+    earnestMoney: string;
+    discountMoney: string;
+    rentFreeMoney: string;
+  }>,
+): boolean {
+  if (isMoneyRedacted(receivableAmount)) return false;
+  const billItems = items.filter((item) => item.billItemCode !== '');
+  if (billItems.length === 0 || billItems.some((item) => isMoneyRedacted(item.amount))) return false;
+  const receivable = Number(receivableAmount);
+  const amountSum = billItems.reduce((sum, item) => sum + Number(item.amount), 0);
+  const netSum = billItems.reduce(
+    (sum, item) => sum + Number(item.amount) - billItemDeductions(item),
+    0,
+  );
+  return Math.abs(amountSum - receivable) <= Math.abs(netSum - receivable);
 }
 
 const FEE_LEVEL1_LABELS: Record<string, string> = {
@@ -1211,6 +1250,9 @@ function FinanceContent() {
 
   const visibleBillColumns = billColumns.filter((c) => c.visible);
   const editBillAmountHidden = editBillTarget ? isMoneyRedacted(editBillTarget.receivableAmount) : false;
+  const billDetailItemsAlreadyNet = billDetail
+    ? billItemsAmountsAlreadyNet(billDetail.receivableAmount, billDetail.items)
+    : false;
   const isFlowModule = tab === 'bills' || tab === 'unposted' || tab === 'flows' || tab === 'reversals';
 
   return (
@@ -3151,7 +3193,7 @@ function FinanceContent() {
                             </td>
                             <td className="font-mono font-semibold text-[#191b2e]">¥{it.amount}</td>
                             <td className="font-mono text-[#475569]">
-                              {`(实收${it.realAmount} 待收${billFullyReceived ? '0.00' : billItemOutstanding(it)})`}
+                              {`(实收${it.realAmount} 待收${billFullyReceived ? '0.00' : billItemOutstanding(it, billDetailItemsAlreadyNet)})`}
                             </td>
                             <td className="font-mono text-[#647189]">
                               应收款日【{it.itemTradeDate || billDetail.tradeDate}】

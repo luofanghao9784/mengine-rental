@@ -693,4 +693,162 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
       path.includes('/room-deliv-2/') && (init?.method === 'PUT' || init?.method === 'POST'),
     )).toHaveLength(0);
   });
+
+  it('房间页「现金券直抵账单」发券时提交目标账单 billId', async () => {
+    const leasedRoom = {
+      id: 'room-coupon-1',
+      housingId: 'h-coupon',
+      storeId: 'store-a',
+      storeName: '甲店',
+      communityName: '测试小区',
+      propertyAddress: '测试路1号',
+      doorNumber: '1-201',
+      businessType: 'JOINT' as const,
+      houseCode: 'H-CP',
+      roomNumber: '201',
+      leaseState: 'LEASED' as const,
+      isDirty: false,
+      isConfiguring: false,
+      isFrozen: false,
+      treatCheckOut: false,
+      treatSublease: false,
+      treatBarter: false,
+      pricingAmount: '2800.00',
+      ownerFloorPrice: null,
+      activeTenantNameMasked: '赵*',
+      activeTenantPhoneMasked: '139****0000',
+      vacantDays: null,
+      version: 1,
+    };
+
+    const depositBill = {
+      id: 'bill-deposit-1',
+      billCode: 'DEP-001',
+      tradeDirection: 'RECEIVABLE',
+      billStatus: 'PENDING',
+      sourceType: 'DEPOSIT_EARNEST',
+      billTerm: '定金',
+      receivableAmount: '500.00',
+      realAmount: '0.00',
+      debtAmount: '500.00',
+    };
+    const rentBill = {
+      id: 'bill-coupon-1',
+      billCode: 'BILL-001',
+      tradeDirection: 'RECEIVABLE',
+      billStatus: 'PENDING',
+      sourceType: 'CONTRACT_CYCLE',
+      billTerm: '1/1',
+      receivableAmount: '100.00',
+      realAmount: '0.00',
+      debtAmount: '100.00',
+    };
+    let profileBills = [depositBill, rentBill];
+
+    mockState.apiRequest.mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/v1/rooms/statistics?')) {
+        return {
+          success: true,
+          data: {
+            totalSuites: 1,
+            totalRooms: 1,
+            totalMonthlyRent: '2800.00',
+            totalMonthlyDeposit: '2800.00',
+            totalTenantRent: '2800.00',
+            totalTenantDeposit: '2800.00',
+            expectedMonthlyRentTotal: '2800.00',
+          },
+          meta: { requestId: 'req-coupon', timestamp: '' },
+        };
+      }
+      if (path.startsWith('/api/v1/rooms?')) {
+        return {
+          success: true,
+          data: [leasedRoom],
+          meta: { requestId: 'req-coupon', timestamp: '', pagination: { total: 1 } },
+        };
+      }
+      if (path === '/api/v1/rooms/room-coupon-1/profile') {
+        return {
+          success: true,
+          data: { tenantBills: profileBills },
+          meta: { requestId: 'req-coupon', timestamp: '' },
+        };
+      }
+      if (path === '/api/v1/rooms/room-coupon-1/coupons') {
+        return {
+          success: true,
+          data: { approvalId: 'approval-coupon-1', approvalNo: 'SP-Q-000001' },
+          meta: { requestId: 'req-coupon', timestamp: '' },
+        };
+      }
+      return { success: true, data: [], meta: { requestId: 'req-coupon', timestamp: '' } };
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <PropertyContent />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    await act(async () => {
+      buttonByText(host, '更多').click();
+    });
+    await act(async () => {
+      buttonByText(host, '现金抵用券').click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const couponForm = Array.from(host.querySelectorAll('form')).find((form) =>
+      form.textContent?.includes('发放租金代金券'),
+    )!;
+    const inputs = couponForm.querySelectorAll<HTMLInputElement>('input');
+    expect(inputs).toHaveLength(3);
+    expect(couponForm.textContent).toContain('1/1 · 待收 ¥100.00');
+    expect(couponForm.textContent).not.toContain('定金 · 待收');
+    expect(buttonByText(couponForm, '确认发放抵扣券').disabled).toBe(false);
+    await act(async () => { setInputValue(inputs[0]!, '现金直抵券'); });
+    await act(async () => { setInputValue(inputs[1]!, '10.00'); });
+    await act(async () => { setInputValue(inputs[2]!, '测试-勿用 房间页发券'); });
+    await act(async () => { buttonByText(couponForm, '确认发放抵扣券').click(); });
+
+    const couponCalls = mockState.apiRequest.mock.calls.filter(
+      ([path, init]) => path === '/api/v1/rooms/room-coupon-1/coupons' && init?.method === 'POST',
+    );
+    expect(couponCalls).toHaveLength(1);
+    expect(couponCalls[0]?.[1]?.body).toMatchObject({
+      roomId: 'room-coupon-1',
+      couponType: 'CASH',
+      amount: '10.00',
+      billId: 'bill-coupon-1',
+    });
+
+    // 只有定金单、没有可抵租金账单时，不得再提交一笔没有 billId 的现金券。
+    profileBills = [depositBill];
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    await act(async () => { buttonByText(host, '更多').click(); });
+    await act(async () => { buttonByText(host, '现金抵用券').click(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    const noTargetForm = Array.from(host.querySelectorAll('form')).find((form) =>
+      form.textContent?.includes('发放租金代金券'),
+    )!;
+    const noTargetInputs = noTargetForm.querySelectorAll<HTMLInputElement>('input');
+    await act(async () => { setInputValue(noTargetInputs[0]!, '无目标券'); });
+    await act(async () => { setInputValue(noTargetInputs[1]!, '10.00'); });
+    expect(buttonByText(noTargetForm, '确认发放抵扣券').disabled).toBe(true);
+    await act(async () => {
+      noTargetForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(mockState.apiRequest.mock.calls.filter(
+      ([path, init]) => path === '/api/v1/rooms/room-coupon-1/coupons' && init?.method === 'POST',
+    )).toHaveLength(1);
+  });
 });
