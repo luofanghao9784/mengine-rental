@@ -151,6 +151,13 @@ describe('第 9 批 9.6 后续 5b：带手续费红冲与作废定金写回（B1
     expect(toMoneyStr(beforeFlow.tradeAmount)).toBe('99.70');
     expect(toMoneyStr(beforeFlow.companyServiceFee)).toBe('0.30');
 
+    const beforeDetail = await req('GET', `/api/v1/finance/bills/${billId}`, { token: adminToken });
+    expect(beforeDetail.status, JSON.stringify(beforeDetail.json)).toBe(200);
+    const beforeFeeRow = (beforeDetail.json.data.items as Array<{ subjectName: string; realAmount: string }>).find(
+      (item) => item.subjectName === '信息技术服务费（商户）',
+    );
+    expect(beforeFeeRow?.realAmount).toBe('-0.30');
+
     const reversed = await req('POST', `/api/v1/finance/flows/${flowId}/reverse`, {
       token: adminToken,
       body: { reverseReason: `${TEST_PREFIX}带手续费全额冲红`, version: beforeFlow.version },
@@ -165,6 +172,17 @@ describe('第 9 批 9.6 后续 5b：带手续费红冲与作废定金写回（B1
     expect(afterBill.billStatus).toBe('PENDING');
     for (const item of afterBill.items) {
       expect(toMoneyStr(item.realAmount)).toBe('0.00');
+    }
+
+    // 必须走同一详情接口核对：除数据库明细外，详情接口还会追加手续费行。
+    const afterDetail = await req('GET', `/api/v1/finance/bills/${billId}`, { token: adminToken });
+    expect(afterDetail.status, JSON.stringify(afterDetail.json)).toBe(200);
+    const afterDetailItems = afterDetail.json.data.items as Array<{ subjectName: string; realAmount: string }>;
+    const feeRows = afterDetailItems.filter((item) => item.subjectName === '信息技术服务费（商户）');
+    expect(feeRows).toHaveLength(1);
+    expect(feeRows[0]?.realAmount).toBe('0.00');
+    for (const item of afterDetailItems) {
+      expect(item.realAmount).toBe('0.00');
     }
   });
 

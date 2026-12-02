@@ -719,6 +719,23 @@ export class FinanceService {
       });
       if (!amountVisible) delete serializedBill.receivedWithoutFlow;
       const feeAmount = toMoneyStr(bill.serviceFeeAmount);
+      // 手续费的「实收」只对应仍未红冲的线上收款流水。原收款被全额红冲后，
+      // 累计收费金额仍保留在账单上（渠道是否退费待实机核对），但详情不得再把它
+      // 展示成非零实收，否则会留下「实收 -0.30」的手续费尾巴。
+      const reversedServiceFee = new Map<string, ReturnType<typeof toDecimal>>();
+      for (const allocation of bill.flowAllocations) {
+        if (allocation.flow.isReversed && !reversedServiceFee.has(allocation.flow.id)) {
+          reversedServiceFee.set(allocation.flow.id, toDecimal(allocation.flow.companyServiceFee));
+        }
+      }
+      const activeServiceFee = Array.from(reversedServiceFee.values()).reduce(
+        (remaining, reversedFee) => {
+          const next = remaining.minus(reversedFee);
+          return next.isNegative() ? toDecimal(0) : next;
+        },
+        toDecimal(feeAmount),
+      );
+      const activeFeeRealAmount = activeServiceFee.isZero() ? '0.00' : `-${toMoneyStr(activeServiceFee)}`;
       const detailItems = bill.items.map((it) => ({
         id: it.id,
         billItemCode: it.billItemCode,
@@ -750,7 +767,7 @@ export class FinanceService {
           level2Code: '',
           level3Code: null,
           amount: redactBillAmount(`-${feeAmount}`, amountVisible),
-          realAmount: redactBillAmount(`-${feeAmount}`, amountVisible),
+          realAmount: redactBillAmount(activeFeeRealAmount, amountVisible),
           couponMoney: '0.00',
           earnestMoney: '0.00',
           discountMoney: '0.00',
