@@ -23,6 +23,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import {
+  assertFrozenTenantV2CheckoutLineKeysCurrent,
   createTenantV2CheckoutSettlementBill,
   resolveTenantV2CheckoutSettlement,
   type TenantCheckoutRuntimeParams,
@@ -418,6 +419,7 @@ export async function finalizeCheckoutInTx(
   let preview: ReturnType<typeof calculateCheckoutPreview>;
   if (isTenantV2 && tenantV2Settlement) {
     const depositHeld = await computeCheckoutDeposit(tx, c);
+    await assertFrozenTenantV2CheckoutLineKeysCurrent(tx, c, runtimeParams, depositHeld);
     preview = {
       depositHeld,
       proratedRentAmount: tenantV2Settlement.occupiedRentAmount,

@@ -25,10 +25,12 @@ import {
   maskPhone,
   redactSettlementCommentNumbers,
   toMoneyStr,
+  type TenantCheckoutSettlementLine,
 } from '@mengine/domain-rules';
 import { sortBillItemsForSettlement } from '../src/modules/finance/finance-settlement-order';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import type { TenantCheckoutSettlementLineInput } from '../src/modules/contract/checkout-finalizer';
 import { redactTenantCheckoutSettlementForActor } from '../src/modules/contract/tenant-checkout-runtime';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -122,8 +124,8 @@ type SettlementView = {
   refundTotal: string;
   deductTotal: string;
   moneyVisible: boolean;
-  refundLines: Array<{ amount: string; comment: string; feeName: string }>;
-  deductLines: Array<{ amount: string; comment: string; feeName: string }>;
+  refundLines: TenantCheckoutSettlementLine[];
+  deductLines: TenantCheckoutSettlementLine[];
 };
 
 type PreviewData = {
@@ -149,13 +151,14 @@ type PreviewData = {
   settlement?: SettlementView;
   canConfirmCheckout?: boolean;
   lifecycleVersion?: number;
+  previewBillLineKeys?: string;
 };
 
 type ApiResult = {
   status: number;
   json: {
     data?: PreviewData | Record<string, unknown>;
-    error?: { message?: string };
+    error?: { code?: string; message?: string };
   };
 };
 
@@ -1799,6 +1802,152 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     }
     const maskedPreview = await tenantPreview(current.id, readOnlyToken, withPrepaidElectricity());
     expect(previewOf(maskedPreview).settlement?.settlementDisplayTotal).toBe(REDACTED_MONEY);
+  });
+
+  const issue251PreviewDate = '2026-11-15';
+  const issue251PeriodEnd = '2026-11-30';
+
+  function insertIssue251Fixture(label: string) {
+    return insertTenantSeasonV2Fixture({
+      label, periodStart: '2026-11-01', periodEnd: issue251PeriodEnd, paymentMethodCode: 'monthly',
+      rentCollected: '300.00', depositMoney: '0.00', mgmtCollected: '0.00',
+    });
+  }
+
+  it.each([
+    { entry: '合同页 GET 试算后直接退房', audit: false, net: '85.00' },
+    { entry: '房源页 POST 试算后提交审批并批准', audit: true, net: '80.00' },
+  ])('#251 $entry：拦截失效手改行，保留仍适用的手改和新增行', async ({ audit, net }) => {
+    await setTenantCheckoutGate(audit);
+    try {
+      const current = await insertIssue251Fixture(audit ? '#251 房源页' : '#251 合同页');
+      const route = `/api/v1/contracts/${current.id}`;
+      const adjustments = audit ? [{ label: '测试-勿用 房源页调整', direction: 'DEDUCT', amount: '5.00' }] : [];
+      const trial = (actualCheckoutDate: string) => audit
+        ? req('POST', `${route}/checkout-preview`, { token: adminToken, body: { actualCheckoutDate, adjustments } })
+        : tenantPreview(current.id, adminToken, { actualCheckoutDate });
+
+      const early = await trial(issue251PreviewDate);
+      const lastDay = await trial(issue251PeriodEnd);
+      expect(early.status).toBe(200);
+      expect(lastDay.status).toBe(200);
+      const baseline = previewOf(early);
+      expect(baseline.previewBillLineKeys).toBe('remaining_rent');
+      expect(baseline.settlement?.refundLines).toMatchObject([{ key: 'remaining_rent', amount: '150.00' }]);
+      expect(previewOf(lastDay).settlement?.refundLines).toEqual([]);
+      const { refundLines, deductLines } = baseline.settlement!;
+      const editedRent = { ...refundLines[0], amount: '100.00', manuallyEdited: true };
+      const query = new URLSearchParams({ previewBillLineKeys: baseline.previewBillLineKeys! });
+      const submit = (actualCheckoutDate: string, settlementDeductLines: TenantCheckoutSettlementLineInput[]) =>
+        req('POST', `${route}/checkout?${query}`, {
+          token: adminToken,
+          body: {
+            actualCheckoutDate, checkoutTypeCode: 'normal_expire', checkoutNature: 'NORMAL', version: current.version,
+            adjustments, settlementRefundLines: [editedRent], settlementDeductLines,
+          },
+        });
+      const approvalWhere = { bizEntityId: current.id, bizScene: 'TENANT_CHECKOUT' } as const;
+      const expectConflict = async (res: ApiResult, message: string) => {
+        expect(res.status, JSON.stringify(res.json)).toBe(409);
+        expect(res.json.error).toMatchObject({ code: 'CONFLICT', message });
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+          expect(await tx.contractTreaty.findUniqueOrThrow({ where: { id: current.id } })).toMatchObject({
+            contractStatus: 'ACTIVE', version: current.version, checkoutAt: null,
+          });
+          expect(await tx.room.findUniqueOrThrow({ where: { id: current.roomId } })).toMatchObject({
+            leaseState: 'LEASED', activeContractId: current.id, treatCheckOut: false,
+          });
+          expect(await tx.approvalInstance.count({ where: approvalWhere })).toBe(0);
+        });
+        expect(await settlementBills(current.id)).toEqual([]);
+      };
+
+      await expectConflict(
+        await submit(issue251PeriodEnd, deductLines), '应退金额已变化，请重新试算后再提交退房',
+      );
+      await expectConflict(
+        await submit(issue251PreviewDate, [
+          ...deductLines, { key: 'penalty', feeName: '违约金', amount: '20.00', manuallyEdited: true },
+        ]),
+        '欠款已变化，请重新试算后再提交退房',
+      );
+
+      const customDeduct = { key: 'custom-deduct-1', feeName: '测试-勿用 新增扣款', amount: '15.00', manuallyEdited: true };
+      const submitted = await submit(issue251PreviewDate, [...deductLines, customDeduct]);
+      expect(submitted.status, JSON.stringify(submitted.json)).toBe(200);
+      expect(previewOf(submitted).contractStatus).toBe(audit ? 'CHECKING_OUT' : 'SETTLED_CLOSED');
+      if (audit) {
+        const approval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.approvalInstance.findFirstOrThrow({ where: approvalWhere }),
+        );
+        expect(approval.payloadSnapshot).toMatchObject({
+          tenantV2Settlement: {
+            refundLines: [editedRent], deductLines: [...deductLines, customDeduct], netRefundOrCollect: net,
+          },
+        });
+        expect(await settlementBills(current.id)).toEqual([]);
+        await approveTenantCheckout(current.id);
+      }
+      await expectCheckoutSettlementBill(current.id, {
+        direction: 'PAYABLE',
+        amount: net,
+        lines: [
+          { level1Code: '121', level2Code: 'rent', tradeDirection: 'PAYABLE', amount: '100.00' },
+          { level1Code: '121', level2Code: 'deposit', tradeDirection: 'RECEIVABLE', amount: '15.00' },
+          ...deductLines.map(({ amount }) => ({
+            level1Code: '121', level2Code: 'deposit', tradeDirection: 'RECEIVABLE' as const, amount,
+          })),
+        ],
+      });
+    } finally {
+      await setTenantCheckoutGate(false);
+    }
+  });
+
+  it('#251 批准修复前已冻结失效系统行的申请会 409，保持待审', async () => {
+    await setTenantCheckoutGate(true);
+    try {
+      const current = await insertIssue251Fixture('#251 历史待审');
+      const trial = await tenantPreview(current.id, adminToken, { actualCheckoutDate: issue251PreviewDate });
+      expect(trial.status).toBe(200);
+      const editedRent = { ...previewOf(trial).settlement!.refundLines[0], amount: '100.00', manuallyEdited: true };
+      const submitted = await req('POST', `/api/v1/contracts/${current.id}/checkout`, {
+        token: adminToken,
+        body: {
+          actualCheckoutDate: issue251PreviewDate, checkoutTypeCode: 'normal_expire', version: current.version,
+          settlementRefundLines: [editedRent],
+        },
+      });
+      expect(submitted.status, JSON.stringify(submitted.json)).toBe(200);
+      expect(previewOf(submitted).contractStatus).toBe('CHECKING_OUT');
+      // 模拟修复前以最后一天提交、但仍冻结原租金行的审批快照。
+      const approval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        const saved = await tx.approvalInstance.findFirstOrThrow({
+          where: { bizEntityId: current.id, bizScene: 'TENANT_CHECKOUT' },
+        });
+        return tx.approvalInstance.update({
+          where: { id: saved.id },
+          data: { payloadSnapshot: { ...(saved.payloadSnapshot as Prisma.JsonObject), actualCheckoutDate: issue251PeriodEnd } },
+        });
+      });
+      const decision = await req('POST', `/api/v1/approvals/${approval.id}/decision`, {
+        token: adminToken,
+        body: { decision: 'APPROVE', version: approval.version },
+      });
+      expect(decision.status, JSON.stringify(decision.json)).toBe(409);
+      expect(decision.json.error).toMatchObject({ code: 'CONFLICT', message: '应退金额已变化，请重新试算后再提交退房' });
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        expect(await tx.approvalInstance.findUniqueOrThrow({
+          where: { id: approval.id }, include: { steps: true },
+        })).toMatchObject({ auditStatus: 'PENDING', version: approval.version, steps: [] });
+        expect(await tx.contractTreaty.findUniqueOrThrow({ where: { id: current.id } })).toMatchObject({
+          contractStatus: 'CHECKING_OUT', version: current.version + 1, checkoutAt: null,
+        });
+      });
+      expect(await settlementBills(current.id)).toEqual([]);
+    } finally {
+      await setTenantCheckoutGate(false);
+    }
   });
 
   it('审批开：提交违约金600预存电后审批通过，结算单与提交预览逐行一致', async () => {
