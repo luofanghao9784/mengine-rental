@@ -43,6 +43,7 @@ interface CheckoutPreview {
   contractEnd?: string;
   propertyAddress?: string;
   canConfirmCheckout?: boolean;
+  previewBillLineKeys?: string;
   splitFeeNotice?: string;
   settlement?: {
     refundLines: SettlementLineRow[];
@@ -246,7 +247,9 @@ export function ContractCheckoutModal({
     setModalError(null);
     onBeforeSubmit?.();
     try {
-      const res = await apiRequest<{ contractStatus: string }>(`/api/v1/contracts/${contract.id}/checkout`, {
+      const keys = activePreview?.previewBillLineKeys;
+      const query = isV2Tenant && keys !== undefined ? `?${new URLSearchParams({ previewBillLineKeys: keys })}` : '';
+      const res = await apiRequest<{ contractStatus: string }>(`/api/v1/contracts/${contract.id}/checkout${query}`, {
         method: 'POST',
         withIdempotency: true,
         body: {

@@ -39,6 +39,8 @@ export interface TenantCheckoutSettlementInput {
   energyDeductTotal?: string;
   extraRefundLines?: Array<Pick<TenantCheckoutSettlementLine, 'feeName' | 'amount' | 'comment' | 'periodLabel'>>;
   extraDeductLines?: Array<Pick<TenantCheckoutSettlementLine, 'feeName' | 'amount' | 'comment' | 'periodLabel'>>;
+  /** 带试算基线的弹窗提交空数组表示经办人删除了该侧全部行。老调用方仍按默认行计算。 */
+  honorEmptyOverrides?: boolean;
   /** 前端提交的最终行（覆盖默认计算） */
   refundLinesOverride?: Array<{
     key?: string;
@@ -136,8 +138,9 @@ function mapOverrideLines(
   side: TenantCheckoutLineSide,
   lines: TenantCheckoutSettlementInput['refundLinesOverride'],
   defaults: TenantCheckoutSettlementLine[],
+  honorEmptyOverrides: boolean,
 ): TenantCheckoutSettlementLine[] {
-  if (!lines?.length) return defaults;
+  if (!lines || (!lines.length && !honorEmptyOverrides)) return defaults;
   return lines.map((line, index) => ({
     key: line.key ?? `${side}-${index}`,
     feeName: line.feeName,
@@ -303,8 +306,8 @@ export function calculateTenantCheckoutSettlement(input: TenantCheckoutSettlemen
     });
   }
 
-  const refundLines = mapOverrideLines('REFUND', input.refundLinesOverride, defaultRefund);
-  const deductLines = mapOverrideLines('DEDUCT', input.deductLinesOverride, defaultDeduct);
+  const refundLines = mapOverrideLines('REFUND', input.refundLinesOverride, defaultRefund, input.honorEmptyOverrides === true);
+  const deductLines = mapOverrideLines('DEDUCT', input.deductLinesOverride, defaultDeduct, input.honorEmptyOverrides === true);
 
   const refundTotal = sumLineAmounts(refundLines);
   const deductTotal = sumLineAmounts(deductLines);

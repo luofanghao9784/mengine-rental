@@ -237,6 +237,27 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     });
   }
 
+  it('提交未编辑的试算行遇到欠款冲突时，弹窗显示服务端的重新试算提示', async () => {
+    const debt = { ...settlementLine('unpaid_debt', '100.00', 'DEDUCT'), feeName: '欠款', manuallyEdited: false };
+    const message = '欠款已变化，请重新试算后再提交退房';
+    apiRequest.mockResolvedValueOnce({ data: makePreview({
+      checkoutAuditRequired: true,
+      previewBillLineKeys: 'unpaid_debt',
+      settlement: {
+        moneyVisible: true, refundLines: [], deductLines: [debt],
+        refundTotal: '0.00', deductTotal: '100.00', settlementDisplayTotal: '100.00',
+      },
+    }) }).mockRejectedValueOnce(new Error(message));
+    await renderModal(CONTRACT_V2);
+    await settle();
+    await clickText(host, '提交退房审批');
+    expect(apiRequest).toHaveBeenCalledWith(`/api/v1/contracts/${CONTRACT.id}/checkout?previewBillLineKeys=unpaid_debt`, expect.objectContaining({
+      method: 'POST',
+      body: expect.objectContaining({ settlementRefundLines: [], settlementDeductLines: [debt] }),
+    }));
+    expect(host.textContent).toContain(message);
+  });
+
   /**
    * 修改日期后新试算挂起期间，弹窗必须仍是 v2、日期输入框不能被卸载。
    * 分别覆盖「合同自带 lifecycleVersion」和「靠首次试算锁存」两种来源。

@@ -54,6 +54,7 @@ export interface FinalizeCheckoutParams {
   energyDeductTotal?: string;
   settlementRefundLines?: TenantCheckoutSettlementLineInput[];
   settlementDeductLines?: TenantCheckoutSettlementLineInput[];
+  previewBillLineKeys?: string;
   checkoutRemark?: string | null;
   /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
   frozenTenantV2Settlement?: import('@mengine/domain-rules').TenantCheckoutSettlementResult;

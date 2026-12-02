@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { HttpStatus } from '@nestjs/common';
+import { ERROR_CODES } from '@mengine/contracts';
 import { Prisma, type ContractTreaty } from '@mengine/database';
 import {
   addMoney,
@@ -17,7 +19,8 @@ import {
   type TenantCheckoutSettlementResult,
 } from '@mengine/domain-rules';
 import { REDACTED_MONEY } from '@mengine/domain-rules';
-import type { FinalizeCheckoutParams } from './checkout-finalizer';
+import { DomainHttpException } from '../../common/http-envelope';
+import type { FinalizeCheckoutParams, TenantCheckoutSettlementLineInput } from './checkout-finalizer';
 import { computeCheckoutDeposit } from './checkout-finalizer';
 import { loadTenantV2CheckoutContext } from './tenant-checkout-context';
 
@@ -38,11 +41,42 @@ function sumAdjustments(items: CheckoutAdjustmentItem[] | undefined, direction: 
   );
 }
 
+const futureRefundComment = '退房日后未开始账期已收部分整期退还（内部约定，待与全房通核对）';
+
+function isBillRefund(line: TenantCheckoutSettlementLineInput) {
+  // extra-refund-0 也可能是经办人的调整行；只有系统生成的未来账期退款使用这段注释。
+  return line.key === 'deposit' || line.key === 'remaining_rent' || line.key === 'remaining_property_mgmt' ||
+    (line.key === 'extra-refund-0' && line.feeName === '未住账期已收' && line.comment === futureRefundComment);
+}
+
+function assertBillLinesCurrent(
+  submitted: TenantCheckoutSettlementLineInput[] | undefined,
+  current: TenantCheckoutSettlementLine[],
+  isBillLine: (line: TenantCheckoutSettlementLineInput) => boolean,
+  previewKeys: Set<string> | undefined,
+  message: string,
+) {
+  if (!submitted) return;
+  for (const line of submitted) {
+    if (line.manuallyEdited || !isBillLine(line)) continue;
+    const fresh = current.find((row) => row.key === line.key);
+    if (!fresh || compareMoneyMismatch(line.amount, fresh.amount)) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, message);
+    }
+  }
+  // 试算时就存在、提交时省略的行可能是人工删除；只拦截试算后新增的系统行。
+  if (previewKeys && current.some((row) =>
+    !previewKeys.has(row.key) && !submitted.some((line) => line.key === row.key && line.manuallyEdited),
+  )) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, message);
+  }
+}
+
 export async function resolveTenantV2CheckoutSettlement(
   tx: Prisma.TransactionClient,
   contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
   params: TenantCheckoutRuntimeParams,
-): Promise<{ preview: CheckoutPreviewResult; settlement: TenantCheckoutSettlementResult }> {
+) {
   const depositHeld = await computeCheckoutDeposit(tx, contract);
   const ctx = await loadTenantV2CheckoutContext(tx, contract, params.actualCheckoutDate, depositHeld);
 
@@ -51,7 +85,7 @@ export async function resolveTenantV2CheckoutSettlement(
     extraRefundLines.push({
       feeName: '未住账期已收',
       amount: ctx.futureCollectedRefundTotal,
-      comment: '退房日后未开始账期已收部分整期退还（内部约定，待与全房通核对）',
+      comment: futureRefundComment,
       periodLabel: null,
     });
   }
@@ -63,7 +97,7 @@ export async function resolveTenantV2CheckoutSettlement(
     .filter((a) => a.direction === 'DEDUCT')
     .map((a) => ({ feeName: a.label, amount: a.amount, comment: a.label, periodLabel: null }));
 
-  const settlement = calculateTenantCheckoutSettlement({
+  const input = {
     depositHeld,
     proratedRent: ctx.proratedRent,
     propertyMgmt: ctx.propertyMgmt,
@@ -75,9 +109,24 @@ export async function resolveTenantV2CheckoutSettlement(
     energyDeductTotal: params.energyDeductTotal,
     extraRefundLines: [...extraRefundLines, ...adjRefund],
     extraDeductLines: adjDeduct,
-    refundLinesOverride: params.settlementRefundLines,
-    deductLinesOverride: params.settlementDeductLines,
-  });
+  };
+  const defaults = calculateTenantCheckoutSettlement(input);
+  const billRefunds = defaults.refundLines.filter(isBillRefund);
+  const isDebt = (line: TenantCheckoutSettlementLineInput) => line.key === 'unpaid_debt';
+  const billDebts = defaults.deductLines.filter(isDebt);
+  const billLineKeys = [...billDebts, ...billRefunds].map((line) => line.key).join(',');
+  const previewKeys = params.previewBillLineKeys === undefined ? undefined : new Set(params.previewBillLineKeys.split(','));
+  let settlement = defaults;
+  if (params.settlementDeductLines || params.settlementRefundLines) {
+    assertBillLinesCurrent(params.settlementDeductLines, billDebts, isDebt, previewKeys, '欠款已变化，请重新试算后再提交退房');
+    assertBillLinesCurrent(params.settlementRefundLines, billRefunds, isBillRefund, previewKeys, '应退金额已变化，请重新试算后再提交退房');
+    settlement = calculateTenantCheckoutSettlement({
+      ...input,
+      refundLinesOverride: params.settlementRefundLines,
+      deductLinesOverride: params.settlementDeductLines,
+      honorEmptyOverrides: previewKeys !== undefined,
+    });
+  }
 
   const preview: CheckoutPreviewResult = {
     depositHeld,
@@ -91,7 +140,7 @@ export async function resolveTenantV2CheckoutSettlement(
     netRefundOrCollect: settlement.netRefundOrCollect,
   };
 
-  return { preview, settlement };
+  return { preview, settlement, billLineKeys };
 }
 
 async function resolveFeeSubject(

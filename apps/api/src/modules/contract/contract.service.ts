@@ -3783,6 +3783,7 @@ export class ContractService {
         contractEnd: c.contractEnd.toISOString().slice(0, 10),
         propertyAddress: `${c.propertyAddressSnapshot}${c.roomNumberSnapshot ? ` ${c.roomNumberSnapshot}` : ''}`,
         settlement: v2SettlementView,
+        previewBillLineKeys: tenantV2Resolved?.billLineKeys,
         checkoutNature: options?.checkoutNature ?? 'NORMAL',
         canConfirmCheckout: v2SettlementView?.moneyVisible !== false,
         splitFeeNotice:
@@ -3809,6 +3810,7 @@ export class ContractService {
       energyDeductTotal?: string;
       settlementRefundLines?: TenantCheckoutRuntimeParams['settlementRefundLines'];
       settlementDeductLines?: TenantCheckoutRuntimeParams['settlementDeductLines'];
+      previewBillLineKeys?: string;
       checkoutRemark?: string | null;
     },
   ) {
@@ -3935,6 +3937,7 @@ export class ContractService {
           energyDeductTotal: input.energyDeductTotal,
           settlementRefundLines: input.settlementRefundLines,
           settlementDeductLines: input.settlementDeductLines,
+          previewBillLineKeys: input.previewBillLineKeys,
           checkoutRemark: input.checkoutRemark,
         };
         const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams) : null;
@@ -4009,6 +4012,7 @@ export class ContractService {
         energyDeductTotal: input.energyDeductTotal,
         settlementRefundLines: input.settlementRefundLines,
         settlementDeductLines: input.settlementDeductLines,
+        previewBillLineKeys: input.previewBillLineKeys,
         checkoutRemark: input.checkoutRemark,
       });
     });

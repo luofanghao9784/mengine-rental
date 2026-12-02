@@ -338,8 +338,9 @@ export class ContractController {
     @Param('contractId', ParseUUIDPipe) contractId: string,
     @Body(new ZodValidationPipe(ExecuteCheckoutRequestSchema))
     body: ReturnType<typeof ExecuteCheckoutRequestSchema.parse>,
+    @Query('previewBillLineKeys', new ZodValidationPipe(z.string().max(128).optional())) previewBillLineKeys?: string,
   ) {
-    return this.contractService.executeCheckout(tenant, contractId, body);
+    return this.contractService.executeCheckout(tenant, contractId, { ...body, previewBillLineKeys });
   }
 
   @Post('contracts/:contractId/exchange')
