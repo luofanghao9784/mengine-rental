@@ -9,7 +9,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   RESERVE_CUSTOMER_BUY_LAYOUT_ROOM_OPTIONS,
   RESERVE_CUSTOMER_DECORATION_DEMAND_OPTIONS,
+  RESERVE_CUSTOMER_EXPORT_COUNT_HEADER,
   RESERVE_CUSTOMER_EXPORT_HEADERS,
+  RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER,
   RESERVE_CUSTOMER_LAYOUT_ROOM_OPTIONS,
   RESERVE_CUSTOMER_PAYMENT_METHOD_OPTIONS,
   RESERVE_CUSTOMER_PURPOSE_OPTIONS,
@@ -21,23 +23,54 @@ import {
 } from '@mengine/contracts';
 import type { CrmMemberOption } from './crm-member-options';
 import type { ReserveCustomerRow } from './crm-types';
+import { EMPTY_RESERVE_CUSTOMER_MORE_FILTERS } from './reserve-customer-more-filters';
 
 const MEMBER_ID = '11111111-0004-4000-8000-000000000001';
 const STORE_ID = '11111111-0002-4000-8000-000000000001';
 
-const mockState = vi.hoisted(() => ({ customers: undefined as unknown[] | undefined }));
+const mockState = vi.hoisted(() => ({
+  customers: undefined as ReserveCustomerRow[] | undefined,
+  listQuery: '',
+}));
 const apiMock = vi.hoisted(() => ({
   requests: [] as Array<{ path: string; method?: string; body?: unknown }>,
   downloads: [] as string[],
+  exportCount: '0',
+  exportTruncated: 'false',
 }));
 
 // 静态渲染不需要真实请求：react-query 与工作门店 hook 打桩，按 queryKey 区分客源列表与分组。
-vi.mock('@tanstack/react-query', () => ({
-  useQuery: ({ queryKey }: { queryKey: unknown[] }) => ({
-    data: queryKey[0] === 'reserve-customer-transfer-candidates' ? ['cross-store-agent']
-      : queryKey[0] === 'reserve-customers' ? mockState.customers : undefined,
-  }),
-}));
+vi.mock('@tanstack/react-query', async () => {
+  const { EMPTY_RESERVE_CUSTOMER_MORE_FILTERS, applyReserveCustomerMoreFilters } =
+    await vi.importActual<typeof import('./reserve-customer-more-filters')>('./reserve-customer-more-filters');
+  return {
+    useQuery: ({ queryKey }: { queryKey: unknown[] }) => {
+      if (queryKey[0] === 'reserve-customer-transfer-candidates') return { data: ['cross-store-agent'] };
+      if (queryKey[0] !== 'reserve-customers' || !mockState.customers) return { data: undefined };
+      if (queryKey[2] === 'batch') return { data: mockState.customers.slice(0, 100) };
+      mockState.listQuery = String(queryKey[2]);
+      const query = new URLSearchParams(mockState.listQuery);
+      const rows = applyReserveCustomerMoreFilters(mockState.customers, {
+        ...EMPTY_RESERVE_CUSTOMER_MORE_FILTERS,
+        ...Object.fromEntries(query),
+      });
+      const pageSize = Number(query.get('pageSize'));
+      const start = (Number(query.get('page')) - 1) * pageSize;
+      return {
+        data: {
+          rows: rows.slice(start, start + pageSize),
+          total: rows.length,
+          summary: {
+            privateCount: rows.filter((row) => row.publicOrPrivate === 1).length,
+            publicCount: rows.filter((row) => row.publicOrPrivate !== 1).length,
+            urgentCount: rows.filter((row) => row.urgencyLevel === 'HIGH').length,
+            bookedCount: rows.filter((row) => row.clientState === 'BOOKED').length,
+          },
+        },
+      };
+    },
+  };
+});
 vi.mock('@/lib/work-stores', () => ({
   useWorkStores: () => ({ data: [{ id: '11111111-0002-4000-8000-000000000001', storeName: '测试-勿用 示例门店A' }] }),
 }));
@@ -46,8 +79,13 @@ vi.mock('@/lib/api', () => ({
     apiMock.requests.push({ path, method: options.method, body: options.body });
     return { success: true, data: undefined };
   },
-  apiDownloadFile: async (path: string) => {
+  apiDownloadFile: async (path: string, filename: string, onDownloaded?: (headers: Headers) => void) => {
     apiMock.downloads.push(path);
+    onDownloaded?.(new Headers({
+      [RESERVE_CUSTOMER_EXPORT_COUNT_HEADER]: apiMock.exportCount,
+      [RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER]: apiMock.exportTruncated,
+    }));
+    return filename;
   },
 }));
 
@@ -102,7 +140,7 @@ import { ReserveCustomerTab } from './reserve-customer-tab';
 
 const MEMBERS = [{ id: MEMBER_ID, displayName: '测试-勿用 张三' }];
 
-function customerTab(members: CrmMemberOption[] = MEMBERS) {
+function customerTab(members: CrmMemberOption[] = MEMBERS, onNotice = vi.fn()) {
   return (
     <ReserveCustomerTab
       orgTree={[{
@@ -120,7 +158,7 @@ function customerTab(members: CrmMemberOption[] = MEMBERS) {
       onOpenProtectSettings={vi.fn()}
       onOpenRankings={vi.fn()}
       onRefresh={async () => undefined}
-      onNotice={vi.fn()}
+      onNotice={onNotice}
       onError={vi.fn()}
       memberMap={new Map(members.map((m) => [m.id, m.displayName]))}
       members={members}
@@ -1298,8 +1336,9 @@ describe('我的客源混合口径', () => {
     mockState.customers = undefined;
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);
+    const onNotice = vi.fn();
     try {
-      await act(async () => root.render(customerTab()));
+      await act(async () => root.render(customerTab(MEMBERS, onNotice)));
       const exportButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
         (b) => b.textContent?.trim() === '导出客源',
       )!;
@@ -1307,17 +1346,18 @@ describe('我的客源混合口径', () => {
       expect(exportButton.getAttribute('title')).toBe('列表数据尚未加载完成，暂不能导出');
       await act(async () => exportButton.click());
       expect(apiMock.downloads).toHaveLength(0);
-      expect(container.textContent).not.toContain('已导出当前列表可见的');
+      expect(onNotice).not.toHaveBeenCalled();
 
       mockState.customers = [];
-      await act(async () => root.render(customerTab()));
+      await act(async () => root.render(customerTab(MEMBERS, onNotice)));
       const readyExport = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
         (b) => b.textContent?.trim() === '导出客源',
       )!;
       expect(readyExport.disabled).toBe(false);
       await act(async () => readyExport.click());
       expect(apiMock.downloads).toHaveLength(1);
-      expect(new URLSearchParams(apiMock.downloads[0].split('?')[1]).get('ids')).toBe('');
+      expect(apiMock.downloads[0]).toBe(`${RESERVE_CUSTOMER_EXPORT_ENDPOINT}?demandKind=RENT`);
+      expect(onNotice).toHaveBeenCalledExactlyOnceWith('已导出 0 条客源');
     } finally {
       act(() => root.unmount());
       container.remove();
@@ -1596,13 +1636,13 @@ describe('求购跟进状态写入', () => {
 });
 
 describe('导出口径与联系方式筛选', () => {
-  it('导出查询串带上当前可见行 ID，空可见列表也显式带空 ids', () => {
-    const query = buildReserveCustomerExportQuery('pageSize=100&onlyMine=true', ['id-a', 'id-b']);
+  it('导出查询串保留原筛选，去掉非空或空的旧 ids 参数', () => {
+    const query = buildReserveCustomerExportQuery('pageSize=100&onlyMine=true&ids=id-a,id-b');
     const params = new URLSearchParams(query);
     expect(params.get('onlyMine')).toBe('true');
-    expect(params.get('ids')).toBe('id-a,id-b');
-    const empty = new URLSearchParams(buildReserveCustomerExportQuery('pageSize=100&demandKind=RENT', []));
-    expect(empty.get('ids')).toBe('');
+    expect(params.has('ids')).toBe(false);
+    const empty = new URLSearchParams(buildReserveCustomerExportQuery('pageSize=100&demandKind=RENT&ids='));
+    expect(empty.has('ids')).toBe(false);
     expect(empty.get('demandKind')).toBe('RENT');
   });
 
@@ -1650,7 +1690,7 @@ describe('导出口径与联系方式筛选', () => {
     }
   });
 
-  it('更多筛选筛出子集后导出，请求只带当前可见行且文案不再宣称与列表一致', async () => {
+  it('更多筛选筛出子集后导出，请求带筛选条件，成功提示使用服务端的条数', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     apiMock.downloads.length = 0;
     const previousCustomers = mockState.customers;
@@ -1663,8 +1703,10 @@ describe('导出口径与联系方式筛选', () => {
     mockState.customers = [SAMPLE_ROW, otherRow];
     const container = document.body.appendChild(document.createElement('div'));
     const root = createRoot(container);
+    const onNotice = vi.fn();
+    apiMock.exportCount = '150';
     try {
-      await act(async () => root.render(customerTab()));
+      await act(async () => root.render(customerTab(MEMBERS, onNotice)));
       const more = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
         b.textContent?.includes('更多'),
       )!;
@@ -1675,7 +1717,8 @@ describe('导出口径与联系方式筛选', () => {
         (o) => o.textContent?.trim() === '着急',
       )!;
       await act(async () => urgent.click());
-      expect(container.textContent).toContain('显示 1 到 1 条记录');
+      const pagination = container.querySelector('button[aria-label="末页"]')?.closest('.tabular-nums');
+      expect(pagination?.querySelector(':scope > span')?.textContent).toBe('显示 1 到 1 条记录');
       const exportButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
         (b) => b.textContent?.trim() === '导出客源',
       )!;
@@ -1683,17 +1726,102 @@ describe('导出口径与联系方式筛选', () => {
       expect(apiMock.downloads).toHaveLength(1);
       const url = apiMock.downloads[0];
       const params = new URLSearchParams(url.split('?')[1]);
-      expect(params.get('ids')).toBe(SAMPLE_ROW.id);
-      expect(params.get('ids')).not.toContain(otherRow.id);
+      expect(params.get('urgencyLevel')).toBe('HIGH');
+      expect(params.has('ids')).toBe(false);
+      expect(url).toBe(`${RESERVE_CUSTOMER_EXPORT_ENDPOINT}?demandKind=RENT&urgencyLevel=HIGH`);
       const source = readFileSync(path.join(__dirname, 'reserve-customer-tab.tsx'), 'utf8');
       expect(source.includes('范围与列表一致')).toBe(false);
-      expect(source).toContain('已导出当前列表可见的');
+      expect(onNotice).toHaveBeenCalledExactlyOnceWith('已导出 150 条客源');
     } finally {
       act(() => root.unmount());
       container.remove();
       mockState.customers = previousCustomers;
+      apiMock.exportCount = '0';
       vi.unstubAllGlobals();
     }
+  });
+
+  it('#205 从后续页导出，复用全部筛选且不传页码和 ids，提示服务端的实际条数与截断', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    apiMock.downloads.length = 0;
+    apiMock.exportCount = '150';
+    const previousCustomers = mockState.customers;
+    mockState.customers = Array.from({ length: 150 }, (_, index) => ({
+      ...SAMPLE_ROW, id: `测试-勿用-${index}`, clientSurname: `测试-勿用 导出-${index}`, urgencyLevel: 'HIGH',
+    }));
+    const onNotice = vi.fn();
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(customerTab(MEMBERS, onNotice)));
+      const more = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('更多'))!;
+      await act(async () => more.click());
+      const urgency = container.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="着急程度筛选"]')!;
+      await act(async () => urgency.click());
+      const urgent = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+        .find((option) => option.textContent?.trim() === '着急')!;
+      await act(async () => urgent.click());
+      const lastPage = container.querySelector<HTMLButtonElement>('button[aria-label="末页"]')!;
+      await act(async () => lastPage.click());
+      const recordRange = lastPage.closest('.tabular-nums')?.querySelector(':scope > span');
+      expect(recordRange?.textContent).toBe('显示 141 到 150 条记录');
+      const listParams = new URLSearchParams(mockState.listQuery);
+      expect(listParams.get('page')).toBe('8');
+      expect(listParams.get('urgencyLevel')).toBe('HIGH');
+
+      const exportButton = [...container.querySelectorAll<HTMLButtonElement>('button')]
+        .find((button) => button.textContent?.trim() === '导出客源')!;
+      await act(async () => exportButton.click());
+      expect(apiMock.downloads).toEqual([`${RESERVE_CUSTOMER_EXPORT_ENDPOINT}?demandKind=RENT&urgencyLevel=HIGH`]);
+      expect(onNotice).toHaveBeenCalledExactlyOnceWith('已导出 150 条客源');
+
+      apiMock.exportCount = '5000';
+      apiMock.exportTruncated = 'true';
+      await act(async () => exportButton.click());
+      const toolNotice = container.querySelector('div[class~="border-[#f3d9a8]"]');
+      expect(toolNotice?.textContent).toBe('仅导出前 5000 条客源，请缩小筛选范围后再导出其余客源。');
+      expect(onNotice.mock.calls).toEqual([['已导出 150 条客源'], ['']]);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      mockState.customers = previousCustomers;
+      apiMock.exportCount = '0';
+      apiMock.exportTruncated = 'false';
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('#205 导出查询串完整传递更多筛选，仅移除分页、列表小计和行 ID', () => {
+    const moreFilters = {
+      ...EMPTY_RESERVE_CUSTOMER_MORE_FILTERS,
+      decorationDemand: '精装',
+      rentScope: 'WHOLE',
+      layoutRooms: '1室1厅',
+      areaBand: '50-100',
+      priceBand: '100-150',
+      urgencyLevel: 'HIGH',
+      contactType: 'QQ',
+      phone: '13900000000',
+      salesmanMemberId: MEMBER_ID,
+      createdFrom: '2026-11-29',
+      createdTo: '2026-11-30',
+      sourceChannelCode: '58同城',
+      followUpCycle: '未跟进',
+    };
+    const listQuery = buildReserveCustomerQftListQuery({
+      scopeTab: 'MINE', storeId: STORE_ID, groupId: '测试-勿用-分组',
+      purposeCode: '自住', clientState: 'BOOKED', clientSurname: ' 测试-勿用 ', moreFilters, page: 2, pageSize: 20,
+    });
+    expect(Object.fromEntries(new URLSearchParams(buildReserveCustomerExportQuery(`${listQuery}&ids=测试-勿用`))))
+      .toEqual({
+        ...moreFilters,
+        onlyMine: 'true',
+        storeId: STORE_ID,
+        groupId: '测试-勿用-分组',
+        purposeCode: '自住',
+        clientState: 'BOOKED',
+        clientSurname: '测试-勿用',
+      });
   });
 });
 
