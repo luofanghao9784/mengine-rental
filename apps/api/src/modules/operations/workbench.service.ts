@@ -1,5 +1,6 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
+  AUTH_CODES,
   CreateSystemAnnouncementSchema,
   ERROR_CODES,
   SaveHomepageSettingsSchema,
@@ -1633,6 +1634,13 @@ export class WorkbenchService {
     });
   }
 
+  private async assertRoomMemoWriteInScope(tx: Prisma.TransactionClient, tenant: TenantContext, roomId: string) {
+    await assertRoomOperationalInScope(tx, tenant, roomId, '未找到待办提醒');
+    if (!tenant.isSuperManager && !tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_WRITE)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少房源写权限');
+    }
+  }
+
   async markTodoRead(tenant: TenantContext, id: string, source?: string) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       if (source !== 'MEMO') {
@@ -1651,12 +1659,7 @@ export class WorkbenchService {
       if (source !== 'ALERT') {
         const memo = await tx.roomMemoReminder.findFirst({ where: { id } });
         if (memo) {
-          await assertRoomOperationalInScope(
-            tx as unknown as Prisma.TransactionClient,
-            tenant,
-            memo.roomId,
-            '未找到待办提醒',
-          );
+          await this.assertRoomMemoWriteInScope(tx as unknown as Prisma.TransactionClient, tenant, memo.roomId);
           await tx.roomMemoReminder.update({
             where: { id: memo.id },
             data: { isCompleted: true, completedAt: new Date() },
@@ -1683,12 +1686,7 @@ export class WorkbenchService {
       if (source !== 'ALERT') {
         const memo = await tx.roomMemoReminder.findFirst({ where: { id } });
         if (memo) {
-          await assertRoomOperationalInScope(
-            tx as unknown as Prisma.TransactionClient,
-            tenant,
-            memo.roomId,
-            '未找到待办提醒',
-          );
+          await this.assertRoomMemoWriteInScope(tx as unknown as Prisma.TransactionClient, tenant, memo.roomId);
           await tx.roomMemoReminder.delete({ where: { id: memo.id } });
           return { deleted: true, source: 'MEMO' };
         }

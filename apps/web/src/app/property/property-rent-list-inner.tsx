@@ -3858,7 +3858,7 @@ export function PropertyContent() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
               >
-                <span>添加跟进</span>
+                <span>查看跟进</span>
               </button>
               <button
                 type="button"
@@ -3869,7 +3869,7 @@ export function PropertyContent() {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[#3b4459] hover:bg-[#f3f6fa]"
               >
-                <span>添加备忘</span>
+                <span>查看备忘</span>
               </button>
               {hasPermission(AUTH_CODES.LEASE_HOUSING_TRANSFER_STORE) && (
                 <>

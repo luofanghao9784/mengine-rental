@@ -979,13 +979,15 @@ export function VacancyDetailModal({
 // ============================================================================
 export function TodoListModal({
   open,
-  data,
+  todos,
+  canWriteRoomMemos,
   onClose,
   onMarkRead,
   onDeleteTodo,
 }: {
   open: boolean;
-  data: WorkbenchOverviewData;
+  todos: WorkbenchOverviewData['todos'];
+  canWriteRoomMemos: boolean;
   onClose: () => void;
   onMarkRead: (id: string, source: 'ALERT' | 'MEMO') => Promise<void>;
   onDeleteTodo: (id: string, source: 'ALERT' | 'MEMO') => Promise<void>;
@@ -995,7 +997,7 @@ export function TodoListModal({
 
   if (!open) return null;
 
-  const list = (tab === 'unread' ? data.todos.unread : data.todos.read).filter((t) =>
+  const list = todos[tab].filter((t) =>
     !kw.trim() ? true : t.title.toLowerCase().includes(kw.trim().toLowerCase()) || t.typeLabel.toLowerCase().includes(kw.trim().toLowerCase()),
   );
 
@@ -1018,7 +1020,7 @@ export function TodoListModal({
                 tab === 'unread' ? 'bg-[#edf3ff] text-[#245ce5]' : 'text-[#526077]'
               }`}
             >
-              未读 ({data.todos.unread.length})
+              未读 ({todos.unread.length})
             </button>
             <button
               type="button"
@@ -1027,7 +1029,7 @@ export function TodoListModal({
                 tab === 'read' ? 'bg-[#edf3ff] text-[#245ce5]' : 'text-[#526077]'
               }`}
             >
-              已读 ({data.todos.read.length})
+              已读 ({todos.read.length})
             </button>
           </div>
           <div className="relative">
@@ -1063,24 +1065,26 @@ export function TodoListModal({
                   </div>
                   <div className="mt-1 font-medium text-[#191b2e]">{t.title}</div>
                 </div>
-                <div className="flex items-center gap-2">
-                  {!t.isRead && (
+                {(t.source === 'ALERT' || canWriteRoomMemos) && (
+                  <div className="flex items-center gap-2">
+                    {!t.isRead && (
+                      <button
+                        type="button"
+                        onClick={() => void onMarkRead(t.id, t.source)}
+                        className="mw-btn-secondary px-2.5 py-1 text-[11.5px]"
+                      >
+                        标记已读
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => void onMarkRead(t.id, t.source)}
-                      className="mw-btn-secondary px-2.5 py-1 text-[11.5px]"
+                      onClick={() => void onDeleteTodo(t.id, t.source)}
+                      className="rounded-[8px] border border-[#f3c9cb] bg-[#fff6f5] px-2.5 py-1 text-[11.5px] text-[#a43e42]"
                     >
-                      标记已读
+                      删除
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void onDeleteTodo(t.id, t.source)}
-                    className="rounded-[8px] border border-[#f3c9cb] bg-[#fff6f5] px-2.5 py-1 text-[11.5px] text-[#a43e42]"
-                  >
-                    删除
-                  </button>
-                </div>
+                  </div>
+                )}
               </div>
             ))
           )}

@@ -163,4 +163,91 @@ describe('房间跟进和备忘写权限（#203）', () => {
     const records = await createRecords(otherStoreRoomId, tokens.superManager);
     await expectWritesDenied(otherStoreRoomId, tokens.writer, 404, records);
   });
+
+  describe('工作台待办（审核 R1）', () => {
+    async function createMemo(targetRoomId: string, token: string) {
+      const memo = await request('POST', `/rooms/${targetRoomId}/memos`, token, memoBody);
+      expect(memo.status).toBe(201);
+      expect(memo.data).toMatchObject({ ...memoBody, isCompleted: false });
+      return memo.data.id as string;
+    }
+
+    function findMemo(id: string) {
+      return prisma!.withTenant(companyId, (tx) => tx.roomMemoReminder.findUnique({ where: { id } }));
+    }
+
+    it.each([
+      { label: '明确指定 MEMO', query: '?source=MEMO' },
+      { label: '省略 source', query: '' },
+    ])('同店仅 view（$label）：标记已读和删除均为 403，原备忘仍未完成', async ({ query }) => {
+      const memoId = await createMemo(roomId, tokens.writer);
+      const path = `/workbench/todos/${memoId}`;
+      const original = await findMemo(memoId);
+      expect(original).toMatchObject({ id: memoId, roomId, isCompleted: false, completedAt: null });
+
+      const markRead = await request('POST', `${path}/read${query}`, tokens.reader);
+      const remove = await request('DELETE', `${path}${query}`, tokens.reader);
+
+      expect(markRead.status).toBe(403);
+      expect(remove.status).toBe(403);
+      expect(await findMemo(memoId)).toEqual(original);
+    });
+
+    it.each([
+      { actor: 'writer', label: '有 write 的同店岗位' },
+      { actor: 'superManager', label: '没有单独授权的超级管理员' },
+    ] as const)('$label：可标记已读并删除房源备忘', async ({ actor }) => {
+      const token = tokens[actor];
+      const memoId = await createMemo(roomId, token);
+      const path = `/workbench/todos/${memoId}`;
+
+      expect(await request('POST', `${path}/read?source=MEMO`, token))
+        .toEqual({ status: 200, data: { updated: true, source: 'MEMO' } });
+      expect(await findMemo(memoId)).toMatchObject({ isCompleted: true, completedAt: expect.any(Date) });
+      expect(await request('DELETE', `${path}?source=MEMO`, token))
+        .toEqual({ status: 200, data: { deleted: true, source: 'MEMO' } });
+      expect(await findMemo(memoId)).toBeNull();
+    });
+
+    it('有 write 的门店岗位对跨店备忘标记已读和删除仍为 404', async () => {
+      const memoId = await createMemo(otherStoreRoomId, tokens.superManager);
+      const path = `/workbench/todos/${memoId}`;
+
+      expect((await request('POST', `${path}/read?source=MEMO`, tokens.writer)).status).toBe(404);
+      expect((await request('DELETE', `${path}?source=MEMO`, tokens.writer)).status).toBe(404);
+      expect(await findMemo(memoId)).toMatchObject({ isCompleted: false, completedAt: null });
+    });
+
+    it('仅 view 的岗位仍可标记和删除发给自己的风控提醒', async () => {
+      const profile = await request('GET', '/auth/me', tokens.reader);
+      expect(profile.status).toBe(200);
+      const alert = await prisma!.withTenant(companyId, (tx) => tx.auditTodoAlert.create({
+        data: {
+          companyId,
+          targetMemberId: profile.data.memberId as string,
+          alertType: 'TEST',
+          entityType: 'Room',
+          entityId: roomId,
+          summaryText: `测试-勿用 风控提醒 ${tag}`,
+        },
+      }));
+      const path = `/workbench/todos/${alert.id}`;
+
+      try {
+        expect(await request('POST', `${path}/read?source=ALERT`, tokens.reader))
+          .toEqual({ status: 200, data: { updated: true, source: 'ALERT' } });
+        const acknowledged = await prisma!.withTenant(companyId, (tx) =>
+          tx.auditTodoAlert.findUnique({ where: { id: alert.id } }),
+        );
+        expect(acknowledged).toMatchObject({ isAcknowledged: true, acknowledgedById: profile.data.memberId });
+        expect(await request('DELETE', `${path}?source=ALERT`, tokens.reader))
+          .toEqual({ status: 200, data: { deleted: true, source: 'ALERT' } });
+        expect(await prisma!.withTenant(companyId, (tx) =>
+          tx.auditTodoAlert.findUnique({ where: { id: alert.id } }),
+        )).toBeNull();
+      } finally {
+        await prisma!.withTenant(companyId, (tx) => tx.auditTodoAlert.deleteMany({ where: { id: alert.id } }));
+      }
+    });
+  });
 });
