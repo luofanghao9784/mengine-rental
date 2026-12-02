@@ -54,6 +54,7 @@ import {
   formatReserveHousingSuitableTypes,
   type ReserveHousingListCustomizeKey,
 } from './reserve-housing-columns';
+import { formatReserveHousingSalesmanLabel, type CrmMemberOption } from './crm-member-options';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
   ReserveHousingFormModal,
@@ -376,7 +377,7 @@ export interface ReserveHousingTabProps {
   errorMessage?: string | null;
   statusNotice?: string | null;
   memberMap: Map<string, string>;
-  members: Array<{ id: string; displayName: string }>;
+  members: CrmMemberOption[];
   profileCompanyId: string | undefined;
   profileDisplayName: string | undefined;
   profileMemberId: string | undefined;
@@ -1871,7 +1872,7 @@ export function ReserveHousingTab({
                 <option value="">全部</option>
                 {members.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.displayName}
+                    {formatReserveHousingSalesmanLabel(m)}
                   </option>
                 ))}
               </MwSelect>

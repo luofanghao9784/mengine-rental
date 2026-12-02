@@ -5,6 +5,7 @@ import { isContactDisplayPlaceholder } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Plus, X } from 'lucide-react';
 import { MwSelect } from '@/components/mw-select';
+import { formatReserveHousingSalesmanLabel, type CrmMemberOption } from './crm-member-options';
 import {
   RESERVE_HOUSING_DETAIL_OPTIONS,
   RESERVE_HOUSING_ENTRUST_PENDING,
@@ -313,7 +314,7 @@ export interface ReserveHousingFormModalProps {
   plateType: 'PRIVATE' | 'PUBLIC';
   onPlateTypeChange: (next: 'PRIVATE' | 'PUBLIC') => void;
   stores: Array<{ id: string; storeName: string; cityId?: string }>;
-  members: Array<{ id: string; displayName: string }>;
+  members: CrmMemberOption[];
   /** 物业地址候选来自本系统小区数据；不写死采集账号小区名。 */
   propertyOptions?: Array<{ id: string; cityId?: string; communityName: string; address?: string }>;
   saving?: boolean;
@@ -698,7 +699,7 @@ export function ReserveHousingFormModal({
                 <option value="">请选择业务员</option>
                 {members.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.displayName}
+                    {formatReserveHousingSalesmanLabel(m)}
                   </option>
                 ))}
               </MwSelect>
