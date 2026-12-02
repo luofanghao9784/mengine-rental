@@ -15,7 +15,8 @@ function readSource(relativePath: string): string {
 }
 
 const PAGE_SOURCE = readSource('./property-rent-list-inner.tsx');
-const OPTIONS = { canEditSalesman: true, canDeleteRoom: true };
+const OPTIONS = { canEditSalesman: true, canDeleteRoom: true, isListRow: true };
+const LEASED_ROOM = { businessType: 'WHOLE', leaseState: 'LEASED' };
 
 /** 取从某个 case 标签到其后第一个 break; 的源码片段。 */
 function caseBodyThroughBreak(action: string): string {
@@ -46,13 +47,12 @@ describe('已租「更多」· 换房 / 原条件换房 / 延期 / 转租', () =
     document.body.innerHTML = '';
   });
 
-  it('四个入口都在 #66 分组菜单里，未采集项带待采集标记，原条件换房只打开占位', () => {
-    // 菜单结构以 #66 的 QftRoomMoreMenuGroups 为准，不再回退到平铺按钮。
+  it('四个入口都在已租列表菜单里，未采集项带待采集标记，原条件换房只打开占位', () => {
     expect(PAGE_SOURCE.includes('<QftRoomMoreMenuGroups')).toBe(true);
     expect(PAGE_SOURCE.includes('onAction={(action) => runRoomAction(mr, action)}')).toBe(true);
     expect(PAGE_SOURCE.includes('QftRowActionGroup')).toBe(false);
 
-    const leasedLabels = buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS).flatMap((group) =>
+    const leasedLabels = buildQftRoomMoreGroups(LEASED_ROOM, OPTIONS).flatMap((group) =>
       group.items.map((item) => item.label),
     );
     expect(leasedLabels).toEqual(expect.arrayContaining(['换房', '原条件换房', '延期', '转租']));
@@ -77,8 +77,8 @@ describe('已租「更多」· 换房 / 原条件换房 / 延期 / 转租', () =
     act(() => {
       root?.render(
         React.createElement(QftRoomMoreMenuGroups, {
-          room: { leaseState: 'LEASED' },
-          groups: buildQftRoomMoreGroups({ leaseState: 'LEASED' }, OPTIONS),
+          room: LEASED_ROOM,
+          groups: buildQftRoomMoreGroups(LEASED_ROOM, OPTIONS),
           deliveryApprovalEnabled: false,
           onAction,
           onNotice: vi.fn(),
