@@ -155,6 +155,69 @@ describe('QFT 房间详情弹窗 API', () => {
     expect(res.json.data.roomInfo.billReminder.nextRentCollectionDate).toBe('2026-11-01');
   });
 
+  it('在租房间的 tenantContract 只返回当前租客合同 ID 和状态', async () => {
+    const res = await req('GET', `/api/v1/qft-replica/rooms/${DEMO_IDS.roomAlphaJointA}/detail-modal`, {
+      token: adminToken,
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.data.roomInfo.tenantContract).toEqual({
+      id: DEMO_IDS.contractAlphaTenant1,
+      contractStatus: 'ACTIVE',
+    });
+  });
+
+  it.each([DEMO_IDS.roomAlphaXuhuiVacant, DEMO_IDS.roomAlphaXuhuiLeased])(
+    '无当前合同的房间 %s 返回 tenantContract 为 null',
+    async (roomId) => {
+      const res = await req('GET', `/api/v1/qft-replica/rooms/${roomId}/detail-modal`, { token: adminToken });
+      expect(res.status).toBe(200);
+      expect(res.json.data.roomInfo.tenantContract).toBeNull();
+    },
+  );
+
+  it.each(['SETTLED_CLOSED', 'TERMINATED'] as const)(
+    '仍被房间指向的终态合同 %s 不返回为 tenantContract',
+    async (contractStatus) => {
+      const where = { id: DEMO_IDS.contractAlphaTenant1 };
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.contractTreaty.update({ where, data: { contractStatus } }),
+      );
+      try {
+        const res = await req('GET', `/api/v1/qft-replica/rooms/${DEMO_IDS.roomAlphaJointA}/detail-modal`, {
+          token: adminToken,
+        });
+        expect(res.status).toBe(200);
+        expect(res.json.data.roomInfo.tenantContract).toBeNull();
+      } finally {
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+          tx.contractTreaty.update({ where, data: { contractStatus: 'ACTIVE' } }),
+        );
+      }
+    },
+  );
+
+  it('当前租客纸质合同从电子合同列表排除，仍返回为 tenantContract', async () => {
+    const where = { id: DEMO_IDS.contractAlphaTenant1 };
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.contractTreaty.update({ where, data: { contractType: 'PAPER_ARCHIVE' } }),
+    );
+    try {
+      const res = await req('GET', `/api/v1/qft-replica/rooms/${DEMO_IDS.roomAlphaJointA}/detail-modal`, {
+        token: adminToken,
+      });
+      expect(res.status).toBe(200);
+      expect(res.json.data.roomInfo.tenantContract).toEqual({
+        id: DEMO_IDS.contractAlphaTenant1,
+        contractStatus: 'ACTIVE',
+      });
+      expect(res.json.data.contracts).not.toContainEqual(expect.objectContaining({ id: where.id }));
+    } finally {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.contractTreaty.update({ where, data: { contractType: 'STANDARD_ELECTRONIC' } }),
+      );
+    }
+  });
+
   it('无查看租金权限时逾期费与其他金额一并脱敏，且他店/他公司读不到', async () => {
     const stamp = Date.now();
     const leaseRestrictSlice = {

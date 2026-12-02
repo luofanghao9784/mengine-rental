@@ -35,6 +35,7 @@ vi.mock('@tanstack/react-query', () => ({
       leaseState: 'LEASED',
       tenantIntent: state.intent,
       roomInfo: {
+        tenantContract: { id: 'ctr-1', contractStatus: 'ACTIVE' },
         basic: {},
         tenant: {
           tenantNature: state.tenantNature ?? '',

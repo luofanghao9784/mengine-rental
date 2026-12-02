@@ -529,7 +529,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     ]);
   });
 
-  it('关闭再打开退房弹窗时，日期和银行账户保留，步骤和退租原因回到第一步', async () => {
+  it('关闭再打开退房弹窗时，日期、银行账户、步骤和退租原因恢复默认', async () => {
     function CheckoutHarness() {
       const [open, setOpen] = useState(true);
       return (
@@ -545,6 +545,7 @@ describe('合同弹窗搬家后的请求等价', () => {
       root.render(<CheckoutHarness />);
     });
     await settle();
+    const defaultCheckoutDate = inputByLabel(host, '实际退房日').value;
     vi.useFakeTimers();
     await setInputValue(inputByLabel(host, '实际退房日'), '2026-11-27');
     expect(buttonByText(host, '下一步：填写退款银行卡').disabled).toBe(true);
@@ -563,17 +564,25 @@ describe('合同弹窗搬家后的请求等价', () => {
     vi.useRealTimers();
     expect(buttonByText(host, '下一步：填写退款银行卡').disabled).toBe(false);
     await clickText(host, '下一步：填写退款银行卡');
+    await setInputValue(inputByLabel(host, '收款人户名'), '测试-勿用 手填户名');
+    await setInputValue(inputByLabel(host, '开户银行'), '测试-勿用 手填银行');
     await setInputValue(inputByLabel(host, '退款银行卡号'), '6222000000000000');
+    await clickText(host, '上一步');
+    expect(inputByLabel(host, '实际退房日').value).toBe('2026-11-27');
+    await clickText(host, '下一步：填写退款银行卡');
+    expect(inputByLabel(host, '退款银行卡号').value).toBe('6222000000000000');
     await clickText(host, '上一步');
     await clickText(host, '取消');
     expect(host.querySelector('h3')).toBeNull();
     await clickText(host, '再次打开退房');
     await settle();
-    expect(inputByLabel(host, '实际退房日').value).toBe('2026-11-27');
+    expect(inputByLabel(host, '实际退房日').value).toBe(defaultCheckoutDate);
     expect(host.querySelector('h3')?.textContent?.trim()).toBe('步骤 1/2：退房清算试算 — HT-测试-勿用-001');
     expect(host.querySelector('[role="combobox"]')?.textContent?.trim()).toBe('正常到期退房');
     await clickText(host, '下一步：填写退款银行卡');
-    expect(inputByLabel(host, '退款银行卡号').value).toBe('6222000000000000');
+    expect(inputByLabel(host, '收款人户名').value).toBe('');
+    expect(inputByLabel(host, '开户银行').value).toBe('中国工商银行');
+    expect(inputByLabel(host, '退款银行卡号').value).toBe('');
   });
 
   it('遮蔽金额不会变成续约或换房的默认值，换房不提交星号或 0.00', async () => {

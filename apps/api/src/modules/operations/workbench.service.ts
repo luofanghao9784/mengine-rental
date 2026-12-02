@@ -6,10 +6,9 @@ import {
   SaveHomepageSettingsSchema,
   SaveWorkbenchViewSchema,
 } from '@mengine/contracts';
-import { Prisma } from '@mengine/database';
+import { Prisma, type TenantTxClient } from '@mengine/database';
 import { addMoney, buildRoomDataScopeWhere, redactMoney, subMoney, toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import {
-  assertRoomOperationalInScope,
   buildContractOperationalScopeWhere,
   buildFinanceBillScopeWhere,
   buildFinanceFlowScopeWhere,
@@ -31,6 +30,10 @@ const WORKBENCH_HOME_SETTINGS_VIEW_CODE = 'WORKBENCH_HOME_SETTINGS';
 export type HomepageSettingsPayload = ReturnType<typeof SaveHomepageSettingsSchema.parse>;
 
 const DEFAULT_HOME_SETTINGS: HomepageSettingsPayload = SaveHomepageSettingsSchema.parse({});
+
+function canViewRoomMemos(tenant: TenantContext): boolean {
+  return tenant.isSuperManager || tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_VIEW);
+}
 
 function toShanghaiDateStr(d: Date): string {
   return new Date(d.getTime() + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
@@ -281,11 +284,15 @@ export class WorkbenchService {
           orderBy: { createdAt: 'desc' },
           take: 60,
         }),
-        tx.roomMemoReminder.findMany({
-          where: unrestricted ? {} : { room: primaryRoomScope },
-          orderBy: [{ isCompleted: 'asc' }, { remindAt: 'asc' }],
-          take: 60,
-        }),
+        canViewRoomMemos(tenant)
+          ? tx.roomMemoReminder.findMany({
+              where: {
+                room: { AND: [primaryRoomScope, buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput] },
+              },
+              orderBy: [{ isCompleted: 'asc' }, { remindAt: 'asc' }],
+              take: 60,
+            })
+          : [],
         tx.reserveHousing.findMany({
           where: {
             deletedAt: null,
@@ -1634,11 +1641,24 @@ export class WorkbenchService {
     });
   }
 
-  private async assertRoomMemoWriteInScope(tx: Prisma.TransactionClient, tenant: TenantContext, roomId: string) {
-    await assertRoomOperationalInScope(tx, tenant, roomId, '未找到待办提醒');
+  private async assertRoomMemoWriteInScope(tx: TenantTxClient, tenant: TenantContext, id: string) {
+    const where: Prisma.RoomMemoReminderWhereInput = {
+      id,
+      room: {
+        AND: [buildPrimaryRoomOperationalScopeWhere(tenant), buildRoomDataScopeWhere(tenant) as Prisma.RoomWhereInput],
+      },
+    };
+    const memo = await tx.roomMemoReminder.findFirst({ where, select: { id: true } });
+    if (!memo) {
+      throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '未找到待办提醒');
+    }
     if (!tenant.isSuperManager && !tenant.authCodes.includes(AUTH_CODES.LEASE_HOUSING_WRITE)) {
       throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少房源写权限');
     }
+    if (!canViewRoomMemos(tenant)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少房源查看权限');
+    }
+    return where;
   }
 
   async markTodoRead(tenant: TenantContext, id: string, source?: string) {
@@ -1657,13 +1677,12 @@ export class WorkbenchService {
         }
       }
       if (source !== 'ALERT') {
-        const memo = await tx.roomMemoReminder.findFirst({ where: { id } });
-        if (memo) {
-          await this.assertRoomMemoWriteInScope(tx as unknown as Prisma.TransactionClient, tenant, memo.roomId);
-          await tx.roomMemoReminder.update({
-            where: { id: memo.id },
-            data: { isCompleted: true, completedAt: new Date() },
-          });
+        const where = await this.assertRoomMemoWriteInScope(tx, tenant, id);
+        const { count } = await tx.roomMemoReminder.updateMany({
+          where,
+          data: { isCompleted: true, completedAt: new Date() },
+        });
+        if (count) {
           return { updated: true, source: 'MEMO' };
         }
       }
@@ -1684,10 +1703,9 @@ export class WorkbenchService {
         }
       }
       if (source !== 'ALERT') {
-        const memo = await tx.roomMemoReminder.findFirst({ where: { id } });
-        if (memo) {
-          await this.assertRoomMemoWriteInScope(tx as unknown as Prisma.TransactionClient, tenant, memo.roomId);
-          await tx.roomMemoReminder.delete({ where: { id: memo.id } });
+        const where = await this.assertRoomMemoWriteInScope(tx, tenant, id);
+        const { count } = await tx.roomMemoReminder.deleteMany({ where });
+        if (count) {
           return { deleted: true, source: 'MEMO' };
         }
       }

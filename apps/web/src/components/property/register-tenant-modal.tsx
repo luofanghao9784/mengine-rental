@@ -20,6 +20,7 @@ import { MwSelect } from '@/components/mw-select';
 import {
   BANK_LIST_OPTIONS,
   calculateEndDateByTerm,
+  CONTRACT_NATURE_SHORT_LABELS,
   COST_METHOD_OPTIONS,
   deriveTermFromDates,
   ESCALATION_TYPE_LABELS,
@@ -153,7 +154,7 @@ interface ContractDetailResp {
   roomId?: string | null;
   businessType: 'WHOLE' | 'JOINT' | 'CENTRALIZED';
   contractType: string;
-  contractNature: string;
+  contractNature?: string | null;
   tenantNature?: 'PERSONAL' | 'ENTERPRISE';
   counterpartyNameSnapshot: string;
   counterpartyPhoneMasked: string;
@@ -165,6 +166,7 @@ interface ContractDetailResp {
   depositMoney: string | null;
   salesmanMemberId?: string | null;
   helperMemberId?: string | null;
+  helperName?: string | null;
   housekeeperMemberId?: string | null;
   channelDicId?: string | null;
   useType?: string | null;
@@ -303,8 +305,9 @@ export function RegisterTenantModal({
 }: RegisterTenantModalProps) {
   const apiRequest = useSessionRequest();
   const queryClient = useQueryClient();
-  const isEditOrPerfect = mode === 'edit' || mode === 'perfect';
+  const isEdit = mode === 'edit';
   const isPerfect = mode === 'perfect';
+  const isEditOrPerfect = isEdit || isPerfect;
 
   const today = new Date().toISOString().slice(0, 10);
   const defaultEnd = calculateEndDateByTerm(today, 1, 0, 0);
@@ -413,14 +416,6 @@ export function RegisterTenantModal({
   const [refundBankDirty, setRefundBankDirty] = useState(false);
   const [enterpriseDirty, setEnterpriseDirty] = useState(false);
   const [initialTenantSnap, setInitialTenantSnap] = useState<InitialTenantEditSnapshot | null>(null);
-  const [lockedFields, setLockedFields] = useState<{
-    leaseStart?: boolean;
-    leaseEnd?: boolean;
-    leasePrice?: boolean;
-    depositMoney?: boolean;
-    salesman?: boolean;
-    helper?: boolean;
-  }>({});
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -558,7 +553,6 @@ export function RegisterTenantModal({
       setRefundBankDirty(false);
       setEnterpriseDirty(false);
       setInitialTenantSnap(null);
-      setLockedFields({});
     }
     // Reset when the dialog target changes. `today` is only the initial date seed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -708,14 +702,6 @@ export function RegisterTenantModal({
     const initAttachmentsText = (contractDetail.attachmentUrls || []).join('\n');
     setAttachmentUrlsText(initAttachmentsText);
     setContractVersion(contractDetail.version);
-    setLockedFields({
-      leaseStart: Boolean(contractDetail.contractStart) || startRestricted,
-      leaseEnd: Boolean(contractDetail.contractEnd) || endRestricted,
-      leasePrice: contractDetail.rentPrice !== null || contractDetail._fieldPermissions?.viewLeasePrice === false,
-      depositMoney: contractDetail.depositMoney !== null || contractDetail._fieldPermissions?.viewTenantsDepositMoney === false,
-      salesman: Boolean(contractDetail.salesmanMemberId),
-      helper: Boolean(contractDetail.helperMemberId),
-    });
     setInitialTenantSnap({
       name: initName,
       idAddress: initIdAddr,
@@ -746,14 +732,15 @@ export function RegisterTenantModal({
         setCohabitantModalOpen(false);
         return;
       }
-      if (!loading) {
+      // 修改模式的原生 dialog cancel 走与右上关闭按钮相同的确认逻辑。
+      if (!isEdit && !loading) {
         e.stopPropagation();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, cohabitantModalOpen, loading, onClose]);
+  }, [open, cohabitantModalOpen, isEdit, loading, onClose]);
 
   // Refund bank payee name auto-follows tenant name until manually changed
   useEffect(() => {
@@ -890,6 +877,11 @@ export function RegisterTenantModal({
         contractDetail.counterpartyNameSnapshot?.includes('*') ||
         contractDetail.enterpriseInfo?.companyName?.includes('*')),
   );
+  const isHelperRestricted = isPerfect && (
+    contractDetail?._fieldPermissions?.viewTenantsHelperName === false ||
+    isContactDisplayPlaceholder(contractDetail?.helperName)
+  );
+  const shouldSubmitHelper = !isHelperRestricted && helperMemberId !== (initialTenantSnap?.helperMemberId ?? '');
   const isPhoneRestricted = Boolean(
     isEditOrPerfect && contractDetail && contractDetail._fieldPermissions?.viewTenantsPhone === false,
   );
@@ -1292,7 +1284,12 @@ export function RegisterTenantModal({
       version: contractVersion,
     };
 
-    if (!isNameRestricted && cleanName && cleanName !== (snap?.name ?? '')) {
+    if (
+      !isNameRestricted &&
+      (!isPerfect || tenantNature !== 'ENTERPRISE') &&
+      cleanName &&
+      cleanName !== (snap?.name ?? '')
+    ) {
       payload.name = cleanName;
     }
     if (phone.trim()) {
@@ -1310,7 +1307,7 @@ export function RegisterTenantModal({
     if (!isPerfect && salesmanMemberId !== (snap?.salesmanMemberId ?? '')) {
       payload.salesmanMemberId = salesmanMemberId || null;
     }
-    if (!isPerfect && helperMemberId !== (snap?.helperMemberId ?? '')) {
+    if (shouldSubmitHelper) {
       payload.helperMemberId = helperMemberId || null;
     }
     if (housekeeperMemberId !== (snap?.housekeeperMemberId ?? '')) {
@@ -1424,7 +1421,7 @@ export function RegisterTenantModal({
     }
     if (!isNameRestricted && tenantNature === 'ENTERPRISE' && enterpriseDirty) {
       payload.enterpriseInfo = {
-        ...(enterpriseInfo.companyName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.companyName)
+        ...(!isPerfect && enterpriseInfo.companyName.trim() && !isContactDisplayPlaceholder(enterpriseInfo.companyName)
           ? { companyName: enterpriseInfo.companyName.trim() }
           : {}),
         ...(enterpriseInfo.businessLicenseNo.trim() && !isContactDisplayPlaceholder(enterpriseInfo.businessLicenseNo)
@@ -1511,10 +1508,14 @@ export function RegisterTenantModal({
           body: buildPayload(true),
         });
       } else if (contractId) {
+        const payload = buildUpdatePayload();
         await apiRequest(`/api/v1/contracts/${contractId}/tenant`, {
           method: 'PUT',
-          body: buildUpdatePayload(),
+          body: payload,
         });
+        if (payload.helperMemberId !== undefined) {
+          await queryClient.invalidateQueries({ queryKey: ['tenant-edit-contract-detail', contractId] });
+        }
       }
 
       await Promise.all([
@@ -1544,12 +1545,12 @@ export function RegisterTenantModal({
     }
   };
 
-  const modalTitle =
-    mode === 'perfect'
-      ? '完善租客信息'
-      : mode === 'edit'
-        ? '修改租客信息'
-        : '登记租客信息录入';
+  const modalTitle = isPerfect ? '完善租客' : isEdit ? '修改租客' : '登记租客信息录入';
+  const contractNature = contractDetail?.contractNature || 'NEW_SIGN';
+  const shortNatureLabel = CONTRACT_NATURE_SHORT_LABELS[contractNature];
+  const contractNatureLabel = shortNatureLabel
+    ? `${shortNatureLabel}合同`
+    : isContactDisplayPlaceholder(contractNature) ? contractNature : '—';
 
   const applyOtherFeeSelection = () => {
     const options = TENANT_OTHER_FEE_OPTIONS as readonly string[];
@@ -1581,6 +1582,14 @@ export function RegisterTenantModal({
   const toggleDraft = (list: string[], name: string): string[] =>
     list.includes(name) ? list.filter((item) => item !== name) : [...list, name];
 
+  const showHelperErrorInBillPreview = isPerfect && shouldSubmitHelper && billPreviewOpen && billPreview !== null;
+  const errorBanner = errorMsg && (
+    <div className="flex items-start gap-2 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
+      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+      <span>{errorMsg}</span>
+    </div>
+  );
+
   const billPreviewOverlay =
     billPreviewOpen && billPreview ? (
       <div
@@ -1601,6 +1610,7 @@ export function RegisterTenantModal({
               <X className="h-4 w-4" />
             </button>
           </div>
+          {showHelperErrorInBillPreview && errorBanner}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[#bfe5d2] bg-[#edf8f2] p-4">
             <div className="mt-1 flex flex-wrap gap-4 font-mono text-[12px] text-[#191b2e] tabular-nums">
               <span>租金总额：¥{billPreview.totalRentAmount}</span>
@@ -1743,12 +1753,13 @@ export function RegisterTenantModal({
             </span>
           ) : undefined
         }
-        dirty={formUnsaved.unsaved}
+        dirty={isEdit || formUnsaved.unsaved}
         busy={loading}
-        closeConfirmTitle="租客信息还未保存，请确认是否关闭？"
-        closeConfirmMessage="关闭后，本次填写的租客登记信息将丢失。"
+        closeConfirmTitle={isEdit ? '系统提示' : '租客信息还未保存，请确认是否关闭？'}
+        closeConfirmMessage={isEdit ? '租客信息还未保存，请确认是否关闭？' : '关闭后，本次填写的租客登记信息将丢失。'}
         closeConfirmContinueLabel="取消"
         closeConfirmDiscardLabel="确认"
+        closeConfirmVariant={isEdit ? 'warning' : undefined}
         onClose={onClose}
         actions={renderTenantFooter}
         overlays={
@@ -2124,12 +2135,7 @@ export function RegisterTenantModal({
             </div>
           )}
 
-          {errorMsg && (
-            <div className="flex items-start gap-2 rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3.5 py-2.5 text-[12px] text-[#a43e42]">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
+          {!showHelperErrorInBillPreview && errorBanner}
 
           {/* Room Picker when opened without fixed roomId (e.g., from /contracts or /crm redirect) */}
           {mode === 'create' && !propRoomId && !billPreviewOpen && (
@@ -2166,10 +2172,12 @@ export function RegisterTenantModal({
                         <button
                           key={nt}
                           type="button"
+                          disabled={isPerfect}
+                          aria-pressed={isPerfect ? tenantNature === nt : undefined}
                           onClick={() => setTenantNature(nt)}
                           className={`px-2.5 py-0.5 ${
                             tenantNature === nt ? 'bg-[#245ce5] text-white' : 'bg-white text-[#526077]'
-                          }`}
+                          } disabled:bg-[#f8fafc] disabled:text-[#647189] disabled:aria-pressed:bg-[#e2e8f0]`}
                         >
                           {nt === 'PERSONAL' ? '个人承租' : '企业承租'}
                         </button>
@@ -2192,6 +2200,7 @@ export function RegisterTenantModal({
                     <MwSelect
                       size="sm"
                       value={contractType}
+                      disabled={isPerfect}
                       onChange={(e) => setContractType(e.target.value as typeof contractType)}
                       className="w-full"
                     >
@@ -2226,9 +2235,9 @@ export function RegisterTenantModal({
                           ? '无权查看或修改电话'
                           : maskedPhoneHint
                             ? `原值 ${maskedPhoneHint}（留空保持不变）`
-                            : '11位手机号'
+                            : isEditOrPerfect ? '请输入11位手机号' : '11位手机号'
                       }
-                      disabled={isPhoneRestricted}
+                      disabled={isPhoneRestricted || isPerfect}
                       readOnly={isPhoneRestricted}
                       value={isPhoneRestricted ? '' : phone}
                       onChange={(e) => setPhone(e.target.value)}
@@ -2239,7 +2248,9 @@ export function RegisterTenantModal({
                     <label className="mb-1 block text-[11.5px] text-[#526077]">备用电话 / 紧急联系人</label>
                     <input
                       placeholder={
-                        maskedOtherPhoneHint ? `原值：${maskedOtherPhoneHint}，留空保持不变` : '可选备用号码'
+                        maskedOtherPhoneHint
+                          ? `原值：${maskedOtherPhoneHint}，留空保持不变`
+                          : isEditOrPerfect ? '请输入其他电话' : '可选备用号码'
                       }
                       value={otherPhone}
                       onChange={(e) => setOtherPhone(e.target.value)}
@@ -2255,8 +2266,8 @@ export function RegisterTenantModal({
                         {!isNameRestricted && <span className="text-[#a43e42]">* </span>}租客姓名
                       </label>
                       <input
-                        placeholder={isNameRestricted ? '无权查看明文' : '请输入真实姓名'}
-                        disabled={isNameRestricted}
+                        placeholder={isNameRestricted ? '无权查看明文' : isEditOrPerfect ? '请输入姓名' : '请输入真实姓名'}
+                        disabled={isNameRestricted || isPerfect}
                         readOnly={isNameRestricted}
                         value={isNameRestricted ? `${name || '脱敏姓名'}（无权查看明文）` : name}
                         onChange={(e) => setName(e.target.value)}
@@ -2268,6 +2279,7 @@ export function RegisterTenantModal({
                       <MwSelect
                         size="sm"
                         value={identityType}
+                        disabled={isPerfect}
                         onChange={(e) => setIdentityType(e.target.value)}
                         className="w-full"
                       >
@@ -2281,8 +2293,12 @@ export function RegisterTenantModal({
                     <div>
                       <label className="mb-1 block text-[11.5px] text-[#526077]">证件号码</label>
                       <input
-                        placeholder={isIdCardRestricted ? '无权查看或修改证件号' : '请输入证件号（身份证自动解析年龄）'}
-                        disabled={isIdCardRestricted}
+                        placeholder={
+                          isIdCardRestricted
+                            ? '无权查看或修改证件号'
+                            : isEditOrPerfect ? '请输入证件号' : '请输入证件号（身份证自动解析年龄）'
+                        }
+                        disabled={isIdCardRestricted || isPerfect}
                         readOnly={isIdCardRestricted}
                         value={isIdCardRestricted ? '' : idCard}
                         onChange={(e) => setIdCard(e.target.value)}
@@ -2303,9 +2319,11 @@ export function RegisterTenantModal({
                     <div>
                       <label className="mb-1 block text-[11.5px] text-[#526077]">户籍 / 联系地址</label>
                       <input
+                        disabled={isPerfect}
+                        placeholder={isEditOrPerfect ? '租客证件上的地址' : undefined}
                         value={idAddress}
                         onChange={(e) => setIdAddress(e.target.value)}
-                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5"
+                        className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 disabled:bg-[#f8fafc] disabled:text-[#647189]"
                       />
                     </div>
                   </div>
@@ -2316,7 +2334,7 @@ export function RegisterTenantModal({
                         {!isNameRestricted && <span className="text-[#a43e42]">* </span>}企业名称
                       </label>
                       <input
-                        disabled={isNameRestricted}
+                        disabled={isNameRestricted || isPerfect}
                         readOnly={isNameRestricted}
                         value={isNameRestricted ? `${enterpriseInfo.companyName || '脱敏企业'}（无权查看明文）` : enterpriseInfo.companyName}
                         onChange={(e) => {
@@ -2372,21 +2390,21 @@ export function RegisterTenantModal({
                     <SearchableMemberSelect
                       aria-label="出房业务员"
                       value={salesmanMemberId}
-                      disabled={isPerfect && lockedFields.salesman}
+                      disabled={isPerfect}
                       onChange={(val) => setSalesmanMemberId(val)}
                       options={memberOptions}
-                      placeholder="选择业务员"
+                      placeholder={isEditOrPerfect ? '请选择' : '选择业务员'}
                     />
                   </div>
                   <div>
                     <label className="mb-1 block text-[11.5px] text-[#526077]">出房协助人员</label>
                     <SearchableMemberSelect
                       aria-label="出房协助人员"
-                      value={helperMemberId}
-                      disabled={isPerfect && lockedFields.helper}
+                      value={isHelperRestricted ? '' : helperMemberId}
+                      disabled={isHelperRestricted}
                       onChange={(val) => setHelperMemberId(val)}
                       options={memberOptions}
-                      placeholder="可选协助人"
+                      placeholder={isHelperRestricted ? '无权查看明文' : isEditOrPerfect ? '请选择' : '可选协助人'}
                     />
                   </div>
                   <div>
@@ -2402,7 +2420,7 @@ export function RegisterTenantModal({
                   <div>
                     <label className="mb-1 block text-[11.5px] text-[#526077]">客源渠道</label>
                     <MwSelect size="sm" value={channelDicId} onChange={(e) => setChannelDicId(e.target.value)} className="w-full">
-                      <option value="">请选择渠道</option>
+                      <option value="">{isEditOrPerfect ? '请选择' : '请选择渠道'}</option>
                       {channelOptions.map((c) => (
                         <option key={c.id} value={c.itemKey}>
                           {c.itemLabel}
@@ -2438,9 +2456,9 @@ export function RegisterTenantModal({
                   <div>
                     <label className="mb-1 block text-[11.5px] text-[#526077]">退费收款人姓名</label>
                     <input
-                      disabled={isRefundAccountRestricted}
+                      disabled={isRefundAccountRestricted || isPerfect}
                       readOnly={isRefundAccountRestricted}
-                      placeholder={isRefundAccountRestricted ? '无权查看明文' : undefined}
+                      placeholder={isRefundAccountRestricted ? '无权查看明文' : isEditOrPerfect ? '请输入收款姓名' : undefined}
                       value={isRefundAccountRestricted ? `${refundBank.transferAccounts || '脱敏户名'}（无权查看明文）` : refundBank.transferAccounts}
                       onChange={(e) => {
                         setRefundNameTouched(true);
@@ -2462,7 +2480,13 @@ export function RegisterTenantModal({
                       className="w-full"
                     >
                       {(!refundBank.transferBank || isEditOrPerfect) && (
-                        <option value="">{isEditOrPerfect ? '保持原开户行（未设置）' : '请选择开户行'}</option>
+                        <option value="">
+                          {!isEditOrPerfect
+                            ? '请选择开户行'
+                            : isRefundBankRestricted || isContactDisplayPlaceholder(refundBank.transferBank)
+                              ? '保持原开户行（未设置）'
+                              : '请输入银行名称'}
+                        </option>
                       )}
                       {BANK_LIST_OPTIONS.map((b) => (
                         <option key={b} value={b}>
@@ -2481,7 +2505,7 @@ export function RegisterTenantModal({
                           ? '无权查看或修改银行卡号'
                           : maskedBankHint
                             ? `原值 ${maskedBankHint}（留空保持不变）`
-                            : '请输入银行卡号'
+                            : isEditOrPerfect ? '请输入银行账号' : '请输入银行卡号'
                       }
                       value={isRefundCardRestricted ? '' : refundBank.accountNumber}
                       onChange={(e) => setRefundBank((p) => ({ ...p, accountNumber: e.target.value }))}
@@ -2499,6 +2523,7 @@ export function RegisterTenantModal({
                     <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[#245ce5]">
                       <input
                         type="checkbox"
+                        disabled={isPerfect}
                         checked={alignLandlord}
                         onChange={(e) => setAlignLandlord(e.target.checked)}
                       />
@@ -2514,7 +2539,7 @@ export function RegisterTenantModal({
                     </label>
                     <input
                       type={isStartDateRestricted ? 'text' : 'date'}
-                      disabled={isStartDateRestricted || (isPerfect && lockedFields.leaseStart)}
+                      disabled={isStartDateRestricted || isPerfect}
                       readOnly={isStartDateRestricted}
                       value={isStartDateRestricted ? '无权查看' : leaseStarttime}
                       onChange={(e) => handleStartChange(e.target.value)}
@@ -2527,7 +2552,7 @@ export function RegisterTenantModal({
                     </label>
                     <input
                       type={isEndDateRestricted ? 'text' : 'date'}
-                      disabled={isEndDateRestricted || (isPerfect && lockedFields.leaseEnd)}
+                      disabled={isEndDateRestricted || isPerfect}
                       readOnly={isEndDateRestricted}
                       value={isEndDateRestricted ? '无权查看' : leaseEndtime}
                       onChange={(e) => handleEndChange(e.target.value)}
@@ -2547,9 +2572,7 @@ export function RegisterTenantModal({
                           <button
                             key={chip.label}
                             type="button"
-                            disabled={
-                              isStartDateRestricted || isEndDateRestricted || (isPerfect && lockedFields.leaseEnd)
-                            }
+                            disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
                             onClick={() => applyTermPreset(chip.y, chip.m, 0)}
                             className="rounded border border-[#dce4ec] bg-[#f8fafc] px-1.5 py-0.5 text-[10.5px] text-[#245ce5] hover:bg-[#e4eeff] disabled:opacity-40"
                           >
@@ -2562,9 +2585,7 @@ export function RegisterTenantModal({
                       <input
                         type="number"
                         min={0}
-                        disabled={
-                          isStartDateRestricted || isEndDateRestricted || (isPerfect && lockedFields.leaseEnd)
-                        }
+                        disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
                         value={limitYear}
                         onChange={(e) => applyTermPreset(Math.max(0, Number(e.target.value)), limitMonth, limitDay)}
                         className="h-[32px] rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
@@ -2572,9 +2593,7 @@ export function RegisterTenantModal({
                       <input
                         type="number"
                         min={0}
-                        disabled={
-                          isStartDateRestricted || isEndDateRestricted || (isPerfect && lockedFields.leaseEnd)
-                        }
+                        disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
                         value={limitMonth}
                         onChange={(e) => applyTermPreset(limitYear, Math.max(0, Number(e.target.value)), limitDay)}
                         className="h-[32px] rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
@@ -2582,9 +2601,7 @@ export function RegisterTenantModal({
                       <input
                         type="number"
                         min={0}
-                        disabled={
-                          isStartDateRestricted || isEndDateRestricted || (isPerfect && lockedFields.leaseEnd)
-                        }
+                        disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
                         value={limitDay}
                         onChange={(e) => applyTermPreset(limitYear, limitMonth, Math.max(0, Number(e.target.value)))}
                         className="h-[32px] rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
@@ -2600,7 +2617,7 @@ export function RegisterTenantModal({
                     </label>
                     <div className="flex gap-1">
                       <input
-                        disabled={isPriceRestricted || (isPerfect && lockedFields.leasePrice)}
+                        disabled={isPriceRestricted || isPerfect}
                         readOnly={isPriceRestricted}
                         value={isPriceRestricted ? '无权查看' : leasePrice}
                         onChange={(e) => setLeasePrice(e.target.value)}
@@ -2609,7 +2626,7 @@ export function RegisterTenantModal({
                       <MwSelect
                         size="sm"
                         value={priceUnit}
-                        disabled={isPriceRestricted || (isPerfect && lockedFields.leasePrice)}
+                        disabled={isPriceRestricted || isPerfect}
                         onChange={(e) => setPriceUnit(e.target.value as typeof priceUnit)}
                         className="w-28 shrink-0"
                       >
@@ -2650,7 +2667,7 @@ export function RegisterTenantModal({
                       </div>
                     </div>
                     <input
-                      disabled={isDepositRestricted || (isPerfect && lockedFields.depositMoney)}
+                      disabled={isDepositRestricted || isPerfect}
                       readOnly={isDepositRestricted}
                       value={isDepositRestricted ? '无权查看' : depositMoney}
                       onChange={(e) => setDepositMoney(e.target.value)}
@@ -2660,9 +2677,10 @@ export function RegisterTenantModal({
                   <div>
                     <div className="mb-1 flex items-center justify-between text-[11.5px] text-[#526077]">
                       <span>付款方式</span>
-                      <label className="inline-flex cursor-pointer items-center gap-1 text-[10.5px] text-[#245ce5]">
+                      <label className="inline-flex cursor-pointer items-center gap-1 text-[10.5px] text-[#245ce5] has-[:disabled]:cursor-default has-[:disabled]:text-[#647189]">
                         <input
                           type="checkbox"
+                          disabled={isPerfect}
                           checked={useCustomIrregularPay}
                           onChange={(e) => setUseCustomIrregularPay(e.target.checked)}
                         />
@@ -2671,7 +2689,7 @@ export function RegisterTenantModal({
                     </div>
                     <MwSelect
                       size="sm"
-                      disabled={useCustomIrregularPay}
+                      disabled={useCustomIrregularPay || isPerfect}
                       value={String(paymentMethod)}
                       onChange={(e) => setPaymentMethod(Number(e.target.value))}
                       className="w-full"
@@ -2689,6 +2707,7 @@ export function RegisterTenantModal({
                       <MwSelect
                         size="sm"
                         value={beforePostpone}
+                        disabled={isPerfect}
                         onChange={(e) => setBeforePostpone(e.target.value as typeof beforePostpone)}
                         className="flex-1"
                       >
@@ -2703,18 +2722,20 @@ export function RegisterTenantModal({
                           type="number"
                           min={1}
                           max={31}
+                          disabled={isPerfect}
                           value={fixedDay}
                           onChange={(e) => setFixedDay(Math.min(31, Math.max(1, Number(e.target.value))))}
-                          className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                          className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                         />
                       ) : (
                         <input
                           type="number"
                           min={0}
                           max={90}
+                          disabled={isPerfect}
                           value={advanceDay}
                           onChange={(e) => setAdvanceDay(Math.max(0, Number(e.target.value)))}
-                          className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono"
+                          className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                         />
                       )}
                     </div>
@@ -2722,7 +2743,7 @@ export function RegisterTenantModal({
                 </div>
 
                 {useCustomIrregularPay && (
-                  <div className="space-y-2 rounded-[10px] border border-[#bfd6ff] bg-[#f4f8ff] p-3">
+                  <fieldset disabled={isPerfect} className="min-w-0 space-y-2 rounded-[10px] border border-[#bfd6ff] bg-[#f4f8ff] p-3 disabled:opacity-55">
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="font-medium text-[#185bb1]">自定义不规则分期收款计划</span>
                       <button
@@ -2794,7 +2815,7 @@ export function RegisterTenantModal({
                         </button>
                       </div>
                     ))}
-                  </div>
+                  </fieldset>
                 )}
 
                 <div className="grid grid-cols-1 gap-3 border-t border-[#edf1f7] pt-3 sm:grid-cols-3">
@@ -2803,7 +2824,7 @@ export function RegisterTenantModal({
                     <input
                       type={isGiveDaysRestricted ? 'text' : 'number'}
                       min={0}
-                      disabled={isGiveDaysRestricted}
+                      disabled={isGiveDaysRestricted || isPerfect}
                       readOnly={isGiveDaysRestricted}
                       value={isGiveDaysRestricted ? '无权查看' : giveDays}
                       onChange={(e) => setGiveDays(Math.max(0, Number(e.target.value)))}
@@ -2813,16 +2834,29 @@ export function RegisterTenantModal({
                   <div>
                     <label className="mb-1 block text-[11.5px] text-[#526077]">代金券抵扣 (元)</label>
                     <input
+                      disabled={isPerfect}
                       value={couponAmount}
                       onChange={(e) => setCouponAmount(e.target.value)}
-                      className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono"
+                      className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                     />
                   </div>
+                  {isEditOrPerfect && (
+                    <label className="block text-[11.5px] text-[#526077]">
+                      合同性质
+                      <input
+                        disabled
+                        readOnly
+                        value={contractNatureLabel}
+                        className="mt-1 h-[32px] w-full rounded-[6px] border border-[#dce4ec] bg-[#f8fafc] px-2.5 text-[#647189]"
+                      />
+                    </label>
+                  )}
                   <div>
                     <label className="mb-1 block text-[11.5px] text-[#526077]">租金递增约定</label>
                     <MwSelect
                       size="sm"
                       value={String(addType)}
+                      disabled={isPerfect}
                       onChange={(e) => setAddType(Number(e.target.value) as typeof addType)}
                       className="w-full"
                     >
@@ -2843,7 +2877,7 @@ export function RegisterTenantModal({
                         <input
                           type="number"
                           value={val}
-                          disabled={idx === 0}
+                          disabled={idx === 0 || isPerfect}
                           onChange={(e) => {
                             const next = [...escalationValues];
                             next[idx] = Number(e.target.value);
@@ -2858,7 +2892,7 @@ export function RegisterTenantModal({
                 )}
 
                 {addType === 3 && (
-                  <div className="space-y-1.5 rounded-[8px] bg-[#fafbfd] p-2.5">
+                  <fieldset disabled={isPerfect} className="min-w-0 space-y-1.5 rounded-[8px] bg-[#fafbfd] p-2.5 disabled:opacity-55">
                     <button
                       type="button"
                       onClick={() =>
@@ -2911,7 +2945,7 @@ export function RegisterTenantModal({
                         </button>
                       </div>
                     ))}
-                  </div>
+                  </fieldset>
                 )}
               </section>
 
@@ -2926,6 +2960,7 @@ export function RegisterTenantModal({
                       <span>租客其他押金 ({otherDeposits.length})</span>
                       <button
                         type="button"
+                        disabled={isPerfect}
                         onClick={() =>
                           setOtherDeposits((p) => [
                             ...p,
@@ -2937,7 +2972,7 @@ export function RegisterTenantModal({
                             },
                           ])
                         }
-                        className="text-[#245ce5] hover:underline"
+                        className="text-[#245ce5] hover:underline disabled:text-[#647189] disabled:no-underline"
                       >
                         + 添加其他押金
                       </button>
@@ -2978,11 +3013,12 @@ export function RegisterTenantModal({
                       <span>租客其他付费信息</span>
                       <button
                         type="button"
+                        disabled={isPerfect}
                         onClick={() => {
                           setOtherFeeDraft(otherFees.map((f) => f.costName));
                           setOtherFeeChooserOpen(true);
                         }}
-                        className="text-[#245ce5] hover:underline"
+                        className="text-[#245ce5] hover:underline disabled:text-[#647189] disabled:no-underline"
                       >
                         添加租客其他付费项目
                       </button>
@@ -3033,11 +3069,12 @@ export function RegisterTenantModal({
                     <span>租客其他信息</span>
                     <button
                       type="button"
+                      disabled={isPerfect}
                       onClick={() => {
                         setOtherInfoDraft(otherInfo.map((o) => o.dicName));
                         setOtherInfoChooserOpen(true);
                       }}
-                      className="text-[#245ce5] hover:underline"
+                      className="text-[#245ce5] hover:underline disabled:text-[#647189] disabled:no-underline"
                     >
                       添加租客其他信息项目
                     </button>
@@ -3072,20 +3109,32 @@ export function RegisterTenantModal({
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-[11.5px] text-[#526077]">备注信息</label>
+                    <label className="mb-1 block text-[11.5px] text-[#526077]">
+                      备注信息
+                      {isEditOrPerfect && <span className="text-[#647189]">（对当前租约的补充，可添加到合同中展示）</span>}
+                    </label>
                     <textarea
                       rows={2}
-                      maxLength={500}
-                      placeholder="限制500字以内"
+                      maxLength={isEditOrPerfect ? 1000 : 500}
+                      placeholder={isEditOrPerfect ? '限制1000字以内' : '限制500字以内'}
                       value={tenantNote}
                       onChange={(e) => setTenantNote(e.target.value)}
                       className="w-full rounded-[6px] border border-[#dce4ec] p-2 text-[12px]"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-[11.5px] text-[#526077]">内部备注（不展示给租客）</label>
+                    <label className="mb-1 block text-[11.5px] text-[#526077]">
+                      {isEditOrPerfect ? (
+                        <>
+                          内部备注
+                          <span className="text-[#647189]">（对当前租约的备注信息，一般不对外展示，用于内部查看）</span>
+                        </>
+                      ) : '内部备注（不展示给租客）'}
+                    </label>
                     <textarea
                       rows={2}
+                      maxLength={isEditOrPerfect ? 1000 : undefined}
+                      placeholder={isEditOrPerfect ? '限制1000字以内' : undefined}
                       value={internalRemark}
                       onChange={(e) => setInternalRemark(e.target.value)}
                       className="w-full rounded-[6px] border border-[#dce4ec] p-2 text-[12px]"
@@ -3095,7 +3144,7 @@ export function RegisterTenantModal({
               </section>
           </>
           <p className="text-[11.5px] text-[#647189]">
-            {isPerfect ? '完善模式：已锁定的原核心合同字段不可修改，可补齐空白资料' : '提交前将进行核验门禁、年龄与周期合法性校验'}
+            {isPerfect ? '完善模式：核心合同字段不可修改，可补充其他资料' : '提交前将进行核验门禁、年龄与周期合法性校验'}
           </p>
         </div>
       </QftFormDialog>

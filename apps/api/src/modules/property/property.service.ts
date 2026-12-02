@@ -6278,6 +6278,12 @@ export class PropertyService {
     const activeTenant = activeContractId
       ? profile.contracts.find((c) => c.id === activeContractId) ?? null
       : null;
+    const tenantContract =
+      activeTenant?.rentType === 'TENANT_RECEIVABLE' &&
+      activeTenant.contractStatus !== 'SETTLED_CLOSED' &&
+      activeTenant.contractStatus !== 'TERMINATED'
+        ? { id: activeTenant.id, contractStatus: activeTenant.contractStatus }
+        : null;
 
     const tenantBills = profile.tenantBills.map((b) => {
       const meta = billMetaMap.get(b.id);
@@ -6403,6 +6409,7 @@ export class PropertyService {
         treatRenew: Boolean(roomLeaseFlags?.treatRenewal),
       },
       roomInfo: {
+        tenantContract,
         basic: {
           propertyAddress: r.address || r.communityName || '—',
           doorNumber: r.doorNumber || r.houseCode,

@@ -1,0 +1,393 @@
+// @vitest-environment jsdom
+
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { apiRequest } from '@/lib/api';
+import { RegisterTenantModal, type RegisterTenantModalProps } from './register-tenant-modal';
+
+vi.mock('@/lib/api', () => ({ apiRequest: vi.fn() }));
+
+const contractId = 'contract-test';
+const contractPath = `/api/v1/contracts/${contractId}`;
+const contractDetailQueryKey = ['tenant-edit-contract-detail', contractId];
+const contractDetail = {
+  id: contractId,
+  roomId: 'room-test',
+  businessType: 'JOINT',
+  contractType: 'PAPER_ARCHIVE',
+  contractNature: 'NEW_SIGN',
+  counterpartyNameSnapshot: '测试-勿用 租客',
+  contractStart: '2026-12-01',
+  contractEnd: '2027-11-30',
+  rentPrice: '1200.00',
+  depositMoney: '1000.00',
+  version: 1,
+};
+const orgTree = [{
+  nodeType: 'CITY',
+  id: 'city-test',
+  label: '测试-勿用 城市',
+  children: [{
+    nodeType: 'STORE',
+    id: 'store-test',
+    label: '测试-勿用 门店',
+    children: [
+      { nodeType: 'MEMBER', id: 'member-1', label: '测试-勿用 协助甲' },
+      { nodeType: 'MEMBER', id: 'member-2', label: '测试-勿用 协助乙' },
+    ],
+  }],
+}];
+const closeMessage = '租客信息还未保存，请确认是否关闭？';
+const helperUpdateError = '完善模式(PERFECT)下协助人(helperMemberId)已锁定，不可修改';
+
+function ok<T>(data: T) {
+  return {
+    success: true as const,
+    data,
+    meta: { requestId: 'test', timestamp: '2026-12-02T00:00:00.000Z' },
+  };
+}
+
+function setNativeValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+describe('修改／完善租客弹窗', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let queryClient: QueryClient;
+  const onClose = vi.fn(() => root.render(null));
+  const onSuccess = vi.fn();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(apiRequest).mockReset();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    Object.defineProperties(HTMLDialogElement.prototype, {
+      showModal: { configurable: true, value: vi.fn() },
+      close: { configurable: true, value: vi.fn() },
+    });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    queryClient.setQueryData(['org-tree'], orgTree);
+    queryClient.setQueryData(['dictionaries-tree'], []);
+    queryClient.setQueryData(['contract-templates-tenant'], []);
+    queryClient.setQueryData(contractDetailQueryKey, contractDetail);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    queryClient.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  function renderModal(mode: 'edit' | 'perfect', overrides?: Record<string, unknown>) {
+    if (overrides) queryClient.setQueryData(contractDetailQueryKey, { ...contractDetail, ...overrides });
+    const props: RegisterTenantModalProps = { open: true, mode, contractId, onClose, onSuccess };
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <RegisterTenantModal {...props} />
+      </QueryClientProvider>,
+    ));
+  }
+
+  function element<T extends Element>(selector: string, scope: ParentNode = container): T {
+    const found = scope.querySelector<T>(selector);
+    if (!found) throw new Error(`未找到控件：${selector}`);
+    return found;
+  }
+
+  function button(label: string, scope: ParentNode = container) {
+    const found = [...scope.querySelectorAll('button')].find((el) => el.textContent?.trim() === label);
+    if (!found) throw new Error(`未找到按钮：${label}`);
+    return found;
+  }
+
+  function select(label: string) {
+    const group = [...container.querySelectorAll('label')].find((el) => el.textContent?.trim() === label)?.parentElement;
+    if (!group) throw new Error(`未找到下拉：${label}`);
+    return element<HTMLButtonElement>('button[role="combobox"]', group);
+  }
+
+  function selectSecondHelper(helper: HTMLButtonElement) {
+    act(() => helper.click());
+    const option = [...element('[role="listbox"]').querySelectorAll<HTMLButtonElement>('button[role="option"]')]
+      .find((option) => option.textContent?.includes('测试-勿用 协助乙'));
+    if (!option) throw new Error('未找到测试协助人员');
+    act(() => option.click());
+  }
+
+  function input(placeholder: string) {
+    return element<HTMLInputElement>(`input[placeholder="${placeholder}"]`);
+  }
+
+  function confirmCard() {
+    const heading = element<HTMLHeadingElement>('h3');
+    expect(heading.textContent).toBe('系统提示');
+    const card = heading.parentElement;
+    if (!card) throw new Error('未找到关闭提示');
+    expect(element('p', card).textContent).toBe(closeMessage);
+    expect(card.textContent).not.toContain('关闭后，本次填写的租客登记信息将丢失。');
+    return card;
+  }
+
+  it('修改租客未改值点取消仍提示；弹层取消或 × 返回表单，确认才关闭', () => {
+    renderModal('edit');
+    expect(element('h2').textContent).toBe('修改租客');
+    const cancel = button('取消');
+    const close = element<HTMLButtonElement>('button[aria-label="关闭表单"]');
+    cancel.focus();
+    act(() => cancel.click());
+    const prompt = confirmCard();
+    expect([...prompt.querySelectorAll('button:not([aria-label])')].map((el) => el.textContent)).toEqual(['取消', '确认']);
+    act(() => button('取消', prompt).click());
+    expect(container.textContent).not.toContain(closeMessage);
+    expect(document.activeElement).toBe(cancel);
+
+    act(() => close.click());
+    act(() => element<HTMLButtonElement>('button[aria-label="关闭确认提示"]', confirmCard()).click());
+    expect(container.textContent).not.toContain(closeMessage);
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => close.click());
+    act(() => button('确认', confirmCard()).click());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(container.querySelector('dialog')).toBeNull();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it('完善租客未改值点表单右上 × 直接关闭', () => {
+    renderModal('perfect');
+    expect(element('h2').textContent).toBe('完善租客');
+    act(() => element<HTMLButtonElement>('button[aria-label="关闭表单"]').click());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(container.querySelector('dialog')).toBeNull();
+    expect(container.textContent).not.toContain(closeMessage);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(apiRequest).not.toHaveBeenCalled();
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 对齐常规占位、备注长度和副标题', (mode) => {
+    renderModal(mode);
+    for (const placeholder of [
+      '请输入姓名', '请输入证件号', '请输入11位手机号', '请输入其他电话',
+      '租客证件上的地址', '请输入收款姓名', '请输入银行账号',
+    ]) expect(input(placeholder).placeholder).toBe(placeholder);
+
+    for (const label of ['出房业务员', '出房协助人员', '客源渠道']) {
+      expect(select(label).textContent).toBe('请选择');
+    }
+    expect(select('退费开户行').textContent).toBe('请输入银行名称');
+    const remarks = [...container.querySelectorAll<HTMLTextAreaElement>('textarea[placeholder="限制1000字以内"]')];
+    expect(remarks).toHaveLength(2);
+    for (const remark of remarks) {
+      expect(remark.maxLength).toBe(1000);
+      expect(remark.disabled).toBe(false);
+      expect(remark.readOnly).toBe(false);
+    }
+    expect(remarks[0].parentElement?.textContent).toContain('对当前租约的补充，可添加到合同中展示');
+    expect(remarks[1].parentElement?.textContent).toContain('对当前租约的备注信息，一般不对外展示，用于内部查看');
+  });
+
+  it('完善租客锁定约定字段和添加按钮', () => {
+    renderModal('perfect', { contractStart: '', contractEnd: '', rentPrice: '', depositMoney: '' });
+    for (const label of [
+      '个人承租', '企业承租', '+ 添加其他押金', '添加租客其他付费项目', '添加租客其他信息项目',
+    ]) expect(button(label).disabled, label).toBe(true);
+    for (const label of ['合同类型', '证件类型', '出房业务员']) expect(select(label).disabled, label).toBe(true);
+    for (const placeholder of ['请输入姓名', '请输入证件号', '请输入11位手机号', '租客证件上的地址', '请输入收款姓名']) {
+      expect(input(placeholder).disabled, placeholder).toBe(true);
+    }
+
+    const leaseSection = [...container.querySelectorAll('section')]
+      .find((section) => section.querySelector('h4')?.textContent === '租期、租金与缴费约定');
+    const leaseControls = [...(leaseSection?.querySelectorAll('input, button') ?? [])];
+    expect(leaseControls).toHaveLength(22);
+    for (const control of leaseControls) expect(control.matches(':disabled')).toBe(true);
+
+    for (const placeholder of ['请输入其他电话', '请输入银行账号']) {
+      expect(input(placeholder).disabled).toBe(false);
+      expect(input(placeholder).readOnly).toBe(false);
+    }
+    expect(select('客源渠道').disabled).toBe(false);
+    expect(select('退费开户行').disabled).toBe(false);
+  });
+
+  it('完善租客可更换已有协助人员，以 PERFECT 提交并在账单弹窗显示拒绝原因', async () => {
+    vi.mocked(apiRequest)
+      .mockResolvedValueOnce(ok({
+        totalRentAmount: '1200.00',
+        depositAmount: '1000.00',
+        earnestDeduction: '0.00',
+        couponDeduction: '0.00',
+        totalAmount: '2200.00',
+        stages: [],
+      }))
+      .mockRejectedValueOnce(new Error(helperUpdateError));
+    renderModal('perfect', { helperMemberId: 'member-1' });
+
+    const helper = select('出房协助人员');
+    expect(helper.disabled).toBe(false);
+    expect(helper.textContent).toContain('测试-勿用 协助甲');
+    selectSecondHelper(helper);
+    expect(helper.textContent).toContain('测试-勿用 协助乙');
+
+    await act(async () => button('核对账单').click());
+    expect(apiRequest).toHaveBeenNthCalledWith(1, '/api/v1/contracts/preview-bills', expect.objectContaining({
+      method: 'POST',
+    }));
+    const preview = element('[role="dialog"][aria-label="生成账单"]');
+    await act(async () => button('保存租客', preview).click());
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+    expect(apiRequest).toHaveBeenNthCalledWith(2, `${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: { mode: 'PERFECT', version: 1, helperMemberId: 'member-2' },
+    }));
+    expect(preview.textContent).toContain(helperUpdateError);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('完善租客清空已有协助人员时以 PERFECT 提交 null，并在表单显示拒绝原因', async () => {
+    vi.mocked(apiRequest).mockRejectedValueOnce(new Error(helperUpdateError));
+    renderModal('perfect', { rentPrice: null, helperMemberId: 'member-1' });
+
+    const helper = select('出房协助人员');
+    const clear = element<HTMLButtonElement>('button[aria-label="清空选择"]', helper.parentElement ?? container);
+    act(() => clear.click());
+    expect(helper.textContent).toBe('请选择');
+
+    await act(async () => button('确认保存修改').click());
+    expect(apiRequest).toHaveBeenCalledOnce();
+    expect(apiRequest).toHaveBeenCalledWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: { mode: 'PERFECT', version: 1, helperMemberId: null },
+    }));
+    expect(element('dialog').textContent).toContain(helperUpdateError);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: '没有查看权限', detail: { _fieldPermissions: { viewTenantsHelperName: false } } },
+    { reason: '姓名已脱敏', detail: { helperName: '***' } },
+  ])('完善租客协助人员受限时不可改：$reason', ({ detail }) => {
+    renderModal('perfect', { helperMemberId: 'member-1', ...detail });
+
+    const helper = select('出房协助人员');
+    expect(helper.disabled).toBe(true);
+    expect(helper.textContent).toBe('无权查看明文');
+    expect(helper.parentElement?.querySelector('button[aria-label="清空选择"]')).toBeNull();
+  });
+
+  it('完善租客可补填原本为空的协助人员，保存后重开显示新值且仍可编辑', async () => {
+    const helperMemberId = 'member-2';
+    vi.mocked(apiRequest)
+      .mockResolvedValueOnce(ok({ id: contractId, helperMemberId, version: 2 }))
+      .mockResolvedValueOnce(ok({ ...contractDetail, rentPrice: null, helperMemberId, version: 2 }));
+    renderModal('perfect', { rentPrice: null, helperMemberId: null });
+
+    const helper = select('出房协助人员');
+    expect(helper.disabled).toBe(false);
+    expect(helper.textContent).toBe('请选择');
+    selectSecondHelper(helper);
+    expect(helper.textContent).toContain('测试-勿用 协助乙');
+    expect(helper.disabled).toBe(false);
+
+    await act(async () => button('确认保存修改').click());
+    expect(apiRequest).toHaveBeenNthCalledWith(1, `${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: { mode: 'PERFECT', version: 1, helperMemberId },
+    }));
+    expect(apiRequest).toHaveBeenNthCalledWith(2, contractPath, expect.anything());
+    expect(onSuccess).toHaveBeenCalledExactlyOnceWith('已完善租客合同资料');
+    expect(onClose).toHaveBeenCalledOnce();
+
+    renderModal('perfect');
+    expect(select('出房协助人员').textContent).toContain('测试-勿用 协助乙');
+    expect(select('出房协助人员').disabled).toBe(false);
+  });
+
+  it('完善企业租客锁定企业名称，保存其他企业资料时不发送名称', async () => {
+    const companyName = '测试-勿用 企业';
+    const changedCompanyName = '测试-勿用 修改后企业';
+    const legalPersonName = '测试-勿用 法定代表人';
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('perfect', {
+      tenantNature: 'ENTERPRISE',
+      counterpartyNameSnapshot: companyName,
+      enterpriseInfo: { companyName },
+      rentPrice: null,
+    });
+
+    const companyGroup = [...container.querySelectorAll('label')]
+      .find((label) => label.textContent?.trim().endsWith('企业名称'))?.parentElement;
+    if (!companyGroup) throw new Error('未找到企业名称');
+    const companyField = element<HTMLInputElement>('input', companyGroup);
+    expect(companyField.value).toBe(companyName);
+    expect(companyField.disabled).toBe(true);
+    // 模拟企业名被程序改值，验证保存请求仍会排除它。
+    setNativeValue(companyField, changedCompanyName);
+    const legalPersonGroup = [...container.querySelectorAll('label')]
+      .find((label) => label.textContent?.trim() === '法定代表人')?.parentElement;
+    if (!legalPersonGroup) throw new Error('未找到法定代表人');
+    setNativeValue(element<HTMLInputElement>('input', legalPersonGroup), legalPersonName);
+    expect(companyField.value).toBe(changedCompanyName);
+
+    await act(async () => button('确认保存修改').click());
+    expect(apiRequest).toHaveBeenCalledOnce();
+    expect(apiRequest).toHaveBeenCalledWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT',
+      body: {
+        mode: 'PERFECT',
+        version: 1,
+        enterpriseInfo: { legalPersonName, legalPersonIdType: 'ID_CARD', operatorIdType: 'ID_CARD' },
+      },
+    }));
+    expect(onSuccess).toHaveBeenCalledExactlyOnceWith('已完善租客合同资料');
+  });
+
+  it.each([
+    { mode: 'edit', nature: 'NEW_SIGN', label: '新签合同' },
+    { mode: 'perfect', nature: undefined, label: '新签合同' },
+    { mode: 'edit', nature: 'RENEWAL', label: '续签合同' },
+    { mode: 'edit', nature: 'SUBLEASE', label: '转租合同' },
+    { mode: 'perfect', nature: 'ROOM_EXCHANGE', label: '换房合同' },
+    { mode: 'perfect', nature: '***', label: '***' },
+  ] as const)('$mode 合同性质 $nature 只读展示 $label', ({ mode, nature, label }) => {
+    renderModal(mode, { contractNature: nature });
+    const natureLabel = [...container.querySelectorAll('label')].find((el) => el.textContent?.trim() === '合同性质');
+    if (!natureLabel) throw new Error('未找到合同性质');
+    const field = element<HTMLInputElement>('input', natureLabel);
+    expect(field.value).toBe(label);
+    expect(field.disabled).toBe(true);
+    expect(field.readOnly).toBe(true);
+  });
+
+  it('修改租客保留权限提示、掩码和留空保留提示', () => {
+    renderModal('edit', {
+      counterpartyNameSnapshot: '测***',
+      counterpartyPhoneMasked: '000****0000',
+      otherPhoneMasked: '00****00',
+      refundBank: { accountNumberMasked: '**** **** **** 0000' },
+      _fieldPermissions: { viewTenantsName: false, viewIdCard: false, viewTransferBank: false },
+    });
+    expect(input('无权查看明文').readOnly).toBe(true);
+    expect(input('无权查看或修改证件号').readOnly).toBe(true);
+    expect(input('原值 000****0000（留空保持不变）').value).toBe('');
+    expect(input('原值：00****00，留空保持不变').value).toBe('');
+    expect(input('原值 **** **** **** 0000（留空保持不变）').value).toBe('');
+    expect(select('退费开户行').textContent).toBe('保持原开户行（未设置）');
+    expect(select('退费开户行').disabled).toBe(true);
+  });
+});
