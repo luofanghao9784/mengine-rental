@@ -1430,23 +1430,20 @@ export function PropertyContent() {
     void queryClient.invalidateQueries({ queryKey: ['room-stats'] });
   };
 
-  const handleQuickBill = async (e: React.FormEvent) => {
+  const handleAddRoomArrears = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!billModalRoom) return;
     const subj = feeSubjects?.find((s) => s.groupCode === '104' || s.subjectCode === 'electricity_fee') || feeSubjects?.[0];
     if (!subj) return;
     setModalError(null);
     try {
-      await apiRequest('/api/v1/finance/bills', {
+      await apiRequest('/api/v1/finance/bills/room-arrears', {
         method: 'POST',
         withIdempotency: true,
         body: {
           storeId: billModalRoom.storeId,
           housingId: billModalRoom.housingId,
           roomId: billModalRoom.id,
-          tradeDirection: 'RECEIVABLE',
-          sourceType: 'MANUAL_ENTRY',
-          counterpartyType: 'TENANT',
           counterpartyName: billForm.counterpartyName.trim() || billModalRoom.activeTenantNameMasked || '房间账单对象',
           tradeDate: new Date().toISOString().slice(0, 10),
           items: [
@@ -1462,6 +1459,7 @@ export function PropertyContent() {
       });
       setBillModalRoom(null);
       setStatusNotice('已为房间生成快速应收/欠费账单');
+      void queryClient.invalidateQueries({ queryKey: ['room-checkout-preview'] });
     } catch (err) {
       setModalError((err as Error).message);
     }
@@ -4439,10 +4437,10 @@ export function PropertyContent() {
           />
         )}
 
-        {/* Quick Bill Modal from Room */}
+        {/* 房间添加欠费 */}
         {billModalRoom && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleQuickBill(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
+            <form onSubmit={(e) => void handleAddRoomArrears(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
                 添加欠费 — {billModalRoom.houseCode} · {billModalRoom.roomNumber}
               </h3>

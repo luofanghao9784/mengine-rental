@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
 import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
-import { Prisma } from '@mengine/database';
+import { Prisma, type Room } from '@mengine/database';
 import {
   addMoney,
   computeAndValidateFourStagePayout,
@@ -14,6 +14,7 @@ import {
   evaluateFlowAuditTransition,
   TECHNOLOGY_SERVICE_FEE_NAME,
   maskBankAccount,
+  NEW_CONTRACT_LIFECYCLE_VERSION,
   REDACTED_MONEY,
   redactAggregate,
   redactMoney,
@@ -37,6 +38,7 @@ import {
   buildFinanceFlowScopeWhere,
   buildInvoiceScopeWhere,
   isUnrestrictedScope,
+  lockRoomForUpdate,
 } from '../../common/data-scope.helper';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
@@ -114,6 +116,10 @@ export interface CreateBillInput {
     remark?: string;
   }>;
 }
+
+type CreateRoomArrearsInput = Pick<
+  CreateBillInput, 'storeId' | 'housingId' | 'counterpartyName' | 'tradeDate' | 'items'
+> & { roomId: string };
 
 export interface SettleBillInput {
   walletId?: string | null;
@@ -1083,6 +1089,60 @@ export class FinanceService {
     return this.getBillDetail(tenant, bill.id);
   }
 
+  async createRoomArrears(tenant: TenantContext, input: CreateRoomArrearsInput) {
+    assertNoContactDisplayPlaceholder(input.counterpartyName, '收付款人');
+    const bill = await this.prisma.withTenant(tenant.companyId, (tx) =>
+      this.createBillInTx(tx, tenant, {
+        ...input,
+        sourceType: 'MANUAL_ENTRY',
+        tradeDirection: 'RECEIVABLE',
+        counterpartyType: 'TENANT',
+      }, { linkCurrentRoomTenant: true }),
+    );
+    return this.getBillDetail(tenant, bill.id);
+  }
+
+  private async resolveRoomArrearsContractInTx(
+    tx: Prisma.TransactionClient,
+    room: Pick<Room, 'id' | 'storeId' | 'housingId' | 'leaseState' | 'activeContractId'>,
+  ) {
+    const inLease = room.leaseState === 'LEASED' || room.leaseState === 'EXPIRED';
+    const findCurrentContractId = async () => {
+      if (!inLease) return null;
+      const contracts = await tx.contractTreaty.findMany({
+        where: {
+          roomId: room.id,
+          storeId: room.storeId,
+          id: room.activeContractId ?? undefined,
+          rentType: 'TENANT_RECEIVABLE',
+          isRenewed: false,
+          deletedAt: null,
+          OR: [
+            { contractStatus: { in: ['ACTIVE', 'CHECKING_OUT'] } },
+            { contractStatus: { in: ['PENDING_AFTER_AUDIT', 'RECTIFYING'] }, signStatus: 'SIGNED' },
+          ],
+        },
+        select: { id: true },
+        take: 2,
+      });
+      if (contracts.length !== 1) {
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '无法确定房间当前有效租客合同，不能添加欠费');
+      }
+      return contracts[0].id;
+    };
+    const contractId = await findCurrentContractId();
+    // 与退房按合同 → 房间的顺序加锁，写账前复核归属，避免并发退房或换租错挂欠费。
+    if (contractId) {
+      await tx.$queryRaw`SELECT id FROM contract_treaties WHERE id = ${contractId}::uuid FOR NO KEY UPDATE`;
+    }
+    await lockRoomForUpdate(tx, room.id);
+    const sameRoom = await tx.room.findFirst({ where: { ...room, deletedAt: null }, select: { id: true } });
+    if (!sameRoom || contractId !== await findCurrentContractId()) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '房间租赁状态已变化，请重新打开添加欠费');
+    }
+    return contractId;
+  }
+
   /**
    * D22 财务页头「记账」弹窗：按收/支分组各生成一张账单，明细写入同一账单。
    * - 已收付 + 保存（生成流水）：按实收付金额结算，线上收款按 D20 计服务费；
@@ -1257,6 +1317,7 @@ export class FinanceService {
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
     input: CreateBillInput,
+    options?: { linkCurrentRoomTenant: boolean },
   ) {
     const storeId = input.storeId ?? defaultWorkStoreId(tenant);
     const linkedStore = workStoreWhere(tenant, storeId);
@@ -1266,15 +1327,23 @@ export class FinanceService {
     if (!store) {
       throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '目标门店不存在');
     }
+    let contractId = input.contractId ?? null;
     if (input.roomId) {
+      const roomWhere = { id: input.roomId, ...linkedStore, deletedAt: null };
       const room = await tx.room.findFirst({
-        where: { id: input.roomId, ...linkedStore, deletedAt: null },
-        select: { id: true },
+        where: roomWhere,
+        select: { id: true, storeId: true, housingId: true, leaseState: true, activeContractId: true },
       });
       if (!room) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '所选门店下的关联房间不存在');
       }
       await assertRoomOperationalInScope(tx, tenant, room.id);
+      if (options?.linkCurrentRoomTenant) {
+        if (input.housingId && input.housingId !== room.housingId) {
+          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '关联房源与房间不匹配');
+        }
+        contractId = await this.resolveRoomArrearsContractInTx(tx, room);
+      }
     }
     if (input.housingId) {
       const housing = await tx.housing.findFirst({
@@ -1289,9 +1358,9 @@ export class FinanceService {
     const subjectIds = Array.from(new Set(input.items.map((i) => i.feeSubjectId)));
     const subjects = await tx.feeSubject.findMany({ where: { id: { in: subjectIds } } });
     const subjMap = new Map(subjects.map((s) => [s.id, s]));
-    if (input.contractId) {
+    if (contractId) {
       const contract = await tx.contractTreaty.findFirst({
-        where: { id: input.contractId, ...linkedStore, deletedAt: null },
+        where: { id: contractId, ...linkedStore, deletedAt: null },
         select: { ...contractAuditSelect, storeId: true, roomId: true, housingId: true },
       });
       if (!contract) {
@@ -1302,6 +1371,14 @@ export class FinanceService {
         await assertRoomOperationalInScope(tx, tenant, contract.roomId, '关联合同不存在或超出数据权限范围');
       } else if (contract.housingId) {
         await assertHousingOperationalInScope(tx, tenant, contract.housingId, '关联合同不存在或超出数据权限范围');
+      }
+      if (
+        options?.linkCurrentRoomTenant &&
+        contract.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION &&
+        contract.contractStatus === 'CHECKING_OUT'
+      ) {
+        // 新版审批按已冻结金额开单；审批待审时新增欠费会漏过该次结算。
+        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '退房结算已冻结，请先处理退房审批再添加欠费');
       }
       assertContractAllowsFinance(contract, subjects.map((subject) => subject.subjectCode));
     }
@@ -1329,7 +1406,7 @@ export class FinanceService {
         storeId,
         housingId: input.housingId ?? null,
         roomId: input.roomId ?? null,
-        contractId: input.contractId ?? null,
+        contractId,
         sourceType: input.sourceType,
         tradeDirection: input.tradeDirection,
         counterpartyType: input.counterpartyType,
