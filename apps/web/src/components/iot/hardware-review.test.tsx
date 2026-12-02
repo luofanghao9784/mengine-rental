@@ -310,16 +310,16 @@ describe('智能硬件审核回归', () => {
     const next = host.querySelector<HTMLButtonElement>('button[aria-label="下一页"]');
     await update(() => next?.click());
     expect(queryFor('SMART_LOCK').get('page')).toBe('2');
-    await update(() => enterValue(input(host, '座栋'), '测试-勿用-座栋'));
+    await update(() => enterValue(input(host, '物业地址'), '测试-勿用-物业地址'));
     await update(() => button(host, '搜索').click());
     expect(queryFor('SMART_LOCK').get('page')).toBe('1');
-    expect(queryFor('SMART_LOCK').get('building')).toBe('测试-勿用-座栋');
+    expect(queryFor('SMART_LOCK').get('propertyKeyword')).toBe('测试-勿用-物业地址');
   });
 
   it('没有房源权限时禁用详细地址筛选', async () => {
     auth.codes = ['smart_device_unified'];
     await render();
-    for (const label of ['物业地址', '座栋', '单元']) expect(input(host, label).disabled).toBe(true);
+    expect(input(host, '物业地址').disabled).toBe(true);
     expect(host.querySelector('input[placeholder="搜索门锁编号/名称"]')).toBeInstanceOf(HTMLInputElement);
     await update(() => button(host, '电表').click());
     expect(input(host, '物业地址').disabled).toBe(true);
