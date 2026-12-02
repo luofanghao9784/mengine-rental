@@ -281,6 +281,36 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     );
   });
 
+  it('#249 旧版退房弹窗直接切换合同后，不沿用上一合同的退款账户', async () => {
+    vi.useFakeTimers();
+    const contractA = { ...CONTRACT, id: '测试-勿用-contract-a', lifecycleVersion: 1 };
+    const contractB = {
+      ...contractA, id: '测试-勿用-contract-b', contractNo: '测试-勿用 合同B',
+      counterpartyNameSnapshot: '测试-勿用 B房租客',
+    };
+    const baseline = 'a'.repeat(64);
+    apiRequest.mockResolvedValueOnce({ data: makePreview({
+      contractId: contractA.id, lifecycleVersion: 1, previewBillLineKeys: baseline,
+    }) }).mockResolvedValueOnce({ data: makePreview({
+      contractId: contractB.id, lifecycleVersion: 1, previewBillLineKeys: baseline,
+    }) });
+    await renderModal(contractA);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    await clickText(host, '下一步：填写退款银行卡');
+    await setInputValue(inputByLabel(host, '收款人户名'), '测试-勿用 A房户名');
+    await setInputValue(inputByLabel(host, '开户银行'), '测试-勿用 A房开户行');
+    await setInputValue(inputByLabel(host, '退款银行卡号'), '测试-勿用 0000000000000000');
+
+    await renderModal(contractB);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(host.textContent).toContain(`步骤 1/2：退房清算试算 — ${contractB.contractNo}`);
+    await clickText(host, '下一步：填写退款银行卡');
+    expect(inputByLabel(host, '收款人户名').placeholder).toBe(contractB.counterpartyNameSnapshot);
+    expect(inputByLabel(host, '收款人户名').value).toBe('');
+    expect(inputByLabel(host, '开户银行').value).toBe('中国工商银行');
+    expect(inputByLabel(host, '退款银行卡号').value).toBe('');
+  });
+
   it('提交未编辑的试算行遇到欠款冲突时，弹窗显示服务端的重新试算提示', async () => {
     const debt = { ...settlementLine('unpaid_debt', '100.00', 'DEDUCT'), feeName: '欠款', manuallyEdited: false };
     const message = '欠款已变化，请重新试算后再提交退房';

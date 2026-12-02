@@ -158,6 +158,8 @@ import { useDebouncedValue } from '@/lib/use-debounced-value';
 import { formatVacantDaysCardBadge, formatVacantDaysTableCell } from '@/lib/vacant-days-display';
 import { BUSINESS_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
 
+const DEFAULT_CHECKOUT_BANK = { accountName: '', bankName: '中国工商银行', accountNo: '' };
+
 interface RoomRow {
   id: string;
   housingId: string;
@@ -777,7 +779,7 @@ export function PropertyContent() {
   const [checkoutAdjustments, setCheckoutAdjustments] = useState<RoomCheckoutAdjustment[]>([]);
   const [checkoutConfirmation, setCheckoutConfirmation] = useState<RoomCheckoutConfirmation | null>(null);
   const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
-  const [checkoutBank, setCheckoutBank] = useState({ accountName: '', bankName: '中国工商银行', accountNo: '' });
+  const [checkoutBank, setCheckoutBank] = useState(DEFAULT_CHECKOUT_BANK);
 
   // Additional QFT Room Drawer Modals
   const [refundDepositRoom, setRefundDepositRoom] = useState<RoomRow | null>(null);
@@ -1910,6 +1912,8 @@ export function PropertyContent() {
         setCheckoutConfirmation(null);
         setCheckoutAdjustments((rows) => rows.length ? [] : rows);
         setCheckoutTypeCode('normal_expire');
+        // 仅在打开时重置退款账户；当前弹窗内返回试算（包括 409）仍保留草稿。
+        setCheckoutBank(DEFAULT_CHECKOUT_BANK);
         setCheckoutRoom(targetRoom);
         break;
       case 'renew':
