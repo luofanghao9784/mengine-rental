@@ -23,10 +23,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  RESERVE_CUSTOMER_EXPORT_COUNT_HEADER,
+  RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER,
   RESERVE_CUSTOMER_PURPOSE_OPTIONS,
   RESERVE_CUSTOMER_SOURCE_OPTIONS,
   formatReserveCustomerShanghaiDate,
   formatReserveCustomerShanghaiDateTime,
+  type PaginationMeta,
+  type ReserveCustomerListSummary,
 } from '@mengine/contracts';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
@@ -161,6 +165,7 @@ export function ReserveCustomerTab({
   const [expandedFiltersOpen, setExpandedFiltersOpen] = useState(false);
   const [moreFilters, setMoreFilters] = useState<ReserveCustomerMoreFilters>(EMPTY_RESERVE_CUSTOMER_MORE_FILTERS);
   const [toolNotice, setToolNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
   const [openRowMenu, setOpenRowMenu] = useState<{ id: string; x: number; y: number } | null>(null);
@@ -172,7 +177,9 @@ export function ReserveCustomerTab({
   const [formState, setFormState] = useState<ReserveCustomerQftFormValues>(() => createEmptyReserveCustomerQftForm());
   const [editingCustomer, setEditingCustomer] = useState<ReserveCustomerRow | null>(null);
   const [editFormBaseline, setEditFormBaseline] = useState<ReserveCustomerQftFormValues | null>(null);
-  const [selectedCustomerIds, setSelectedCustomerIds] = useState<string[]>([]);
+  const [selectedCustomers, setSelectedCustomers] =
+    useState<Pick<ReserveCustomerRow, 'id' | 'salesmanMemberId'>[]>([]);
+  const selectedCustomerIds = selectedCustomers.map((row) => row.id);
   const [batchSalesmanOpen, setBatchSalesmanOpen] = useState(false);
   const [batchSalesmanSaving, setBatchSalesmanSaving] = useState(false);
   const [batchSalesmanForm, setBatchSalesmanForm] = useState({
@@ -208,7 +215,7 @@ export function ReserveCustomerTab({
   const activeColumns: ReserveCustomerColumnDef[] = reserveCustomerColumnsFor(scopeTab);
   const activeStateOptions = reserveCustomerStateOptionsFor(scopeTab);
 
-  const listQuery = buildReserveCustomerQftListQuery({
+  const baseFilters = {
     scopeTab,
     storeId: storeFilter,
     groupId: groupFilter,
@@ -216,26 +223,31 @@ export function ReserveCustomerTab({
     clientState: clientStateFilter,
     clientSurname: surnameFilter,
     phone: moreFilters.phone,
+  };
+  const listQuery = buildReserveCustomerQftListQuery({
+    ...baseFilters,
+    moreFilters,
+    page,
+    pageSize,
   });
 
-  const { data: customers } = useQuery({
+  const { data: customerPage } = useQuery({
     queryKey: ['reserve-customers', profileCompanyId, listQuery],
     enabled: Boolean(profileCompanyId),
-    queryFn: async () =>
-      (await apiRequest<ReserveCustomerRow[]>(`/api/v1/crm/reserve-customers?${listQuery}`)).data,
+    queryFn: async () => {
+      const response = await apiRequest<ReserveCustomerRow[]>(`/api/v1/crm/reserve-customers?${listQuery}`);
+      const pagination = response.meta.pagination as (PaginationMeta & { summary?: ReserveCustomerListSummary }) | null | undefined;
+      return { rows: response.data, total: pagination?.total ?? response.data.length, summary: pagination?.summary };
+    },
   });
-  /** undefined = 列表查询尚未完成；[] = 查询成功且确定零行，两者不能混用于导出。 */
-  const customersReady = customers !== undefined;
-
-  const filteredCustomers = useMemo(
-    () => applyReserveCustomerMoreFilters(customers ?? [], moreFilters),
-    [customers, moreFilters],
-  );
-
-  const pagedCustomers = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredCustomers.slice(start, start + pageSize);
-  }, [filteredCustomers, page, pageSize]);
+  const customersReady = customerPage !== undefined;
+  const pagedCustomers = customerPage?.rows ?? [];
+  const totalCustomers = customerPage?.total ?? 0;
+  const summary = customerPage?.summary;
+  useEffect(() => {
+    const lastPage = Math.max(1, Math.ceil(totalCustomers / pageSize));
+    if (customersReady && page > lastPage) setPage(lastPage);
+  }, [customersReady, page, pageSize, totalCustomers]);
 
   const resetFilters = () => {
     setStoreFilter('');
@@ -255,7 +267,7 @@ export function ReserveCustomerTab({
 
   const switchScopeTab = (next: ReserveCustomerScopeTab) => {
     setScopeTab(next);
-    setSelectedCustomerIds([]);
+    setSelectedCustomers([]);
     setPurposeFilter('');
     setClientStateFilter('');
     setMoreFilters(EMPTY_RESERVE_CUSTOMER_MORE_FILTERS);
@@ -336,20 +348,36 @@ export function ReserveCustomerTab({
   };
 
   const handleExport = async () => {
+    if (exporting) return;
     setToolNotice(null);
     if (!customersReady) {
       setToolNotice('列表数据尚未加载完成，暂不能导出；请等待查询完成后再试');
       return;
     }
+    setExporting(true);
+    onError('');
     try {
-      const exportQuery = buildReserveCustomerExportQuery(
-        listQuery,
-        filteredCustomers.map((row) => row.id),
-      );
-      await apiDownloadFile(`${RESERVE_CUSTOMER_EXPORT_ENDPOINT}?${exportQuery}`, '储备客源.xlsx');
-      onNotice(`已导出当前列表可见的 ${filteredCustomers.length} 条客源（含更多筛选）`);
+      const exportQuery = buildReserveCustomerExportQuery(listQuery);
+      await apiDownloadFile(`${RESERVE_CUSTOMER_EXPORT_ENDPOINT}?${exportQuery}`, '储备客源.xlsx', (headers) => {
+        const count = headers.get(RESERVE_CUSTOMER_EXPORT_COUNT_HEADER);
+        const truncated = headers.get(RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER);
+        if (count === null || !/^\d+$/.test(count) || (truncated !== 'true' && truncated !== 'false')) {
+          onNotice('');
+          onError('未能确认服务端导出条数');
+          return;
+        }
+        if (truncated === 'true') {
+          onNotice('');
+          setToolNotice(`仅导出前 ${count} 条客源，请缩小筛选范围后再导出其余客源。`);
+        } else {
+          onNotice(`已导出 ${count} 条客源`);
+        }
+      });
     } catch (err) {
+      onNotice('');
       onError((err as Error).message);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -395,9 +423,20 @@ export function ReserveCustomerTab({
     }
   };
 
-  const batchIds = selectedCustomerIds.length ? selectedCustomerIds : filteredCustomers
-    .filter((row) => row.salesmanMemberId === batchSalesmanForm.oldSalesmanMemberId)
-    .map((row) => row.id);
+  const batchQuery = buildReserveCustomerQftListQuery(baseFilters);
+  const { data: batchCustomers, error: batchCustomersError } = useQuery({
+    queryKey: ['reserve-customers', profileCompanyId, 'batch', batchQuery],
+    enabled: Boolean(
+      profileCompanyId && batchSalesmanOpen && !selectedCustomerIds.length && batchSalesmanForm.oldSalesmanMemberId,
+    ),
+    queryFn: async () =>
+      (await apiRequest<ReserveCustomerRow[]>(`/api/v1/crm/reserve-customers?${batchQuery}`)).data,
+  });
+  const batchIds = selectedCustomerIds.length
+    ? selectedCustomerIds
+    : applyReserveCustomerMoreFilters(batchCustomers ?? [], moreFilters)
+      .filter((row) => row.salesmanMemberId === batchSalesmanForm.oldSalesmanMemberId)
+      .map((row) => row.id);
   const { data: eligibleIds, error: candidatesError } = useQuery({
     queryKey: ['reserve-customer-transfer-candidates', profileCompanyId, profileMemberId, batchIds, batchSalesmanForm.oldSalesmanMemberId],
     enabled: batchSalesmanOpen && batchIds.length > 0,
@@ -415,9 +454,8 @@ export function ReserveCustomerTab({
 
   const openBatchSalesmanModal = () => {
     setModalError(null);
-    const selectedRows = filteredCustomers.filter((r) => selectedCustomerIds.includes(r.id));
     const uniqueOldIds = Array.from(
-      new Set(selectedRows.map((r) => r.salesmanMemberId).filter((id): id is string => Boolean(id))),
+      new Set(selectedCustomers.map((r) => r.salesmanMemberId).filter((id): id is string => Boolean(id))),
     );
     const defaultOld = uniqueOldIds.length === 1 ? uniqueOldIds[0] : '';
     setBatchSalesmanForm({
@@ -469,7 +507,7 @@ export function ReserveCustomerTab({
         }),
       });
       setBatchSalesmanOpen(false);
-      setSelectedCustomerIds([]);
+      setSelectedCustomers([]);
       onNotice(`批量修改业务员成功：已转移 ${res.data.updatedCount} 条储备客源`);
       await onRefresh();
     } catch (err) {
@@ -479,7 +517,7 @@ export function ReserveCustomerTab({
     }
   };
 
-  const activeCustomerForMenu = openRowMenu ? filteredCustomers.find((r) => r.id === openRowMenu.id) || null : null;
+  const activeCustomerForMenu = openRowMenu ? pagedCustomers.find((r) => r.id === openRowMenu.id) || null : null;
   const followStateOptions = (() => {
     const base = followCustomerTarget
       ? reserveCustomerStateOptionsFor(
@@ -729,7 +767,7 @@ export function ReserveCustomerTab({
           <button
             type="button"
             onClick={() => void handleExport()}
-            disabled={!customersReady}
+            disabled={!customersReady || exporting}
             title={customersReady ? undefined : '列表数据尚未加载完成，暂不能导出'}
             className="inline-flex h-[28px] items-center gap-1 rounded-[6px] bg-[#1f9d6b] px-2.5 text-[12px] font-medium text-white hover:bg-[#188257] disabled:cursor-not-allowed disabled:opacity-55"
           >
@@ -1000,7 +1038,9 @@ export function ReserveCustomerTab({
                       pagedCustomers.every((rc) => selectedCustomerIds.includes(rc.id))
                     }
                     onChange={(e) =>
-                      setSelectedCustomerIds(e.target.checked ? pagedCustomers.map((rc) => rc.id) : [])
+                      setSelectedCustomers(e.target.checked
+                        ? pagedCustomers.map(({ id, salesmanMemberId }) => ({ id, salesmanMemberId }))
+                        : [])
                     }
                   />
                 </th>
@@ -1042,8 +1082,10 @@ export function ReserveCustomerTab({
                           aria-label={`选择储备客源 ${rc.clientSurname}`}
                           checked={selectedCustomerIds.includes(rc.id)}
                           onChange={(e) =>
-                            setSelectedCustomerIds((prev) =>
-                              e.target.checked ? [...prev, rc.id] : prev.filter((id) => id !== rc.id),
+                            setSelectedCustomers((prev) =>
+                              e.target.checked
+                                ? [...prev, { id: rc.id, salesmanMemberId: rc.salesmanMemberId }]
+                                : prev.filter((row) => row.id !== rc.id),
                             )
                           }
                         />
@@ -1260,20 +1302,20 @@ export function ReserveCustomerTab({
         <QftPagination
           page={page}
           pageSize={pageSize}
-          total={filteredCustomers.length}
+          total={totalCustomers}
           onPageChange={setPage}
           onPageSizeChange={(n) => {
             setPageSize(n);
             setPage(1);
           }}
-          rightMeta={formatReserveCustomerRecordRange(page, pageSize, filteredCustomers.length)}
+          rightMeta={formatReserveCustomerRecordRange(page, pageSize, totalCustomers)}
           leftSummary={
             <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#526077] tabular-nums">
-              <span>共 <strong className="text-[#191b2e]">{filteredCustomers.length}</strong> 位储备客源</span>
-              <span>私客 {filteredCustomers.filter((c) => c.publicOrPrivate === 1).length}</span>
-              <span>公客 {filteredCustomers.filter((c) => c.publicOrPrivate !== 1).length}</span>
-              <span className="text-[#a43e42]">着急 {filteredCustomers.filter((c) => c.urgencyLevel === 'HIGH').length}</span>
-              <span className="text-[#9a5b10]">已约看房 {filteredCustomers.filter((c) => c.clientState === 'BOOKED').length}</span>
+              <span>共 <strong className="text-[#191b2e]">{totalCustomers}</strong> 位储备客源</span>
+              <span>私客 {summary?.privateCount ?? 0}</span>
+              <span>公客 {summary?.publicCount ?? 0}</span>
+              <span className="text-[#a43e42]">着急 {summary?.urgentCount ?? 0}</span>
+              <span className="text-[#9a5b10]">已约看房 {summary?.bookedCount ?? 0}</span>
             </div>
           }
         />
@@ -1607,9 +1649,9 @@ export function ReserveCustomerTab({
               </button>
             </div>
 
-            {(modalError || candidatesError) && (
+            {(modalError || batchCustomersError || candidatesError) && (
               <div className="rounded-[10px] border border-[#f3c9cb] bg-[#fff6f5] px-3 py-2 text-[12px] text-[#a43e42]">
-                {modalError || candidatesError?.message}
+                {modalError || batchCustomersError?.message || candidatesError?.message}
               </div>
             )}
 

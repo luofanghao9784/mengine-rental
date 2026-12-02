@@ -9,6 +9,8 @@ import {
   CreateReserveCustomerRequestSchema,
   CreateReserveHousingRequestSchema,
   ERROR_CODES,
+  RESERVE_CUSTOMER_EXPORT_COUNT_HEADER,
+  RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER,
   UpdateReserveCustomerRequestSchema,
   UpdateReserveHousingAuditRuleSchema,
   UpdateReserveHousingRequestSchema,
@@ -18,15 +20,16 @@ import {
 import { DomainHttpException, paginated } from '../../common/http-envelope';
 import { sendExcelReply } from '../../common/excel.util';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
-import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
+import { assertOptionalUuid, ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-validation.pipe';
 import { CrmService } from './crm.service';
+import type { ReserveCustomerMoreFilterQuery } from './reserve-customer-filters';
 
 const PatchCrmProtectRuleSchema = UpsertCrmProtectRuleSchema.partial();
 
 const BatchCrmSalesmanBodySchema = BatchTransferReserveCustomerSalesmanSchema;
 const TransferCandidatesSchema = BatchCrmSalesmanBodySchema.pick({ ids: true, oldSalesmanMemberId: true });
 
-interface ReserveCustomerQuery {
+interface ReserveCustomerQuery extends ReserveCustomerMoreFilterQuery {
   demandKind?: string;
   purposeCode?: string;
   clientSurname?: string;
@@ -37,8 +40,8 @@ interface ReserveCustomerQuery {
   urgencyLevel?: string;
   demandTypeCode?: string;
   salesmanMemberId?: string;
-  /** 导出当前列表可见行 ID，逗号分隔；空串表示无可见行。 */
   ids?: string;
+  withSummary?: string;
 }
 
 interface ReserveHousingQuery {
@@ -85,7 +88,7 @@ function requireScalarQueryString(field: string, value: unknown): string | undef
   return value;
 }
 
-function parseReserveCustomerExportIds(value: unknown): string[] | undefined {
+function parseReserveCustomerListIds(value: unknown): string[] | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || Array.isArray(value)) {
     throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, 'ids 格式不正确');
@@ -144,6 +147,7 @@ function parseReserveHousingOperationLogFilters(query: ReserveHousingOperationLo
   };
 }
 function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: string, storeId?: string) {
+  const filter = (field: keyof ReserveCustomerQuery) => requireScalarQueryString(field, query[field]) || undefined;
   const demandKind = requireScalarQueryString('demandKind', query.demandKind)?.trim().toUpperCase();
   if (demandKind && demandKind !== 'RENT' && demandKind !== 'BUY') {
     throw new DomainHttpException(
@@ -156,17 +160,27 @@ function parseReserveCustomerFilters(query: ReserveCustomerQuery, groupId?: stri
   const publicOrPrivate = publicOrPrivateRaw ? Number(publicOrPrivateRaw) : undefined;
   return {
     demandKind,
-    purposeCode: requireScalarQueryString('purposeCode', query.purposeCode) || undefined,
+    purposeCode: filter('purposeCode'),
     groupId,
     storeId,
-    clientSurname: requireScalarQueryString('clientSurname', query.clientSurname) || undefined,
+    clientSurname: filter('clientSurname'),
     phone: requireScalarQueryString('phone', query.phone),
     onlyMine: requireScalarQueryString('onlyMine', query.onlyMine) === 'true',
     publicOrPrivate,
-    clientState: requireScalarQueryString('clientState', query.clientState) || undefined,
-    urgencyLevel: requireScalarQueryString('urgencyLevel', query.urgencyLevel) || undefined,
-    demandTypeCode: requireScalarQueryString('demandTypeCode', query.demandTypeCode) || undefined,
-    ids: parseReserveCustomerExportIds(query.ids),
+    clientState: filter('clientState'),
+    urgencyLevel: filter('urgencyLevel'),
+    demandTypeCode: filter('demandTypeCode'),
+    salesmanMemberId: assertOptionalUuid(filter('salesmanMemberId'), 'salesmanMemberId') ?? undefined,
+    decorationDemand: filter('decorationDemand'),
+    rentScope: filter('rentScope'),
+    layoutRooms: filter('layoutRooms'),
+    areaBand: filter('areaBand'),
+    priceBand: filter('priceBand'),
+    contactType: filter('contactType'),
+    sourceChannelCode: filter('sourceChannelCode'),
+    createdFrom: filter('createdFrom'),
+    createdTo: filter('createdTo'),
+    followUpCycle: filter('followUpCycle'),
   };
 }
 
@@ -380,13 +394,18 @@ export class CrmController {
   ) {
     const page = Math.max(1, Number(pageStr || 1));
     const pageSize = Math.min(100, Math.max(1, Number(pageSizeStr || 20)));
-    const { items, total } = await this.crmService.listReserveCustomers(
+    const { items, total, summary } = await this.crmService.listReserveCustomers(
       tenant,
       parseReserveCustomerFilters(query, groupId, storeId),
       page,
       pageSize,
+      {
+        ids: parseReserveCustomerListIds(query.ids),
+        withSummary: requireScalarQueryString('withSummary', query.withSummary) === 'true',
+      },
     );
-    return paginated(items, page, pageSize, total);
+    const payload = paginated(items, page, pageSize, total);
+    return summary ? { ...payload, pagination: { ...payload.pagination, summary } } : payload;
   }
 
   /** 导出客源：与列表同口径、同范围，不含电话。 */
@@ -399,10 +418,21 @@ export class CrmController {
     @Query('groupId', new ParseOptionalUuidPipe('groupId')) groupId?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
   ) {
-    const buffer = await this.crmService.exportReserveCustomersXlsx(
+    if (query.ids !== undefined) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '导出不接受 ids 参数，请使用筛选条件');
+    }
+    const { buffer, exportedCount, truncated } = await this.crmService.exportReserveCustomersXlsx(
       tenant,
       parseReserveCustomerFilters(query, groupId, storeId),
     );
+    reply
+      .header(RESERVE_CUSTOMER_EXPORT_COUNT_HEADER, String(exportedCount))
+      .header(RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER, String(truncated))
+      .header('Access-Control-Expose-Headers', [
+        'Content-Disposition',
+        RESERVE_CUSTOMER_EXPORT_COUNT_HEADER,
+        RESERVE_CUSTOMER_EXPORT_TRUNCATED_HEADER,
+      ].join(', '));
     sendExcelReply(reply, `储备客源_${new Date().toISOString().slice(0, 10)}.xlsx`, buffer);
   }
 

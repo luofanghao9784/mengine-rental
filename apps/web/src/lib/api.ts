@@ -267,7 +267,11 @@ export async function apiRequest<T>(
 /**
  * Download an authenticated binary file (such as server-generated Excel workbooks) via Blob URL.
  */
-export async function apiDownloadFile(path: string, fallbackFilename: string): Promise<string> {
+export async function apiDownloadFile(
+  path: string,
+  fallbackFilename: string,
+  onDownloaded?: (headers: Headers) => void,
+): Promise<string> {
   const base = process.env.NEXT_PUBLIC_API_BASE_URL || '';
   const sessionEpoch = getAuthSessionEpoch();
 
@@ -316,5 +320,6 @@ export async function apiDownloadFile(path: string, fallbackFilename: string): P
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+  onDownloaded?.(res.headers);
   return filename;
 }
