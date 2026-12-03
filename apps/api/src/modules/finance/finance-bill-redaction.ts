@@ -271,17 +271,16 @@ export function importedFlowRemark(
       throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注含脱敏姓名，请在页面上修改或请有权限的同事处理');
     }
   }
-  if (name === null) return { remark: cell.slice(0, 255), remarkTemplate: null };
-  if (!name || flow.remarkTemplate === null) {
-    if (nameVisible) return { remark: cell.slice(0, 255), remarkTemplate: null };
+  const source = flow.remarkTemplate;
+  const hasNameTemplate = !!name && source !== null;
+  if (!hasNameTemplate && name !== null && !nameVisible) {
     throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '历史系统备注无法确定姓名，请由可查看姓名的员工编辑');
   }
-
-  const source = flow.remarkTemplate;
-  // 每个数据库字符最多占两个 UTF-16 单元。
-  if (cell.length > 255 * 2 || Array.from(cell).length > 255) {
+  if (Array.from(cell).length > 255) {
     throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '流水备注不能超过255字');
   }
+  if (!hasNameTemplate) return { remark: cell, remarkTemplate: null };
+
   const next = editFlowRemarkTemplate(flowRemarkParts(source), name, nameVisible, cell);
   if (next === null) {
     throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT,

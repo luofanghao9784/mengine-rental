@@ -135,6 +135,37 @@ describe('租客账单的姓名遮蔽', () => {
     }
   }
 
+  const reconciliation = `📌${'账'.repeat(248)}尾款尚未付`;
+  const ordinary = { remark: reconciliation, remarkTenantName: null, remarkTemplate: null };
+  const tooLong = '流水备注不能超过255字';
+
+  it.each([
+    ['无姓名快照', ordinary, false],
+    ['有姓名权、无模板', { ...ordinary, remarkTenantName: name }, true],
+  ] as const)('%s：在 254 字对账说明前加空格保留全文，再加一字拒绝', (_, flow, nameVisible) => {
+    const cell = ` ${reconciliation}`;
+    expect(Array.from(cell).length).toBe(255);
+    expect(importedFlowRemark(flow, nameVisible, cell)).toEqual({ remark: cell, remarkTemplate: null });
+    expect(importError(flow, nameVisible, `${cell}清`)).toBe(tooLong);
+  });
+
+  it.each([
+    ['全 ASCII', 'a'.repeat(255), 'b'],
+    ['全汉字', '账'.repeat(255), '清'],
+    ['两个 emoji 及尾空格', `📌📌${'账'.repeat(252)} `, ' '],
+  ])('%s：255 字原样保存，256 字拒绝', (_, cell, extra) => {
+    expect(importedFlowRemark(ordinary, false, cell)).toEqual({ remark: cell, remarkTemplate: null });
+    expect(importError(ordinary, false, cell + extra)).toBe(tooLong);
+  });
+
+  it('有模板时按渲染后的备注计数：255 字保留姓名槽，256 字拒绝', () => {
+    const flow = { remark: '收取李明', remarkTemplate: '收取%n', remarkTenantName: '李明' };
+    const tail = '📌'.repeat(251);
+    const cell = flow.remark + tail;
+    expect(importedFlowRemark(flow, true, cell)).toEqual({ remark: cell, remarkTemplate: flow.remarkTemplate + tail });
+    expect(importError(flow, true, `${cell}清`)).toBe(tooLong);
+  });
+
   it.each(amounts)('编辑金额文字 %j 不改变结构化姓名的位置、可见文字或导回原文', (amountText) => {
     const fullName = `${name}2`;
     const lead = '【应收账单】2027-02-24收取';

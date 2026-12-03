@@ -547,10 +547,30 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
+  async function importRemarkWorkbook(token: string, fileName: string, workbook: XLSX.WorkBook) {
+    const imported = await request(token, '/finance/flows/import-remarks', 'POST', {
+      fileName, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
+    });
+    expect(imported.statusCode, imported.body).toBe(200);
+    return imported;
+  }
+
+  async function importRemarkTemplate(token: string, serialNumber: string, remark: string) {
+    const template = await request(token, '/finance/flows/remark-template');
+    expect(template.statusCode).toBe(200);
+    const workbook = XLSX.read(template.rawPayload, { type: 'buffer' });
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    const [headers] = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
+    expect(headers).toEqual(['财务流水号', '备注']);
+    XLSX.utils.sheet_add_aoa(sheet, [[serialNumber, remark]], { origin: 'A2' });
+    return importRemarkWorkbook(token, '流水备注模板.xlsx', workbook);
+  }
+
   async function importEditedRow(
     token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string, importToken = token,
+    exportFilters = filters,
   ) {
-    const exported = await request(token, `/finance/flows/export${filters}&viewMode=${viewMode}`);
+    const exported = await request(token, `/finance/flows/export${exportFilters}&viewMode=${viewMode}`);
     expect(exported.statusCode).toBe(200);
     const workbook = XLSX.read(exported.rawPayload, { type: 'buffer' });
     const sheetName = workbook.SheetNames[0];
@@ -561,12 +581,49 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     expect(row?.[remarkColumn]).toBe(expectedRemark);
     row![remarkColumn] = editedRemark;
     workbook.Sheets[sheetName] = XLSX.utils.aoa_to_sheet([headers, row!]);
-    const imported = await request(importToken, '/finance/flows/import-remarks', 'POST', {
-      fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
-    });
-    expect(imported.statusCode, imported.body).toBe(200);
-    return imported;
+    return importRemarkWorkbook(importToken, `${viewMode}.xlsx`, workbook);
   }
+
+  const oneUpdated = { totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] };
+  const skippedLongRemark = {
+    totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [{ rowNo: 2, message: '流水备注不能超过255字' }],
+  };
+
+  it.each(['summary', 'items', 'template'])('%s 导入普通现金流水：255 字不截断，256 字按行跳过', async (format) => {
+    const { token } = users.get('visible')!;
+    const { flowId } = await createLedgerEntry({
+      entryStoreId: storeId, businessType: 'JOINT', paymentMethodCode: 'cash', counterpartyName: `${label}-${format}`,
+    });
+    const { serialNumber, version } = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
+      where: { id: flowId }, select: { serialNumber: true, version: true },
+    }));
+    const original = `📌${'账'.repeat(248)}尾款尚未付`;
+    const first = await importRemarkTemplate(token, serialNumber, original);
+    expect(first.json().data).toEqual(oneUpdated);
+    const before = { remark: original, remarkTemplate: null, remarkTenantName: null, version: version + 1 };
+    expect(await readRemarkState(flowId)).toEqual(before);
+
+    const edit = (current: string, next: string) => format === 'template'
+      ? importRemarkTemplate(token, serialNumber, next)
+      : importEditedRow(token, format, serialNumber, current, next, token, `?storeId=${storeId}`);
+    const padded = ` ${original}`;
+    expect((await edit(original, padded)).json().data).toEqual(oneUpdated);
+    const saved = await readRemarkState(flowId);
+    expect(saved).toEqual({ ...before, remark: padded, version: before.version + 1 });
+    expect(Array.from(saved.remark!).length).toBe(255);
+    expect((await edit(padded, `${padded}清`)).json().data).toEqual(skippedLongRemark);
+    expect(await readRemarkState(flowId)).toEqual(saved);
+  });
+
+  it('有姓名槽的备注超限时按行报错，保留模板、姓名、备注与版本', async () => {
+    const { token } = users.get('visible')!;
+    const before = await readRemarkState(wechatFlow.id);
+    expect(before.remarkTemplate).toBe('【应收账单】2099-01-01收取%n20.00元,');
+    const cell = before.remark + '📌'.repeat(256 - Array.from(before.remark!).length);
+    const result = await importRemarkTemplate(token, wechatFlow.serialNumber, cell);
+    expect(result.json().data).toEqual(skippedLongRemark);
+    expect(await readRemarkState(wechatFlow.id)).toEqual(before);
+  });
 
   it('两种报表导回都保留系统备注真名，流水列表和合计按可见备注匹配', async () => {
     const visibleToken = users.get('visible')!.token;
