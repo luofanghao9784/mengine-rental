@@ -507,14 +507,14 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const saved = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
       expect(saved).toMatchObject({ remark: stored.remark, version: stored.version });
 
-      const appendExportedRemark = async (
-        token: string, viewMode: string, serialNumber: string, expectedRemark: string, suffix: string,
+      const editExportedRemark = async (
+        token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string,
       ) => {
         const rows = await exportRows(token, `${path}/export${filters}&viewMode=${viewMode}`);
         const row = rows.find((row) => row.财务流水号 === serialNumber);
         expect(row).toMatchObject({ 备注: expectedRemark });
         const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, 备注: row!.备注 + suffix }]));
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, 备注: editedRemark }]));
         const imported = await request(token, `${path}/import-remarks`, 'POST', {
           fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
         });
@@ -522,11 +522,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 1, notFoundSerials: [] });
       };
 
-      let revisedRemark = stored.remark!;
-      for (const viewMode of ['summary', 'items']) {
-        const exportedRemark = revisedRemark.replace(name, maskPersonName(name));
-        await appendExportedRemark(hiddenToken, viewMode, stored.serialNumber, exportedRemark, '已核对');
-        revisedRemark += '已核对';
+      const checkRestrictedEdit = async (viewMode: string, originalRemark: string) => {
+        const exportedRemark = originalRemark.replace(name, maskPersonName(name));
+        await editExportedRemark(hiddenToken, viewMode, stored.serialNumber, exportedRemark, `${exportedRemark}已核对`);
+        const revisedRemark = `${originalRemark}已核对`;
         const storedAfterEdit = await prisma!.withTenant(companyId, (tx) =>
           tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
         expect(storedAfterEdit.remark).toBe(revisedRemark);
@@ -538,6 +537,20 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         expect(await read(hiddenToken, `${path}/summary${search(feeText)}`)).toMatchObject({
           totalCount: 1, incomeTotal: '99.70', expenseTotal: '0.00', balance: '99.70',
         });
+        return revisedRemark;
+      };
+
+      let revisedRemark = stored.remark!;
+      for (const viewMode of ['summary', 'items']) {
+        revisedRemark = await checkRestrictedEdit(viewMode, revisedRemark);
+      }
+
+      const localizedRemark = revisedRemark.replace('99.70元,', '99.70元，');
+      expect(localizedRemark).toContain(`收取${name}99.70元，`);
+      await editExportedRemark(visibleToken, 'summary', stored.serialNumber, revisedRemark, localizedRemark);
+      revisedRemark = localizedRemark;
+      for (const viewMode of ['summary', 'items']) {
+        revisedRemark = await checkRestrictedEdit(viewMode, revisedRemark);
       }
 
       const confirmName = `${label} Confirmed Ledger Name`;
@@ -545,7 +558,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const confirmed = await prisma!.withTenant(companyId, (tx) =>
         tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
       const confirmation = `${confirmName}已确认`;
-      await appendExportedRemark(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmation);
+      await editExportedRemark(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmed.remark + confirmation);
       expect(await read(visibleToken, path + search(confirmName))).toMatchObject([
         { id: confirmedId, remark: confirmed.remark + confirmation },
       ]);
@@ -564,7 +577,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const reversedRows = await read(hiddenToken, path + search(feeText, reversalFilters));
       expect(reversedRows).toHaveLength(2);
       expect(reversedRows).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: flowId, tradeAmount: '99.70' }),
+        expect.objectContaining({ id: flowId, tradeAmount: '99.70', remark: revisedRemark.replace(name, maskPersonName(name)) }),
         expect.objectContaining({ id: confirmedId, tradeAmount: '99.70' }),
       ]));
       expect(await read(hiddenToken, `${path}/summary${search(feeText, reversalFilters)}`)).toMatchObject({

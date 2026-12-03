@@ -142,6 +142,26 @@ describe('租客账单的姓名遮蔽', () => {
     expect(restoreImportedOnlineCollectionRemark(editedName, remark, [bill])).toBe(editedName);
   });
 
+  it.each([',', '，', ' ', '\u3000', ''])('金额后分隔符为 %j 时，导出、导回及历史掩码搜索识别同一姓名位置', (separator) => {
+    const restricted = actorWithNamePermissions(false, false);
+    const fullName = `${name}2`;
+    const bills = [{ ...bill, counterpartyName: fullName }];
+    const lead = '【应收账单】2027-02-24收取';
+    const feeText = '信息技术服务费（商户）';
+    const suffix = `99.70元${separator}1:【${feeText}】-0.30元;`;
+    const original = lead + fullName + suffix;
+    const masked = lead + maskPersonName(fullName) + suffix;
+
+    expect(redactOnlineCollectionRemark(original, restricted, tenant, bills)).toBe(masked);
+    expect(restoreImportedOnlineCollectionRemark(masked, original, bills)).toBeNull();
+    expect(restoreImportedOnlineCollectionRemark(`${masked}已核对`, original, bills)).toBe(`${original}已核对`);
+    for (const stored of [original, masked]) {
+      const remark = `${stored}已核对：${fullName}`;
+      expect(matchesRestrictedOnlineCollectionRemark(remark, feeText, restricted, tenant, bills)).toBe(true);
+      expect(matchesRestrictedOnlineCollectionRemark(remark, fullName.toLowerCase(), restricted, tenant, bills)).toBe(false);
+    }
+  });
+
   it.each(['original', 'masked'] as const)('搜索可见服务费和编辑文字，排除首句及尾文隐藏姓名（%s）', (storedName) => {
     const searchBill = { ...bill, counterpartyName: 'Alice (Chen)' };
     const fullName = searchBill.counterpartyName;

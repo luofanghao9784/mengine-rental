@@ -178,8 +178,14 @@ function redactFinanceBillAlertTitle(
 }
 
 export const ONLINE_COLLECTION_REMARK_PREFIX = '【应收账单】';
-const ONLINE_COLLECTION_REMARK_LEAD = /^【应收账单】\d{4}-\d{2}-\d{2}收取/u;
-const ONLINE_COLLECTION_REMARK_AMOUNT = /^-?\d+\.\d{2}元,/u;
+
+/** 用关联姓名或其掩码核对「收取{姓名}{金额}元」，金额后的文字不参与识别。 */
+function matchOnlineCollectionRemark(remark: string, name: string) {
+  const lead = remark.match(/^【应收账单】\d{4}-\d{2}-\d{2}收取/u)?.[0];
+  if (!lead || !name || !remark.startsWith(name, lead.length)) return null;
+  const suffix = remark.slice(lead.length + name.length);
+  return /^-?\d+(?:\.\d+)?元/u.test(suffix) ? { lead, suffix } : null;
+}
 
 /** 还原姓名位置上未改动的导出掩码；原样导回时返回 null，不写入。 */
 export function restoreImportedOnlineCollectionRemark(
@@ -187,20 +193,14 @@ export function restoreImportedOnlineCollectionRemark(
   storedRemark: string,
   bills: Iterable<Pick<FinanceBillNameShape, 'counterpartyType' | 'counterpartyName'>>,
 ): string | null {
-  const storedLead = storedRemark.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
-  const importedLead = importedRemark.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
-  if (!storedLead || !importedLead) return importedRemark;
-
-  const importedBody = importedRemark.slice(importedLead.length);
   for (const { counterpartyType, counterpartyName: name } of bills) {
-    if (counterpartyType !== 'TENANT' || !name || !storedRemark.startsWith(name, storedLead.length)) continue;
+    if (counterpartyType !== 'TENANT' || !matchOnlineCollectionRemark(storedRemark, name)) continue;
     const maskedName = maskPersonName(name);
-    if (maskedName === name || !importedBody.startsWith(maskedName)) continue;
-    const suffix = importedBody.slice(maskedName.length);
-    const restored = importedLead + name + suffix;
-    if (restored === storedRemark.trim()) return null;
-    // 用紧随姓名的金额识别完整占位；不能把编辑过的姓名当成原掩码。
-    if (ONLINE_COLLECTION_REMARK_AMOUNT.test(suffix)) return restored;
+    if (maskedName === name) continue;
+    const imported = matchOnlineCollectionRemark(importedRemark, maskedName);
+    if (!imported) continue;
+    const restored = imported.lead + name + imported.suffix;
+    return restored === storedRemark.trim() ? null : restored;
   }
   return importedRemark;
 }
@@ -212,14 +212,12 @@ export function redactOnlineCollectionRemark(
   bills: Iterable<FinanceBillNameShape>,
 ): string | null {
   if (!remark) return remark ?? null;
-  const lead = remark.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
-  if (!lead) return remark;
   for (const bill of bills) {
     const name = bill.counterpartyName;
-    if (name && remark.startsWith(name, lead.length)) {
-      const displayName = redactFinanceBillName(actor, tenant, bill);
-      if (displayName !== name) return lead + displayName + remark.slice(lead.length + name.length);
-    }
+    const match = matchOnlineCollectionRemark(remark, name);
+    if (!match) continue;
+    const displayName = redactFinanceBillName(actor, tenant, bill);
+    if (displayName !== name) return match.lead + displayName + match.suffix;
   }
   return remark;
 }
@@ -232,23 +230,21 @@ export function matchesRestrictedOnlineCollectionRemark(
   tenant: Pick<TenantContext, 'memberId'>,
   bills: readonly FinanceBillNameShape[],
 ): boolean {
-  const lead = remark?.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
-  if (!remark || !lead) return false;
+  if (!remark) return false;
 
   const hiddenNames = [...new Set(bills
     .filter((bill) => bill.counterpartyName && !isFinanceBillNameVisible(actor, tenant, bill))
     .map((bill) => bill.counterpartyName))];
-  const body = remark.slice(lead.length);
-  if (!hiddenNames.some((name) => {
+  for (const name of hiddenNames) {
     const maskedName = maskPersonName(name);
-    return body.startsWith(name) ||
-      (body.startsWith(maskedName) && ONLINE_COLLECTION_REMARK_AMOUNT.test(body.slice(maskedName.length)));
-  })) return false;
-
-  const display = redactOnlineCollectionRemark(remark, actor, tenant, bills);
-  // 编辑尾文可能重复写入隐藏姓名。分段匹配，避免匹配姓名本身或跨过姓名拼出新的命中。
-  const namePattern = new RegExp(hiddenNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'giu');
-  return display?.split(namePattern).some((part) => part.toLowerCase().includes(lowercaseKeyword)) ?? false;
+    const match = matchOnlineCollectionRemark(remark, name) ?? matchOnlineCollectionRemark(remark, maskedName);
+    if (!match) continue;
+    const display = match.lead + maskedName + match.suffix;
+    // 编辑尾文可能重复写入隐藏姓名。分段匹配，避免匹配姓名本身或跨过姓名拼出新的命中。
+    const namePattern = new RegExp(hiddenNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'giu');
+    return display.split(namePattern).some((part) => part.toLowerCase().includes(lowercaseKeyword));
+  }
+  return false;
 }
 
 /**
