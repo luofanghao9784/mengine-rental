@@ -21,11 +21,9 @@ import {
   financeBillNameSearchScope,
   financeBillNameSelect,
   canViewFlowRemarkName,
-  flowRemarkEditTemplate,
   importedFlowRemark,
   loadFinanceRedactionActor,
   projectFlowRemark,
-  REMARK_TEMPLATE_COLUMN,
   redactFinanceBillName,
   resolveFinanceBillAmountVisible,
 } from './finance-bill-redaction';
@@ -129,7 +127,6 @@ export const QFT_FLOWS_SUMMARY_HEADERS = [
   '复审',
   '出纳',
   '代付摘要',
-  REMARK_TEMPLATE_COLUMN,
 ];
 
 export const QFT_FLOWS_ITEMS_HEADERS = [
@@ -169,7 +166,6 @@ export const QFT_FLOWS_ITEMS_HEADERS = [
   '出纳',
   '终审',
   '代付摘要',
-  REMARK_TEMPLATE_COLUMN,
 ];
 
 const BIZ_LABELS: Record<string, string> = {
@@ -590,7 +586,6 @@ export class FinanceExcelService {
               cashierText,
               f.finalAuditStatus === 'APPROVED' ? '已终审' : '未终审',
               payoutNote,
-              flowRemarkEditTemplate(f, nameVisible) ?? '',
             ]);
           }
         }
@@ -648,7 +643,6 @@ export class FinanceExcelService {
           fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
           cashierText,
           payoutNote,
-          flowRemarkEditTemplate(f, nameVisible) ?? '',
         ];
       });
 
@@ -914,6 +908,7 @@ export class FinanceExcelService {
     }
 
     const notFoundSerials: string[] = [];
+    const isItemsReport = headers.includes('流水明细');
     let totalRows = 0;
     let updatedCount = 0;
 
@@ -929,15 +924,25 @@ export class FinanceExcelService {
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
           select: {
             id: true, version: true, remark: true, remarkTenantName: true, remarkTemplate: true,
-            allocations: { select: { bill: { select: financeBillNameSelect } } },
+            allocations: {
+              select: {
+                bill: { select: financeBillNameSelect },
+                billItem: isItemsReport && { select: { remark: true } },
+              },
+            },
           },
         });
         if (!existing) {
           notFoundSerials.push(serial);
           continue;
         }
+        // 普通流水未填备注时，明细报表把该账单明细的备注同时显示在「收支原因」和「备注」。
+        if (isItemsReport && !existing.remark && existing.remarkTenantName === null && cell === values['收支原因'] &&
+            existing.allocations.some(({ billItem }) => billItem.remark?.trim() === cell)) {
+          continue;
+        }
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
-        const edit = importedFlowRemark(existing, nameVisible, cell, values[REMARK_TEMPLATE_COLUMN]);
+        const edit = importedFlowRemark(existing, nameVisible, cell);
         if (!edit) continue;
         const written = await tx.financeFlowRecord.updateMany({
           where: { id: existing.id, version: existing.version },

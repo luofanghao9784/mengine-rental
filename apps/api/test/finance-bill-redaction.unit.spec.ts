@@ -6,7 +6,6 @@ import {
   flowRemarkEditTemplate,
   importedFlowRemark,
   projectFlowRemark,
-  quoteFlowRemarkText,
   redactFinanceBillName,
   type FinanceBillNameShape,
 } from '../src/modules/finance/finance-bill-redaction';
@@ -132,7 +131,7 @@ describe('租客账单的姓名遮蔽', () => {
     expect(projectFlowRemark(flow, false)).toBe(masked);
     expect(projectFlowRemark(flow, true)).toBe(original);
     expect(importedFlowRemark(flow, false, masked)).toBeNull();
-    expect(importedFlowRemark(flow, true, masked, flow.remarkTemplate)).toBeNull();
+    expect(importedFlowRemark(flow, true, masked)).toBeNull();
     expect(importedFlowRemark(flow, true, original)).toBeNull();
     expect(importedFlowRemark(flow, false, `${masked}已核对`)).toEqual({
       remark: `${original}已核对`, remarkTemplate: `${flow.remarkTemplate}已核对`,
@@ -153,41 +152,72 @@ describe('租客账单的姓名遮蔽', () => {
       remarkTemplate: (storedName === 'masked' ? leadName : '%n') + tail,
     };
     const display = projectFlowRemark(flow, false)!;
-    expect(display).toContain(feeText);
-    expect(display).toContain('已核对');
-    expect(display).toContain('已确认');
-    expect(display.toLowerCase()).not.toContain(fullName.toLowerCase());
-    expect(display).not.toContain('已核对：已确认');
-    expect(flowRemarkEditTemplate(flow, false)?.toLowerCase()).not.toContain(fullName.toLowerCase());
+    const maskedName = 'A***********';
+    const feeItem = `1:【${feeText}】-0.30元`;
+    const templateLead = storedName === 'masked' ? maskedName : '%n';
+    const [amount, fee, review, confirmation] = display.split(/[,;：]/);
+    expect(amount).toBe(`${maskedName}99.70元`);
+    expect(fee).toBe(feeItem);
+    expect(review).toBe('已核对');
+    expect(confirmation).toBe(`${maskedName}已确认`);
+    expect(display).toBe(`${maskedName}99.70元,${feeItem};已核对：${maskedName}已确认`);
+    expect(flowRemarkEditTemplate(flow, false)).toBe(`${templateLead}99.70元,${feeItem};已核对：%n已确认`);
     expect(importedFlowRemark(flow, false, display)).toBeNull();
     expect(importedFlowRemark(flow, false, `${display}已核对`)?.remark).toBe(`${flow.remark}已核对`);
-    expect(importedFlowRemark(flow, false, display, `${flowRemarkEditTemplate(flow, false)}已核对`)?.remark)
-      .toBe(`${flow.remark}已核对`);
+    const revisedDisplay = display.replace('已核对：', '已核对两次：') + '完毕';
+    const edit = importedFlowRemark(flow, false, revisedDisplay);
+    expect(edit).toEqual({
+      remark: flow.remark.replace('已核对：', '已核对两次：') + '完毕',
+      remarkTemplate: flow.remarkTemplate.replace('已核对：', '已核对两次：') + '完毕',
+    });
+    expect(importedFlowRemark({ ...flow, ...edit }, false, revisedDisplay)).toBeNull();
     expect(projectFlowRemark(flow, true)).toBe(flow.remark);
   });
 
-  it('姓名槽可移动或重复，字面量百分号及员工写的星号不作姓名解释', () => {
-    const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
+  it('保留已有的两处姓名引用，新增的 %n、百分号及相同掩码都是普通文字', () => {
+    const flow = { remarkTenantName: name, remark: `收取${name}99.70元 / ${name}`, remarkTemplate: '收取%n99.70元 / %n' };
     const masked = maskPersonName(name);
-    const explicit = `说明：${quoteFlowRemarkText(`100%，%n，${masked}乙`)}；%n / %n`;
-    expect(importedFlowRemark(flow, false, projectFlowRemark(flow, false)!, explicit)).toEqual({
-      remark: `说明：100%，%n，${masked}乙；${name} / ${name}`, remarkTemplate: explicit,
+    const cell = `说明：100%，%n；${masked} 99.70 元 / ${masked}；员工填写：${masked}乙`;
+    const edit = importedFlowRemark(flow, false, cell);
+    expect(edit).toEqual({
+      remark: `说明：100%，%n；${name} 99.70 元 / ${name}；员工填写：${masked}乙`,
+      remarkTemplate: `说明：100%%，%%n；%n 99.70 元 / %n；员工填写：${masked}乙`,
     });
-    const literal = `收取${masked}乙99.70元`;
-    expect(importedFlowRemark(flow, false, projectFlowRemark(flow, false)!, literal)?.remark).toBe(literal);
+    expect(projectFlowRemark({ ...flow, ...edit }, false)).toBe(cell);
+    expect(importedFlowRemark({ ...flow, ...edit }, false, cell)).toBeNull();
   });
 
-  it('按模板位置编辑普通文字；跨姓名字段的自由文本改写不能将展示掩码写回', () => {
+  it('按模板位置编辑姓名两侧的普通文字；被替换的引用不再带出真名', () => {
     const name = 'Alice Chen';
     const flow = { remarkTenantName: name, remark: `收到 ${name} 金额`, remarkTemplate: '收到 %n 金额' };
     const masked = maskPersonName(name);
     expect(importedFlowRemark(flow, false, `核对：${masked} 金额`)).toEqual({
       remark: `核对：${name} 金额`, remarkTemplate: '核对：%n 金额',
     });
-    expect(() => importedFlowRemark(flow, false, `结算，${masked}\u3000完成`)).toThrow();
-    expect(importedFlowRemark(flow, false, `收到 ${masked} 金额`, '结算，%n　完成')).toEqual({
+    expect(importedFlowRemark(flow, false, `结算，${masked}\u3000完成`)).toEqual({
       remark: `结算，${name}\u3000完成`, remarkTemplate: '结算，%n　完成',
     });
+    for (const replacement of ['经办人乙', 'A***', '%n', '']) {
+      const cell = `收到 ${replacement} 金额，手填：${masked}`;
+      const edit = importedFlowRemark(flow, false, cell);
+      expect(edit).toEqual({ remark: cell, remarkTemplate: cell.replace('%n', '%%n') });
+      expect(importedFlowRemark({ ...flow, ...edit }, false, cell)).toBeNull();
+    }
+  });
+
+  it('插入的相同掩码与原引用按上下文区分；引用被替换后不会从第二次上传中重建', () => {
+    const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
+    const masked = maskPersonName(name);
+    const inserted = `核对：${masked}乙；${masked}99.70元，到账`;
+    expect(importedFlowRemark(flow, false, inserted)).toEqual({
+      remark: `核对：${masked}乙；${name}99.70元，到账`,
+      remarkTemplate: `核对：${masked}乙；%n99.70元，到账`,
+    });
+    const replacement = '收取经手人乙99.70元';
+    const replaced = importedFlowRemark(flow, false, replacement);
+    expect(replaced).toEqual({ remark: replacement, remarkTemplate: replacement });
+    const literal = `收取${masked}乙99.70元`;
+    expect(importedFlowRemark({ ...flow, ...replaced }, false, literal)).toEqual({ remark: literal, remarkTemplate: literal });
   });
 
   it('无法确定归属的历史系统备注保留原文，受限视图和搜索均无此文字', () => {

@@ -515,13 +515,12 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
 
       const editExportedRemark = async (
         token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string,
-        column = '备注',
       ) => {
         const rows = await exportRows(token, `${path}/export${filters}&viewMode=${viewMode}`);
         const row = rows.find((row) => row.财务流水号 === serialNumber);
         expect(row).toMatchObject({ 备注: expectedRemark });
         const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, [column]: editedRemark }]));
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, 备注: editedRemark }]));
         const imported = await request(token, `${path}/import-remarks`, 'POST', {
           fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
         });
@@ -577,10 +576,9 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         previousAmount = amount;
       }
       // 跨过姓名槽重写两侧文字，不使用日期、收取或原首句的任何分隔符。
-      const templateColumn = '备注编辑（%n=租客姓名，%%=百分号）';
-      await editExportedRemark(visibleToken, 'items', stored.serialNumber, revisedRemark,
-        `到账\u3000%n\u300099.70 元 / ${feeText}`, templateColumn);
-      revisedRemark = `到账\u3000${name}\u300099.70 元 / ${feeText}`;
+      const rewritten = `到账\u3000${name}\u300099.70 元 / ${feeText}`;
+      await editExportedRemark(visibleToken, 'items', stored.serialNumber, revisedRemark, rewritten);
+      revisedRemark = rewritten;
       for (const viewMode of ['summary', 'items']) {
         revisedRemark = await checkRestrictedEdit(viewMode, revisedRemark);
       }

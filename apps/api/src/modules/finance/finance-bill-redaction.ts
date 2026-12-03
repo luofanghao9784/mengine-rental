@@ -212,66 +212,104 @@ function tenantMentionPattern(name: string): RegExp {
 }
 
 export function projectFlowRemark(flow: FlowRemark, nameVisible: boolean): string | null {
-  const { remark, remarkTenantName: name, remarkTemplate } = flow;
+  const { remark, remarkTenantName: name } = flow;
   if (nameVisible || name === null) return remark;
-  if (!name || remarkTemplate === null) return null;
-  const masked = maskPersonName(name);
+  const template = flowRemarkEditTemplate(flow, false);
+  return name && template !== null ? flowRemarkParts(template).join(maskPersonName(name)) : null;
+}
+
+// 姓名引用保存原模板片段：可能是 %n，也可能是员工再次手填的、大小写不同的同名文字。
+type FlowRemarkSegment = { text: string; savedReference?: string };
+
+function flowRemarkSegments(template: string, name: string, nameVisible: boolean): FlowRemarkSegment[] {
+  const segments: FlowRemarkSegment[] = [];
+  const displayName = nameVisible ? name : maskPersonName(name);
   const mention = tenantMentionPattern(name);
-  return flowRemarkParts(remarkTemplate).map((part) => part.replace(mention, () => masked)).join(masked);
+  for (const [index, part] of flowRemarkParts(template).entries()) {
+    if (index > 0) segments.push({ text: displayName, savedReference: '%n' });
+    let start = 0;
+    if (!nameVisible) {
+      for (const match of part.matchAll(mention)) {
+        if (match.index > start) segments.push({ text: part.slice(start, match.index) });
+        segments.push({ text: displayName, savedReference: quoteFlowRemarkText(match[0]) });
+        start = match.index + match[0].length;
+      }
+    }
+    if (start < part.length) segments.push({ text: part.slice(start) });
+  }
+  return segments;
 }
 
 export function flowRemarkEditTemplate(flow: FlowRemark, nameVisible: boolean): string | null {
   if (flow.remarkTemplate === null || !flow.remarkTenantName || nameVisible) return flow.remarkTemplate;
-  // 只处理模板中的文字，%n 本身既不含真名也不含掩码。
-  const mention = tenantMentionPattern(flow.remarkTenantName);
-  return flowRemarkParts(flow.remarkTemplate)
-    .map((part) => part.split(mention).map(quoteFlowRemarkText).join('%n')).join('%n');
+  return flowRemarkSegments(flow.remarkTemplate, flow.remarkTenantName, false)
+    .map(({ text, savedReference }) => savedReference === undefined ? quoteFlowRemarkText(text) : '%n').join('');
 }
 
-export const REMARK_TEMPLATE_COLUMN = '备注编辑（%n=租客姓名，%%=百分号）';
-
-/** 将展示单元格的一段文字改动应用到对应的模板文字段，不能跨越姓名字段。 */
-function editFlowRemarkText(
-  source: string, display: string, cell: string, name: string, nameVisible: boolean,
-): string | null {
-  let start = 0;
-  while (start < display.length && display[start] === cell[start]) start++;
-  let end = display.length;
-  let newEnd = cell.length;
-  while (end > start && newEnd > start && display[end - 1] === cell[newEnd - 1]) {
-    end--;
-    newEnd--;
+// 两边使用相同的比较单位，避免姓名里的数字、空格被对齐到另一侧的金额或日期。
+// 外观相同的普通文字也按同一单位比较，但它本身不携带姓名引用。
+function flowRemarkUnits(text: string, displayName: string): string[] {
+  const units: string[] = [];
+  for (const [index, part] of text.split(displayName).entries()) {
+    if (index > 0) units.push(displayName);
+    units.push(...part);
   }
-  const parts = flowRemarkParts(source);
+  return units;
+}
+
+/** 只复制原模板中对齐的引用。匹配数相同时，优先保留连在一起的上下文。 */
+function editFlowRemarkText(template: string, name: string, nameVisible: boolean, cell: string): string {
   const displayName = nameVisible ? name : maskPersonName(name);
-  const mention = tenantMentionPattern(name);
-  let offset = 0;
-  for (const [index, part] of parts.entries()) {
-    const visible = nameVisible ? part : part.replace(mention, () => displayName);
-    if (visible === part && start >= offset && end <= offset + part.length) {
-      parts[index] = part.slice(0, start - offset) + cell.slice(start, newEnd) + part.slice(end - offset);
-      return parts.map(quoteFlowRemarkText).join('%n');
+  if (!cell.includes(displayName)) return quoteFlowRemarkText(cell);
+  const segments = flowRemarkSegments(template, name, nameVisible);
+  const units = segments.flatMap((segment) => segment.savedReference === undefined
+    ? flowRemarkUnits(segment.text, displayName).map((text): FlowRemarkSegment => ({ text }))
+    : [segment]);
+  const uploaded = flowRemarkUnits(cell, displayName);
+  // 一个匹配的权重大于所有可能的分段扣分，因而只在同长度的公共子序列间比较段数。
+  const weight = Math.min(units.length, uploaded.length) + 1;
+  const scores = Array.from({ length: units.length + 1 }, () => new Uint32Array(uploaded.length + 1));
+  const runs = Array.from({ length: units.length + 1 }, () => new Uint16Array(uploaded.length + 1));
+  for (let i = units.length - 1; i >= 0; i--) {
+    for (let j = uploaded.length - 1; j >= 0; j--) {
+      const run = units[i].text === uploaded[j] ? 1 + runs[i + 1][j + 1] : 0;
+      runs[i][j] = run;
+      const matched = run ? scores[i + run][j + run] + run * weight - 1 : 0;
+      scores[i][j] = Math.max(matched, scores[i + 1][j], scores[i][j + 1]);
     }
-    offset += visible.length + displayName.length;
   }
-  return null;
+
+  const next = uploaded.map(quoteFlowRemarkText);
+  let i = 0;
+  let j = 0;
+  while (i < units.length && j < uploaded.length) {
+    const run = runs[i][j];
+    if (run && scores[i][j] === scores[i + run][j + run] + run * weight - 1) {
+      for (let offset = 0; offset < run; offset++) {
+        next[j + offset] = units[i + offset].savedReference ?? next[j + offset];
+      }
+      i += run;
+      j += run;
+    } else if (scores[i][j] === scores[i + 1][j]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return next.join('');
 }
 
-/** 备注列仍可原样导回、追加或编辑姓名槽一侧的文字。跨槽重写用独立模板列。 */
 export function importedFlowRemark(
-  flow: FlowRemark, nameVisible: boolean, cell: string, editCell?: string,
+  flow: FlowRemark, nameVisible: boolean, cell: string,
 ): Pick<FlowRemark, 'remark' | 'remarkTemplate'> | null {
   const name = flow.remarkTenantName;
   if (nameVisible && name && cell !== flow.remark?.trim()) {
     const masked = (projectFlowRemark(flow, false) ?? '').trim();
     // 受限导出的报表也可能交由有权限的员工原样导回或追加。
-    if (masked && cell.startsWith(masked) &&
-        (editCell === undefined || editCell === flowRemarkEditTemplate(flow, false)?.trim())) nameVisible = false;
+    if (masked && cell.startsWith(masked)) nameVisible = false;
   }
   const display = projectFlowRemark(flow, nameVisible) ?? '';
-  const editTemplate = flowRemarkEditTemplate(flow, nameVisible);
-  const templateEdited = editCell !== undefined && editCell !== (editTemplate ?? '').trim();
-  if (!templateEdited && cell === display.trim()) return null;
+  if (cell === display.trim()) return null;
   if (name === null) return { remark: cell.slice(0, 255), remarkTemplate: null };
   if (!name || flow.remarkTemplate === null) {
     if (nameVisible) return { remark: cell.slice(0, 255), remarkTemplate: null };
@@ -279,27 +317,13 @@ export function importedFlowRemark(
   }
 
   const source = flow.remarkTemplate;
-  let next: string;
-  if (templateEdited) {
-    const importedRaw = flowRemarkParts(editCell).join(name);
-    const importedDisplay = projectFlowRemark({ ...flow, remark: importedRaw, remarkTemplate: editCell }, nameVisible);
-    if (cell !== display.trim() && cell !== importedDisplay?.trim()) {
-      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注与编辑列同时改变，请重新导出后只修改一列');
-    }
-    next = editTemplate && editCell.startsWith(editTemplate)
-      ? source + editCell.slice(editTemplate.length)
-      : editCell;
-  } else if (display && cell.startsWith(display)) {
-    next = source + quoteFlowRemarkText(cell.slice(display.length));
-  } else {
-    const edited = editFlowRemarkText(source, display, cell, name, nameVisible);
-    if (edited === null && !(nameVisible && editCell === undefined)) {
-      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR,
-        `请在「${REMARK_TEMPLATE_COLUMN}」列修改整段系统备注`);
-    }
-    // 独立的旧两列导入模板仍允许有权限员工录入普通文字；姓名快照不接受 Excel 赋值。
-    next = edited ?? quoteFlowRemarkText(cell);
+  // 每个数据库字符最多占两个 UTF-16 单元，在分配对齐矩阵前拒绝过大的单元格。
+  if (cell.length > 255 * 2) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '流水备注不能超过255字');
   }
+  const next = cell.startsWith(display)
+    ? source + quoteFlowRemarkText(cell.slice(display.length))
+    : editFlowRemarkText(source, name, nameVisible, cell);
   const remark = flowRemarkParts(next).join(name);
   if (Array.from(remark).length > 255) {
     throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '流水备注不能超过255字');
