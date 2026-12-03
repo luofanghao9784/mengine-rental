@@ -2342,39 +2342,58 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     );
 
     it.each([
-      { direction: '今天改昨天', late: true },
-      { direction: '昨天改今天', late: false },
-    ])('结转原单今天收 10.00，应收日$direction并降价结清，一次与两次保存的历史相同', async ({ direction, late }) => {
+      { receiptDay: '今天', direction: '今天改昨天', late: true },
+      { receiptDay: '今天', direction: '昨天改今天', late: false },
+      // review 6160074280：分步改期时写入的编辑日逾期不能成为结清历史。
+      { receiptDay: '无', direction: '今天改昨天', late: false },
+      { receiptDay: '昨天', direction: '今天改昨天', late: false, omitUnchangedDate: true },
+    ])('结转原单末笔收款日为$receiptDay，应收日$direction并降价结清，一次与两次保存的历史相同', async ({
+      receiptDay, direction, late, omitUnchangedDate,
+    }) => {
       const now = new Date();
       const today = shanghaiContractToday(now);
       const todayStr = today.toISOString().slice(0, 10);
       const yesterday = new Date(today.getTime() - 86_400_000).toISOString().slice(0, 10);
       const checkoutDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 0)).toISOString().slice(0, 10);
-      const due = late ? yesterday : todayStr;
-      const name = `测试-勿用 ${direction} ${tag}`;
+      const dueYesterday = direction === '今天改昨天';
+      const due = dueYesterday ? yesterday : todayStr;
+      const hasReceipt = receiptDay !== '无';
+      const settledAmount = hasReceipt ? '10.00' : '0.00';
+      const startTime = receiptDay === '昨天' ? new Date(now.getTime() - 86_400_000) : now;
+      const name = `测试-勿用 ${direction} 收款日${receiptDay} ${tag}`;
       // 原 30.00 的入账日曾误填为明天；红冲后这条分摊不再代表结清日。
       const reversedReceiptAt = new Date(today.getTime() + 86_400_000).toISOString();
 
       const saveAndRead = async (mode: '一次' | '两次') => {
         const { original, originalRoute, settlement, version } = await reopenRentAfterCheckout(
-          `测试-勿用-${direction}-${mode}`, name, checkoutDate, reversedReceiptAt,
+          `测试-勿用-${direction}-${receiptDay}-${mode}`, name, checkoutDate, reversedReceiptAt,
         );
-        vi.useFakeTimers({ toFake: ['Date'], now });
+        vi.useFakeTimers({ toFake: ['Date'], now: startTime });
         try {
-          const start = await request('PATCH', originalRoute, { tradeDate: late ? todayStr : yesterday, version });
+          const start = await request('PATCH', originalRoute, { tradeDate: dueYesterday ? todayStr : yesterday, version });
           expect(start.status).toBe(200);
-          expect(start.body.data).toMatchObject({ debtAmount: '30.00', isOverdue: !late, overdueDays: late ? 0 : 1 });
-          const receipt = await request('POST', `${originalRoute}/settle`, {
-            ...payment, tradeAmount: '10.00', transactionAt: now.toISOString(), version: start.body.data.version,
-          });
-          expect(receipt.status).toBe(200);
-          let editVersion = (await loadBillWithItems(original.id)).version;
+          expect(start.body.data).toMatchObject({ debtAmount: '30.00', isOverdue: !dueYesterday, overdueDays: dueYesterday ? 0 : 1 });
+          let editVersion = start.body.data.version;
+          if (hasReceipt) {
+            const receipt = await request('POST', `${originalRoute}/settle`, {
+              ...payment, tradeAmount: '10.00', transactionAt: startTime.toISOString(), version: editVersion,
+            });
+            expect(receipt.status).toBe(200);
+            editVersion = (await loadBillWithItems(original.id)).version;
+          }
+          vi.setSystemTime(now);
           if (mode === '两次') {
             const dateOnly = await request('PATCH', originalRoute, { tradeDate: due, version: editVersion });
             expect(dateOnly.status).toBe(200);
+            expect(dateOnly.body.data).toMatchObject({
+              debtAmount: hasReceipt ? '20.00' : '30.00', isOverdue: dueYesterday, overdueDays: dueYesterday ? 1 : 0,
+            });
             editVersion = dateOnly.body.data.version;
           }
-          const saved = await request('PATCH', originalRoute, { tradeDate: due, receivableAmount: '10.00', version: editVersion });
+          const saved = await request('PATCH', originalRoute, {
+            ...(mode === '两次' && omitUnchangedDate ? {} : { tradeDate: due }),
+            receivableAmount: settledAmount, version: editVersion,
+          });
           expect(saved.status, JSON.stringify(saved.body)).toBe(200);
         } finally {
           vi.useRealTimers();
@@ -2396,7 +2415,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
           return records.body.data.summary;
         };
         const rows = await checkoutExportRows(`bills/export?${keyword}&viewMode=items`);
-        expect(rows).toMatchObject([{ 账单编号: original.billCode, 实收金额: '10.00', 欠款抵扣: '70.00' }]);
+        expect(rows).toMatchObject([{ 账单编号: original.billCode, 实收金额: settledAmount, 欠款抵扣: '70.00' }]);
         const bill = await loadBillWithItems(original.id);
         return {
           tradeDate: bill.tradeDate.toISOString().slice(0, 10), status: bill.billStatus,
@@ -2411,7 +2430,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       try {
         const separate = await saveAndRead('两次');
         expect(separate).toEqual({
-          tradeDate: due, status: 'SETTLED', receivable: '10.00', received: '10.00', debt: '0.00', checkoutDebt: '70.00',
+          tradeDate: due, status: 'SETTLED', receivable: settledAmount, received: settledAmount, debt: '0.00', checkoutDebt: '70.00',
           isOverdue: late, days: late ? 1 : 0, excelOverdue: late ? '是' : '否',
           overdue: { totalCount: late ? 1 : 0, unpaidDebtTotal: '0.00' },
           notOverdue: { totalCount: 0, unpaidDebtTotal: '0.00' },

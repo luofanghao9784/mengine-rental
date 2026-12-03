@@ -2028,15 +2028,15 @@ export class FinanceService {
       const hasCarry = bill.items.some((item) => item.arrearsCarryMoney.gt(0));
       let overdue = null;
       if (hasCarry && (tradeDate || amountChanged) && !bill.isInvalid && bill.billStatus !== 'CANCELLED') {
-        let dateChange;
-        if (debtAfterEdit.isZero() && tradeDate && tradeDate.getTime() !== bill.tradeDate.getTime()) {
+        let lastReceiptAt: Date | null = null;
+        if (debtAfterEdit.isZero()) {
           const last = await tx.financeFlowAllocation.findFirst({
             ...lastCarriedBillReceipt,
             where: { billId, ...lastCarriedBillReceipt.where },
           });
-          dateChange = { lastReceiptAt: last?.flow.transactionAt ?? null };
+          lastReceiptAt = last?.flow.transactionAt ?? null;
         }
-        overdue = carriedBillOverdueFields(tradeDate ?? bill.tradeDate, debtAfterEdit, new Date(), dateChange);
+        overdue = carriedBillOverdueFields(tradeDate ?? bill.tradeDate, debtAfterEdit, new Date(), lastReceiptAt);
       }
       // 部分结转可能保留 OVERDUE 状态；改期后它与逾期标记必须同时退出逾期筛选。
       const clearsOverdueStatus = bill.billStatus === 'OVERDUE' && overdue?.isOverdue === false;
