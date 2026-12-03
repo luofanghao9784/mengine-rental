@@ -14,7 +14,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { overdueBillWhere } from './bill-balance';
-import { FinanceService } from './finance.service';
+import { FinanceService, type FinanceFlowListFilters } from './finance.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
@@ -462,34 +462,16 @@ export class FinanceExcelService {
 
   async exportFlowsExcel(
     tenant: TenantContext,
-    query: {
-      viewMode?: string;
-      finalAuditStatus?: string;
-      cashierStatus?: string;
-      storeId?: string;
-      tradeDirection?: string;
-    },
+    query: FinanceFlowListFilters & { viewMode?: string },
   ): Promise<{ filename: string; buffer: Buffer }> {
     const viewMode = query.viewMode === 'items' ? 'items' : 'summary';
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '').slice(0, 14);
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const actor = await loadFinanceRedactionActor(tx, tenant);
+      const { query: flowQuery } = await this.financeService.resolveFinanceFlowListPage(tx, tenant, query, actor, 0, 3000);
       const flows = await tx.financeFlowRecord.findMany({
-        where: {
-          AND: [
-            buildFinanceFlowScopeWhere(tenant),
-            ...(query.finalAuditStatus
-              ? [{ finalAuditStatus: query.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
-              : []),
-            ...(query.cashierStatus
-              ? [{ cashierStatus: query.cashierStatus as Prisma.EnumFlowAuditStageStatusFilter }]
-              : []),
-            workStoreWhere(tenant, query.storeId),
-            ...(query.tradeDirection
-              ? [{ tradeDirection: query.tradeDirection as Prisma.EnumTradeDirectionFilter }]
-              : []),
-          ],
-        },
+        ...flowQuery,
         include: {
           store: { include: { city: true } },
           wallet: true,
@@ -511,10 +493,7 @@ export class FinanceExcelService {
             },
           },
         },
-        orderBy: { transactionAt: 'desc' },
-        take: 3000,
       });
-      const actor = await loadFinanceRedactionActor(tx, tenant);
 
       const fmtAudit = (status: string, name?: string | null, passWord = '通过', waitWord = '未审核') =>
         status === 'APPROVED' ? (name ? `${passWord}(${name})` : passWord) : waitWord;
@@ -650,7 +629,7 @@ export class FinanceExcelService {
         filename: `流水账汇总列表_${stamp}.xlsx`,
         buffer: buildQftExcelBuffer(QFT_FLOWS_SUMMARY_HEADERS, rows, '第1页'),
       };
-    });
+    }, query.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async exportArrearsExcel(tenant: TenantContext, counterpartyType?: string): Promise<{ filename: string; buffer: Buffer }> {

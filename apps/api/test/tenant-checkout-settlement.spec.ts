@@ -1876,9 +1876,9 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     expect(exportBin.statusCode).toBe(200);
     const wb = XLSX.read(exportBin.rawPayload, { type: 'buffer' });
     type ExportRow = { 财务流水号: string; 收支原因: string; 实付金额: number; 收付标记: string };
-    const rows = XLSX.utils.sheet_to_json<ExportRow>(wb.Sheets[wb.SheetNames[0]!]!);
-    const exportRows = rows.filter((row) => row.财务流水号 === flowPayload.serialNumber);
+    const exportRows = XLSX.utils.sheet_to_json<ExportRow>(wb.Sheets[wb.SheetNames[0]!]!);
     expect(exportRows).toHaveLength(5);
+    expect(exportRows.map((row) => row.财务流水号)).toEqual(Array(5).fill(flowPayload.serialNumber));
     expect(exportRows.filter((row) => row.收支原因.startsWith('违约金：'))).toEqual([
       expect.objectContaining({ 实付金额: -600, 收付标记: '支出' }),
     ]);

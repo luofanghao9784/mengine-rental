@@ -329,16 +329,21 @@ export class FinanceController {
     @Res() reply: FastifyReply,
     @Query('viewMode') viewMode?: string,
     @Query('finalAuditStatus') finalAuditStatus?: string,
+    @Query('ledgerStatus') ledgerStatus?: string,
     @Query('cashierStatus') cashierStatus?: string,
     @Query('storeId', new ParseOptionalUuidPipe('storeId')) storeId?: string,
     @Query('tradeDirection') tradeDirection?: string,
+    @Query('paymentMethodCode') paymentMethodCode?: string,
+    @Query('natureCode') natureCode?: string,
+    @Query('keyword') keyword?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
   ) {
+    const range = parseFinanceDateRange(startDate, endDate);
     const file = await this.financeExcelService.exportFlowsExcel(tenant, {
-      viewMode,
-      finalAuditStatus,
-      cashierStatus: parseFinanceFlowCashierStatus(cashierStatus),
-      storeId,
-      tradeDirection,
+      viewMode, finalAuditStatus, ledgerStatus, cashierStatus: parseFinanceFlowCashierStatus(cashierStatus),
+      storeId, tradeDirection, paymentMethodCode, natureCode, keyword,
+      startDate: range.startDate, endDate: range.endDate,
     });
     sendExcelReply(reply, file.filename, file.buffer);
   }
