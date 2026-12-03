@@ -972,10 +972,12 @@ function FinanceContent() {
         setStatusNotice(`已导出与全房通对齐的 Excel 报表：${fname}`);
         return;
       }
-      if (tab === 'flows' || tab === 'reversals') {
+      if (tab === 'flows' || tab === 'reversals' || tab === 'unposted') {
         const vm = opts?.flowViewMode || flowViewMode;
+        const qs = new URLSearchParams(flowFilterQueryString);
+        qs.set('viewMode', vm);
         const fname = await apiDownloadFile(
-          `/api/v1/finance/flows/export?viewMode=${vm}${storeFilter ? `&storeId=${encodeURIComponent(storeFilter)}` : ''}`,
+          `/api/v1/finance/flows/export?${qs}`,
           `${tab === 'reversals' ? '冲红流水' : '流水账'}${vm === 'items' ? '明细' : '汇总'}列表_${today}.xlsx`,
         );
         setStatusNotice(`已导出实收付流水 Excel：${fname}`);

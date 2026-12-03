@@ -71,7 +71,7 @@ vi.mock('@/components/auth-provider', () => ({
 }));
 
 vi.mock('@/lib/work-stores', () => ({
-  useWorkStores: () => ({ data: [] }),
+  useWorkStores: () => ({ data: [{ id: 'store-a', storeName: '测试-勿用 门店A' }] }),
 }));
 
 vi.mock('@/components/finance/arrears-tab', async () => {
@@ -454,6 +454,46 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     });
     await settle();
   }
+
+  it.each(['flows', 'reversals', 'unposted'] as const)('%s 两种导出都使用列表的完整筛选，不带分页', async (tab) => {
+    await mount(tab);
+    const selectFilter = async (label: string, option: string) => {
+      await click(host.querySelector(`[role="combobox"][aria-label="${label}"]`));
+      await click(buttonByText(document.querySelector('[role="listbox"]')!, option));
+    };
+    await selectFilter('流水店面', '测试-勿用 门店A');
+    await selectFilter('流水性质', '收入');
+    await selectFilter('交易方式', '现金收讫');
+    if (tab !== 'unposted') await selectFilter('审核状态', '待终审');
+
+    const keyword = '测试-勿用 流水&289';
+    const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type="date"]');
+    const search = host.querySelector<HTMLInputElement>('input[placeholder^="综合查询"]')!;
+    await act(async () => {
+      for (const [input, value] of [[search, keyword], [start, '2026-11-01'], [end, '2026-11-30']] as const) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+    await settle();
+    const listPath = apiCallsTo('/api/v1/finance/flows?').at(-1)![0];
+    const filters = new URL(listPath, 'http://localhost').searchParams;
+    filters.delete('page');
+    filters.delete('pageSize');
+    expect(Object.fromEntries(filters)).toEqual({
+      ...(tab === 'reversals' ? { natureCode: 'REVERSAL' } : {}),
+      ...(tab === 'unposted' ? { cashierStatus: 'PENDING', natureCode: 'NORMAL' } : { finalAuditStatus: 'PENDING' }),
+      storeId: 'store-a', tradeDirection: 'RECEIVABLE', paymentMethodCode: 'cash',
+      keyword, startDate: '2026-11-01', endDate: '2026-11-30',
+    });
+
+    await click(buttonByText(host, '导出汇总'));
+    await click(buttonByText(host, '导出明细'));
+    expect(apiDownloadFile.mock.calls.map(([path]) => path)).toEqual([
+      `/api/v1/finance/flows/export?${filters}&viewMode=summary`,
+      `/api/v1/finance/flows/export?${filters}&viewMode=items`,
+    ]);
+  });
 
   it.each([
     ['收取张**99.70元', 1, '99.70'], ['信息技术服务费（商户）', 1, '99.70'], ['张小明', 0, '0.00'],

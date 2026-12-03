@@ -2096,27 +2096,33 @@ export class FinanceService {
     return { advancedCount, errors };
   }
 
+  async resolveFinanceFlowListPage(
+    tx: Prisma.TransactionClient, tenant: TenantContext, filters: FinanceFlowListFilters,
+    actor: FieldRedactionActor, skip: number, take: number,
+  ) {
+    const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
+    const query = {
+      where, skip, take, orderBy: [{ transactionAt: 'desc' }, { id: 'asc' }],
+    } satisfies Prisma.FinanceFlowRecordFindManyArgs;
+    if (!projectedMatches.length) return { query };
+
+    const matches = await this.loadFinanceFlowListMatches(tx, where, projectedMatches);
+    const ids = matches
+      .sort((a, b) => b.transactionAt.getTime() - a.transactionAt.getTime() || a.id.localeCompare(b.id))
+      .slice(skip, skip + take)
+      .map(({ id }) => id);
+    return { query: { ...query, where: { id: { in: ids } }, skip: 0 }, total: matches.length };
+  }
+
   async listFlows(tenant: TenantContext, filters: FinanceFlowListFilters, page = 1, pageSize = 30) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
-      const offset = (page - 1) * pageSize;
-      const allMatches = projectedMatches.length > 0
-        ? await this.loadFinanceFlowListMatches(tx, where, projectedMatches)
-        : null;
-      const pageIds = allMatches
-        ?.sort((a, b) => b.transactionAt.getTime() - a.transactionAt.getTime() || a.id.localeCompare(b.id))
-        .slice(offset, offset + pageSize)
-        .map(({ id }) => id);
+      const { query, total: matchedTotal } = await this.resolveFinanceFlowListPage(
+        tx, tenant, filters, actor, (page - 1) * pageSize, pageSize,
+      );
       const [items, total] = await Promise.all([
-        tx.financeFlowRecord.findMany({
-          where: pageIds ? { id: { in: pageIds } } : where,
-          include: this.flowSerializeInclude,
-          orderBy: [{ transactionAt: 'desc' }, { id: 'asc' }],
-          skip: pageIds ? 0 : offset,
-          take: pageSize,
-        }),
-        allMatches?.length ?? tx.financeFlowRecord.count({ where }),
+        tx.financeFlowRecord.findMany({ ...query, include: this.flowSerializeInclude }),
+        matchedTotal ?? tx.financeFlowRecord.count({ where: query.where }),
       ]);
       return {
         items: items.map((f) => {

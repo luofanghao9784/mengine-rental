@@ -526,7 +526,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
   };
 
-  it('流水账、未出纳和红冲按各自命中行抵消真实冲正，搜索可见备注与列表一致', async () => {
+  it('流水账、未出纳和红冲按各自命中行抵消真实冲正，统计与两种导出均按列表搜索可见备注', async () => {
     const visible = users.get('visible')!.token;
     const hidden = users.get('hidden')!.token;
     await prisma!.withTenant(companyId, (tx) => tx.storeFront.create({
@@ -534,9 +534,15 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }));
     const check = async (token: string, query: string, ids: string[], incomeTotal: string, expenseTotal: string, balance: string) => {
       const filters = `?storeId=${reversalStoreId}${query}`;
-      const rows: NamedRow[] = await read(token, `/finance/flows${filters}`);
+      const rows: { id: string; serialNumber: string }[] = await read(token, `/finance/flows${filters}`);
       expect(rows.map(({ id }) => id).sort()).toEqual([...ids].sort());
       expect(await read(token, `/finance/flows/summary${filters}`)).toEqual({ totalCount: ids.length, incomeTotal, expenseTotal, balance });
+      // 每笔记账只有一个分摊，冲正单没有分摊：两种报表均应每笔一行。
+      const serials = rows.map(({ serialNumber }) => serialNumber).sort();
+      for (const viewMode of ['summary', 'items']) {
+        const exported = await exportRows(token, `/finance/flows/export${filters}&viewMode=${viewMode}`);
+        expect(exported.map((row) => row['财务流水号']).sort()).toEqual(serials);
+      }
     };
     try {
       for (const token of [visible, hidden]) await switchStore(token, reversalStoreId);
@@ -570,6 +576,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       await check(visible, keyword(debit.serialNumber), [debit.id], '0.00', '-100.00', '100.00');
       await check(hidden, keyword(debit.serialNumber), [debit.id], '0.00', REDACTED_MONEY, REDACTED_MONEY);
       await check(hidden, receipt + '&endDate=2099-01-01', [credit.id], '-99.70', '0.00', '-99.70');
+      await check(visible, '&startDate=2099-01-02&endDate=2099-01-02&paymentMethodCode=cash', [expense], '0.00', '100.00', '-100.00');
     } finally {
       for (const token of [visible, hidden]) await switchStore(token, storeId);
     }
