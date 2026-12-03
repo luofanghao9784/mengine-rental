@@ -413,6 +413,34 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
+  it('#292 微信退房／转租申请列表按读取员工及申请房间投影两列姓名', async () => {
+    const requests = (['own', 'other'] as const).map((room) => ({
+      id: randomUUID(), companyId, contractId: contractIds[room], roomId: roomIds[room],
+      requestType: room === 'own' ? 'CHECKOUT' : 'SUBLEASE', expectedDate: new Date('2099-01-02'),
+      refundAccountName: room === 'own' ? tenantName(room) : tenantName(room).toUpperCase(),
+    }));
+    await prisma!.withTenant(companyId, (tx) => tx.checkoutSubleaseRequest.createMany({ data: requests }));
+    try {
+      for (const role of roles) {
+        const rows: { id: string; tenantName: string; refundAccountName: string | null }[] =
+          await read(users.get(role)!.token, '/wechat/checkout-requests');
+        for (const request of requests) {
+          const ownRoom = request.roomId === roomIds.own;
+          const name = tenantName(ownRoom ? 'own' : 'other');
+          const visible = role === 'visible' || (role === 'roomSalesman' && ownRoom);
+          const row = rows.find(({ id }) => id === request.id);
+          expect(row?.tenantName, role).toBe(visible ? name : maskPersonName(name));
+          expect(row?.refundAccountName, role).toBe(visible ? request.refundAccountName : maskPersonName(name));
+          expect(JSON.stringify(rows).toLowerCase().includes(name.toLowerCase()), role).toBe(visible);
+        }
+      }
+    } finally {
+      await prisma!.withTenant(companyId, (tx) => tx.checkoutSubleaseRequest.deleteMany({
+        where: { id: { in: requests.map(({ id }) => id) } },
+      }));
+    }
+  });
+
   it('权限投影后账单、历史告警及审批快照仍保存真名', async () => {
     const stored = await prisma!.withTenant(companyId, async (tx) => ({
       bill: await tx.financeBill.findUniqueOrThrow({ where: { id: cycle.id } }),

@@ -10,6 +10,7 @@ import {
   evaluateFieldPermissions,
   isMaskedPlaceholder,
   maskBankAccount,
+  maskPersonName,
   maskPhone,
   REDACTED_MONEY,
   redactAggregate,
@@ -60,6 +61,8 @@ import {
   isFinanceBillNameVisible,
   loadFinanceRedactionActor,
   redactFinanceBillName,
+  resolveTenantNameVisible,
+  roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
@@ -2538,12 +2541,14 @@ export class OperationsService {
 
   async listCheckoutSubleaseRequests(tenant: TenantContext) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const actor = await loadFinanceRedactionActor(tx, tenant);
       const rows = await tx.checkoutSubleaseRequest.findMany({
         where: isUnrestrictedScope(tenant) ? {} : { room: buildPrimaryRoomOperationalScopeWhere(tenant) },
         include: {
           contract: { select: { contractNo: true, counterpartyNameSnapshot: true } },
           room: {
             select: {
+              ...roomTenantNameSelect,
               roomNumber: true,
               housing: { select: { doorNumber: true, community: { select: { communityName: true } } } },
             },
@@ -2551,22 +2556,28 @@ export class OperationsService {
         },
         orderBy: { createdAt: 'desc' },
       });
-      return rows.map((r) => ({
-        id: r.id,
-        contractId: r.contractId,
-        contractNo: r.contract.contractNo,
-        tenantName: r.contract.counterpartyNameSnapshot,
-        roomId: r.roomId,
-        roomLabel: `${r.room.housing.community.communityName} ${r.room.housing.doorNumber} · ${r.room.roomNumber}`,
-        requestType: r.requestType,
-        expectedDate: r.expectedDate.toISOString().slice(0, 10),
-        reason: r.reason,
-        refundAccountName: r.refundAccountName,
-        refundBankName: r.refundBankName,
-        refundAccountMasked: r.refundAccountMasked,
-        status: r.status,
-        createdAt: r.createdAt.toISOString(),
-      }));
+      return rows.map((r) => {
+        const name = r.contract.counterpartyNameSnapshot;
+        const hideName = name.trim() !== '' && !resolveTenantNameVisible(actor, tenant, r.room);
+        const tenantName = hideName ? maskPersonName(name) : name;
+        const hideRefundName = hideName && r.refundAccountName?.trim().toLowerCase() === name.trim().toLowerCase();
+        return {
+          id: r.id,
+          contractId: r.contractId,
+          contractNo: r.contract.contractNo,
+          tenantName,
+          roomId: r.roomId,
+          roomLabel: `${r.room.housing.community.communityName} ${r.room.housing.doorNumber} · ${r.room.roomNumber}`,
+          requestType: r.requestType,
+          expectedDate: r.expectedDate.toISOString().slice(0, 10),
+          reason: r.reason,
+          refundAccountName: hideRefundName ? tenantName : r.refundAccountName,
+          refundBankName: r.refundBankName,
+          refundAccountMasked: r.refundAccountMasked,
+          status: r.status,
+          createdAt: r.createdAt.toISOString(),
+        };
+      });
     });
   }
 

@@ -50,9 +50,12 @@ export function resolveTenantNameVisible(
   actor: FieldRedactionActor,
   tenant: Pick<TenantContext, 'memberId'>,
   room: RoomTenantNameTarget | null,
-  fallbackBusinessType: CoreBizType,
+  fallbackBusinessType?: CoreBizType | null,
 ): boolean {
-  return resolveRoomTenantNameVisible(actor, room?.businessType ?? fallbackBusinessType, room ? {
+  const businessType = room?.businessType ?? fallbackBusinessType;
+  // 无法确定业务类型时，只有各类姓名均可见才放出全名。
+  if (!businessType) return canViewAllTenantNames(actor);
+  return resolveRoomTenantNameVisible(actor, businessType, room ? {
     isCreator: room.creatorMemberId === tenant.memberId,
     isSalesman: room.salesmanMemberId === tenant.memberId,
     isButler: room.butlerMemberId === tenant.memberId,
@@ -69,11 +72,7 @@ export function isFinanceBillNameVisible(
   bill: FinanceBillNameShape,
 ): boolean {
   if (bill.counterpartyType !== 'TENANT') return true;
-  const businessType = bill.room?.businessType ?? bill.housing?.businessType ?? bill.ledgerBusinessType;
-  // 无法推断历史手工账单的业务类型，只有各类姓名均可见时才放出全名。
-  return businessType
-    ? resolveTenantNameVisible(actor, tenant, bill.room, businessType)
-    : canViewAllTenantNames(actor);
+  return resolveTenantNameVisible(actor, tenant, bill.room, bill.housing?.businessType ?? bill.ledgerBusinessType);
 }
 
 export function redactFinanceBillName(
