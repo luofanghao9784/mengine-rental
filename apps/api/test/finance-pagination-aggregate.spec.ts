@@ -907,15 +907,17 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(await importCell(restricted, displayed)).toEqual(skipped);
     expect(await readRemark(adminToken)).toMatchObject(unchanged);
 
-    const edited = `${displayed} 已核对`;
-    expect(await importCell(restricted, edited)).toEqual({
+    const maskedEdit = `${displayed} 已核对`;
+    expect(await importCell(restricted, maskedEdit)).toEqual({
       ...skipped, errors: [{ rowNo: 2, message: '备注含脱敏金额，请由可查看该方向金额的员工修改' }],
     });
     expect(await readRemark(adminToken)).toMatchObject(unchanged);
 
-    const allowed = direction === 'RECEIVABLE' ? r3FlowPartialToken : r3PartialToken;
-    expect(await importCell(allowed, edited)).toEqual({ ...skipped, updatedCount: 1 });
-    expect(await readRemark(adminToken)).toMatchObject({ remark: edited, version: flow.version + 1 });
+    const allowed = direction === 'RECEIVABLE' ? r3FlowPartialToken : adminToken;
+    expect(await readRemark(allowed)).toMatchObject(unchanged);
+    const originalEdit = `${original} 已核对`;
+    expect(await importCell(allowed, originalEdit)).toEqual({ ...skipped, updatedCount: 1 });
+    expect(await readRemark(adminToken)).toMatchObject({ remark: originalEdit, version: flow.version + 1 });
   });
 
   it('清单3 存在不可见行时账单汇总各字段为星号占位', async () => {
