@@ -1,6 +1,6 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { ERROR_CODES, type WorkContextDto } from '@mengine/contracts';
-import { Prisma } from '@mengine/database';
+import { Prisma, type EntrustPayoutOrder } from '@mengine/database';
 import { redactMoney, toDecimal, toMoneyStr, REDACTED_MONEY } from '@mengine/domain-rules';
 import {
   buildFinanceBillScopeWhere,
@@ -200,6 +200,14 @@ function fmtDate(d: Date | null | undefined): string {
 
 function fmtDateTime(d: Date | null | undefined): string {
   return d ? d.toISOString().slice(0, 19).replace('T', ' ') : '';
+}
+
+function flowMoneyCell(amount: Prisma.Decimal | string, amountVisible: boolean): number | string {
+  return amountVisible ? Number(amount) : REDACTED_MONEY;
+}
+
+function flowPayoutNote(orders: Pick<EntrustPayoutOrder, 'orderNo' | 'finalNetAmount'>[], amountVisible: boolean): string {
+  return orders.map((p) => `${p.orderNo}(¥${amountVisible ? p.finalNetAmount : REDACTED_MONEY})`).join('; ');
 }
 
 function formatBillStatusQft(billStatus: string, tradeDirection: string, debtStr: string): string {
@@ -502,6 +510,7 @@ export class FinanceExcelService {
         const rows: Array<Array<string | number>> = [];
         for (const f of flows) {
           const isRecv = f.tradeDirection === 'RECEIVABLE';
+          const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, f);
           const cashierText =
             f.cashierStatus === 'APPROVED'
               ? isRecv
@@ -510,7 +519,7 @@ export class FinanceExcelService {
               : isRecv
                 ? '未收入'
                 : '未支出';
-          const payoutNote = f.entrustPayoutOrders.map((p) => `${p.orderNo}(¥${p.finalNetAmount})`).join('; ');
+          const payoutNote = flowPayoutNote(f.entrustPayoutOrders, amountVisible);
           const allocs = f.allocations.length > 0 ? f.allocations : [null];
           const nameVisible = canViewFlowRemarkName(actor, tenant, f.allocations.map(({ bill }) => bill));
           const remark = projectFlowRemark(f, nameVisible);
@@ -519,15 +528,10 @@ export class FinanceExcelService {
             const bill = alloc?.bill;
             const item = alloc?.billItem;
             const housing = bill?.housing;
-            const amt = alloc
-              ? Number(
-                  signedAllocationForBillItem(
-                    alloc.bill.tradeDirection,
-                    alloc.billItem!.tradeDirection,
-                    alloc.allocatedAmount,
-                  ),
-                )
-              : Number(f.tradeAmount);
+            const allocatedOrTradeAmount = alloc
+              ? signedAllocationForBillItem(alloc.bill.tradeDirection, alloc.billItem.tradeDirection, alloc.allocatedAmount)
+              : f.tradeAmount;
+            const settledAmount = flowMoneyCell(allocatedOrTradeAmount, amountVisible);
             rows.push([
               f.serialNumber,
               f.store.city?.cityName || '',
@@ -552,10 +556,10 @@ export class FinanceExcelService {
               isRecv ? '房租或押金类收入' : '房租或押金类支出',
               item?.remark || item?.feeSubject?.subjectName || '',
               isRecv ? '收入' : '支出',
-              item ? Number(item.lateMoney) : Number(f.lateAmount),
-              item ? Number(item.amount) : Number(f.tradeAmount),
-              isRecv ? amt : '',
-              !isRecv ? amt : '',
+              flowMoneyCell(item?.lateMoney ?? f.lateAmount, amountVisible),
+              flowMoneyCell(item?.amount ?? f.tradeAmount, amountVisible),
+              isRecv ? settledAmount : '',
+              !isRecv ? settledAmount : '',
               PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
               f.wallet?.walletName || '',
               f.outTradeNo || '',
@@ -576,10 +580,11 @@ export class FinanceExcelService {
 
       const rows: Array<Array<string | number>> = flows.map((f) => {
         const nameVisible = canViewFlowRemarkName(actor, tenant, f.allocations.map(({ bill }) => bill));
+        const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, f);
         const isRecv = f.tradeDirection === 'RECEIVABLE';
         const firstBill = f.allocations[0]?.bill;
         const housing = firstBill?.housing;
-        const tradeAmt = Number(f.tradeAmount);
+        const tradeAmt = flowMoneyCell(f.tradeAmount, amountVisible);
         const cashierText =
           f.cashierStatus === 'APPROVED'
             ? isRecv
@@ -588,7 +593,6 @@ export class FinanceExcelService {
             : isRecv
               ? '未收入'
               : '未支出';
-        const payoutNote = f.entrustPayoutOrders.map((p) => `${p.orderNo}(¥${p.finalNetAmount})`).join('; ');
         return [
           f.serialNumber,
           f.store.city?.cityName || '',
@@ -610,8 +614,8 @@ export class FinanceExcelService {
           fmtDateTime(f.createdAt),
           f.auditor?.displayName || f.cashier?.displayName || '',
           isRecv ? '收入' : '支出',
-          Number(f.lateAmount),
-          firstBill ? Number(firstBill.receivableAmount) : tradeAmt,
+          flowMoneyCell(f.lateAmount, amountVisible),
+          flowMoneyCell(firstBill?.receivableAmount ?? f.tradeAmount, amountVisible),
           isRecv ? tradeAmt : '',
           !isRecv ? tradeAmt : '',
           PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
@@ -621,7 +625,7 @@ export class FinanceExcelService {
           fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
           fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
           cashierText,
-          payoutNote,
+          flowPayoutNote(f.entrustPayoutOrders, amountVisible),
         ];
       });
 

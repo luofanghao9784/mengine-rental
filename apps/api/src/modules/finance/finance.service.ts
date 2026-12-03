@@ -280,7 +280,7 @@ export class FinanceService {
     return redactBillAmounts(serialized, amountVisible);
   }
 
-  private resolveFinanceFlowAmountVisible(
+  resolveFinanceFlowAmountVisible(
     actor: FieldRedactionActor,
     flow: { tradeDirection: string },
   ): boolean {
