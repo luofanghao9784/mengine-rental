@@ -198,6 +198,21 @@ pnpm --filter @mengine/web start
 
 新公司通过 `seed_company_defaults()` 初始化 `AUDIT_GATE.contract_gates`，租客和房东的租前、租后审核默认关闭。启用租后审核后，签字进入 `PENDING_AFTER_AUDIT`，审批通过后进入 `ACTIVE`。签字时租客房间即设为已租。用例需要审核时会显式开启对应开关。
 
+### 测试环境部署后浏览器点检（#283）
+
+在 tailnet 内的部署执行机上，部署完成后运行 `bash scripts/post-deploy/run-ui-check.sh`。需安装仓库依赖、支持 `WebSocket` 的 Node.js（22+）、Chrome，并能以 `BatchMode` SSH 到 `mengine-test`。脚本退出码 `0` 表示点检及清理都通过；非 `0` 时查看失败步骤、期望/实际值和相关 Network 数据。若清理失败，日志会列出可能残留的 ID 及清理清单位置。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `E2E_WEB_BASE_URL` | 测试环境 Web 地址，默认 `http://mengine-test.tail368a7a.ts.net:8080` |
+| `E2E_API_BASE_URL` | 测试环境 API 地址，默认与 Web 同址 |
+| `E2E_CHROME_PATH` | 无头 Chrome 可执行文件，默认 `/usr/bin/google-chrome` |
+| `E2E_SEED_PASSWORD` / `SEED_DEMO_TS` | 可从环境注入演示口令；否则从 `SEED_DEMO_TS` 指定的种子文件或 `origin/main` 的演示种子读取，仅在进程环境中使用 |
+| `POST_DEPLOY_SSH_HOST` | 清理用 SSH 别名，默认 `mengine-test`；必须与 Web/API 是同一测试环境 |
+| `POST_DEPLOY_SCREENSHOT_DIR` | 可选，将 #234 的夹具弹窗截图保存到此目录 |
+
+新增钱、日期或权限点检时，在 `tests/post-deploy/` 的 `*.ui-check.ts` 中按已核实的步骤追加场景，复用浏览器和夹具工具；新增夹具关系时同步补充 `scripts/post-deploy/cleanup-fixtures.mjs` 的清理和核对。此套件独立于现有 CI 分片。合并且随一次真实部署自动跑通前，钱、日期和权限类 PR 仍按原流程手工点检。
+
 ---
 
 ## 关键环境变量说明

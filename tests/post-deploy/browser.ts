@@ -1,0 +1,213 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { expect } from 'vitest';
+import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
+import { DEMO_IDS, WEB_BASE_URL } from '../e2e/lib/env.js';
+import type { Rental } from './fixtures.js';
+
+export const dialog = 'div.fixed.inset-0 > div:has(h3)';
+const roomMenu = '[aria-label="更多行操作"]';
+const target = '[data-post-deploy-target]';
+
+// 同步等待异步渲染或 Network 事件；每个 UI 动作仍只执行一次。
+async function waitFor<T>(step: string, read: () => T | Promise<T>): Promise<NonNullable<T>> {
+  const deadline = Date.now() + 8_000;
+  do {
+    const value = await read();
+    if (value) return value;
+    await delay(50);
+  } while (Date.now() < deadline);
+  throw new Error(`${step}：期望目标出现，实际未出现`);
+}
+
+async function locate(browser: CdpBrowser, scope: string, selector: string, text: string, parent?: string) {
+  await waitFor(`${scope} → ${text}`, () => browser.evaluate((scope, selector, text, parent) => {
+    const elements = Array.from(document.querySelectorAll<HTMLElement>(`${scope} ${selector}`));
+    const element = elements.find((el) => el.innerText.trim() === text && el.getClientRects().length);
+    const match = parent ? element?.closest(parent) : element;
+    if (!match) return false;
+    document.querySelector('[data-post-deploy-target]')?.removeAttribute('data-post-deploy-target');
+    match.setAttribute('data-post-deploy-target', '');
+    return true;
+  }, scope, selector, text, parent));
+  return target;
+}
+
+export async function clickText(browser: CdpBrowser, scope: string, text: string, selector = 'button:not(:disabled)') {
+  await browser.click(await locate(browser, scope, selector, text));
+}
+
+export async function field(browser: CdpBrowser, scope: string, label: string) {
+  const marker = await locate(browser, scope, 'label', label);
+  return `${scope} :has(> label${marker}) > input`;
+}
+
+export function fieldValue(browser: CdpBrowser, selector: string) {
+  return browser.evaluate((sel) => document.querySelector<HTMLInputElement>(sel)?.value ?? null, selector);
+}
+
+export async function readText(browser: CdpBrowser, selector: string) {
+  await browser.waitForSelector(selector);
+  return browser.evaluate((sel) => document.querySelector<HTMLElement>(sel)?.innerText.trim(), selector);
+}
+
+export async function openRoomAction(browser: CdpBrowser, rental: Rental, action: string) {
+  await browser.fill('input[aria-label="综合查询"]', rental.houseCode);
+  await waitFor(`${rental.label} 房态卡`, () => browser.evaluate((label) => {
+    const card = Array.from(document.querySelectorAll<HTMLElement>('[data-qft-rent-business-type] div[role="button"]'))
+      .find((el) => el.innerText.includes(label) && el.querySelector('button[aria-label="更多"]'));
+    if (!card) return false;
+    document.querySelector('[data-post-deploy-target]')?.removeAttribute('data-post-deploy-target');
+    card.setAttribute('data-post-deploy-target', '');
+    return true;
+  }, rental.label));
+  await browser.click(`${target} button[aria-label="更多"]`);
+  await clickText(browser, roomMenu, action);
+  await browser.waitForText(`— ${rental.houseCode}`);
+}
+
+export async function openRoomPage(browser: CdpBrowser) {
+  await browser.goto(`${WEB_BASE_URL}/renting/exclusive-house`);
+  await browser.click('[data-qft-rent-business-type] button[aria-label="房态图"]');
+}
+
+export async function openContractCheckout(browser: CdpBrowser, rental: Rental) {
+  const list = '[data-tenant-contract-list]';
+  await browser.fill(`${list} input[aria-label="综合查询"]`, rental.contractNo);
+  await clickText(browser, list, '搜索');
+  const row = await locate(browser, list, 'td', `${rental.label}租客`, 'tr');
+  await clickText(browser, row, '更多');
+  await clickText(browser, '[data-row-menu]', '退房');
+  await browser.waitForText(`租客退房 — ${rental.contractNo}`);
+}
+
+export async function switchToPudong(browser: CdpBrowser, network: NetworkLog) {
+  await browser.click('button[aria-label="城市树多选"]');
+  const tree = '[data-testid="qft-city-tree"]';
+  await browser.waitForSelector(tree);
+  const stores = await browser.evaluate((scope) => Array.from(
+    document.querySelectorAll<HTMLInputElement>(`${scope} .ml-5 input[type="checkbox"]`),
+    (input) => ({ label: input.getAttribute('aria-label') ?? '', checked: input.checked }),
+  ), tree);
+  const pudong = stores.find(({ label }) => label.includes('浦东'));
+  if (!pudong) throw new Error('切换门店：城市树中未找到浦东门店');
+  for (const store of stores) {
+    if (store.checked !== (store === pudong)) {
+      await browser.click(`${tree} input[aria-label=${JSON.stringify(store.label)}]`);
+    }
+  }
+  const cursor = network.mark();
+  await clickText(browser, tree, '确定');
+  const call = await network.next(cursor, 'work-context', '切换工作上下文');
+  expect(call.status, '切换工作上下文 HTTP').toBe(200);
+  expect(call.body, '切换工作上下文请求体').toEqual({ mode: 'STORE', storeId: DEMO_IDS.storePudong });
+  const storeButton = 'button[aria-label="工作门店"]';
+  await waitFor('顶栏浦东门店模式', async () => (await browser.evaluate(
+    (sel, label) => document.querySelector<HTMLElement>(sel)?.innerText.trim() === label, storeButton, pudong.label,
+  )));
+}
+
+type Endpoint = 'checkout-preview' | 'checkout' | 'room-arrears' | 'work-context';
+
+interface Call {
+  id: string;
+  endpoint: Endpoint;
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  body: unknown;
+  status?: number;
+  finished?: boolean;
+}
+
+interface NetworkEvent {
+  id?: number;
+  error?: unknown;
+  method?: string;
+  params?: {
+    requestId: string;
+    request?: { url: string; method: string; postData?: string };
+    response?: { status: number };
+  };
+}
+
+export class NetworkLog {
+  private readonly calls: Call[] = [];
+  private readonly byId = new Map<string, Call>();
+
+  private constructor(private readonly browser: CdpBrowser, private readonly socket: WebSocket) {
+    socket.addEventListener('message', ({ data }) => {
+      const { method, params } = JSON.parse(String(data)) as NetworkEvent;
+      if (!params) return;
+      const { requestId: id, request, response } = params;
+      if (method === 'Network.requestWillBeSent' && request) {
+        const url = new URL(request.url);
+        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout)|finance\/bills\/(room-arrears)|auth\/(work-context))$/);
+        if (!endpoint || (endpoint[3] && request.method !== 'PUT')) return;
+        const call = {
+          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3]) as Endpoint,
+          method: request.method, path: url.pathname, query: url.searchParams,
+          body: request.postData ? JSON.parse(request.postData) as unknown : null,
+        };
+        this.calls.push(call);
+        this.byId.set(id, call);
+      }
+      const call = this.byId.get(id);
+      if (call && method === 'Network.responseReceived' && response) call.status = response.status;
+      if (call && method === 'Network.loadingFinished') call.finished = true;
+    });
+  }
+
+  static async attach(browser: CdpBrowser) {
+    // 独立只读 CDP 监听连接；沿用 CdpBrowser 的 Chrome 与页面，不改共享测试工具。
+    const [port] = readFileSync(join(browser.getUserDataDir(), 'DevToolsActivePort'), 'utf8').trim().split('\n');
+    const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((res) =>
+      res.json() as Promise<{ type: string; webSocketDebuggerUrl: string }[]>,
+    );
+    const page = targets.find(({ type }) => type === 'page');
+    if (!page) throw new Error('Network：未找到 Chrome 页面');
+    const socket = new WebSocket(page.webSocketDebuggerUrl);
+    const log = new NetworkLog(browser, socket);
+    try {
+      await waitFor('连接 Chrome Network', () => socket.readyState === WebSocket.OPEN);
+      let enabled = false;
+      socket.addEventListener('message', ({ data }) => {
+        const event = JSON.parse(String(data)) as NetworkEvent;
+        if (event.id === 1 && !event.error) enabled = true;
+      });
+      socket.send(JSON.stringify({ id: 1, method: 'Network.enable' }));
+      await waitFor('启用 Chrome Network', () => enabled);
+      return log;
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  }
+
+  close() {
+    this.socket.close();
+  }
+
+  mark() {
+    return this.calls.length;
+  }
+
+  submissionsSince(from: number) {
+    return this.calls.slice(from).filter(({ endpoint }) => endpoint === 'checkout').map(({ path }) => path);
+  }
+
+  async next(from: number, endpoint: Endpoint, step: string) {
+    const call = await waitFor(`${step} Network ${endpoint}`, () => {
+      const first = this.calls.slice(from).find((entry) => entry.endpoint === endpoint);
+      return first?.finished ? first : undefined;
+    });
+    return call;
+  }
+
+  async data<T>(call: Call): Promise<T> {
+    const result = await this.browser.send<{ body: string; base64Encoded: boolean }>('Network.getResponseBody', { requestId: call.id });
+    const text = result.base64Encoded ? Buffer.from(result.body, 'base64').toString('utf8') : result.body;
+    return (JSON.parse(text) as { data: T }).data;
+  }
+}
