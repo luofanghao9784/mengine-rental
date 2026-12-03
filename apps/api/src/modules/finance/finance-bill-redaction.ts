@@ -178,16 +178,31 @@ function redactFinanceBillAlertTitle(
 }
 
 export const ONLINE_COLLECTION_REMARK_PREFIX = '【应收账单】';
+const ONLINE_COLLECTION_REMARK_LEAD = /^【应收账单】\d{4}-\d{2}-\d{2}收取/u;
+const ONLINE_COLLECTION_REMARK_AMOUNT = /^-?\d+\.\d{2}元,/u;
 
-/** 对照导出可能写出的展示值，即使在导出、导入间更换了账号或权限。 */
-export function isUnchangedMaskedOnlineCollectionRemark(
+/** 还原姓名位置上未改动的导出掩码；原样导回时返回 null，不写入。 */
+export function restoreImportedOnlineCollectionRemark(
   importedRemark: string,
-  storedRemark: string | null,
+  storedRemark: string,
   bills: Iterable<Pick<FinanceBillNameShape, 'counterpartyType' | 'counterpartyName'>>,
-): boolean {
-  const masked = projectOnlineCollectionRemark(storedRemark, bills, (bill) =>
-    bill.counterpartyType === 'TENANT' ? maskPersonName(bill.counterpartyName) : bill.counterpartyName);
-  return masked !== storedRemark && masked?.trim() === importedRemark;
+): string | null {
+  const storedLead = storedRemark.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
+  const importedLead = importedRemark.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
+  if (!storedLead || !importedLead) return importedRemark;
+
+  const importedBody = importedRemark.slice(importedLead.length);
+  for (const { counterpartyType, counterpartyName: name } of bills) {
+    if (counterpartyType !== 'TENANT' || !name || !storedRemark.startsWith(name, storedLead.length)) continue;
+    const maskedName = maskPersonName(name);
+    if (maskedName === name || !importedBody.startsWith(maskedName)) continue;
+    const suffix = importedBody.slice(maskedName.length);
+    const restored = importedLead + name + suffix;
+    if (restored === storedRemark.trim()) return null;
+    // 用紧随姓名的金额识别完整占位；不能把编辑过的姓名当成原掩码。
+    if (ONLINE_COLLECTION_REMARK_AMOUNT.test(suffix)) return restored;
+  }
+  return importedRemark;
 }
 
 export function redactOnlineCollectionRemark(
@@ -196,25 +211,44 @@ export function redactOnlineCollectionRemark(
   tenant: Pick<TenantContext, 'memberId'>,
   bills: Iterable<FinanceBillNameShape>,
 ): string | null {
-  return projectOnlineCollectionRemark(remark, bills, (bill) => redactFinanceBillName(actor, tenant, bill));
-}
-
-function projectOnlineCollectionRemark<T extends { counterpartyName: string }>(
-  remark: string | null | undefined,
-  bills: Iterable<T>,
-  displayNameOf: (bill: T) => string,
-): string | null {
   if (!remark) return remark ?? null;
-  const lead = remark.match(/^【应收账单】\d{4}-\d{2}-\d{2}收取/u)?.[0];
+  const lead = remark.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
   if (!lead) return remark;
   for (const bill of bills) {
     const name = bill.counterpartyName;
     if (name && remark.startsWith(name, lead.length)) {
-      const displayName = displayNameOf(bill);
+      const displayName = redactFinanceBillName(actor, tenant, bill);
       if (displayName !== name) return lead + displayName + remark.slice(lead.length + name.length);
     }
   }
   return remark;
+}
+
+/** 只对能核对姓名位置的系统备注补充匹配，包括曾把掩码存回的历史备注。 */
+export function matchesRestrictedOnlineCollectionRemark(
+  remark: string | null,
+  lowercaseKeyword: string,
+  actor: FieldRedactionActor,
+  tenant: Pick<TenantContext, 'memberId'>,
+  bills: readonly FinanceBillNameShape[],
+): boolean {
+  const lead = remark?.match(ONLINE_COLLECTION_REMARK_LEAD)?.[0];
+  if (!remark || !lead) return false;
+
+  const hiddenNames = [...new Set(bills
+    .filter((bill) => bill.counterpartyName && !isFinanceBillNameVisible(actor, tenant, bill))
+    .map((bill) => bill.counterpartyName))];
+  const body = remark.slice(lead.length);
+  if (!hiddenNames.some((name) => {
+    const maskedName = maskPersonName(name);
+    return body.startsWith(name) ||
+      (body.startsWith(maskedName) && ONLINE_COLLECTION_REMARK_AMOUNT.test(body.slice(maskedName.length)));
+  })) return false;
+
+  const display = redactOnlineCollectionRemark(remark, actor, tenant, bills);
+  // 编辑尾文可能重复写入隐藏姓名。分段匹配，避免匹配姓名本身或跨过姓名拼出新的命中。
+  const namePattern = new RegExp(hiddenNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'giu');
+  return display?.split(namePattern).some((part) => part.toLowerCase().includes(lowercaseKeyword)) ?? false;
 }
 
 /**

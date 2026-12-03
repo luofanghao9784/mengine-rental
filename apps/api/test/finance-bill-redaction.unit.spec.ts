@@ -2,9 +2,10 @@ import { buildDefaultCompanyCoreFieldConfig, buildDefaultPositionCorePermissions
 import { maskPersonName, type FieldRedactionActor } from '@mengine/domain-rules';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  isUnchangedMaskedOnlineCollectionRemark,
+  matchesRestrictedOnlineCollectionRemark,
   redactFinanceBillName,
   redactOnlineCollectionRemark,
+  restoreImportedOnlineCollectionRemark,
   type FinanceBillNameShape,
 } from '../src/modules/finance/finance-bill-redaction';
 
@@ -120,10 +121,48 @@ describe('租客账单的姓名遮蔽', () => {
   it('只把与原系统备注对应的未编辑掩码视为无需写回的展示值', () => {
     const remark = `【应收账单】2027-02-24收取${name}99.70元,1:【信息技术服务费（商户）】-0.30元;`;
     const exportedRemark = remark.replace(name, maskPersonName(name));
-    expect(isUnchangedMaskedOnlineCollectionRemark(exportedRemark, remark, [bill])).toBe(true);
-    expect(isUnchangedMaskedOnlineCollectionRemark(`${exportedRemark}已核对`, remark, [bill])).toBe(false);
-    expect(isUnchangedMaskedOnlineCollectionRemark(remark, remark, [bill])).toBe(false);
-    expect(isUnchangedMaskedOnlineCollectionRemark(`手填：${maskPersonName(name)}`, `手填：${name}`, [bill])).toBe(false);
-    expect(isUnchangedMaskedOnlineCollectionRemark(exportedRemark, remark, [{ ...bill, counterpartyType: 'OTHER' }])).toBe(false);
+    expect(restoreImportedOnlineCollectionRemark(exportedRemark, remark, [bill])).toBeNull();
+    expect(restoreImportedOnlineCollectionRemark(`${exportedRemark}已核对`, remark, [bill])).toBe(`${remark}已核对`);
+    expect(restoreImportedOnlineCollectionRemark(remark, remark, [bill])).toBe(remark);
+    const manualRemark = `手填：${maskPersonName(name)}`;
+    expect(restoreImportedOnlineCollectionRemark(manualRemark, `手填：${name}`, [bill])).toBe(manualRemark);
+    expect(restoreImportedOnlineCollectionRemark(exportedRemark, remark, [{ ...bill, counterpartyType: 'OTHER' }])).toBe(exportedRemark);
+  });
+
+  it('导入时只还原未编辑的姓名占位，保留修改的备注文本', () => {
+    const lead = '【应收账单】2027-02-24收取';
+    const maskedName = maskPersonName(name);
+    const remark = `${lead}${name}99.70元,已核对`;
+    const editedRemark = `${lead}${maskedName}99.70元,二次核对；${maskedName}`;
+    expect(restoreImportedOnlineCollectionRemark(editedRemark, remark, [bill])).toBe(
+      `${lead}${name}99.70元,二次核对；${maskedName}`,
+    );
+    expect(restoreImportedOnlineCollectionRemark(`${lead}${maskedName}99.70元,已核对`, remark, [bill])).toBeNull();
+    const editedName = `${lead}${maskedName}乙99.70元,已核对`;
+    expect(restoreImportedOnlineCollectionRemark(editedName, remark, [bill])).toBe(editedName);
+  });
+
+  it.each(['original', 'masked'] as const)('搜索可见服务费和编辑文字，排除首句及尾文隐藏姓名（%s）', (storedName) => {
+    const searchBill = { ...bill, counterpartyName: 'Alice (Chen)' };
+    const fullName = searchBill.counterpartyName;
+    const leadName = storedName === 'masked' ? maskPersonName(fullName) : fullName;
+    const feeText = '信息技术服务费（商户）';
+    const remark = `【应收账单】2027-02-24收取${leadName}99.70元,1:【${feeText}】-0.30元;已核对：${fullName.toUpperCase()}已确认`;
+    const restricted = actorWithNamePermissions(false, false);
+    const matches = (keyword: string) =>
+      matchesRestrictedOnlineCollectionRemark(remark, keyword.toLowerCase(), restricted, tenant, [searchBill]);
+    expect(matches(feeText)).toBe(true);
+    expect(matches('已核对')).toBe(true);
+    expect(matches('已确认')).toBe(true);
+    expect(matches(fullName)).toBe(false);
+    expect(matches(`${fullName}已确认`)).toBe(false);
+    expect(matches('已核对：已确认')).toBe(false);
+  });
+
+  it('系统备注无法核对关联姓名位置时不补充匹配', () => {
+    const remark = '【应收账单】2027-02-24收取另一人99.70元,1:【信息技术服务费（商户）】-0.30元;';
+    const restricted = actorWithNamePermissions(false, false);
+    expect(matchesRestrictedOnlineCollectionRemark(remark, '信息技术服务费（商户）', restricted, tenant, [bill])).toBe(false);
+    expect(matchesRestrictedOnlineCollectionRemark(remark, '信息技术服务费（商户）', restricted, tenant, [])).toBe(false);
   });
 });

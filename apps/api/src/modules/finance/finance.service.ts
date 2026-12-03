@@ -54,6 +54,7 @@ import {
   financeBillNameSearchScope,
   financeBillNameSelect,
   loadFinanceRedactionActor,
+  matchesRestrictedOnlineCollectionRemark,
   ONLINE_COLLECTION_REMARK_PREFIX,
   redactBillAmount,
   redactBillAmounts,
@@ -536,8 +537,8 @@ export class FinanceService {
     });
     const searchText = keyword.toLowerCase();
     const projectedMatches = candidates.flatMap(({ remark, allocations, ...flow }) => {
-      const display = redactOnlineCollectionRemark(remark, actor, tenant, allocations.map(({ bill }) => bill));
-      return display !== remark && display?.toLowerCase().includes(searchText) ? [flow] : [];
+      const bills = allocations.map(({ bill }) => bill);
+      return matchesRestrictedOnlineCollectionRemark(remark, searchText, actor, tenant, bills) ? [flow] : [];
     });
     return { where: directWhere, projectedMatches };
   }

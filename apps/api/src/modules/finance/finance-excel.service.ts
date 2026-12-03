@@ -19,12 +19,12 @@ import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
   financeBillNameSearchScope,
-  isUnchangedMaskedOnlineCollectionRemark,
   loadFinanceRedactionActor,
   ONLINE_COLLECTION_REMARK_PREFIX,
   redactFinanceBillName,
   redactOnlineCollectionRemark,
   resolveFinanceBillAmountVisible,
+  restoreImportedOnlineCollectionRemark,
 } from './finance-bill-redaction';
 
 export const QFT_BILLS_SUMMARY_HEADERS = [
@@ -911,7 +911,7 @@ export class FinanceExcelService {
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       for (const { values } of rows) {
         const serial = (values['财务流水号'] || '').trim();
-        const remark = (values['备注'] || '').trim();
+        let remark = (values['备注'] || '').trim();
         if (!serial || serial.startsWith('示例：')) continue;
         totalRows += 1;
 
@@ -928,9 +928,9 @@ export class FinanceExcelService {
             where: { flowId: existing.id },
             select: { bill: { select: { counterpartyType: true, counterpartyName: true } } },
           });
-          if (isUnchangedMaskedOnlineCollectionRemark(remark, existing.remark, allocations.map(({ bill }) => bill))) {
-            continue;
-          }
+          const restored = restoreImportedOnlineCollectionRemark(remark, existing.remark, allocations.map(({ bill }) => bill));
+          if (restored === null) continue;
+          remark = restored;
         }
         await tx.financeFlowRecord.update({
           where: { id: existing.id },

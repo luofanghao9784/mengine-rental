@@ -453,7 +453,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
-  it('未出纳流水按可见系统备注计入列表和收入，两种原样导回的报表都保留原备注', async () => {
+  it('两种报表导回都保留系统备注真名，流水列表和合计按可见备注匹配', async () => {
     const visibleToken = users.get('visible')!.token;
     const hiddenToken = users.get('hidden')!.token;
     const wholeNameToken = users.get('roomSalesman')!.token;
@@ -469,8 +469,9 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const stored = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
       const feeText = '信息技术服务费（商户）';
       const path = '/finance/flows';
-      const filters = `?cashierStatus=PENDING&storeId=${ledgerStoreId}`;
-      const search = (keyword: string) => `${filters}&keyword=${encodeURIComponent(keyword)}`;
+      const storeFilter = `?storeId=${ledgerStoreId}`;
+      const filters = `${storeFilter}&cashierStatus=PENDING&natureCode=NORMAL`;
+      const search = (keyword: string, query = filters) => `${query}&keyword=${encodeURIComponent(keyword)}`;
       expect(stored.remark).toContain(`收取${name}99.70元,`);
       expect(stored.remark).toContain(feeText);
       const displayedRemark = stored.remark!.replace(name, maskPersonName(name));
@@ -505,6 +506,74 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       }
       const saved = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
       expect(saved).toMatchObject({ remark: stored.remark, version: stored.version });
+
+      const appendExportedRemark = async (
+        token: string, viewMode: string, serialNumber: string, expectedRemark: string, suffix: string,
+      ) => {
+        const rows = await exportRows(token, `${path}/export${filters}&viewMode=${viewMode}`);
+        const row = rows.find((row) => row.财务流水号 === serialNumber);
+        expect(row).toMatchObject({ 备注: expectedRemark });
+        const workbook = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, 备注: row!.备注 + suffix }]));
+        const imported = await request(token, `${path}/import-remarks`, 'POST', {
+          fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
+        });
+        expect(imported.statusCode, imported.body).toBe(200);
+        expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 1, notFoundSerials: [] });
+      };
+
+      let revisedRemark = stored.remark!;
+      for (const viewMode of ['summary', 'items']) {
+        const exportedRemark = revisedRemark.replace(name, maskPersonName(name));
+        await appendExportedRemark(hiddenToken, viewMode, stored.serialNumber, exportedRemark, '已核对');
+        revisedRemark += '已核对';
+        const storedAfterEdit = await prisma!.withTenant(companyId, (tx) =>
+          tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
+        expect(storedAfterEdit.remark).toBe(revisedRemark);
+        expect(await read(visibleToken, path + search(stored.serialNumber))).toMatchObject([{ id: flowId, remark: revisedRemark }]);
+        const editedRow = { ...expectedRow, remark: revisedRemark.replace(name, maskPersonName(name)) };
+        expect(await read(hiddenToken, path + search(stored.serialNumber))).toMatchObject([editedRow]);
+        expect(await read(hiddenToken, path + search(feeText))).toMatchObject([editedRow]);
+        expect(await read(hiddenToken, path + search(feeText, storeFilter))).toMatchObject([editedRow]);
+        expect(await read(hiddenToken, `${path}/summary${search(feeText)}`)).toMatchObject({
+          totalCount: 1, incomeTotal: '99.70', expenseTotal: '0.00', balance: '99.70',
+        });
+      }
+
+      const confirmName = `${label} Confirmed Ledger Name`;
+      const { flowId: confirmedId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: confirmName, online: true });
+      const confirmed = await prisma!.withTenant(companyId, (tx) =>
+        tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
+      const confirmation = `${confirmName}已确认`;
+      await appendExportedRemark(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmation);
+      expect(await read(visibleToken, path + search(confirmName))).toMatchObject([
+        { id: confirmedId, remark: confirmed.remark + confirmation },
+      ]);
+      expect(await read(hiddenToken, path + search(confirmed.serialNumber))).toMatchObject([{ id: confirmedId, tradeAmount: '99.70' }]);
+      expect(await read(hiddenToken, path + search(confirmName, storeFilter))).toEqual([]);
+      expect(await read(hiddenToken, path + search(confirmName))).toEqual([]);
+      expect(await read(hiddenToken, `${path}/summary${search(confirmName)}`)).toMatchObject({
+        totalCount: 0, incomeTotal: '0.00', expenseTotal: '0.00', balance: '0.00',
+      });
+
+      // 冲正页也包含已冲正的原流水，原备注和分摊仍在原流水上。
+      await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.updateMany({
+        where: { id: { in: [flowId, confirmedId] } }, data: { isReversed: true },
+      }));
+      const reversalFilters = `${storeFilter}&natureCode=REVERSAL`;
+      const reversedRows = await read(hiddenToken, path + search(feeText, reversalFilters));
+      expect(reversedRows).toHaveLength(2);
+      expect(reversedRows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: flowId, tradeAmount: '99.70' }),
+        expect.objectContaining({ id: confirmedId, tradeAmount: '99.70' }),
+      ]));
+      expect(await read(hiddenToken, `${path}/summary${search(feeText, reversalFilters)}`)).toMatchObject({
+        totalCount: 2, incomeTotal: '199.40', expenseTotal: '0.00', balance: '199.40',
+      });
+      expect(await read(hiddenToken, path + search(confirmName, reversalFilters))).toEqual([]);
+      expect(await read(hiddenToken, `${path}/summary${search(confirmName, reversalFilters)}`)).toMatchObject({
+        totalCount: 0, incomeTotal: '0.00', expenseTotal: '0.00', balance: '0.00',
+      });
     } finally {
       for (const token of tokens) await switchStore(token, storeId);
     }
