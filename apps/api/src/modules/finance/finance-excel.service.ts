@@ -13,6 +13,7 @@ import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { overdueBillWhere } from './bill-balance';
 import { FinanceService } from './finance.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
@@ -254,7 +255,7 @@ export class FinanceExcelService {
     const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '').slice(0, 14);
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const quickWhere: Prisma.FinanceBillWhereInput = {};
+      let quickWhere: Prisma.FinanceBillWhereInput = {};
       if (query.quickFilter === 'UNSETTLED') {
         quickWhere.billStatus = { in: ['PENDING', 'PARTIAL', 'OVERDUE'] };
       } else if (query.quickFilter === 'RECEIVABLE') {
@@ -274,7 +275,7 @@ export class FinanceExcelService {
         quickWhere.tradeDirection = 'PAYABLE';
         quickWhere.billStatus = 'SETTLED';
       } else if (query.quickFilter === 'OVERDUE') {
-        quickWhere.OR = [{ billStatus: 'OVERDUE' }, { isOverdue: true }];
+        quickWhere = overdueBillWhere;
       }
 
       const actor = await loadFinanceRedactionActor(tx, tenant);

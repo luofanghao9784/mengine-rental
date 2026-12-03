@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import { AUTH_CODES, type SwitchWorkContextRequest, type WorkContextOptionsDto } from '@mengine/contracts';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, type TenantCheckoutSettlementLine } from '@mengine/domain-rules';
+import { addMoney, encryptPii, hashPassword, hmacBlindIndex, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, shanghaiContractToday, subMoney, type TenantCheckoutSettlementLine } from '@mengine/domain-rules';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -868,6 +868,9 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         const flowIds = { in: flows.map(({ id }) => id) };
         const fixtureEntityIds = { in: [...roomIds.in, ...contractIds.in, ...billIds.in, ...approvalIds.in, ...flowIds.in] };
         await tx.domainOutboxEvent.deleteMany({ where: { aggregateId: fixtureEntityIds } });
+        await tx.auditTodoAlert.deleteMany({
+          where: { entityType: 'FinanceFlowRecord', entityId: flowIds, alertType: 'FLOW_REVERSED' },
+        });
         await tx.financeFlowRecord.deleteMany({ where: { reversedFromFlowId: flowIds } });
         await tx.financeFlowRecord.deleteMany({ where: { id: flowIds } });
         await tx.financeFlowAllocation.deleteMany({ where: { billId: billIds } });
@@ -1921,6 +1924,693 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       }
     }
 
+    async function checkoutExportRows(route: string) {
+      const response = await app.inject({
+        method: 'GET', url: `/api/v1/finance/${route}`, headers: { authorization: `Bearer ${adminToken}` },
+      });
+      expect(response.statusCode).toBe(200);
+      const book = XLSX.read(response.rawPayload, { type: 'buffer' });
+      return XLSX.utils.sheet_to_json<Record<string, string>>(book.Sheets[book.SheetNames[0]!]!, { raw: false });
+    }
+
+    it.each(['单笔', '批量'] as const)('退房并入抵券后 90 元欠租，%s核销只生成一份 90 元流水', async (entry) => {
+      const settlement = await approveDepositCheckout(`ISSUE220-${entry === '单笔' ? 'SINGLE' : 'BATCH'}`, '0.00', '-90.00');
+      const rent = await loadFirstRentBill(settlement.contractId!);
+      expect(rent).toMatchObject({ billStatus: 'SETTLED', deletedAt: null });
+      expect(rent.debtAmount.toFixed(2)).toBe('0.00');
+      expect(rent.realAmount.toFixed(2)).toBe('0.00');
+      expect(rent.items.map((item) => item.couponMoney.toFixed(2))).toEqual(['10.00']);
+
+      const keyword = encodeURIComponent(settlement.counterpartyName);
+      const bills = await request('GET', `/finance/bills?keyword=${keyword}&quickFilter=PENDING_RECV`);
+      expect(bills.status).toBe(200);
+      expect(bills.body.data).toMatchObject([{ id: settlement.id, debtAmount: '90.00' }]);
+      const summary = await request('GET', `/finance/bills/balance-summary?keyword=${keyword}`);
+      expect(summary.status).toBe(200);
+      expect(summary.body.data.income).toMatchObject({ pendingRecv: '90.00', receivable: '190.00' });
+      for (const filter of ['ALL', 'UNPAID', 'SETTLED', 'BAD_DEBT']) {
+        const records = await request('GET', `/finance/arrears-records?keyword=${keyword}&repaymentFilter=${filter}`);
+        expect(records.status).toBe(200);
+        const includesDebt = filter === 'ALL' || filter === 'UNPAID';
+        expect(records.body.data.summary.unpaidDebtTotal).toBe(includesDebt ? '90.00' : '0.00');
+        expect(records.body.data.items.filter((item: { id: string }) => item.id === rent.id || item.id === settlement.id))
+          .toMatchObject(includesDebt ? [{ id: settlement.id, debtAmount: '90.00' }] : []);
+      }
+      const legacyArrears = await request('GET', '/finance/arrears?counterpartyType=TENANT');
+      expect(legacyArrears.status).toBe(200);
+      expect(legacyArrears.body.data.items.filter((item: { contractId: string }) => item.contractId === settlement.contractId))
+        .toMatchObject([{ id: settlement.id, debtAmount: '90.00' }]);
+
+      if (entry === '单笔') {
+        for (const category of ['US_TO_OTHER', 'INTER_BRANCH']) {
+          const records = await request('GET', `/finance/arrears-records?keyword=${keyword}&category=${category}`);
+          expect(records.status).toBe(200);
+          expect(records.body.data).toMatchObject({ summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] });
+        }
+        for (const viewMode of ['summary', 'items']) {
+          const rows = await checkoutExportRows(`bills/export?keyword=${keyword}&quickFilter=PENDING_RECV&viewMode=${viewMode}`);
+          expect(rows.length).toBeGreaterThan(0);
+          expect([...new Set(rows.map((row) => row['账单编号']))]).toEqual([settlement.billCode]);
+        }
+        const rows = await checkoutExportRows(`arrears-records/export?keyword=${keyword}&repaymentFilter=UNPAID`);
+        expect(rows).toMatchObject([{ 姓名: settlement.counterpartyName, 剩余欠款: '90.00' }]);
+        const legacyRows = await checkoutExportRows('arrears/export?counterpartyType=TENANT');
+        expect(legacyRows.filter((row) => row['欠款人姓名'] === settlement.counterpartyName).map((row) => row['账单编号']))
+          .toEqual([settlement.billCode]);
+      }
+
+      const original = await request('POST', `/finance/bills/${rent.id}/settle`, {
+        ...payment, tradeAmount: '90.00', version: rent.version,
+      });
+      expect(original.status).toBe(409);
+      expect(original.body.error.code).toBe('STATE_TRANSITION_INVALID');
+      const tenant = await resolveTenantFromBearer(prisma, `Bearer ${adminToken}`, randomUUID());
+      expect(tenant).not.toBeNull();
+      await expect(app.get(FinanceService).markBillReceivedWithoutFlow(tenant!, rent.id, '90.00'))
+        .rejects.toMatchObject({ status: 409 });
+
+      let flowId: string;
+      if (entry === '批量') {
+        const result = await request('POST', '/finance/bills/batch-settle', {
+          billIds: [rent.id, settlement.id], paymentMethodCode: 'cash', transactionAt: payment.transactionAt,
+        });
+        expect(result.status).toBe(200);
+        expect(result.body.data.settledCount).toBe(1);
+        expect(result.body.data.generatedFlowIds).toHaveLength(1);
+        [flowId] = result.body.data.generatedFlowIds;
+      } else {
+        const result = await request('POST', `/finance/bills/${settlement.id}/settle`, {
+          ...payment, tradeAmount: '90.00', version: settlement.version,
+        });
+        expect(result.status).toBe(200);
+        flowId = result.body.data.id;
+      }
+      const flow = await prisma.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
+      expect(flow.tradeAmount.toFixed(2)).toBe('90.00');
+      expect((await loadBillWithItems(rent.id)).flowAllocations).toEqual([]);
+      expect((await loadBillWithItems(settlement.id)).realAmount.toFixed(2)).toBe('90.00');
+      const remaining = await request('GET', `/finance/arrears-records?keyword=${keyword}&repaymentFilter=UNPAID`);
+      expect(remaining.status).toBe(200);
+      expect(remaining.body.data).toMatchObject({ summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] });
+    });
+
+    it('多期欠租并入同一退房单，保留原单实收、代金券、旧流水与逐期审计', async () => {
+      const room = await createCouponRoom('ISSUE220-MULTI');
+      const name = `测试-勿用 多期退房 ${tag}`;
+      const contract = await registerAndSignCouponTenant(room.id, name, {
+        leaseEndtime: '2027-01-31', limitYear: 0, limitMonth: 3, generateAllStageBills: true,
+      });
+      const originals = await prisma.withTenant(companyId, (tx) => tx.financeBill.findMany({
+        where: { contractId: contract.id, sourceType: 'CONTRACT_CYCLE' },
+        orderBy: { billPeriodStart: 'asc' },
+      }));
+      expect(originals.map((bill) => bill.billTerm)).toEqual(['1/3期', '2/3期', '3/3期']);
+      const [first, second, future] = originals;
+      const receipt = await request('POST', `/finance/bills/${first.id}/settle`, { ...payment, version: first.version });
+      expect(receipt.status).toBe(200);
+      expect((await decide(await approveCouponForBill(room.id, first.id, '测试-勿用 多期现金券'))).status).toBe(200);
+      await prisma.withTenant(companyId, (tx) => tx.financeBill.update({
+        where: { id: second.id }, data: { billStatus: 'OVERDUE', isOverdue: true, overdueDays: 4 },
+      }));
+      const before = await loadBillWithItems(first.id);
+      expect(before.debtAmount.toFixed(2)).toBe('60.00');
+      const route = `/contracts/${contract.id}`;
+      const date = '2026-12-31';
+      const trial = await checkoutTrial(route, date);
+      expect(trial.settlement.deductLines).toMatchObject([{ key: 'unpaid_debt', amount: '160.00' }]);
+      const checkout = await submitTrial(route, date, contract.version, name, trial);
+      expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+
+      const settlement = await prisma.withTenant(companyId, (tx) => tx.financeBill.findFirstOrThrow({
+        where: { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' },
+      }));
+      expect(settlement.debtAmount.toFixed(2)).toBe('160.00');
+      const saved = await loadBillWithItems(first.id);
+      expect(saved).toEqual({
+        ...before, billStatus: 'SETTLED', receivableAmount: before.receivableAmount.minus('60.00'),
+        debtAmount: before.debtAmount.minus('60.00'),
+        items: before.items.map((item, index) => ({
+          ...item, arrearsCarryMoney: item.arrearsCarryMoney.plus('60.00'), updatedAt: saved.items[index].updatedAt,
+        })),
+        version: before.version + 1, updatedAt: saved.updatedAt,
+      });
+      expect(saved.realAmount.toFixed(2)).toBe('30.00');
+      expect(saved.flowAllocations.map((allocation) => allocation.flowId)).toEqual([receipt.body.data.id]);
+      const flowRows = await checkoutExportRows('flows/export?viewMode=items&tradeDirection=RECEIVABLE');
+      expect(flowRows.filter((row) => row['财务流水号'] === receipt.body.data.serialNumber)
+        .map((row) => Number(row['实收金额']))).toEqual([30]);
+      expect((await loadBillWithItems(second.id)).debtAmount.toFixed(2)).toBe('0.00');
+      expect((await loadBillWithItems(future.id)).billStatus).toBe('CANCELLED');
+      const audits = await prisma.withTenant(companyId, (tx) => tx.financialAuditLog.findMany({
+        where: { entityId: { in: originals.map((bill) => bill.id) }, actionCode: 'BILL_DEBT_MERGED_INTO_CHECKOUT' },
+      }));
+      expect(audits).toHaveLength(2);
+      for (const [original, amount] of [[first, '-60.00'], [second, '-100.00']] as const) {
+        const audit = audits.find((row) => row.entityId === original.id);
+        expect(audit?.deltaAmount?.toFixed(2)).toBe(amount);
+        expect(audit?.afterState).toMatchObject({ contractId: contract.id, settlementBillId: settlement.id, billStatus: 'SETTLED' });
+      }
+      const keyword = encodeURIComponent(name);
+      const overdue = await request('GET', `/finance/bills?keyword=${keyword}&quickFilter=OVERDUE`);
+      expect(overdue.status).toBe(200);
+      expect(overdue.body.data).toEqual([]);
+      expect(await checkoutExportRows(`bills/export?keyword=${keyword}&quickFilter=OVERDUE`)).toEqual([]);
+    });
+
+    async function reopenRentAfterCheckout(roomCode: string, name: string, date: string, transactionAt = `${date}T12:00:00.000Z`) {
+      const room = await createCouponRoom(roomCode);
+      const contract = await registerAndSignCouponTenant(room.id, name, {
+        leaseStarttime: `${date.slice(0, 7)}-01`, leaseEndtime: date, limitYear: 0, limitMonth: 1,
+      });
+      const original = await loadFirstRentBill(contract.id);
+      const originalRoute = `/finance/bills/${original.id}`;
+      const receipt = await request('POST', `${originalRoute}/settle`, {
+        ...payment, transactionAt, version: original.version,
+      });
+      expect(receipt.status).toBe(200);
+      expect(receipt.body.data.tradeAmount).toBe('30.00');
+
+      const route = `/contracts/${contract.id}`;
+      const trial = await checkoutTrial(route, date);
+      expect(trial.settlement).toMatchObject({
+        refundLines: [], deductLines: [{ key: 'unpaid_debt', amount: '70.00' }],
+      });
+      const checkout = await submitTrial(route, date, contract.version, name, trial);
+      expect(checkout.status).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+      const settlement = await prisma.withTenant(companyId, (tx) => tx.financeBill.findFirstOrThrow({
+        where: { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' },
+      }));
+      expect((await request('GET', originalRoute)).body.data).toMatchObject({
+        receivableAmount: '30.00', originalReceivableAmount: '100.00', realAmount: '30.00', debtAmount: '0.00',
+        items: [{ outstandingAmount: '0.00' }],
+      });
+
+      const flow = receipt.body.data;
+      const reversed = await request('POST', `/finance/flows/${flow.id}/reverse`, {
+        reverseReason: '测试-勿用 红冲退房前部分收款', version: flow.version,
+      });
+      expect(reversed.status, JSON.stringify(reversed.body)).toBe(200);
+      const reopened = await request('GET', originalRoute);
+      expect(reopened.status).toBe(200);
+      expect(reopened.body.data).toMatchObject({
+        billStatus: 'PENDING', receivableAmount: '30.00', originalReceivableAmount: '100.00',
+        realAmount: '0.00', debtAmount: '30.00',
+        items: [{ amount: '100.00', realAmount: '0.00', outstandingAmount: '30.00' }],
+        flows: [{ id: flow.id, allocatedAmount: '30.00', isReversed: true }],
+      });
+      expect(await loadBillWithItems(settlement.id)).toMatchObject({
+        realAmount: settlement.realAmount, debtAmount: original.debtAmount.minus('30.00'), version: settlement.version,
+      });
+      return { original, originalRoute, settlement, version: reopened.body.data.version as number };
+    }
+
+    it('退房结转 70 元后红冲原单 30 元，只重开原单的这 30 元', async () => {
+      const name = `测试-勿用 退房后红冲 ${tag}`;
+      const { originalRoute, settlement, version } = await reopenRentAfterCheckout('ISSUE220-REVERSAL', name, '2026-11-30');
+      const summary = await request('GET', `/finance/bills/balance-summary?keyword=${encodeURIComponent(name)}`);
+      expect(summary.status).toBe(200);
+      expect(summary.body.data.income).toMatchObject({ pendingRecv: '100.00', received: '0.00' });
+
+      const recollected = await request('POST', `${originalRoute}/settle`, {
+        ...payment, version,
+      });
+      expect(recollected.status).toBe(200);
+      expect(recollected.body.data.tradeAmount).toBe('30.00');
+      const remaining = await request('GET', `/finance/bills?quickFilter=PENDING_RECV&keyword=${encodeURIComponent(name)}`);
+      expect(remaining.status).toBe(200);
+      expect(remaining.body.data).toMatchObject([{ id: settlement.id, debtAmount: '70.00' }]);
+    });
+
+    it('退房结转后红冲 30 元，逾期列表、欠款统计和导出恢复原单，改期后欠款与工作台同步', async ({ onTestFinished }) => {
+      const room = await createCouponRoom('测试-勿用-ISSUE220-OVERDUE');
+      const name = `测试-勿用 逾期退房红冲 ${tag}`;
+      const today = shanghaiContractToday(new Date());
+      const date = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 0)).toISOString().slice(0, 10);
+      const dueDate = `${date.slice(0, 7)}-01`;
+      const contract = await registerAndSignCouponTenant(room.id, name, {
+        leaseStarttime: dueDate, leaseEndtime: date, limitYear: 0, limitMonth: 1, advanceDay: 0,
+      });
+      const original = await loadFirstRentBill(contract.id);
+      expect(original.tradeDate.toISOString().slice(0, 10)).toBe(dueDate);
+      await prisma.withTenant(companyId, (tx) => tx.financeBill.update({
+        where: { id: original.id }, data: { isOverdue: true, overdueDays: 1, billStatus: 'OVERDUE' },
+      }));
+      const billRoute = `/finance/bills/${original.id}`;
+      const receipt = await request('POST', `${billRoute}/settle`, {
+        ...payment, transactionAt: `${date}T12:00:00.000Z`, version: original.version,
+      });
+      expect(receipt.status).toBe(200);
+
+      const contractRoute = `/contracts/${contract.id}`;
+      const trial = await checkoutTrial(contractRoute, date);
+      expect(trial.settlement.deductLines).toMatchObject([{ key: 'unpaid_debt', amount: '70.00' }]);
+      const checkout = await submitTrial(contractRoute, date, contract.version, name, trial);
+      expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+
+      const keyword = encodeURIComponent(original.billCode);
+      const overdueQuery = `keyword=${keyword}&quickFilter=OVERDUE`;
+      const arrearsQuery = `keyword=${keyword}&repaymentFilter=UNPAID`;
+      const legacyRoute = '/finance/arrears?counterpartyType=TENANT';
+      const workbenchRoute = '/workbench/overview?role=finance';
+      // 工作台基准和两次编辑使用同一个上海日历日，即使用例恰好跨过午夜。
+      vi.useFakeTimers({ toFake: ['Date'] });
+      onTestFinished(() => { vi.useRealTimers(); });
+      const [closed, beforeArrears, beforeLegacy, beforeDashboard, beforeWorkbench] = await Promise.all([
+        request('GET', `/finance/bills?${overdueQuery}`),
+        request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=OVERDUE`),
+        request('GET', legacyRoute),
+        request('GET', '/reports/dashboard'),
+        request('GET', workbenchRoute),
+      ]);
+      for (const response of [closed, beforeArrears, beforeLegacy, beforeDashboard]) expect(response.status).toBe(200);
+      expect(beforeWorkbench.status).toBe(200);
+      const otherOverdueDebt = beforeWorkbench.body.data.kpis.overdueTenantDebtAmount;
+      expect(closed.body.data).toEqual([]);
+      expect(beforeArrears.body.data).toMatchObject({ summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] });
+
+      const flow = receipt.body.data;
+      const reversed = await request('POST', `/finance/flows/${flow.id}/reverse`, {
+        reverseReason: '测试-勿用 红冲逾期原单的部分收款', version: flow.version,
+      });
+      expect(reversed.status, JSON.stringify(reversed.body)).toBe(200);
+      const overdueDays = (shanghaiContractToday(new Date(reversed.body.data.transactionAt)).getTime() -
+        original.tradeDate.getTime()) / 86_400_000;
+      expect(overdueDays).toBeGreaterThan(15);
+      const reopened = { id: original.id, tradeDate: dueDate, debtAmount: '30.00', isOverdue: true, overdueDays };
+      const [list, balance, arrears, notOverdue, legacy, dashboard] = await Promise.all([
+        request('GET', `/finance/bills?${overdueQuery}`),
+        request('GET', `/finance/bills/balance-summary?${overdueQuery}`),
+        request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=OVERDUE`),
+        request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=NOT_OVERDUE`),
+        request('GET', legacyRoute),
+        request('GET', '/reports/dashboard'),
+      ]);
+      for (const response of [list, balance, arrears, notOverdue, legacy, dashboard]) expect(response.status).toBe(200);
+      expect(list.body.data).toMatchObject([reopened]);
+      expect(balance.body.data.income.pendingRecv).toBe('30.00');
+      expect(arrears.body.data).toMatchObject({ summary: { totalCount: 1, unpaidDebtTotal: '30.00' }, items: [reopened] });
+      expect(notOverdue.body.data).toMatchObject({ summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] });
+      expect(legacy.body.data.items).toContainEqual(expect.objectContaining(reopened));
+      expect(dashboard.body.data.financeSummary.overdueBuckets.d15plus)
+        .toBe(beforeDashboard.body.data.financeSummary.overdueBuckets.d15plus + 1);
+      expect(legacy.body.data.summary.overdueBuckets.d15plus).toBe(beforeLegacy.body.data.summary.overdueBuckets.d15plus + 1);
+
+      for (const viewMode of ['summary', 'items']) {
+        const rows = await checkoutExportRows(`bills/export?${overdueQuery}&viewMode=${viewMode}`);
+        expect(rows).toMatchObject([{ 账单编号: original.billCode, 应收付金额: viewMode === 'summary' ? '30.00' : '100.00' }]);
+        if (viewMode === 'items') expect(rows[0]['是否逾期']).toBe('是');
+      }
+      const arrearsRows = await checkoutExportRows(`arrears-records/export?${arrearsQuery}&overdueTerm=OVERDUE`);
+      expect(arrearsRows).toMatchObject([{ 姓名: name, 剩余欠款: '30.00' }]);
+      const legacyRows = await checkoutExportRows('arrears/export?counterpartyType=TENANT');
+      const exported = legacyRows.find((row) => row['账单编号'] === original.billCode);
+      expect(Number(exported?.['逾期天数'])).toBe(overdueDays);
+      expect(Number(exported?.['待结欠款'])).toBe(30);
+
+      const readEditedDebt = async () => {
+        const [overdue, current, workbench] = await Promise.all([
+          request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=OVERDUE`),
+          request('GET', `/finance/arrears-records?${arrearsQuery}&overdueTerm=NOT_OVERDUE`),
+          request('GET', workbenchRoute),
+        ]);
+        for (const response of [overdue, current, workbench]) expect(response.status).toBe(200);
+        return {
+          overdue: overdue.body.data,
+          current: current.body.data,
+          tenantOverdueDebt: workbench.body.data.kpis.overdueTenantDebtAmount,
+          reminders: workbench.body.data.financeAnalytics.reminderLists.overdueTenant.filter(
+            (row: { id: string }) => row.id === original.id,
+          ),
+        };
+      };
+      const editDay = shanghaiContractToday(new Date());
+      const todayStr = editDay.toISOString().slice(0, 10);
+      const dueToday = await request('PATCH', billRoute, {
+        receivableAmount: '30.00', tradeDate: todayStr, version: list.body.data[0].version,
+      });
+      expect(dueToday.status).toBe(200);
+      const noDebt = { summary: { totalCount: 0, unpaidDebtTotal: '0.00' }, items: [] };
+      const thirtyYuan = { totalCount: 1, unpaidDebtTotal: '30.00' };
+      expect(await readEditedDebt()).toMatchObject({
+        overdue: noDebt,
+        current: { summary: thirtyYuan, items: [{ ...reopened, tradeDate: todayStr, isOverdue: false, overdueDays: 0 }] },
+        tenantOverdueDebt: otherOverdueDebt,
+        reminders: [],
+      });
+
+      const yesterday = new Date(editDay.getTime() - 86_400_000).toISOString().slice(0, 10);
+      const pastDue = await request('PATCH', billRoute, { tradeDate: yesterday, version: dueToday.body.data.version });
+      expect(pastDue.status).toBe(200);
+      expect(await readEditedDebt()).toMatchObject({
+        overdue: { summary: thirtyYuan, items: [{ ...reopened, tradeDate: yesterday, overdueDays: 1 }] },
+        current: noDebt,
+        tenantOverdueDebt: addMoney(otherOverdueDebt, '30.00'),
+        reminders: [{ id: original.id, amount: '30.00', tradeDate: yesterday, overdueDays: 1 }],
+      });
+
+      expect((await request('POST', `${billRoute}/settle`, {
+        ...payment, version: pastDue.body.data.version,
+      })).status).toBe(200);
+      const collected = await request('GET', `/finance/bills?${overdueQuery}`);
+      expect(collected.status).toBe(200);
+      expect(collected.body.data).toEqual([]);
+      const remaining = await request('GET', `/finance/bills?quickFilter=PENDING_RECV&keyword=${encodeURIComponent(name)}`);
+      expect(remaining.status).toBe(200);
+      expect(remaining.body.data).toMatchObject([{ sourceType: 'CHECKOUT_SETTLEMENT', debtAmount: '70.00' }]);
+    });
+
+    it.each([['核销', '改价'], ['改价', '核销']] as const)(
+      '红冲重开的原单昨天到期，今天先%s再%s结清后，已还完统计和导出仍记逾期 1 天',
+      async (first, second) => {
+        const today = shanghaiContractToday(new Date());
+        const checkoutDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 0)).toISOString().slice(0, 10);
+        const name = `测试-勿用 逾期先${first} ${tag}`;
+        const { original, originalRoute, settlement, version } = await reopenRentAfterCheckout(
+          `测试-勿用-220-先${first}`, name, checkoutDate,
+        );
+        const restorePolicy = await allowBillPriceChanges();
+        const now = new Date();
+        const yesterday = new Date(shanghaiContractToday(now).getTime() - 86_400_000).toISOString().slice(0, 10);
+        try {
+          vi.useFakeTimers({ toFake: ['Date'], now });
+          const pastDue = await request('PATCH', originalRoute, { tradeDate: yesterday, version });
+          expect(pastDue.status).toBe(200);
+          expect(pastDue.body.data).toMatchObject({ debtAmount: '30.00', isOverdue: true, overdueDays: 1 });
+          for (const step of [first, second]) {
+            const bill = await loadBillWithItems(original.id);
+            const result = step === '核销'
+              ? await request('POST', `${originalRoute}/settle`, {
+                  ...payment, tradeAmount: '10.00', transactionAt: now.toISOString(), version: bill.version,
+                })
+              : await request('PATCH', originalRoute, { receivableAmount: '10.00', tradeDate: yesterday, version: bill.version });
+            expect(result.status, JSON.stringify(result.body)).toBe(200);
+          }
+        } finally {
+          vi.useRealTimers();
+          await restorePolicy();
+        }
+
+        const keyword = `keyword=${encodeURIComponent(original.billCode)}`;
+        const arrearsQuery = `${keyword}&repaymentFilter=SETTLED&overdueTerm=OVERDUE`;
+        const records = await request('GET', `/finance/arrears-records?${arrearsQuery}`);
+        expect(records.status).toBe(200);
+        expect(records.body.data).toMatchObject({
+          summary: { totalCount: 1, unpaidDebtTotal: '0.00' },
+          items: [{
+            id: original.id, tradeDate: yesterday, repaymentStatus: 'SETTLED', isOverdue: true, overdueDays: 1,
+            receivableAmount: '10.00', realAmount: '10.00', debtAmount: '0.00',
+          }],
+        });
+        expect(await checkoutExportRows(`arrears-records/export?${arrearsQuery}`)).toMatchObject([{
+          姓名: name, 欠款时间: yesterday, 欠款总金额: '10.00', 剩余欠款: '0.00', 还款状态: '已还完',
+        }]);
+        expect(await checkoutExportRows(`bills/export?${keyword}&viewMode=items`)).toMatchObject([{
+          账单编号: original.billCode, 是否逾期: '是', 实收金额: '10.00', 欠款抵扣: '70.00',
+        }]);
+        const currentOverdue = await request('GET', `/finance/bills?${keyword}&quickFilter=OVERDUE`);
+        expect(currentOverdue.status).toBe(200);
+        expect(currentOverdue.body.data).toEqual([]);
+        const remaining = await request('GET', `/finance/bills?keyword=${encodeURIComponent(name)}&quickFilter=PENDING_RECV`);
+        expect(remaining.status).toBe(200);
+        expect(remaining.body.data).toMatchObject([{
+          id: settlement.id, sourceType: 'CHECKOUT_SETTLEMENT', receivableAmount: '70.00', realAmount: '0.00', debtAmount: '70.00',
+        }]);
+      },
+    );
+
+    it.each([
+      { receiptDay: '今天', direction: '今天改昨天', late: true },
+      { receiptDay: '今天', direction: '昨天改今天', late: false },
+      // review 6160074280：分步改期时写入的编辑日逾期不能成为结清历史。
+      { receiptDay: '无', direction: '今天改昨天', late: false },
+      { receiptDay: '昨天', direction: '今天改昨天', late: false, omitUnchangedDate: true },
+    ])('结转原单末笔收款日为$receiptDay，应收日$direction并降价结清，一次与两次保存的历史相同', async ({
+      receiptDay, direction, late, omitUnchangedDate,
+    }) => {
+      const now = new Date();
+      const today = shanghaiContractToday(now);
+      const todayStr = today.toISOString().slice(0, 10);
+      const yesterday = new Date(today.getTime() - 86_400_000).toISOString().slice(0, 10);
+      const checkoutDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 0)).toISOString().slice(0, 10);
+      const dueYesterday = direction === '今天改昨天';
+      const due = dueYesterday ? yesterday : todayStr;
+      const hasReceipt = receiptDay !== '无';
+      const settledAmount = hasReceipt ? '10.00' : '0.00';
+      const startTime = receiptDay === '昨天' ? new Date(now.getTime() - 86_400_000) : now;
+      const name = `测试-勿用 ${direction} 收款日${receiptDay} ${tag}`;
+      // 原 30.00 的入账日曾误填为明天；红冲后这条分摊不再代表结清日。
+      const reversedReceiptAt = new Date(today.getTime() + 86_400_000).toISOString();
+
+      const saveAndRead = async (mode: '一次' | '两次') => {
+        const { original, originalRoute, settlement, version } = await reopenRentAfterCheckout(
+          `测试-勿用-${direction}-${receiptDay}-${mode}`, name, checkoutDate, reversedReceiptAt,
+        );
+        vi.useFakeTimers({ toFake: ['Date'], now: startTime });
+        try {
+          const start = await request('PATCH', originalRoute, { tradeDate: dueYesterday ? todayStr : yesterday, version });
+          expect(start.status).toBe(200);
+          expect(start.body.data).toMatchObject({ debtAmount: '30.00', isOverdue: !dueYesterday, overdueDays: dueYesterday ? 0 : 1 });
+          let editVersion = start.body.data.version;
+          if (hasReceipt) {
+            const receipt = await request('POST', `${originalRoute}/settle`, {
+              ...payment, tradeAmount: '10.00', transactionAt: startTime.toISOString(), version: editVersion,
+            });
+            expect(receipt.status).toBe(200);
+            editVersion = (await loadBillWithItems(original.id)).version;
+          }
+          vi.setSystemTime(now);
+          if (mode === '两次') {
+            const dateOnly = await request('PATCH', originalRoute, { tradeDate: due, version: editVersion });
+            expect(dateOnly.status).toBe(200);
+            expect(dateOnly.body.data).toMatchObject({
+              debtAmount: hasReceipt ? '20.00' : '30.00', isOverdue: dueYesterday, overdueDays: dueYesterday ? 1 : 0,
+            });
+            editVersion = dateOnly.body.data.version;
+          }
+          const saved = await request('PATCH', originalRoute, {
+            ...(mode === '两次' && omitUnchangedDate ? {} : { tradeDate: due }),
+            receivableAmount: settledAmount, version: editVersion,
+          });
+          expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+        } finally {
+          vi.useRealTimers();
+        }
+
+        const keyword = `keyword=${encodeURIComponent(original.billCode)}`;
+        const readBucket = async (term: 'OVERDUE' | 'NOT_OVERDUE') => {
+          const query = `${keyword}&repaymentFilter=SETTLED&overdueTerm=${term}`;
+          const records = await request('GET', `/finance/arrears-records?${query}`);
+          expect(records.status).toBe(200);
+          const included = late && term === 'OVERDUE';
+          expect(records.body.data.items).toMatchObject(included ? [{
+            id: original.id, tradeDate: due, repaymentStatus: 'SETTLED', isOverdue: true, overdueDays: 1,
+          }] : []);
+          const rows = await checkoutExportRows(`arrears-records/export?${query}`);
+          expect(rows).toMatchObject(included ? [{
+            姓名: name, 欠款时间: due, 欠款总金额: '10.00', 剩余欠款: '0.00', 还款状态: '已还完',
+          }] : []);
+          return records.body.data.summary;
+        };
+        const rows = await checkoutExportRows(`bills/export?${keyword}&viewMode=items`);
+        expect(rows).toMatchObject([{ 账单编号: original.billCode, 实收金额: settledAmount, 欠款抵扣: '70.00' }]);
+        const bill = await loadBillWithItems(original.id);
+        return {
+          tradeDate: bill.tradeDate.toISOString().slice(0, 10), status: bill.billStatus,
+          receivable: bill.receivableAmount.toFixed(2), received: bill.realAmount.toFixed(2), debt: bill.debtAmount.toFixed(2),
+          checkoutDebt: (await loadBillWithItems(settlement.id)).debtAmount.toFixed(2),
+          isOverdue: bill.isOverdue, days: bill.overdueDays, excelOverdue: rows[0]['是否逾期'],
+          overdue: await readBucket('OVERDUE'), notOverdue: await readBucket('NOT_OVERDUE'),
+        };
+      };
+
+      const restorePolicy = await allowBillPriceChanges();
+      try {
+        const separate = await saveAndRead('两次');
+        expect(separate).toEqual({
+          tradeDate: due, status: 'SETTLED', receivable: settledAmount, received: settledAmount, debt: '0.00', checkoutDebt: '70.00',
+          isOverdue: late, days: late ? 1 : 0, excelOverdue: late ? '是' : '否',
+          overdue: { totalCount: late ? 1 : 0, unpaidDebtTotal: '0.00' },
+          notOverdue: { totalCount: 0, unpaidDebtTotal: '0.00' },
+        });
+        expect(await saveAndRead('一次')).toEqual(separate);
+      } finally {
+        await restorePolicy();
+      }
+    });
+
+    it('同月结转 60 元后，各账单汇总和报表仍计入原单实收 30 元及已抵券 10 元', async () => {
+      const today = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+      }).format(new Date());
+      const month = today.slice(0, 7);
+      const startDate = `${month}-01`;
+      const endDate = new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 0)).toISOString().slice(0, 10);
+      const reportQuery = new URLSearchParams({ storeId: storeA, startDate, endDate });
+      const planRoute = 'plan?hasHousing=true';
+      const loadTotals = async () => {
+        const [plan, workbench, dashboard, report] = await Promise.all([
+          request('GET', `/finance/${planRoute}`),
+          request('GET', '/workbench/overview?role=finance'),
+          request('GET', '/reports/dashboard'),
+          request('GET', `/reports/summary?${reportQuery}`),
+        ]);
+        for (const response of [plan, workbench, dashboard, report]) expect(response.status).toBe(200);
+        return {
+          plan: plan.body.data.find((row: { month: string }) => row.month === month),
+          workbench: workbench.body.data.financeAnalytics.monthReceivable,
+          dashboard: dashboard.body.data.financeSummary,
+          report: report.body.data.financeSummary,
+        };
+      };
+      const before = await loadTotals();
+      const room = await createCouponRoom('ISSUE220-REPORTS');
+      const name = `测试-勿用 结转报表 ${tag}`;
+      const contract = await registerAndSignCouponTenant(room.id, name, {
+        leaseStarttime: startDate, leaseEndtime: endDate, limitYear: 0, limitMonth: 1, advanceDay: 0,
+      });
+      const bill = await loadFirstRentBill(contract.id);
+      expect(bill.tradeDate.toISOString().slice(0, 7)).toBe(month);
+      const receipt = await request('POST', `/finance/bills/${bill.id}/settle`, {
+        ...payment, transactionAt: `${startDate}T12:00:00.000Z`, version: bill.version,
+      });
+      expect(receipt.status).toBe(200);
+      expect((await decide(await approveCouponForBill(room.id, bill.id, '测试-勿用 报表十元券'))).status).toBe(200);
+      const route = `/contracts/${contract.id}`;
+      const trial = await checkoutTrial(route, endDate);
+      expect(trial.settlement).toMatchObject({
+        refundLines: [], deductLines: [{ key: 'unpaid_debt', amount: '60.00' }],
+      });
+      const checkout = await submitTrial(route, endDate, contract.version, name, trial);
+      expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+
+      const summary = await request('GET', `/finance/bills/balance-summary?keyword=${encodeURIComponent(name)}`);
+      expect(summary.status).toBe(200);
+      expect(summary.body.data.income).toMatchObject({
+        receivable: '90.00', received: '30.00', pendingRecv: '60.00', coupon: '10.00', offset: '10.00',
+      });
+      const roomDetail = await request('GET', `/qft-replica/rooms/${room.id}/detail-modal`);
+      expect(roomDetail.status).toBe(200);
+      expect(roomDetail.body.data.billToolbarSummary).toMatchObject({
+        totalReceivable: '90.00', received: '30.00', unreceived: '60.00', rent: '30.00',
+      });
+
+      const after = await loadTotals();
+      expect(subMoney(after.plan.receivableTotal, before.plan?.receivableTotal ?? '0.00')).toBe('90.00');
+      expect(subMoney(after.plan.settledReceivable, before.plan?.settledReceivable ?? '0.00')).toBe('30.00');
+      expect(subMoney(after.plan.openReceivable, before.plan?.openReceivable ?? '0.00')).toBe('60.00');
+      const planRows = await checkoutExportRows('plan/export?hasHousing=true');
+      const planRow = planRows.find((row) => row['账期月份'] === month)!;
+      expect([
+        Number(planRow['计划应收']), Number(planRow['已收金额']), Number(planRow['待收余额']),
+      ]).toEqual([Number(after.plan.receivableTotal), Number(after.plan.settledReceivable), Number(after.plan.openReceivable)]);
+      expect(subMoney(after.workbench.total, before.workbench.total)).toBe('90.00');
+      expect(subMoney(after.workbench.settled, before.workbench.settled)).toBe('30.00');
+      expect(subMoney(after.workbench.unsettled, before.workbench.unsettled)).toBe('60.00');
+      expect(subMoney(after.dashboard.settledReceivable, before.dashboard.settledReceivable)).toBe('30.00');
+      expect(subMoney(after.dashboard.openReceivableDebt, before.dashboard.openReceivableDebt)).toBe('60.00');
+      expect(subMoney(after.report.receivableTotal, before.report.receivableTotal)).toBe('90.00');
+      expect(subMoney(after.report.receivableSettled, before.report.receivableSettled)).toBe('30.00');
+      expect(subMoney(after.report.receivableDebt, before.report.receivableDebt)).toBe('60.00');
+    });
+
+    it('审批结转抵券后 90 元欠租，原单详情保留历史明细且单头与明细待收均为零', async () => {
+      const settlement = await approveDepositCheckout('ISSUE220-DETAIL', '0.00', '-90.00');
+      const original = await loadFirstRentBill(settlement.contractId!);
+      const detail = await request('GET', `/finance/bills/${original.id}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.data).toMatchObject({
+        billStatus: 'SETTLED', receivableAmount: '0.00', originalReceivableAmount: '90.00',
+        realAmount: '0.00', debtAmount: '0.00',
+        items: [{ level2Code: 'rent', amount: '90.00', realAmount: '0.00', couponMoney: '10.00', outstandingAmount: '0.00' }],
+        flows: [],
+      });
+      expect(settlement.debtAmount.toFixed(2)).toBe('90.00');
+      const settle = await request('POST', `/finance/bills/${original.id}/settle`, {
+        ...payment, tradeAmount: '90.00', version: original.version,
+      });
+      expect(settle.status).toBe(409);
+      expect(settle.body.error.code).toBe('STATE_TRANSITION_INVALID');
+    });
+
+    it('待审时原单可收款，旧欠款快照批准失败，驳回后可继续核销原单', async () => {
+      const room = await createCouponRoom('ISSUE220-REJECT');
+      const previousGates = await setContractGates({ tenantCheckout: true });
+      try {
+        const name = '测试-勿用 退房欠款待审变化';
+        const date = '2026-11-30';
+        const contract = await registerAndSignCouponTenant(room.id, name, { leaseEndtime: date, limitYear: 0, limitMonth: 1 });
+        const route = `/contracts/${contract.id}`;
+        const original = await loadFirstRentBill(contract.id);
+        const approvedWhere = { bizEntityId: contract.id, bizScene: 'TENANT_CHECKOUT' } as const;
+        const checkout = await submitTrial(route, date, contract.version, name, await checkoutTrial(route, date));
+        expect(checkout.status).toBe(200);
+        expect(checkout.body.data.contractStatus).toBe('CHECKING_OUT');
+        const approval = await prisma.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({ where: approvedWhere }));
+        const partial = await request('POST', `/finance/bills/${original.id}/settle`, { ...payment, version: original.version });
+        expect(partial.status).toBe(200);
+
+        const stale = await decide(approval.id);
+        expect(stale.status).toBe(409);
+        expect((await request('GET', `/approvals/${approval.id}`)).body.data).toMatchObject({ auditStatus: 'PENDING', version: 1, steps: [] });
+        const rejected = await decide(approval.id, 'REJECT');
+        expect(rejected.status).toBe(200);
+        expect((await request('GET', route)).body.data.contractStatus).toBe('ACTIVE');
+        expect(await prisma.withTenant(companyId, (tx) => tx.financeBill.count({
+          where: { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' },
+        }))).toBe(0);
+        const remaining = await loadBillWithItems(original.id);
+        expect(remaining.billStatus).toBe('PARTIAL');
+        expect(remaining.debtAmount.toFixed(2)).toBe('70.00');
+        const settled = await request('POST', `/finance/bills/${original.id}/settle`, {
+          ...payment, tradeAmount: '70.00', version: remaining.version,
+        });
+        expect(settled.status).toBe(200);
+        expect((await loadBillWithItems(original.id)).realAmount.toFixed(2)).toBe('100.00');
+      } finally {
+        await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
+          where: gateWhere, data: { rulePayload: previousGates },
+        }));
+      }
+    });
+
+    it('已收押金抵完同额欠租时没有新账单，原欠款仍完成结转', async () => {
+      const room = await createCouponRoom('ISSUE220-ZERO');
+      const name = '测试-勿用 押金抵完欠租';
+      const date = '2026-11-30';
+      const contract = await registerAndSignCouponTenant(room.id, name, {
+        leaseEndtime: date, limitYear: 0, limitMonth: 1, depositMoney: '100.00',
+      });
+      const deposit = await prisma.withTenant(companyId, (tx) => tx.financeBill.findFirstOrThrow({
+        where: { contractId: contract.id, sourceType: 'CONTRACT_CYCLE', billTerm: '押金' },
+      }));
+      const paymentResult = await request('POST', `/finance/bills/${deposit.id}/settle`, {
+        ...payment, transactionAt: `${date}T12:00:00.000Z`, tradeAmount: '100.00', version: deposit.version,
+      });
+      expect(paymentResult.status).toBe(200);
+      const rent = await loadFirstRentBill(contract.id);
+      const route = `/contracts/${contract.id}`;
+      const trial = await checkoutTrial(route, date);
+      expect(trial.settlement).toMatchObject({ netRefundOrCollect: '0.00', deductLines: [{ key: 'unpaid_debt', amount: '100.00' }] });
+      const checkout = await submitTrial(route, date, contract.version, name, trial);
+      expect(checkout.status).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+      expect(await prisma.withTenant(companyId, (tx) => tx.financeBill.count({
+        where: { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' },
+      }))).toBe(0);
+      const merged = await loadBillWithItems(rent.id);
+      expect(merged.billStatus).toBe('SETTLED');
+      expect(merged.debtAmount.toFixed(2)).toBe('0.00');
+      expect(merged.flowAllocations).toHaveLength(0);
+      const audit = await prisma.withTenant(companyId, (tx) => tx.financialAuditLog.findFirstOrThrow({
+        where: { entityId: rent.id, actionCode: 'BILL_DEBT_MERGED_INTO_CHECKOUT' },
+      }));
+      expect(audit.afterState).toMatchObject({ contractId: contract.id, settlementBillId: null });
+    });
+
     it.each([
       { code: 'EMPTY', refundAmount: null, net: '10.00' },
       { code: 'EDIT', refundAmount: '10.00', net: '-80.00' },
@@ -2106,6 +2796,7 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
     it('人工改过的欠款行保留经办人填写的金额', async () => {
       const room = await createCouponRoom('CHECKOUT-EDITED');
       const contract = await registerAndSignCouponTenant(room.id, '测试-勿用 手改欠款');
+      const original = await loadFirstRentBill(contract.id);
       const route = `/contracts/${contract.id}`;
       const date = '2026-11-30';
       const preview = await request('GET', `${route}/checkout-preview?actualCheckoutDate=${date}&checkoutNature=NORMAL`);
@@ -2125,6 +2816,18 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
       }));
       expect(bill.tradeDirection).toBe('RECEIVABLE');
       expect(bill.receivableAmount.toFixed(2)).toBe('75.00');
+      const remaining = await loadBillWithItems(original.id);
+      expect(remaining.billStatus).toBe('PENDING');
+      expect(remaining.debtAmount.toFixed(2)).toBe('25.00');
+      expect(remaining.items.map((item) => [item.amount.toFixed(2), item.arrearsCarryMoney.toFixed(2)])).toEqual([['100.00', '75.00']]);
+      const detail = await request('GET', `/finance/bills/${original.id}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.data.items).toMatchObject([{ outstandingAmount: '25.00' }]);
+      const settled = await request('POST', `/finance/bills/${original.id}/settle`, {
+        ...payment, tradeAmount: '25.00', version: remaining.version,
+      });
+      expect(settled.status).toBe(200);
+      expect((await loadBillWithItems(original.id)).realAmount.toFixed(2)).toBe('25.00');
     });
 
     it('退房待审期间不能批准现金券，退房通过后按未改动的 100 元欠款结算', async () => {
@@ -2192,7 +2895,15 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         expect(settlements[0].tradeDirection).toBe('RECEIVABLE');
         expect(settlements[0].receivableAmount.toFixed(2)).toBe('100.00');
         expect(settlements[0].debtAmount.toFixed(2)).toBe(before.debtAmount.toFixed(2));
-        expect(await loadBillWithItems(bill.id)).toEqual(before);
+        const merged = await loadBillWithItems(bill.id);
+        expect(merged).toEqual({
+          ...before, billStatus: 'SETTLED', receivableAmount: before.receivableAmount.minus('100.00'),
+          debtAmount: before.debtAmount.minus('100.00'),
+          items: before.items.map((item, index) => ({
+            ...item, arrearsCarryMoney: item.arrearsCarryMoney.plus('100.00'), updatedAt: merged.items[index].updatedAt,
+          })),
+          version: before.version + 1, updatedAt: merged.updatedAt,
+        });
       } finally {
         await prisma.withTenant(companyId, (tx) => tx.businessRuleConfig.update({
           where: gateWhere, data: { rulePayload: previousGates },
@@ -2212,6 +2923,8 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         actualCheckoutDate: checkoutDate,
         checkoutTypeCode: 'normal_expire',
         version: firstContract.version,
+        // 留下未结转的到期欠款，继续验证新租客签入后旧券不能抵扣仍待收的原单。
+        settlementDeductLines: [{ key: 'unpaid_debt', feeName: '欠款', amount: '0.00', manuallyEdited: true }],
       });
       expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
       expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
@@ -2250,6 +2963,83 @@ describe('审核 6110377534 后端根因修复集成验证（#1 #3 #4）', () =>
         where: policyWhere, data: { rulePayload: originalPolicy },
       }));
     }
+
+    it('退房结转后红冲重开的租金与门禁卡押金原单，改价后单头和明细待收同为 10 元', async () => {
+      const room = await createCouponRoom('测试-勿用-ISSUE220-PRICE');
+      const name = `测试-勿用 退房红冲后多明细改价 ${tag}`;
+      const date = '2026-11-30';
+      const contract = await registerAndSignCouponTenant(room.id, name, {
+        leaseEndtime: date, limitYear: 0, limitMonth: 1,
+        otherDeposits: [{ costName: '测试-勿用 门禁卡押金', costMethod: 1, costMoney: '20.00' }],
+      });
+      const original = await loadFirstRentBill(contract.id);
+      expect(original.receivableAmount.toFixed(2)).toBe('120.00');
+      const billRoute = `/finance/bills/${original.id}`;
+      const receipt = await request('POST', `${billRoute}/settle`, {
+        ...payment, tradeAmount: '50.00', transactionAt: `${date}T12:00:00.000Z`, version: original.version,
+      });
+      expect(receipt.status, JSON.stringify(receipt.body)).toBe(200);
+      const paid = await loadBillWithItems(original.id);
+      expect(Object.fromEntries(paid.items.map((item) => [item.level2Code, item.realAmount.toFixed(2)])))
+        .toEqual({ rent: '30.00', deposit: '20.00' });
+
+      const contractRoute = `/contracts/${contract.id}`;
+      const trial = await checkoutTrial(contractRoute, date);
+      expect(trial.settlement).toMatchObject({
+        refundLines: [{ key: 'deposit', amount: '20.00' }], deductLines: [{ key: 'unpaid_debt', amount: '70.00' }],
+      });
+      trial.settlement.refundLines = trial.settlement.refundLines.map((line) => ({
+        ...line, amount: '0.00', manuallyEdited: true,
+      }));
+      const checkout = await submitTrial(contractRoute, date, contract.version, name, trial);
+      expect(checkout.status, JSON.stringify(checkout.body)).toBe(200);
+      expect(checkout.body.data.contractStatus).toBe('SETTLED_CLOSED');
+      const settlement = await prisma.withTenant(companyId, (tx) => tx.financeBill.findFirstOrThrow({
+        where: { contractId: contract.id, sourceType: 'CHECKOUT_SETTLEMENT' },
+      }));
+      expect(settlement.debtAmount.toFixed(2)).toBe('70.00');
+
+      const flow = receipt.body.data;
+      const reversal = await request('POST', `/finance/flows/${flow.id}/reverse`, {
+        reverseReason: '测试-勿用 红冲原单租金及门禁卡押金', version: flow.version,
+      });
+      expect(reversal.status, JSON.stringify(reversal.body)).toBe(200);
+      const beforeEdit = await request('GET', billRoute);
+      expect(beforeEdit.status).toBe(200);
+      const itemBalances = (items: { level2Code: string; outstandingAmount: string }[]) =>
+        Object.fromEntries(items.map((item) => [item.level2Code, item.outstandingAmount]));
+      expect(beforeEdit.body.data.debtAmount).toBe('50.00');
+      expect(itemBalances(beforeEdit.body.data.items)).toEqual({ rent: '30.00', deposit: '20.00' });
+
+      const restore = await allowBillPriceChanges();
+      try {
+        const edited = await request('PATCH', billRoute, { receivableAmount: '10.00', version: beforeEdit.body.data.version });
+        expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+        expect(edited.body.data).toMatchObject({ receivableAmount: '10.00', debtAmount: '10.00' });
+      } finally {
+        await restore();
+      }
+
+      const saved = await loadBillWithItems(original.id);
+      expect(Object.fromEntries(saved.items.map((item) => [item.level2Code, item.arrearsCarryMoney.toFixed(2)])))
+        .toEqual({ rent: '70.00', deposit: '0.00' });
+      const savedOutstanding = saved.items.reduce(
+        (total, item) => addMoney(total, subMoney(subMoney(item.amount, item.arrearsCarryMoney), item.realAmount)), '0.00',
+      );
+      expect(savedOutstanding).toBe(saved.debtAmount.toFixed(2));
+      const detail = await request('GET', billRoute);
+      expect(detail.status).toBe(200);
+      expect(detail.body.data.items).toHaveLength(2);
+      const balances = itemBalances(detail.body.data.items);
+      expect(addMoney(balances.rent, balances.deposit)).toBe('10.00');
+      expect(detail.body.data.debtAmount).toBe('10.00');
+      const roomDetail = await request('GET', `/qft-replica/rooms/${room.id}/detail-modal`);
+      expect(roomDetail.status).toBe(200);
+      expect(roomDetail.body.data.tenantBills).toContainEqual(expect.objectContaining({
+        id: original.id, receivableAmount: '10.00', rentReceivable: balances.rent, depositReceivable: balances.deposit,
+      }));
+      expect(roomDetail.body.data.billToolbarSummary).toMatchObject({ totalReceivable: '80.00', unreceived: '80.00' });
+    });
 
     it('待审期间改为零欠款坏账后，批准失败且账单与明细完整保留', async () => {
       const { bill, roomId } = await createCouponOnlyBill('COUPON-BAD-DEBT');
