@@ -1,6 +1,7 @@
 'use client';
 
 import { isContactDisplayPlaceholder, PriceUnitSchema } from '@mengine/contracts';
+import type { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import React, { useEffect, useMemo, useState } from 'react';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
@@ -176,14 +177,18 @@ interface ContractDetailResp {
   internalRemark?: string | null;
   giveDays?: number | string;
   freeRentDays?: number | string;
-  advanceType?: 'ADVANCE' | 'POSTPONE' | 'FIXED';
-  advanceDays?: number;
-  fixedDay?: number | null;
-  annualEscalationPct?: number;
-  escalationType?: number;
+  paymentTiming?: { advanceType: 'ADVANCE' | 'POSTPONE' | 'FIXED'; advanceDays: number; fixedDay: number | null } | null;
+  legacyAnnualEscalationPct?: number | typeof REDACTED_MONEY | null;
+  escalationType?: number | null;
   escalationValues?: number[];
   irregularIncreaseList?: Array<{ startDate: string; endDate: string; amount: string | number }>;
-  rentStages?: Array<{ payCount: number; startDate: string; endDate: string; dueDate: string; stageAmount: string }>;
+  irregularPaymentStages?: Array<{
+    payCount: number;
+    startDate: string;
+    endDate: string;
+    dueDate: string;
+    stageAmount: string;
+  }> | null;
   cohabitants?: Array<{
     name: string;
     phone?: string | null;
@@ -486,15 +491,15 @@ export function RegisterTenantModal({
     initialTenantSnap && initialTenantSnap.detail === contractDetail && contractDetail.id === contractId,
   );
 
-  // These terms are displayed from the contract; the existing tenant PUT does not edit them.
+  // 修改／完善只读取详情中已裁剪的计费条款，保存时不提交这些条款。
   const displayedPaymentCode = isEditOrPerfect ? contractDetail?.paymentMethodCode?.trim() ?? '' : String(paymentMethod);
   const displayedIrregularPay = isEditOrPerfect ? displayedPaymentCode === '-1' : useCustomIrregularPay;
-  const displayedRentStages = isEditOrPerfect ? contractDetail?.rentStages ?? [] : irregularPayList;
+  const displayedRentStages = isEditOrPerfect ? contractDetail?.irregularPaymentStages : irregularPayList;
+  const paymentTiming = contractDetail?.paymentTiming;
+  const displayedAdvanceType = isEditOrPerfect ? paymentTiming?.advanceType : beforePostpone;
   const displayedGiveDays = isEditOrPerfect ? contractDetail?.freeRentDays ?? contractDetail?.giveDays ?? '' : giveDays;
-  const displayedEscalationType = isEditOrPerfect ? contractDetail?.escalationType : addType;
-  const legacyEscalationPct = isEditOrPerfect && displayedEscalationType === 0
-    ? contractDetail?.annualEscalationPct
-    : undefined;
+  const displayedEscalationType = isEditOrPerfect ? contractDetail?.escalationType ?? undefined : addType;
+  const legacyEscalationPct = isEditOrPerfect ? contractDetail?.legacyAnnualEscalationPct : undefined;
   const displayedEscalationValues = isEditOrPerfect ? contractDetail?.escalationValues ?? [] : escalationValues;
   const displayedIncreaseList = isEditOrPerfect ? contractDetail?.irregularIncreaseList ?? [] : irregularIncreaseList;
   const displayedDeposits = isEditOrPerfect ? contractDetail?.otherDeposits ?? [] : otherDeposits;
@@ -2743,7 +2748,7 @@ export function RegisterTenantModal({
                     <div className="flex gap-1">
                       <MwSelect
                         size="sm"
-                        value={isEditOrPerfect ? contractDetail?.advanceType : beforePostpone}
+                        value={displayedAdvanceType}
                         disabled={isEditOrPerfect}
                         placeholder={isEditOrPerfect ? '—' : undefined}
                         onChange={(e) => setBeforePostpone(e.target.value as typeof beforePostpone)}
@@ -2755,13 +2760,13 @@ export function RegisterTenantModal({
                           </option>
                         ))}
                       </MwSelect>
-                      {(isEditOrPerfect ? contractDetail?.advanceType : beforePostpone) === 'FIXED' ? (
+                      {displayedAdvanceType === 'FIXED' ? (
                         <input
                           type="number"
                           min={1}
                           max={31}
                           disabled={isEditOrPerfect}
-                          value={isEditOrPerfect ? contractDetail?.fixedDay ?? '' : fixedDay}
+                          value={isEditOrPerfect ? paymentTiming?.fixedDay ?? '' : fixedDay}
                           onChange={(e) => setFixedDay(Math.min(31, Math.max(1, Number(e.target.value))))}
                           className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                         />
@@ -2771,7 +2776,7 @@ export function RegisterTenantModal({
                           min={0}
                           max={90}
                           disabled={isEditOrPerfect}
-                          value={isEditOrPerfect ? contractDetail?.advanceDays ?? '' : advanceDay}
+                          value={isEditOrPerfect ? paymentTiming?.advanceDays ?? '' : advanceDay}
                           onChange={(e) => setAdvanceDay(Math.max(0, Number(e.target.value)))}
                           className="h-[32px] w-16 rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                         />
@@ -2780,7 +2785,7 @@ export function RegisterTenantModal({
                   </div>
                 </div>
 
-                {displayedIrregularPay && (
+                {displayedIrregularPay && displayedRentStages && (
                   <fieldset disabled={isEditOrPerfect} className="min-w-0 space-y-2 rounded-[10px] border border-[#bfd6ff] bg-[#f4f8ff] p-3 disabled:opacity-55">
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="font-medium text-[#185bb1]">自定义不规则分期收款计划</span>
@@ -2907,7 +2912,7 @@ export function RegisterTenantModal({
                       ))}
                       {legacyEscalationPct ? (
                         <option value="legacy">
-                          每年递增 {isPriceRestricted ? '***' : `${legacyEscalationPct}%`}
+                          每年递增 {typeof legacyEscalationPct === 'number' ? `${legacyEscalationPct}%` : legacyEscalationPct}
                         </option>
                       ) : null}
                     </MwSelect>

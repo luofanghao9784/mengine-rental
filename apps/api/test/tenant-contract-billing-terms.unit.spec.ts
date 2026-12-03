@@ -1,4 +1,10 @@
-import { AUTH_CODES } from '@mengine/contracts';
+import {
+  AUTH_CODES,
+  buildDefaultCompanyCoreFieldConfig,
+  buildDefaultPositionCorePermissions,
+  type CoreBizType,
+  type CoreField3BizMatrix,
+} from '@mengine/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
 import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -24,7 +30,40 @@ const tenant: TenantContext = {
   dataRange: 'COMPANY',
 };
 
-function contractFixture() {
+const staff: TenantContext = {
+  ...tenant,
+  authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.WHOLE_TENANT_UPDATE],
+  isSuperManager: false,
+  dataRange: 'STORE',
+  fieldMaskingConfig: {
+    viewLeasePrice: true,
+    viewTenantsDepositMoney: true,
+    viewLeaseStarttime: true,
+    viewLeaseEndtime: true,
+    viewPayInfo: true,
+  },
+};
+
+function contractFixture({
+  businessType = 'WHOLE',
+  creatorMemberId = 'other-member',
+  paymentMethodCode = '-1',
+  escalationType = 3,
+  corePermissions = buildDefaultPositionCorePermissions(false),
+}: {
+  businessType?: CoreBizType;
+  creatorMemberId?: string;
+  paymentMethodCode?: string;
+  escalationType?: number;
+  corePermissions?: CoreField3BizMatrix;
+} = {}) {
+  const companyCoreConfig = buildDefaultCompanyCoreFieldConfig();
+  Object.assign(companyCoreConfig.WHOLE.tenantFields, {
+    paymentMethod: true,
+    escalationClause: true,
+    rentDetail: true,
+    paymentInfo: true,
+  });
   const stage = {
     payCount: 1,
     startDate: new Date('2026-12-01'),
@@ -39,8 +78,11 @@ function contractFixture() {
   const legacyFeeId = '11111111-0002-4000-8000-000000000001';
   let contract = {
     id: 'contract',
+    roomId: 'room',
+    storeId: tenant.storeId,
     rentType: 'TENANT_RECEIVABLE',
-    businessType: 'WHOLE',
+    businessType,
+    creatorMemberId,
     contractType: 'PAPER_ARCHIVE',
     contractStatus: 'ACTIVE',
     signStatus: 'SIGNED',
@@ -51,9 +93,13 @@ function contractFixture() {
     rentPrice: '1000.00',
     priceUnit: 'PER_HALF_MONTH',
     depositMoney: '1500.00',
-    paymentMethodCode: '-1',
-    escalationType: 3,
-    escalationConfig: { irregularIncreaseList: [increase] },
+    paymentMethodCode,
+    escalationType,
+    escalationConfig: escalationType === 3 ? { irregularIncreaseList: [increase] } : null,
+    contractExtrasJson: {
+      ...(escalationType === 0 ? { annualEscalationPct: 5 } : {}),
+      ...(escalationType === 1 || escalationType === 2 ? { escalationValues: [0, 7.5] } : {}),
+    },
     advanceType: 'FIXED',
     advanceDays: 0,
     fixedDay: 8,
@@ -72,8 +118,9 @@ function contractFixture() {
   });
   const tx = {
     contractTreaty: { findFirst: vi.fn(async () => contract), update },
-    businessRuleConfig: { findFirst: vi.fn(async () => null) },
-    positionRole: { findFirst: vi.fn(async () => null) },
+    room: { findFirst: vi.fn(async () => ({ id: contract.roomId })) },
+    businessRuleConfig: { findFirst: vi.fn(async () => ({ rulePayload: companyCoreConfig })) },
+    positionRole: { findFirst: vi.fn(async () => ({ corePermissions })) },
     financialAuditLog: { create: vi.fn() },
     feeSubject: {
       findMany: vi.fn(async () => [{ id: legacyFeeId, subjectName: '测试-勿用 首期服务费' }]),
@@ -81,7 +128,7 @@ function contractFixture() {
   };
   const prisma = { withTenant: (_companyId: string, run: (db: typeof tx) => unknown) => run(tx) };
   const service = new ContractService(prisma as unknown as TenantPrismaService);
-  return { service, update, id: contract.id, increase, otherDeposit, otherFee };
+  return { service, update, id: contract.id, increase, otherDeposit, otherFee, findFeeSubjects: tx.feeSubject.findMany };
 }
 
 describe('租客合同计费条款详情与保存', () => {
@@ -96,6 +143,10 @@ describe('租客合同计费条款详情与保存', () => {
       rentStages: [{
         payCount: 1, startDate: '2026-12-01', endDate: '2027-03-31', dueDate: '2026-12-08', stageAmount: '8000.00',
       }],
+      irregularPaymentStages: [{
+        payCount: 1, startDate: '2026-12-01', endDate: '2027-03-31', dueDate: '2026-12-08', stageAmount: '8000.00',
+      }],
+      paymentTiming: { advanceType: 'FIXED', advanceDays: 0, fixedDay: 8 },
       advanceType: 'FIXED',
       fixedDay: 8,
       giveDays: 7,
@@ -105,15 +156,105 @@ describe('租客合同计费条款详情与保存', () => {
   });
 
   it('按现有价格、押金及日期可见范围投影详情，金额和日期不会从新增字段泄露', async () => {
-    const { service, id } = contractFixture();
-    await expect(service.getContractDetail({ ...tenant, isSuperManager: false }, id)).resolves.toMatchObject({
+    const { service, id } = contractFixture({ corePermissions: buildDefaultPositionCorePermissions(true) });
+    const actor = { ...tenant, isSuperManager: false, fieldMaskingConfig: { viewPayInfo: true } };
+    await expect(service.getContractDetail(actor, id)).resolves.toMatchObject({
       rentPrice: null,
       depositMoney: null,
       irregularIncreaseList: [{ startDate: '***', endDate: '***', amount: '***' }],
       rentStages: [{ startDate: '***', endDate: '***', dueDate: '***', stageAmount: '***' }],
+      irregularPaymentStages: [{ startDate: '***', endDate: '***', dueDate: '***', stageAmount: '***' }],
       otherDeposits: [{ costMoney: '***' }],
       otherFees: [{ costMoney: '***' }, { costMoney: '***' }],
     });
+  });
+
+  it.each([
+    { paymentMethodCode: '3', escalationType: 1 },
+    { paymentMethodCode: '3', escalationType: 2 },
+    { paymentMethodCode: '3', escalationType: 0 },
+    { paymentMethodCode: '-1', escalationType: 3 },
+  ])('租金、押金和日期可见时仍裁剪未授权的计费条款：%j', async (terms) => {
+    const { service, id, otherDeposit, findFeeSubjects } = contractFixture(terms);
+    const detail = await service.getContractDetail(staff, id);
+    expect(detail).toMatchObject({
+      rentPrice: '1000.00',
+      depositMoney: '1500.00',
+      contractStart: '2026-12-01',
+      contractEnd: '2027-11-30',
+      otherDeposits: [otherDeposit],
+      paymentMethodCode: null,
+      paymentTiming: null,
+      irregularPaymentStages: null,
+      escalationType: null,
+      legacyAnnualEscalationPct: null,
+      escalationValues: [],
+      irregularIncreaseList: [],
+      otherFees: [],
+    });
+    expect(detail.contractExtrasJson).not.toHaveProperty('escalationValues');
+    expect(findFeeSubjects).not.toHaveBeenCalled();
+  });
+
+  it.each(['paymentMethod', 'escalationClause', 'rentDetail', 'paymentInfo'] as const)(
+    '单独限制 %s 时，其余计费字段继续按各自的权限显示',
+    async (restrictedField) => {
+      const corePermissions = buildDefaultPositionCorePermissions(true);
+      corePermissions.WHOLE.tenantFields[restrictedField] = false;
+      const { service, id, increase, otherFee } = contractFixture({ corePermissions });
+      const detail = await service.getContractDetail(staff, id);
+      expect(detail).toMatchObject({
+        paymentMethodCode: restrictedField === 'paymentMethod' ? null : '-1',
+        paymentTiming: restrictedField === 'paymentMethod' ? null : { fixedDay: 8 },
+        irregularPaymentStages: restrictedField === 'paymentMethod' || restrictedField === 'rentDetail'
+          ? null
+          : detail.rentStages,
+        escalationType: restrictedField === 'escalationClause' ? null : 3,
+        irregularIncreaseList: restrictedField === 'escalationClause' ? [] : [increase],
+        otherFees: restrictedField === 'paymentInfo'
+          ? []
+          : [otherFee, { costName: '测试-勿用 首期服务费', costMethod: 1, costMoney: '95.00' }],
+      });
+    },
+  );
+
+  it('职位已授权付费信息，仍须满足共用 viewPayInfo 开关', async () => {
+    const { service, id, findFeeSubjects } = contractFixture({
+      corePermissions: buildDefaultPositionCorePermissions(true),
+    });
+    const actor = { ...staff, fieldMaskingConfig: { ...staff.fieldMaskingConfig, viewPayInfo: false } };
+    await expect(service.getContractDetail(actor, id)).resolves.toMatchObject({ rentPrice: '1000.00', otherFees: [] });
+    expect(findFeeSubjects).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: '其他业务类型未保护', businessType: 'JOINT', creatorMemberId: 'other-member', creatorSelfBypass: false },
+    { reason: '录入人本人豁免', businessType: 'WHOLE', creatorMemberId: staff.memberId, creatorSelfBypass: true },
+  ] as const)('$reason时回显与有权员工一致', async ({ businessType, creatorMemberId, creatorSelfBypass }) => {
+    const corePermissions = buildDefaultPositionCorePermissions(false);
+    corePermissions.WHOLE.creatorSelfBypass = creatorSelfBypass;
+    const { service, id, increase, otherFee } = contractFixture({ businessType, creatorMemberId, corePermissions });
+    const detail = await service.getContractDetail(staff, id);
+    expect(detail).toMatchObject({
+      paymentMethodCode: '-1',
+      paymentTiming: { fixedDay: 8 },
+      irregularPaymentStages: [{ startDate: '2026-12-01', dueDate: '2026-12-08', stageAmount: '8000.00' }],
+      escalationType: 3,
+      irregularIncreaseList: [increase],
+      otherFees: [otherFee, { costName: '测试-勿用 首期服务费', costMethod: 1, costMoney: '95.00' }],
+    });
+  });
+
+  it.each([
+    { escalationType: 0, escalationValues: [], legacyAnnualEscalationPct: 5 },
+    { escalationType: 1, escalationValues: [0, 7.5], legacyAnnualEscalationPct: null },
+    { escalationType: 2, escalationValues: [0, 7.5], legacyAnnualEscalationPct: null },
+  ])('有权时回显旧合同递增约定：%j', async (expected) => {
+    const { service, id } = contractFixture({
+      escalationType: expected.escalationType,
+      corePermissions: buildDefaultPositionCorePermissions(true),
+    });
+    await expect(service.getContractDetail(staff, id)).resolves.toMatchObject(expected);
   });
 
   it('同一次更新写入金额和单位，保留既有账期', async () => {

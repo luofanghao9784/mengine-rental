@@ -28,6 +28,7 @@ const contractDetail = {
   advanceType: 'FIXED',
   advanceDays: 0,
   fixedDay: 8,
+  paymentTiming: { advanceType: 'FIXED', advanceDays: 0, fixedDay: 8 },
   giveDays: 7,
   escalationType: 0,
   otherDeposits: [{ costName: '测试-勿用 门禁卡押金', costMethod: 1, costMoney: '123.00' }],
@@ -50,6 +51,9 @@ const orgTree = [{
 }];
 const closeMessage = '租客信息还未保存，请确认是否关闭？';
 const helperUpdateError = '完善模式(PERFECT)下协助人(helperMemberId)已锁定，不可修改';
+const rentStages = [{
+  payCount: 1, startDate: '2026-12-01', endDate: '2027-03-31', dueDate: '2026-12-08', stageAmount: '8000.00',
+}];
 
 function ok<T>(data: T) {
   return {
@@ -309,9 +313,8 @@ describe('修改／完善租客弹窗', () => {
       ...contractDetail,
       paymentMethodCode: '-1',
       escalationType: 3,
-      rentStages: [{
-        payCount: 1, startDate: '2026-12-01', endDate: '2027-03-31', dueDate: '2026-12-08', stageAmount: '8000.00',
-      }],
+      rentStages,
+      irregularPaymentStages: rentStages,
       irregularIncreaseList: [{ startDate: '2027-04-01', endDate: '2027-11-30', amount: '100.00' }],
     };
     vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...detail, version: 2 }));
@@ -328,6 +331,47 @@ describe('修改／完善租客弹窗', () => {
       body: { mode: mode === 'edit' ? 'UPDATE' : 'PERFECT', version: 1 },
     }));
     expectNoBillPreview();
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 租金和押金可见时不回显受保护的计费条款', (mode) => {
+    renderModal(mode, {
+      depositMoney: '1500.00',
+      paymentMethodCode: null,
+      paymentTiming: null,
+      rentStages,
+      irregularPaymentStages: null,
+      escalationType: null,
+      annualEscalationPct: 5,
+      legacyAnnualEscalationPct: null,
+      escalationValues: [],
+      irregularIncreaseList: [],
+      otherFees: [],
+      _fieldPermissions: { viewLeasePrice: true, viewTenantsDepositMoney: true, viewPayInfo: true },
+    });
+
+    expect(rentInput().value).toBe('1000.00');
+    expect(element<HTMLInputElement>('input[value="1500.00"]').value).toBe('1500.00');
+    expect(element<HTMLInputElement>('input[value="123.00"]').value).toBe('123.00');
+    expect(select('租金递增约定').textContent).toBe('—');
+    expect(select('收租日规则').textContent).toBe('—');
+    for (const label of ['季付', '不规则缴费', '按比例递增', '按金额递增', '不规则递增', '每年递增', '物管费', '每期随租金周期收取']) {
+      expect(container.textContent).not.toContain(label);
+    }
+    for (const value of ['8', '8000.00', '2027-03-31', '2026-12-08', '86.00']) {
+      expect(container.querySelector(`input[value="${value}"]`)).toBeNull();
+    }
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 可看不规则缴费方式时也不会回退到无权查看的旧账期', (mode) => {
+    renderModal(mode, { paymentMethodCode: '-1', rentStages, irregularPaymentStages: null });
+    expect(billingSelect('不规则缴费').disabled).toBe(true);
+    expect(container.textContent).not.toContain('自定义不规则分期收款计划');
+    expect(container.querySelector('input[value="8000.00"]')).toBeNull();
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 从裁剪后的字段读取有权查看的旧式年递增', (mode) => {
+    renderModal(mode, { legacyAnnualEscalationPct: 5 });
+    expect(billingSelect('每年递增 5%').disabled).toBe(true);
   });
 
   it('合同缺少价格单位和付款方式时不回退到登记默认值', async () => {

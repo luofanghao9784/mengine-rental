@@ -1245,7 +1245,18 @@ export class ContractService {
         canSeeGiveDays,
       } = access;
 
-      const storedFees = Array.isArray(c.otherExpensesSnapshot)
+      const isTenantContract = c.rentType === 'TENANT_RECEIVABLE';
+      const canSeeTenantCoreField = (field: string) => isTenantContract &&
+        canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', field, access.selfMatch);
+      const canSeePaymentMethod = canSeeTenantCoreField('paymentMethod');
+      const canSeeEscalationClause = canSeeTenantCoreField('escalationClause');
+      const canSeeRentDetail = canSeeTenantCoreField('rentDetail');
+      const canSeePayInfo = isTenantContract && resolveFieldVisible(
+        { ...coreCtx, isSuperManager: tenant.isSuperManager, fieldFlags: access.perms },
+        { party: 'TENANT', businessType: c.businessType, field: 'payInfo', selfMatch: access.selfMatch },
+      );
+
+      const storedFees = canSeePayInfo && Array.isArray(c.otherExpensesSnapshot)
         ? c.otherExpensesSnapshot.filter((row): row is Prisma.JsonObject =>
             row !== null && typeof row === 'object' && !Array.isArray(row))
         : [];
@@ -1254,7 +1265,7 @@ export class ContractService {
         const subjectId = uuidSchema.safeParse(row.feeSubjectId);
         return subjectId.success ? [subjectId.data] : [];
       });
-      const feeSubjects = c.rentType === 'TENANT_RECEIVABLE' && legacySubjectIds.length
+      const feeSubjects = legacySubjectIds.length
         ? await tx.feeSubject.findMany({
             where: { companyId: tenant.companyId, id: { in: legacySubjectIds } },
             select: { id: true, subjectName: true },
@@ -1262,6 +1273,7 @@ export class ContractService {
         : [];
       const feeSubjectNames = new Map(feeSubjects.map((subject) => [subject.id, subject.subjectName]));
       const escalationValues = escalation?.escalationValues ?? extras.escalationValues;
+      const annualEscalationPct = typeof extras.annualEscalationPct === 'number' ? extras.annualEscalationPct : 0;
 
       const maskEnterpriseRecord = (
         raw: unknown,
@@ -1352,6 +1364,9 @@ export class ContractService {
         }
         if (!canSeeLeaseStart && 'leaseStarttime' in nextExtras) nextExtras.leaseStarttime = '***';
         if (!canSeeLeaseEnd && 'leaseEndtime' in nextExtras) nextExtras.leaseEndtime = '***';
+        if (isTenantContract && (!canSeeEscalationClause || !canSeePrice)) {
+          delete nextExtras.escalationValues;
+        }
         if ('refundBank' in rawExtras && rawExtras.refundBank && typeof rawExtras.refundBank === 'object') {
           if (!hasAnyBankPerm) {
             nextExtras.refundBank = null;
@@ -1404,23 +1419,55 @@ export class ContractService {
         projectedExtrasJson = nextExtras;
       }
 
+      const stageDates = c.rentStages.map((s) => ({
+        payCount: s.payCount,
+        startDate: s.startDate.toISOString().slice(0, 10),
+        endDate: s.endDate.toISOString().slice(0, 10),
+        stageAmount: toMoneyStr(s.stageAmount),
+      }));
+      const displayedStageAmounts =
+        c.rentType === 'LANDLORD_PAYABLE'
+          ? displayLandlordRentStageAmounts({
+              rentStageAmountKind:
+                extras.rentStageAmountKind == null ? null : String(extras.rentStageAmountKind),
+              stages: stageDates,
+              billNetByPayCount: landlordBillNetByPayCount(c.financeBills),
+              terms: landlordAdjustmentTermsFromContract(c),
+            })
+          : stageDates.map((s) => s.stageAmount);
+      const rentStages = c.rentStages.map((s, idx) => ({
+        payCount: s.payCount,
+        startDate: canSeeLeaseStart ? stageDates[idx].startDate : '***',
+        endDate: canSeeLeaseEnd ? stageDates[idx].endDate : '***',
+        dueDate: canSeeLeaseStart ? s.dueDate.toISOString().slice(0, 10) : '***',
+        freeRentDays: canSeeGiveDays ? s.freeRentDays : '***',
+        stageAmount: canSeePrice && (s.payCount !== 1 || canSeeDeposit) ? displayedStageAmounts[idx] : '***',
+      }));
+      const paymentTiming = { advanceType: c.advanceType, advanceDays: c.advanceDays, fixedDay: c.fixedDay };
+
       return {
         ...summary,
         housingId: c.housingId,
         roomId: c.roomId,
         giveDays: canSeeGiveDays ? c.giveDays : '***',
         freeRentDays: canSeeGiveDays ? c.freeRentDays : '***',
-        advanceType: c.advanceType,
-        advanceDays: c.advanceDays,
-        fixedDay: c.fixedDay,
-        ...(c.rentType === 'TENANT_RECEIVABLE' ? {
+        ...paymentTiming,
+        ...(isTenantContract ? {
           priceUnit: c.priceUnit,
-          paymentMethodCode: c.paymentMethodCode,
-          escalationType: c.escalationType,
-          escalationValues: canSeePrice && Array.isArray(escalationValues)
+          paymentMethodCode: canSeePaymentMethod ? c.paymentMethodCode : null,
+          // 修改／完善只读此处按职位字段权限裁剪的条款。
+          paymentTiming: canSeePaymentMethod ? paymentTiming : null,
+          irregularPaymentStages: canSeePaymentMethod && canSeeRentDetail && c.paymentMethodCode?.trim() === '-1'
+            ? rentStages
+            : null,
+          escalationType: canSeeEscalationClause ? c.escalationType : null,
+          legacyAnnualEscalationPct: canSeeEscalationClause && c.escalationType === 0 && annualEscalationPct
+            ? (canSeePrice ? annualEscalationPct : REDACTED_MONEY)
+            : null,
+          escalationValues: canSeeEscalationClause && canSeePrice && Array.isArray(escalationValues)
             ? escalationValues.filter((value): value is number => typeof value === 'number')
             : [],
-          irregularIncreaseList: Array.isArray(escalation?.irregularIncreaseList)
+          irregularIncreaseList: canSeeEscalationClause && Array.isArray(escalation?.irregularIncreaseList)
             ? (escalation.irregularIncreaseList as Array<Prisma.JsonObject | null>).flatMap((row) => {
                 if (!row || typeof row.startDate !== 'string' || typeof row.endDate !== 'string') return [];
                 return [{
@@ -1446,7 +1493,7 @@ export class ContractService {
           }),
         } : {}),
         useType: c.useType ?? null,
-        annualEscalationPct: typeof extras.annualEscalationPct === 'number' ? extras.annualEscalationPct : 0,
+        annualEscalationPct,
         cohabitants: projectedCohabitants,
         enterpriseInfo:
           c.counterpartyNature === 'ENTERPRISE'
@@ -1476,39 +1523,7 @@ export class ContractService {
         otherInfo: c.otherInfoData,
         attachmentUrls: c.attachmentUrls,
         contractExtrasJson: projectedExtrasJson,
-        rentStages: (() => {
-          const stageDates = c.rentStages.map((s) => ({
-            payCount: s.payCount,
-            startDate: s.startDate.toISOString().slice(0, 10),
-            endDate: s.endDate.toISOString().slice(0, 10),
-            stageAmount: toMoneyStr(s.stageAmount),
-          }));
-          const displayed =
-            c.rentType === 'LANDLORD_PAYABLE'
-              ? displayLandlordRentStageAmounts({
-                  rentStageAmountKind:
-                    extras.rentStageAmountKind == null ? null : String(extras.rentStageAmountKind),
-                  stages: stageDates,
-                  billNetByPayCount: landlordBillNetByPayCount(c.financeBills),
-                  terms: landlordAdjustmentTermsFromContract(c),
-                })
-              : stageDates.map((s) => s.stageAmount);
-          return c.rentStages.map((s, idx) => ({
-            payCount: s.payCount,
-            startDate: canSeeLeaseStart ? s.startDate.toISOString().slice(0, 10) : '***',
-            endDate: canSeeLeaseEnd ? s.endDate.toISOString().slice(0, 10) : '***',
-            dueDate: canSeeLeaseStart ? s.dueDate.toISOString().slice(0, 10) : '***',
-            freeRentDays: canSeeGiveDays ? s.freeRentDays : '***',
-            stageAmount:
-              s.payCount === 1
-                ? canSeePrice && canSeeDeposit
-                  ? displayed[idx]
-                  : '***'
-                : canSeePrice
-                  ? displayed[idx]
-                  : '***',
-          }));
-        })(),
+        rentStages,
       };
     });
   }
