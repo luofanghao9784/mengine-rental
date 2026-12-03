@@ -77,6 +77,17 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     return XLSX.utils.sheet_to_json<Record<string, string>>(workbook.Sheets[workbook.SheetNames[0]]);
   }
 
+  async function switchStore(token: string, id: string) {
+    const response = await request(token, '/auth/work-context', 'PUT', { mode: 'STORE', storeId: id });
+    expect(response.statusCode, response.body).toBe(200);
+  }
+
+  function readRemarkState(id: string) {
+    return prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
+      where: { id }, select: { remark: true, remarkTemplate: true, remarkTenantName: true, version: true },
+    }));
+  }
+
   async function createUser(role: Role, password: string) {
     const username = `test-${tag}-${role}@example.invalid`;
     const displayName = `${label}-${role}`;
@@ -454,15 +465,35 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
+  const storeFilter = `?storeId=${ledgerStoreId}`;
+  const filters = `${storeFilter}&cashierStatus=PENDING&natureCode=NORMAL`;
+
+  async function importEditedRow(
+    token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string, importToken = token,
+  ) {
+    const exported = await request(token, `/finance/flows/export${filters}&viewMode=${viewMode}`);
+    expect(exported.statusCode).toBe(200);
+    const workbook = XLSX.read(exported.rawPayload, { type: 'buffer' });
+    const sheetName = workbook.SheetNames[0];
+    const [headers, ...rows] = XLSX.utils.sheet_to_json<Array<string | number>>(workbook.Sheets[sheetName], { header: 1 });
+    const serialColumn = headers.indexOf('财务流水号');
+    const remarkColumn = headers.indexOf('备注');
+    const row = rows.find((row) => row[serialColumn] === serialNumber);
+    expect(row?.[remarkColumn]).toBe(expectedRemark);
+    row![remarkColumn] = editedRemark;
+    workbook.Sheets[sheetName] = XLSX.utils.aoa_to_sheet([headers, row!]);
+    const imported = await request(importToken, '/finance/flows/import-remarks', 'POST', {
+      fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
+    });
+    expect(imported.statusCode, imported.body).toBe(200);
+    return imported;
+  }
+
   it('两种报表导回都保留系统备注真名，流水列表和合计按可见备注匹配', async () => {
     const visibleToken = users.get('visible')!.token;
     const hiddenToken = users.get('hidden')!.token;
     const wholeNameToken = users.get('roomSalesman')!.token;
     const tokens = [visibleToken, hiddenToken, wholeNameToken];
-    const switchStore = async (token: string, id: string) => {
-      const response = await request(token, '/auth/work-context', 'PUT', { mode: 'STORE', storeId: id });
-      expect(response.statusCode, response.body).toBe(200);
-    };
     try {
       for (const token of tokens) await switchStore(token, ledgerStoreId);
       const name = `${label} Online Ledger Name`;
@@ -470,8 +501,6 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const stored = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
       const feeText = '信息技术服务费（商户）';
       const path = '/finance/flows';
-      const storeFilter = `?storeId=${ledgerStoreId}`;
-      const filters = `${storeFilter}&cashierStatus=PENDING&natureCode=NORMAL`;
       const search = (keyword: string, query = filters) => `${query}&keyword=${encodeURIComponent(keyword)}`;
       expect(stored.remark).toContain(`收取${name}99.70元,`);
       expect(stored.remark).toContain(feeText);
@@ -513,20 +542,6 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         remark: stored.remark, version: stored.version, remarkTenantName: name, remarkTemplate: stored.remarkTemplate,
       });
 
-      const importEditedRow = async (
-        token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string, importToken = token,
-      ) => {
-        const rows = await exportRows(token, `${path}/export${filters}&viewMode=${viewMode}`);
-        const row = rows.find((row) => row.财务流水号 === serialNumber);
-        expect(row).toMatchObject({ 备注: expectedRemark });
-        const workbook = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, 备注: editedRemark }]));
-        const imported = await request(importToken, `${path}/import-remarks`, 'POST', {
-          fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
-        });
-        expect(imported.statusCode, imported.body).toBe(200);
-        return imported;
-      };
       const editExportedRemark = async (
         token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string,
       ) => {
@@ -534,9 +549,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 1, notFoundSerials: [] });
       };
 
-      const remarkState = () => prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
-        where: { id: flowId }, select: { remark: true, remarkTemplate: true, remarkTenantName: true, version: true },
-      }));
+      const remarkState = () => readRemarkState(flowId);
       const masked = maskPersonName(name);
       for (const viewMode of ['summary', 'items']) {
         const before = await remarkState();
@@ -646,7 +659,15 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const confirmed = await prisma!.withTenant(companyId, (tx) =>
         tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
       const confirmation = `${confirmName}已确认 / ${confirmName.toUpperCase()}`;
-      await editExportedRemark(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmed.remark + confirmation);
+      const confirmedBefore = await readRemarkState(confirmedId);
+      const repeated = await importEditedRow(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmed.remark + confirmation);
+      expect(repeated.json().data).toEqual({
+        totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [{ rowNo: 2, message: '姓名归属不确定，已跳过' }],
+      });
+      expect(await readRemarkState(confirmedId)).toEqual(confirmedBefore);
+      // 受限员工只按掩码判断归属，手填尾文是否拼中隐藏真名不能影响导入结果。
+      const confirmedDisplay = confirmed.remark!.replace(confirmName, maskPersonName(confirmName));
+      await editExportedRemark(hiddenToken, 'summary', confirmed.serialNumber, confirmedDisplay, confirmedDisplay + confirmation);
       expect(await read(visibleToken, path + search(confirmName))).toMatchObject([
         { id: confirmedId, remark: confirmed.remark + confirmation },
       ]);
@@ -669,11 +690,15 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
           fileName: `${viewMode}.xlsx`, dataBase64: exported.rawPayload.toString('base64'),
         });
         expect(imported.statusCode, imported.body).toBe(200);
-        expect(imported.json().data).toMatchObject({ totalRows: 2, updatedCount: 0 });
+        expect(imported.json().data).toEqual({
+          totalRows: 2, updatedCount: 0, notFoundSerials: [],
+          errors: [{ rowNo: rows.indexOf(row!) + 2, message: '姓名归属不确定，已跳过' }],
+        });
         const saved = await prisma!.withTenant(companyId, (tx) =>
           tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
         expect(saved).toMatchObject({
-          remark: confirmed.remark + confirmation, remarkTenantName: confirmName, version: confirmed.version + 1,
+          remark: confirmed.remark + confirmation, remarkTemplate: confirmed.remarkTemplate + confirmation,
+          remarkTenantName: confirmName, version: confirmed.version + 1,
         });
       }
 
@@ -704,6 +729,38 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       });
     } finally {
       for (const token of tokens) await switchStore(token, storeId);
+    }
+  });
+
+  it('线上收款的汇总和明细出现重复姓名掩码时，自导和代导均报告行号并保留原记录', async () => {
+    const hidden = users.get('hidden')!.token;
+    const visible = users.get('visible')!.token;
+    try {
+      for (const token of [hidden, visible]) await switchStore(token, ledgerStoreId);
+      const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: '张小明', online: true });
+      const before = await readRemarkState(flowId);
+      const fees = '99.70元,1:【房租】100.00元;2:【信息技术服务费（商户）】-0.30元;';
+      expect(before.remarkTenantName).toBe('张小明');
+      expect(before.remark).toBe(`【应收账单】2099-01-02收取张小明${fees}`);
+      expect(before.remarkTemplate).toBe(before.remark!.replace('张小明', '%n'));
+      const displayed = before.remark!.replace('张小明', '张**');
+      const { serialNumber } = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
+        where: { id: flowId }, select: { serialNumber: true },
+      }));
+      for (const viewMode of ['summary', 'items']) {
+        for (const people of ['付款人：张**；复核人：张**', '付款人：张**；经办人：张**；复核人：张**']) {
+          const cell = displayed.replace('收取张**', `${people}\n`);
+          for (const token of [hidden, visible]) {
+            const result = await importEditedRow(hidden, viewMode, serialNumber, displayed, cell, token);
+            expect(result.json().data).toEqual({
+              totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [{ rowNo: 2, message: '姓名归属不确定，已跳过' }],
+            });
+            expect(await readRemarkState(flowId)).toEqual(before);
+          }
+        }
+      }
+    } finally {
+      for (const token of [hidden, visible]) await switchStore(token, storeId);
     }
   });
 });

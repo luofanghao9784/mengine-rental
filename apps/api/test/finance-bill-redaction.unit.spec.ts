@@ -121,6 +121,7 @@ describe('租客账单的姓名遮蔽', () => {
 
   const amounts = ['99.70元,', '99.70元，', '99.70元 ', '99.70元　', '99.70元', ' 99.70元,', '　99.70元,', '99.70 元,', '99.70　元,'];
   const slotError = /^无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值$/;
+  const ownershipError = /^姓名归属不确定，已跳过$/;
   it.each(amounts)('编辑金额文字 %j 不改变结构化姓名的位置、可见文字或导回原文', (amountText) => {
     const fullName = `${name}2`;
     const lead = '【应收账单】2027-02-24收取';
@@ -137,8 +138,7 @@ describe('租客账单的姓名遮蔽', () => {
     expect(importedFlowRemark(flow, false, `${masked}已核对`)).toEqual({
       remark: `${original}已核对`, remarkTemplate: `${flow.remarkTemplate}已核对`,
     });
-    expect(importedFlowRemark(flow, false, `${masked}已核对；${maskPersonName(fullName)}`)?.remark)
-      .toBe(`${original}已核对；${maskPersonName(fullName)}`);
+    expect(() => importedFlowRemark(flow, false, `${masked}已核对；${maskPersonName(fullName)}`)).toThrow(ownershipError);
     const edited = `${lead}${maskPersonName(fullName)}${suffix.replace('1:', '已核对；1:')}`;
     expect(importedFlowRemark(flow, false, edited)?.remark).toBe(original.replace('1:', '已核对；1:'));
   });
@@ -163,29 +163,23 @@ describe('租客账单的姓名遮蔽', () => {
     expect(confirmation).toBe(`${maskedName}已确认`);
     expect(display).toBe(`${maskedName}99.70元,${feeItem};已核对：${maskedName}已确认`);
     expect(flowRemarkEditTemplate(flow, false)).toBe(`${templateLead}99.70元,${feeItem};已核对：%n已确认`);
-    expect(importedFlowRemark(flow, false, display)).toBeNull();
-    expect(importedFlowRemark(flow, false, `${display}已核对`)?.remark).toBe(`${flow.remark}已核对`);
+    expect(() => importedFlowRemark(flow, false, display)).toThrow(ownershipError);
+    expect(() => importedFlowRemark(flow, false, `${display}已核对`)).toThrow(ownershipError);
     const revisedDisplay = display.replace('已核对：', '已核对两次：') + '完毕';
-    const edit = importedFlowRemark(flow, false, revisedDisplay);
-    expect(edit).toEqual({
-      remark: flow.remark.replace('已核对：', '已核对两次：') + '完毕',
-      remarkTemplate: flow.remarkTemplate.replace('已核对：', '已核对两次：') + '完毕',
-    });
-    expect(importedFlowRemark({ ...flow, ...edit }, false, revisedDisplay)).toBeNull();
+    expect(() => importedFlowRemark(flow, false, revisedDisplay)).toThrow(ownershipError);
     expect(projectFlowRemark(flow, true)).toBe(flow.remark);
   });
 
-  it('保留已有的两处姓名引用，新增的 %n、百分号及相同掩码都是普通文字', () => {
+  it('多处引用的受限展示无论原样导回还是增写字面量都不能选取姓名', () => {
     const flow = { remarkTenantName: name, remark: `收取${name}99.70元 / ${name}`, remarkTemplate: '收取%n99.70元 / %n' };
     const masked = maskPersonName(name);
     const cell = `说明：100%，%n；${masked} 99.70 元 / ${masked}；员工填写：${masked}乙`;
-    const edit = importedFlowRemark(flow, false, cell);
-    expect(edit).toEqual({
-      remark: `说明：100%，%n；${name} 99.70 元 / ${name}；员工填写：${masked}乙`,
-      remarkTemplate: `说明：100%%，%%n；%n 99.70 元 / %n；员工填写：${masked}乙`,
-    });
-    expect(projectFlowRemark({ ...flow, ...edit }, false)).toBe(cell);
-    expect(importedFlowRemark({ ...flow, ...edit }, false, cell)).toBeNull();
+    const displayed = `收取${masked}99.70元 / ${masked}`;
+    expect(projectFlowRemark(flow, false)).toBe(displayed);
+    for (const nameVisible of [false, true]) {
+      expect(() => importedFlowRemark(flow, nameVisible, displayed)).toThrow(ownershipError);
+      expect(() => importedFlowRemark(flow, nameVisible, cell)).toThrow(ownershipError);
+    }
   });
 
   it('文字段可编辑；缺少原槽边界或替换姓名时整行拒绝', () => {
@@ -205,14 +199,11 @@ describe('租客账单的姓名遮蔽', () => {
     }
   });
 
-  it('新输入的相同掩码是字面量；不删除原引用，也不从无引用的历史备注重建', () => {
+  it('新输入的相同掩码无法归属；不删除原引用，也不从无引用的历史备注重建', () => {
     const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
     const masked = maskPersonName(name);
     const inserted = `核对：${masked}乙；${masked}99.70元，到账`;
-    expect(importedFlowRemark(flow, false, inserted)).toEqual({
-      remark: `核对：${masked}乙；${name}99.70元，到账`,
-      remarkTemplate: `核对：${masked}乙；%n99.70元，到账`,
-    });
+    expect(() => importedFlowRemark(flow, false, inserted)).toThrow(ownershipError);
     const replacement = '收取经手人乙99.70元';
     expect(() => importedFlowRemark(flow, false, replacement)).toThrow(slotError);
     const replaced = { remark: replacement, remarkTemplate: replacement };
@@ -223,6 +214,42 @@ describe('租客账单的姓名遮蔽', () => {
   const original = {
     remarkTenantName: '张小明', remark: '收取张小明99.70元,服务费', remarkTemplate: '收取%n99.70元,服务费',
   };
+  it.each([
+    [false, '付款人：张**；复核人：张**'],
+    [true, '付款人：张**；复核人：张**'],
+    [false, '付款人：张**；经办人：张**；复核人：张**'],
+    [true, '付款人：张**；经办人：张**；复核人：张**'],
+    [true, '付款人：张小明；复核人：张小明'],
+    [true, '付款人：张小明；复核人：张**'],
+  ] as const)('多处姓名展示值即使紧邻完整费用明细也拒绝（姓名可见：%s，%s）', (nameVisible, people) => {
+    const lead = '【应收账单】2099-01-02';
+    const fees = '99.70元,1:【房租】100.00元;2:【信息技术服务费（商户）】-0.30元;';
+    const flow = { remarkTenantName: '张小明', remark: `${lead}收取张小明${fees}`, remarkTemplate: `${lead}收取%n${fees}` };
+    expect(() => importedFlowRemark(flow, nameVisible, `${lead}${people}\n${fees}`)).toThrow(ownershipError);
+  });
+
+  it('不同长度的掩码不算重复；真名恰好等于掩码时一处只计一次', () => {
+    const cell = '收取张**99.70元,服务费；复核人：张***';
+    for (const nameVisible of [false, true]) {
+      expect(importedFlowRemark(original, nameVisible, cell)).toEqual({
+        remark: `${original.remark}；复核人：张***`, remarkTemplate: `${original.remarkTemplate}；复核人：张***`,
+      });
+    }
+    const nameIsMask = { ...original, remarkTenantName: '张**', remark: '收取张**99.70元,服务费' };
+    expect(importedFlowRemark(nameIsMask, true, `${nameIsMask.remark}已核对`)).toEqual({
+      remark: `${nameIsMask.remark}已核对`, remarkTemplate: `${nameIsMask.remarkTemplate}已核对`,
+    });
+  });
+
+  it('受限员工只按快照掩码判断，手填姓名是否拼中真名不影响导入', () => {
+    for (const reviewer of ['张小明', '张小梅']) {
+      const tail = `；复核人：${reviewer}`;
+      expect(importedFlowRemark(original, false, `收取张**99.70元,服务费${tail}`)).toEqual({
+        remark: original.remark + tail, remarkTemplate: original.remarkTemplate + tail,
+      });
+    }
+  });
+
   it.each(amounts)('受限导出后整理金额为 %j，本人或有权限同事导回都保留姓名槽', (amountText) => {
     const cell = `收取张**${amountText}服务费`;
     for (const nameVisible of [false, true]) {
@@ -234,11 +261,13 @@ describe('租客账单的姓名遮蔽', () => {
     }
   });
 
-  it.each(['收取99.70元，付款人：张**', '收取经办人李四（复核人张**）99.70元',
-    '收取张***99.70元', '收取张**乙；张**99.70元', '收取张**乙；张**另列金额', '收取99.70元', '收取张*99.70元',
-  ])('移动、替换、增减掩码或边界冲突时不提供写入值：%s', (edited) => {
+  it.each([
+    ['收取99.70元，付款人：张**', slotError], ['收取经办人李四（复核人张**）99.70元', slotError],
+    ['收取张***99.70元', slotError], ['收取张**乙；张**99.70元', ownershipError], ['收取张**乙；张**另列金额', ownershipError],
+    ['收取99.70元', slotError], ['收取张*99.70元', slotError],
+  ] as const)('移动、替换、增减掩码或边界冲突时不提供写入值：%s', (edited, error) => {
     for (const nameVisible of [false, true]) {
-      expect(() => importedFlowRemark(original, nameVisible, `${edited},服务费`)).toThrow(slotError);
+      expect(() => importedFlowRemark(original, nameVisible, `${edited},服务费`)).toThrow(error);
     }
   });
 
@@ -246,15 +275,21 @@ describe('租客账单的姓名遮蔽', () => {
     const flow = { ...original, remarkTemplate: '手填张**；收取%n99.70元', remark: '手填张**；收取张小明99.70元' };
     expect(() => importedFlowRemark(flow, false, '手填张**99.70元')).toThrow(slotError);
     const twoSlots = { ...original, remarkTemplate: '收取%n99.70元；付款人%n', remark: '收取张小明99.70元；付款人张小明' };
-    expect(() => importedFlowRemark(twoSlots, false, '收取张** 99.70元；付款人李四（复核人张**）')).toThrow(slotError);
+    expect(() => importedFlowRemark(twoSlots, false, '收取张** 99.70元；付款人李四（复核人张**）')).toThrow(ownershipError);
+    expect(() => importedFlowRemark(twoSlots, false, '收取张** 99.70元；付款人李四')).toThrow(slotError);
   });
 
-  it('受限报表追加的掩码、真名与 %n 均作为文字；保留单元格首尾空格', () => {
+  it('拒绝追加同形掩码；其他姓名和 %n 均作为文字，保留单元格首尾空格', () => {
     const cell = '　收取张**99.70元，服务费；已核对：张** / 张小明 / %n ';
-    expect(importedFlowRemark(original, true, cell)).toEqual({
-      remark: '　收取张小明99.70元，服务费；已核对：张** / 张小明 / %n ',
-      remarkTemplate: '　收取%n99.70元，服务费；已核对：张** / 张小明 / %%n ',
+    expect(() => importedFlowRemark(original, true, cell)).toThrow(ownershipError);
+    const distinct = '　收取张**99.70元，服务费；已核对：李** / 王小明 / 100% / %n ';
+    const edit = importedFlowRemark(original, true, distinct);
+    expect(edit).toEqual({
+      remark: '　收取张小明99.70元，服务费；已核对：李** / 王小明 / 100% / %n ',
+      remarkTemplate: '　收取%n99.70元，服务费；已核对：李** / 王小明 / 100%% / %%n ',
     });
+    expect(projectFlowRemark({ ...original, ...edit }, false)).toBe(distinct);
+    expect(importedFlowRemark({ ...original, ...edit }, true, distinct)).toBeNull();
   });
 
   it('无法确定归属的历史系统备注保留原文，受限视图和搜索均无此文字', () => {

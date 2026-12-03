@@ -206,9 +206,13 @@ function flowRemarkParts(template: string): string[] {
   return parts;
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /** 独立姓名槽以外，员工还可能在尾文中再次手填同一姓名。 */
 function tenantMentionPattern(name: string): RegExp {
-  return new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+  return new RegExp(escapeRegExp(name), 'giu');
 }
 
 export function projectFlowRemark(flow: FlowRemark, nameVisible: boolean): string | null {
@@ -316,10 +320,23 @@ function editFlowRemarkText(template: string, name: string, nameVisible: boolean
   return ambiguousTail(tail, lastRight) ? null : next + quoteFlowRemarkText(tail);
 }
 
+function hasAmbiguousFlowRemarkName(cell: string, name: string, nameVisible: boolean): boolean {
+  const masked = maskPersonName(name);
+  // 必须匹配整个掩码，不能把较长的一串星号当成另一处同形掩码。
+  const maskPattern = (masked.startsWith('*') ? '(?<!\\*)' : '') + escapeRegExp(masked) + '(?!\\*)';
+  // 有姓名权限也可能代导受限报表；一次匹配只计一个位置。
+  const pattern = nameVisible && name !== masked ? `${escapeRegExp(name)}|${maskPattern}` : maskPattern;
+  const mentions = new RegExp(pattern, 'g');
+  return mentions.test(cell) && mentions.test(cell);
+}
+
 export function importedFlowRemark(
   flow: FlowRemark, nameVisible: boolean, cell: string,
 ): Pick<FlowRemark, 'remark' | 'remarkTemplate'> | null {
   const name = flow.remarkTenantName;
+  if (name && hasAmbiguousFlowRemarkName(cell, name, nameVisible)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '姓名归属不确定，已跳过');
+  }
   const display = projectFlowRemark(flow, nameVisible) ?? '';
   if (cell === display) return null;
   if (name === null) return { remark: cell.slice(0, 255), remarkTemplate: null };
