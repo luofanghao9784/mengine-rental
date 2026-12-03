@@ -455,6 +455,51 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     await settle();
   }
 
+  it.each([
+    ['收取张**99.70元', 1, '99.70'], ['信息技术服务费（商户）', 1, '99.70'], ['张小明', 0, '0.00'],
+  ] as const)('流水账综合查询 %s：收支余额统计与列表用同一条件', async (keyword, count, income) => {
+    const flow = fixtureFlow({
+      tradeDirection: 'RECEIVABLE', tradeAmount: '99.70', counterpartyName: '张**',
+      remark: '收取张**99.70元,1:【房租】100.00元;2:【信息技术服务费（商户）】-0.30元;',
+    });
+    apiRequest.mockImplementation(async (path: string) => {
+      const url = new URL(path, 'http://localhost');
+      const matches = flow.remark!.includes(url.searchParams.get('keyword') ?? '');
+      if (url.pathname === '/api/v1/finance/flows') return { data: matches ? [flow] : [] };
+      if (url.pathname === '/api/v1/finance/flows/summary') {
+        const amount = matches ? '99.70' : '0.00';
+        return { data: { totalCount: matches ? 1 : 0, incomeTotal: amount, expenseTotal: '0.00', balance: amount } };
+      }
+      if (url.pathname === '/api/v1/finance/bills/balance-summary') {
+        return { data: { income: { summaryReceived: '0.00' }, expense: { summaryPaid: '0.00' } } };
+      }
+      return { data: [] };
+    });
+    await mount('flows');
+    const input = host.querySelector<HTMLInputElement>('input[placeholder^="综合查询"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, keyword);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle();
+    await click(buttonByText(host, '展开收支余额统计'));
+    const listQuery = new URL(apiCallsTo('/api/v1/finance/flows?').at(-1)![0], 'http://localhost').searchParams;
+    expect(listQuery.get('keyword')).toBe(keyword);
+    listQuery.delete('page');
+    listQuery.delete('pageSize');
+    expect(apiCallsTo('/api/v1/finance/flows/summary?').map(([url]) => url)).toEqual([
+      `/api/v1/finance/flows/summary?${listQuery}`,
+    ]);
+    expect(apiCallsTo('/api/v1/finance/bills/balance-summary')).toEqual([]);
+    expect(host.querySelectorAll('input[aria-label^="选择流水 "]').length).toBe(count);
+    const remarks = host.querySelectorAll(`tbody td[title="${flow.remark}"]`);
+    expect(Array.from(remarks, (cell) => cell.previousElementSibling?.textContent)).toEqual(count ? ['¥99.70'] : []);
+    const stats = buttonByText(host, '收起收支余额统计').parentElement!;
+    expect(Array.from(stats.querySelectorAll('strong'), (value) => value.textContent)).toEqual([
+      `¥${income}`, '¥0.00', `¥${income}`, String(count),
+    ]);
+  });
+
   it('账单行操作只有「查看」+「更多」，更多菜单 4 项文本与顺序精确', async () => {
     billCatalog = [fixtureBill(), fixtureBill({ id: 'bill-2', billCode: 'BILL-002', counterpartyName: '测试-勿用 李四' })];
     await mount('bills');

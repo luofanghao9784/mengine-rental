@@ -617,20 +617,9 @@ function FinanceContent() {
       (await apiRequest<{ id: string; subjectName: string }[]>('/api/v1/legal-subjects')).data,
   });
 
-  const balanceSummaryQueryString = useMemo(() => {
-    if (tab !== 'flows') return billFilterQueryString;
-    const qs = new URLSearchParams();
-    if (storeFilter) qs.set('storeId', storeFilter);
-    if (flowDirectionFilter) qs.set('tradeDirection', flowDirectionFilter);
-    if (keyword.trim()) qs.set('keyword', keyword.trim());
-    if (startDate) qs.set('startDate', startDate);
-    if (endDate) qs.set('endDate', endDate);
-    return qs.toString();
-  }, [tab, billFilterQueryString, storeFilter, flowDirectionFilter, keyword, startDate, endDate]);
-
   const { data: billBalanceSummary, isError: billBalanceSummaryFailed } = useQuery({
-    queryKey: ['finance-bill-balance-summary', profile?.companyId, balanceSummaryQueryString],
-    enabled: Boolean(profile && (tab === 'bills' || tab === 'flows') && summaryExpanded),
+    queryKey: ['finance-bill-balance-summary', profile?.companyId, billFilterQueryString],
+    enabled: Boolean(profile && tab === 'bills' && summaryExpanded),
     queryFn: async () =>
       (
         await apiRequest<{
@@ -654,13 +643,13 @@ function FinanceContent() {
             companyOwed: string;
             summaryPaid: string;
           };
-        }>(`/api/v1/finance/bills/balance-summary?${balanceSummaryQueryString}`)
+        }>(`/api/v1/finance/bills/balance-summary?${billFilterQueryString}`)
       ).data,
   });
 
   const { data: flowListSummary, isError: flowListSummaryFailed } = useQuery({
     queryKey: ['finance-flow-summary', profile?.companyId, flowFilterQueryString],
-    enabled: Boolean(profile && (tab === 'unposted' || tab === 'reversals') && summaryExpanded),
+    enabled: Boolean(profile && (tab === 'flows' || tab === 'unposted' || tab === 'reversals') && summaryExpanded),
     queryFn: async () =>
       (
         await apiRequest<{ incomeTotal: string; expenseTotal: string; balance: string; totalCount: number }>(
@@ -2447,30 +2436,7 @@ function FinanceContent() {
                 </button>
                 {summaryExpanded && (
                   <div className="mt-1.5 flex flex-wrap items-center gap-5 font-mono text-[12px] tabular-nums">
-                    {tab === 'flows' ? (
-                      billBalanceSummary ? (
-                        <div className="w-full space-y-1">
-                          <div>
-                            收入汇总：应收 {signedBalanceAmount(billBalanceSummary.income.receivable)}｜代金券{' '}
-                            {signedBalanceAmount(billBalanceSummary.income.coupon)}｜定金抵扣{' '}
-                            {signedBalanceAmount(billBalanceSummary.income.earnest)}｜技术服务费结算{' '}
-                            {signedBalanceAmount(billBalanceSummary.income.serviceFee, true)}｜公司欠他人{' '}
-                            {signedBalanceAmount(billBalanceSummary.income.companyOwed)}｜汇总实收{' '}
-                            {signedBalanceAmount(billBalanceSummary.income.summaryReceived)}
-                          </div>
-                          <div>
-                            支出汇总：应付 {signedBalanceAmount(billBalanceSummary.expense.payable, true)}｜技术服务费结算{' '}
-                            {signedBalanceAmount(billBalanceSummary.expense.serviceFee, true)}｜他人欠公司{' '}
-                            {signedBalanceAmount(billBalanceSummary.expense.companyOwed)}｜汇总实付{' '}
-                            {signedBalanceAmount(billBalanceSummary.expense.summaryPaid, true)}
-                          </div>
-                        </div>
-                      ) : billBalanceSummaryFailed ? (
-                        <span>收支余额统计加载失败：—</span>
-                      ) : (
-                        <span>收支余额统计加载中…</span>
-                      )
-                    ) : flowListSummary ? (
+                    {flowListSummary ? (
                       <>
                         <span className="text-[#216c54]">收入流水合计：<strong>¥{flowListSummary.incomeTotal}</strong></span>
                         <span className="text-[#9a5b10]">支出流水合计：<strong>¥{flowListSummary.expenseTotal}</strong></span>

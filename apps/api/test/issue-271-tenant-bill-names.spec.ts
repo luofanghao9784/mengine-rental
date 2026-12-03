@@ -467,6 +467,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
 
   const storeFilter = `?storeId=${ledgerStoreId}`;
   const filters = `${storeFilter}&cashierStatus=PENDING&natureCode=NORMAL`;
+  const skippedMaskedRow = {
+    totalRows: 1, updatedCount: 0, notFoundSerials: [],
+    errors: [{ rowNo: 2, message: '备注含脱敏姓名，请在页面上修改或请有权限的同事处理' }],
+  };
 
   async function importEditedRow(
     token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string, importToken = token,
@@ -496,7 +500,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     const tokens = [visibleToken, hiddenToken, wholeNameToken];
     try {
       for (const token of tokens) await switchStore(token, ledgerStoreId);
-      const name = `${label} Online Ledger Name`;
+      const name = '张小明';
       const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: name, online: true });
       const stored = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
       const feeText = '信息技术服务费（商户）';
@@ -508,6 +512,16 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       expect(stored.remarkTemplate).toBe(stored.remark!.replace(name, '%n'));
       const displayedRemark = stored.remark!.replace(name, maskPersonName(name));
       const expectedRow = { id: flowId, counterpartyName: maskPersonName(name), tradeAmount: '99.70', remark: displayedRemark };
+      for (const [keyword, amounts, income] of [
+        ['收取张**99.70元', ['99.70'], '99.70'], [feeText, ['99.70'], '99.70'], [name, [], '0.00'],
+      ] as const) {
+        const query = search(keyword, storeFilter);
+        const rows: { tradeAmount: string }[] = await read(hiddenToken, path + query);
+        expect(rows.map((row) => row.tradeAmount)).toEqual(amounts);
+        expect(await read(hiddenToken, `${path}/summary${query}`)).toEqual({
+          totalCount: rows.length, incomeTotal: income, expenseTotal: '0.00', balance: income,
+        });
+      }
       expect(await read(hiddenToken, path + search(stored.serialNumber))).toMatchObject([expectedRow]);
       expect(await read(hiddenToken, path + search(feeText))).toMatchObject([expectedRow]);
       expect(await read(hiddenToken, `${path}/summary${search(feeText)}`)).toMatchObject({
@@ -534,7 +548,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
           fileName: `${viewMode}.xlsx`, dataBase64: exported.rawPayload.toString('base64'),
         });
         expect(imported.statusCode, imported.body).toBe(200);
-        expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 0, notFoundSerials: [] });
+        expect(imported.json().data).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
         expect(await read(visibleToken, path + search(stored.serialNumber))).toMatchObject([{ id: flowId, remark: stored.remark }]);
       }
       const saved = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
@@ -546,7 +560,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string,
       ) => {
         const imported = await importEditedRow(token, viewMode, serialNumber, expectedRemark, editedRemark);
-        expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 1, notFoundSerials: [] });
+        expect(imported.json().data).toEqual({ totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] });
       };
 
       const remarkState = () => readRemarkState(flowId);
@@ -559,17 +573,16 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
           displayed.replace(masked, `经办人李四（复核人${masked}）`),
         ]) {
           const result = await importEditedRow(hiddenToken, viewMode, stored.serialNumber, displayed, unsafe);
-          expect(result.json().data).toEqual({
-            totalRows: 1, updatedCount: 0, notFoundSerials: [],
-            errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
-          });
+          expect(result.json().data).toEqual(skippedMaskedRow);
           expect(await remarkState()).toEqual(before);
         }
 
         const [from, to] = viewMode === 'summary' ? ['99.70元,', '99.70元，'] : ['99.70元，', '99.70元,'];
         const delegated = await importEditedRow(hiddenToken, viewMode, stored.serialNumber,
           displayed, displayed.replace(from, to), visibleToken);
-        expect(delegated.json().data).toEqual({ totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] });
+        expect(delegated.json().data).toEqual(skippedMaskedRow);
+        expect(await remarkState()).toEqual(before);
+        await editExportedRemark(visibleToken, viewMode, stored.serialNumber, before.remark!, before.remark!.replace(from, to));
         expect(await remarkState()).toEqual({
           remark: before.remark!.replace(from, to), remarkTemplate: before.remarkTemplate!.replace(from, to),
           remarkTenantName: name, version: before.version + 1,
@@ -579,7 +592,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const beforeSpacing = await remarkState();
       const padded = beforeSpacing.remark!.replace('99.70元,', ' 99.70　元，') + '　';
       const paddedDisplay = padded.replace(name, masked);
-      await editExportedRemark(hiddenToken, 'summary', stored.serialNumber, displayedRemark, paddedDisplay);
+      const paddedImport = await importEditedRow(hiddenToken, 'summary', stored.serialNumber, displayedRemark, paddedDisplay);
+      expect(paddedImport.json().data).toEqual(skippedMaskedRow);
+      expect(await remarkState()).toEqual(beforeSpacing);
+      await editExportedRemark(visibleToken, 'summary', stored.serialNumber, beforeSpacing.remark!, padded);
       const afterSpacing = {
         remark: padded, remarkTemplate: padded.replace(name, '%n'), remarkTenantName: name, version: beforeSpacing.version + 1,
       };
@@ -587,7 +603,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       const unchanged = await importEditedRow(hiddenToken, 'items', stored.serialNumber, paddedDisplay, paddedDisplay);
       expect(unchanged.json().data).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
       expect(await remarkState()).toEqual(afterSpacing);
-      await editExportedRemark(hiddenToken, 'items', stored.serialNumber, paddedDisplay, displayedRemark);
+      const restored = await importEditedRow(hiddenToken, 'items', stored.serialNumber, paddedDisplay, displayedRemark);
+      expect(restored.json().data).toEqual(skippedMaskedRow);
+      expect(await remarkState()).toEqual(afterSpacing);
+      await editExportedRemark(visibleToken, 'items', stored.serialNumber, padded, beforeSpacing.remark!);
       expect(await remarkState()).toEqual({ ...beforeSpacing, version: beforeSpacing.version + 2 });
 
       const checkRestrictedEdit = async (viewMode: string, originalRemark: string) => {
@@ -595,13 +614,19 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         expect(await read(hiddenToken, path + search(feeText))).toMatchObject([
           { id: flowId, tradeAmount: '99.70', remark: exportedRemark },
         ]);
-        await editExportedRemark(hiddenToken, viewMode, stored.serialNumber, exportedRemark, `${exportedRemark}已核对`);
+        // 用户 t435s3530 取舍：即使只在末尾追加「已核对」，改过的含掩码备注也整行跳过。
+        const before = await remarkState();
+        const restricted = await importEditedRow(hiddenToken, viewMode, stored.serialNumber, exportedRemark, `${exportedRemark}已核对`);
+        expect(restricted.json().data).toEqual(skippedMaskedRow);
+        expect(await remarkState()).toEqual(before);
         const revisedRemark = `${originalRemark}已核对`;
+        await editExportedRemark(visibleToken, viewMode, stored.serialNumber, originalRemark, revisedRemark);
         const storedAfterEdit = await prisma!.withTenant(companyId, (tx) =>
           tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
         expect(storedAfterEdit.remark).toBe(revisedRemark);
         expect(storedAfterEdit.remarkTenantName).toBe(name);
         expect(storedAfterEdit.remarkTemplate).toBe(revisedRemark.replace(name, '%n'));
+        expect(storedAfterEdit.version).toBe(before.version + 1);
         expect(await read(visibleToken, path + search(stored.serialNumber))).toMatchObject([{ id: flowId, remark: revisedRemark }]);
         const editedRow = { ...expectedRow, remark: revisedRemark.replace(name, maskPersonName(name)) };
         expect(await read(hiddenToken, path + search(stored.serialNumber))).toMatchObject([editedRow]);
@@ -660,14 +685,11 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
       const confirmation = `${confirmName}已确认 / ${confirmName.toUpperCase()}`;
       const confirmedBefore = await readRemarkState(confirmedId);
-      const repeated = await importEditedRow(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmed.remark + confirmation);
-      expect(repeated.json().data).toEqual({
-        totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [{ rowNo: 2, message: '姓名归属不确定，已跳过' }],
-      });
-      expect(await readRemarkState(confirmedId)).toEqual(confirmedBefore);
-      // 受限员工只按掩码判断归属，手填尾文是否拼中隐藏真名不能影响导入结果。
       const confirmedDisplay = confirmed.remark!.replace(confirmName, maskPersonName(confirmName));
-      await editExportedRemark(hiddenToken, 'summary', confirmed.serialNumber, confirmedDisplay, confirmedDisplay + confirmation);
+      const restricted = await importEditedRow(hiddenToken, 'summary', confirmed.serialNumber, confirmedDisplay, confirmedDisplay + confirmation);
+      expect(restricted.json().data).toEqual(skippedMaskedRow);
+      expect(await readRemarkState(confirmedId)).toEqual(confirmedBefore);
+      await editExportedRemark(visibleToken, 'summary', confirmed.serialNumber, confirmed.remark!, confirmed.remark + confirmation);
       expect(await read(visibleToken, path + search(confirmName))).toMatchObject([
         { id: confirmedId, remark: confirmed.remark + confirmation },
       ]);
@@ -691,8 +713,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         });
         expect(imported.statusCode, imported.body).toBe(200);
         expect(imported.json().data).toEqual({
-          totalRows: 2, updatedCount: 0, notFoundSerials: [],
-          errors: [{ rowNo: rows.indexOf(row!) + 2, message: '姓名归属不确定，已跳过' }],
+          totalRows: 2, updatedCount: 0, notFoundSerials: [], errors: [],
         });
         const saved = await prisma!.withTenant(companyId, (tx) =>
           tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
@@ -732,7 +753,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
-  it('线上收款的汇总和明细出现重复姓名掩码时，自导和代导均报告行号并保留原记录', async () => {
+  it('线上收款的汇总和明细改动含掩码的备注，自导和代导均报告行号并保留原记录', async () => {
     const hidden = users.get('hidden')!.token;
     const visible = users.get('visible')!.token;
     try {
@@ -748,17 +769,29 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         where: { id: flowId }, select: { serialNumber: true },
       }));
       for (const viewMode of ['summary', 'items']) {
-        for (const people of ['付款人：张**；复核人：张**', '付款人：张**；经办人：张**；复核人：张**']) {
+        for (const people of ['付款人：李四；复核人：张**', '付款人：张**；复核人：张**', '付款人：张**；经办人：张**；复核人：张**']) {
           const cell = displayed.replace('收取张**', `${people}\n`);
           for (const token of [hidden, visible]) {
             const result = await importEditedRow(hidden, viewMode, serialNumber, displayed, cell, token);
-            expect(result.json().data).toEqual({
-              totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [{ rowNo: 2, message: '姓名归属不确定，已跳过' }],
-            });
+            expect(result.json().data).toEqual(skippedMaskedRow);
             expect(await readRemarkState(flowId)).toEqual(before);
           }
         }
       }
+      const li = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: '李明', online: true });
+      const saved = await readRemarkState(li.flowId);
+      const liSerial = (await read(visible, `/finance/flows${filters}&keyword=${encodeURIComponent('李明')}`))[0].serialNumber;
+      const maskedRemark = saved.remark!.replace('李明', '李*');
+      const reviewer = '；复核人：李明华';
+      const delegated = await importEditedRow(hidden, 'summary', liSerial, maskedRemark, maskedRemark + reviewer, visible);
+      expect(delegated.json().data).toEqual(skippedMaskedRow);
+      expect(await readRemarkState(li.flowId)).toEqual(saved);
+      const unmasked = await importEditedRow(visible, 'summary', liSerial, saved.remark!, saved.remark + reviewer);
+      expect(unmasked.json().data).toEqual({ totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] });
+      expect(await readRemarkState(li.flowId)).toEqual({
+        remark: saved.remark + reviewer, remarkTemplate: saved.remarkTemplate + reviewer,
+        remarkTenantName: '李明', version: saved.version + 1,
+      });
     } finally {
       for (const token of [hidden, visible]) await switchStore(token, storeId);
     }
