@@ -53,10 +53,11 @@ function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
     financeBill: {
       findMany: vi.fn().mockResolvedValue(bills),
       findFirst: vi.fn().mockResolvedValue(bills[0]),
-      updateMany: vi.fn(({ where, data }: { where: { id?: string; version?: number; OR?: unknown }; data: {
+      updateMany: vi.fn(({ where, data }: { where: { id?: string; version?: number; OR?: [{ billPeriodStart: { gt: Date } }, unknown] }; data: {
         billStatus?: string; receivableAmount?: string; debtAmount?: string; version: { increment: number };
       } }) => {
-        const matches = where.OR ? bills.filter((b) => b.billStatus === 'PENDING' && (b.billPeriodStart ?? b.tradeDate) > same)
+        const after = where.OR?.[0].billPeriodStart.gt;
+        const matches = after ? bills.filter((b) => b.billStatus === 'PENDING' && (b.billPeriodStart ?? b.tradeDate) > after)
           : bills.filter((b) => b.id === where.id && b.version === where.version && b.id !== staleId);
         for (const b of matches) {
           if (data.billStatus) b.billStatus = data.billStatus;
@@ -88,8 +89,9 @@ function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
   vi.spyOn(service as unknown as { generateScheduleBillsInTx(): Promise<void> }, 'generateScheduleBillsInTx').mockResolvedValue();
   vi.spyOn(service, 'getContractDetail').mockResolvedValue({} as never);
   const tenant = { isSuperManager: true, authCodes: [], dataRange: 'COMPANY' } as unknown as TenantContext;
-  const run = () => service.exchangeContract(tenant, parent.id, { exchangeDate, version: 3, targetRoomId: '测试-勿用-新房',
-    newRentPrice: '3600.00', newDepositMoney: '0.00', paymentMethodCode: 'monthly' });
+  const run = (date = exchangeDate, newRentPrice = '3600.00') => service.exchangeContract(tenant, parent.id, {
+    exchangeDate: date, version: 3, targetRoomId: '测试-勿用-新房', newRentPrice, newDepositMoney: '0.00', paymentMethodCode: 'monthly',
+  });
   return { run, tx, tenant, parent };
 }
 
@@ -231,6 +233,74 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
     prepaid.realAmount = money(3000);
     prepaid.debtAmount = money(0);
     await expect(fixture([prepaid], [stage]).run()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it.each([
+    ['2026-11-16', '抵券'], ['2026-11-30', '抵券'],
+    ['2026-11-16', '冻结'], ['2026-11-30', '冻结'],
+    ['2026-11-16', '有效发票'], ['2026-11-30', '有效发票'],
+    ['2026-11-16', '部分已收'], ['2026-11-30', '部分已收'],
+    ['2026-11-16', '逾期待收'], ['2026-11-30', '逾期待收'],
+  ])('%s 换房，12 月旧租%s仍有待收：409 财务复核，不出新租', async (date, reason) => {
+    const start = day('2026-12-01');
+    const bill = oldBill([line('rent', 3000, start)], start);
+    bill.billPeriodEnd = day('2026-12-31');
+    const rent = bill.items[0];
+    switch (reason) {
+      case '抵券':
+        rent.couponMoney = money(20);
+        rent.amount = bill.receivableAmount = bill.debtAmount = money(2980);
+        break;
+      case '冻结': bill.isFrozen = true; break;
+      case '有效发票': bill.invoiceRecords.push({ id: '测试-勿用-12月发票' }); break;
+      case '部分已收':
+        bill.billStatus = 'PARTIAL';
+        rent.realAmount = bill.realAmount = money(900);
+        bill.debtAmount = money(2100);
+        bill.flowAllocations.push({ id: '测试-勿用-12月分摊' });
+        break;
+      case '逾期待收': bill.billStatus = 'OVERDUE'; break;
+    }
+    const { run, tx, parent } = fixture([bill], [{ generatedBillId: bill.id, startDate: start }]);
+    parent.contractStart = day('2026-11-01');
+    await expect(run(date)).rejects.toMatchObject({
+      status: 409, errorCode: 'CONFLICT', message: expect.stringContaining(`请财务复核账单 ${bill.billCode}`),
+    });
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+    expect(tx.room.updateMany).not.toHaveBeenCalled();
+    expect(tx.room.update).not.toHaveBeenCalled();
+  });
+
+  it('新租金为零也不能遗留严格未来的有票旧待收', async () => {
+    const current = oldBill();
+    const future = { ...oldBill([line('rent', 3000, later)], later), id: '测试-勿用-后期单', billCode: '测试-勿用-后期单号' };
+    future.invoiceRecords.push({ id: '测试-勿用-后期发票' });
+    const { run, tx } = fixture([current, future]);
+    await expect(run(exchangeDate, '0.00')).rejects.toMatchObject({
+      status: 409, errorCode: 'CONFLICT', message: expect.stringContaining(`请财务复核账单 ${future.billCode}`),
+    });
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['2026-11-01', 'CANCELLED', '0.00', '3000.00', ['3600.00', '3600.00']],
+    ['2026-11-16', 'PENDING', '3000.00', '3000.00', ['3600.00', '1920.00']],
+    ['2026-11-30', 'PENDING', '3000.00', '3000.00', ['3600.00', '240.00']],
+    ['2026-12-01', 'PENDING', '3000.00', '0.00', ['3600.00']],
+  ] as const)('%s 普通未收旧租按账期退出，新约分期金额不变', async (date, novemberStatus, novemberDebt, decemberDebt, amounts) => {
+    const november = oldBill([line('rent', 3000, day('2026-11-01'))]);
+    const december = { ...oldBill([line('rent', 3000, day('2026-12-01'))]), id: '测试-勿用-十二月单' };
+    const { run, tx } = fixture([november, december]);
+    await run(date);
+    expect([november.billStatus, toMoneyStr(november.debtAmount)]).toEqual([novemberStatus, novemberDebt]);
+    expect([december.billStatus, toMoneyStr(december.debtAmount)]).toEqual(['CANCELLED', decemberDebt]);
+    expect(tx.contractRentStage.create.mock.calls.map(([stage]) => stage.data.stageAmount)).toEqual(amounts);
   });
 
   it('缺历史分期的旧约，合同首日换房也不能重复收取后期已付房租', async () => {

@@ -134,8 +134,11 @@ export async function reconcileExchangeCycleBills(
     const safe = dates.length === 1 && complete && untouchedReceivable(bill);
     if (!safe) {
       if (future) {
+        if (nonRent) continue;
         const end = bill.billPeriodEnd ? utcDay(bill.billPeriodEnd) : lastStart ?? start;
-        if (nonRent || !atPeriodStart || !overlapsNewRent(start, end, newStages)) continue;
+        // 旧租仍有待收就要复核；无待收的后期预收仅在期首与新租重叠时拦截。
+        const stillCollectible = bill.billStatus !== 'SETTLED' && bill.debtAmount.gt(0);
+        if (!stillCollectible && !(atPeriodStart && overlapsNewRent(start, end, newStages))) continue;
       }
       // 没有可核对的账期，或者单据已经动过：绝不猜起日、代冲红或丢弃票据。
       await assertBillInScope(tx, tenant, bill.id);

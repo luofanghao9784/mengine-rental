@@ -8,6 +8,7 @@ import { apiData, createRental, createVacantHousing, fixtureApi, settle } from '
 const modal = '[data-testid="tenant-room-exchange-modal"]';
 const detail = '[role="dialog"][aria-label="查看详情"]';
 const search = 'input[placeholder="综合查询：物业地址/门牌号/房源编号/收付款人"]';
+const billTable = 'table:has(input[aria-label="全选待核销账单"])';
 const term = { start: '2026-11-01', end: '2026-11-30' };
 let browser: CdpBrowser;
 let network: NetworkLog;
@@ -35,8 +36,12 @@ async function roomState(id: string) {
 async function openBill(code: string) {
   await browser.goto(`${WEB_BASE_URL}/finance?tab=bills`);
   await clickText(browser, 'main', '全部');
+  const cursor = network.mark();
   await browser.fill(search, code);
-  await clickText(browser, `tr:has(button[aria-label="账单更多操作 ${code}"])`, '查看');
+  const list = await network.next(cursor, 'bills', '全部账单按完整单号查询');
+  expect([list.status, list.query.get('keyword'), list.query.get('quickFilter')]).toEqual([200, code, null]);
+  expect((await network.data<{ billCode: string }[]>(list)).map((bill) => bill.billCode)).toEqual([code]);
+  await clickText(browser, `${billTable} tbody tr:only-child`, '查看');
   const info = await readText(browser, `${detail} section[aria-label="基本信息"]`);
   expect(info).toContain(`账单编号：${code}`);
   const rows = await browser.evaluate((sel) => Array.from(
@@ -103,7 +108,7 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
   expect([list.status, list.query.get('keyword'), list.query.get('quickFilter')]).toEqual([200, source.rent.billCode, 'PENDING_RECV']);
   expect(await network.data(list)).toEqual([]);
   await browser.waitForText('当前筛选条件下暂无账单记录');
-  expect(await browser.evaluate((code) => !!document.querySelector(`[aria-label="账单更多操作 ${code}"]`), source.rent.billCode)).toBe(false);
+  expect(await browser.evaluate((table) => document.querySelectorAll(`${table} tbody tr:has(input[type="checkbox"])`).length, billTable)).toBe(0);
   const bills = apiData('找到新约首单', await api.get<{ contractId: string; billCode: string; billPeriodStart: string }[]>(
     '/api/v1/finance/bills', { query: { keyword: target.houseCode, tradeDirection: 'RECEIVABLE', sourceType: 'CONTRACT_CYCLE' } }));
   const first = bills.filter((b) => b.contractId === child.id && b.billPeriodStart === term.start);

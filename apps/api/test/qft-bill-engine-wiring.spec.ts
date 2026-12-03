@@ -38,6 +38,7 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
   const createdPositionIds: string[] = [];
   const createdUserIds: string[] = [];
   const createdMemberIds: string[] = [];
+  const couponApprovalIds: string[] = [];
 
   async function req(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -356,11 +357,12 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
               { aggregateType: 'ContractTreaty', aggregateId: contractIds },
               { aggregateType: 'FinanceBill', aggregateId: billIds },
               { aggregateType: 'FinanceFlowRecord', aggregateId: flowIds },
+              { aggregateType: 'ApprovalInstance', aggregateId: { in: couponApprovalIds } },
             ],
           },
         });
         await tx.approvalInstance.deleteMany({
-          where: { bizEntityType: 'ContractTreaty', bizEntityId: contractIds },
+          where: { OR: [{ bizEntityType: 'ContractTreaty', bizEntityId: contractIds }, { id: { in: couponApprovalIds } }] },
         });
         await tx.financeFlowAllocation.deleteMany({ where: { billId: billIds } });
         await tx.financeFlowRecord.deleteMany({ where: { id: flowIds } });
@@ -926,6 +928,38 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     expect(oldDecember.billStatus).toBe('CANCELLED');
     if (date === '2026-12-01') expect(toMoneyStr(oldDecember.debtAmount)).toBe('0.00');
     expect((await loadBills(res.json.data.id)).map((b) => toMoneyStr(b.receivableAmount))).toEqual(amounts);
+  });
+
+  it('12 月旧租直抵现金券 20 元后，11/16、11/30 换房均拒办，保留审批与待收 2980', async () => {
+    const f = await exchangeFixture();
+    const bill = await periodBill(f.id, '2026-12-01');
+    const grant = await req('POST', `/api/v1/rooms/${f.source.roomId}/coupons`, {
+      token: adminToken, body: { billId: bill.id, couponName: `${TEST_PREFIX}换房直抵券`, couponType: 'CASH', amount: '20.00' },
+    });
+    expect(grant.status).toBe(200);
+    const approvalId: string = grant.json.data.approvalId;
+    couponApprovalIds.push(approvalId);
+    const approvalUrl = `/api/v1/approvals/${approvalId}`;
+    const approved = await req('POST', `${approvalUrl}/decision`, {
+      token: adminToken, body: { version: 1, decision: 'APPROVE' },
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.json.data).toMatchObject({ auditStatus: 'APPROVED', bizEntityId: bill.id });
+    const net = await periodBill(f.id, '2026-12-01');
+    expect([net.billStatus, toMoneyStr(net.receivableAmount), toMoneyStr(net.realAmount), toMoneyStr(net.debtAmount)])
+      .toEqual(['PENDING', '2980.00', '0.00', '2980.00']);
+    expect(net.items.map((i) => [i.level2Code, toMoneyStr(i.couponMoney)])).toEqual([['rent', '20.00']]);
+
+    const before = await exchangeSnapshot(f);
+    for (const exchangeDate of ['2026-11-16', '2026-11-30']) {
+      const result = await f.submit(adminToken, { exchangeDate });
+      expect(result.status).toBe(409);
+      expect(result.json.error).toMatchObject({ code: 'CONFLICT', message: expect.stringContaining(`请财务复核账单 ${bill.billCode}`) });
+      expect(await exchangeSnapshot(f)).toEqual(before);
+      const approval = await req('GET', approvalUrl, { token: adminToken });
+      expect(approval.status).toBe(200);
+      expect(approval.json.data).toEqual(approved.json.data);
+    }
   });
 
   it('未出旧单的分期首日仅出新租，不补造旧单', async () => {
