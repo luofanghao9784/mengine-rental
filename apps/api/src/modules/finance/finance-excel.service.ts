@@ -234,6 +234,38 @@ function normalizeMoneyCell(raw: string | undefined): string | null {
   return num.toFixed(2);
 }
 
+type ExcelRows = ReturnType<typeof parseUploadedExcelRows>['rows'];
+
+/** 普通流水没有备注时，「备注」来自明细备注；「收支原因」则还可能来自科目名。 */
+function editedBillItemRemarkRows(rows: ExcelRows, allocations: {
+  billItem: { remark: string | null; level2Code: string; feeSubject?: { subjectName: string } | null };
+}[]): ExcelRows {
+  const originalCells = new Map<string, Map<string, number>>();
+  const itemRemarks = new Set<string>();
+  for (const { billItem } of allocations) {
+    const subject = billItem.feeSubject?.subjectName || '';
+    const detail = subject || billItem.level2Code || '综合款项';
+    const remark = billItem.remark || '';
+    if (remark) itemRemarks.add(remark);
+    const key = JSON.stringify([detail, remark || subject]);
+    const counts = originalCells.get(key) ?? new Map<string, number>();
+    counts.set(remark, (counts.get(remark) ?? 0) + 1);
+    originalCells.set(key, counts);
+  }
+  return rows.filter(({ values }) => {
+    const cell = values['备注'];
+    const reason = values['收支原因'];
+    const counts = originalCells.get(JSON.stringify([values['流水明细'], reason]));
+    if (!counts) return cell !== '' && !(cell === reason && itemRemarks.has(cell));
+    if (counts.size === 1) return !counts.has(cell);
+    // 同科目、同原因可能同时导出空备注和科目名；按原值的行数匹配，超出的才是编辑。
+    const remaining = counts.get(cell) ?? 0;
+    if (!remaining) return true;
+    counts.set(cell, remaining - 1);
+    return false;
+  });
+}
+
 @Injectable()
 export class FinanceExcelService {
   constructor(
@@ -881,7 +913,7 @@ export class FinanceExcelService {
     input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
   ) {
     this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
-    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注']);
+    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注', '流水明细', '收支原因']);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -890,20 +922,24 @@ export class FinanceExcelService {
       );
     }
 
-    const notFoundSerials: string[] = [];
+    const missingSerials = new Set<string>();
     const errors: Array<{ rowNo: number; message: string }> = [];
     const isItemsReport = headers.includes('流水明细');
     let totalRows = 0;
     let updatedCount = 0;
+    const rowsBySerial = new Map<string, ExcelRows>();
+    for (const row of rows) {
+      const serial = row.values['财务流水号'];
+      if (!serial || serial.startsWith('示例：')) continue;
+      const group = rowsBySerial.get(serial) ?? [];
+      group.push(row);
+      rowsBySerial.set(serial, group);
+      totalRows += 1;
+    }
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      for (const { rowNo, values } of rows) {
-        const serial = (values['财务流水号'] || '').trim();
-        const cell = values['备注'] || '';
-        if (!serial || serial.startsWith('示例：')) continue;
-        totalRows += 1;
-
+      for (const [serial, group] of rowsBySerial) {
         const existing = await tx.financeFlowRecord.findFirst({
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
           select: {
@@ -911,27 +947,36 @@ export class FinanceExcelService {
             allocations: {
               select: {
                 bill: { select: financeBillNameSelect },
-                billItem: isItemsReport && { select: { remark: true } },
+                billItem: isItemsReport && {
+                  select: { remark: true, level2Code: true, feeSubject: { select: { subjectName: true } } },
+                },
               },
             },
           },
         });
         if (!existing) {
-          notFoundSerials.push(serial);
-          continue;
-        }
-        // 普通流水未填备注时，明细报表把该账单明细的备注同时显示在「收支原因」和「备注」。
-        if (isItemsReport && !existing.remark && existing.remarkTenantName === null && cell.trim() === values['收支原因'] &&
-            existing.allocations.some(({ billItem }) => billItem.remark === cell)) {
+          missingSerials.add(serial);
           continue;
         }
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
+        const display = projectFlowRemark(existing, nameVisible) ?? '';
+        const editedRows = isItemsReport && !existing.remark && existing.remarkTenantName === null
+          ? editedBillItemRemarkRows(group, existing.allocations)
+          : group.filter(({ values }) => values['备注'] !== display);
+        const [first] = editedRows;
+        if (!first) continue;
+        const cell = first.values['备注'];
+        const conflict = editedRows.find(({ values }) => values['备注'] !== cell);
+        if (conflict) {
+          errors.push({ rowNo: conflict.rowNo, message: `财务流水号「${serial}」与第 ${first.rowNo} 行修改后的备注不一致，本笔未导入` });
+          continue;
+        }
         let edit;
         try {
           edit = importedFlowRemark(existing, nameVisible, cell);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;
-          errors.push({ rowNo, message: err.message });
+          for (const { rowNo } of editedRows) errors.push({ rowNo, message: err.message });
           continue;
         }
         if (!edit) continue;
@@ -957,8 +1002,8 @@ export class FinanceExcelService {
     return {
       totalRows,
       updatedCount,
-      notFoundSerials,
-      errors,
+      notFoundSerials: rows.map(({ values }) => values['财务流水号']).filter((serial) => missingSerials.has(serial)),
+      errors: errors.sort((a, b) => a.rowNo - b.rowNo),
     };
   }
 
