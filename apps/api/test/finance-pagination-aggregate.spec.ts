@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { hashPassword, REDACTED_MONEY } from '@mengine/domain-rules';
+import { hashPassword, REDACTED_MONEY, redactSettlementCommentNumbers } from '@mengine/domain-rules';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import type { Prisma } from '@mengine/database';
 import { AppModule } from '../src/app.module';
@@ -812,6 +812,54 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     expect(summary.json.data.expenseTotal).toBe(REDACTED_MONEY);
     expect(summary.json.data.balance).toBe(REDACTED_MONEY);
     expect(summary.json.data.totalCount).toBe(60);
+  });
+
+  it('未出纳明细：超管和 R6 查同号同科目的两项分摊，按金额权展示抵扣和电费备注', async () => {
+    const billCode = `${EXTRA_TAG}-304`;
+    const date = new Date('2035-06-15');
+    const electricity = '测试-勿用 预存电费：预存电费，共5.00元=电量剩余10度*0.50元/度';
+    const item = { companyId: DEMO_IDS.companyAlpha, itemTradeDate: date };
+    const bill = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.financeBill.create({
+      data: {
+        companyId: DEMO_IDS.companyAlpha, storeId: storePudong, billCode, tradeDate: date,
+        sourceType: 'CHECKOUT_SETTLEMENT', tradeDirection: 'RECEIVABLE', counterpartyType: 'OTHER',
+        counterpartyName: `${billCode}退房`, receivableAmount: '80.50', debtAmount: '80.50',
+        items: { create: [
+          { ...item, billItemCode: `${billCode}-1`, tradeDirection: 'RECEIVABLE', level1Code: 'income',
+            level2Code: 'rent', feeSubjectId: feeSubjectRecvId, amount: '85.50' },
+          { ...item, billItemCode: `${billCode}-2`, tradeDirection: 'PAYABLE', level1Code: 'expense',
+            level2Code: 'electricity', feeSubjectId: _feeSubjectPayId, amount: '5.00', remark: electricity },
+        ] },
+      },
+      include: { items: { include: { feeSubject: true } } },
+    }));
+    const settled = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, {
+      token: adminToken,
+      body: { paymentMethodCode: 'cash', tradeAmount: '80.50', transactionAt: date.toISOString(),
+        evidencePictureUrls: [], version: bill.version },
+    });
+    expect(settled.status).toBe(200);
+    createdFlowIds.push(settled.json.data.id);
+    const serial = settled.json.data.serialNumber;
+    const qs = new URLSearchParams({ keyword: serial, cashierStatus: 'PENDING', natureCode: 'NORMAL', storeId: storePudong });
+    for (const [token, visible] of [[adminToken, true], [r6Token, false]] as const) {
+      const list = await req('GET', `/api/v1/finance/flows?${qs}`, { token });
+      expect(list.status).toBe(200);
+      expect(list.json.meta.pagination.total).toBe(1);
+      expect(list.json.data).toHaveLength(1);
+      const [row] = list.json.data;
+      expect(row.serialNumber).toBe(serial);
+      expect(row.tradeAmount).toBe(visible ? '80.50' : REDACTED_MONEY);
+      expect(row.itemDetails).toHaveLength(2);
+      for (const detail of bill.items) {
+        const offset = detail.tradeDirection === 'PAYABLE';
+        expect(row.itemDetails).toContainEqual(expect.objectContaining({
+          subjectName: detail.feeSubject.subjectName, level2Code: detail.level2Code,
+          allocatedAmount: visible ? (offset ? '-5.00' : '85.50') : REDACTED_MONEY,
+          remark: offset && !visible ? redactSettlementCommentNumbers(electricity) : detail.remark,
+        }));
+      }
+    }
   });
 
   it('清单3 存在不可见行时账单汇总各字段为星号占位', async () => {

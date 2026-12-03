@@ -2130,6 +2130,12 @@ export class FinanceService {
           const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
           return {
             ...base,
+            remark: !amountVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
+            itemDetails: amountVisible ? base.itemDetails : base.itemDetails.map((item) => ({
+              ...item,
+              allocatedAmount: redactMoney(item.allocatedAmount, false)!,
+              remark: item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
+            })),
             tradeAmount: redactMoney(base.tradeAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
             companyServiceFee: redactMoney(base.companyServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
             tenantServiceFee: redactMoney(base.tenantServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,

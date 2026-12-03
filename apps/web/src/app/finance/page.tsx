@@ -2592,7 +2592,7 @@ function FinanceContent() {
             </div>
           )}
 
-          {(tab === 'flows' || tab === 'reversals') && flowViewMode === 'items' && (
+          {(tab === 'flows' || tab === 'unposted' || tab === 'reversals') && flowViewMode === 'items' && (
             <div className="flex flex-1 flex-col">
               <div className="mw-saas-sheet-body max-h-[calc(100vh-340px)] overflow-auto">
                 <table className="mw-qft-table">
