@@ -80,6 +80,8 @@ export function financeBillNameSearchScope(
 ): Prisma.FinanceBillWhereInput {
   if (actor.isSuperManager) return {};
 
+  // 流水搜索也会对这份条件取反；未分配的房间人员应判为不匹配，而非 SQL UNKNOWN。
+  const roomMemberMatch = { equals: tenant.memberId, not: null };
   const visibleRooms: Prisma.RoomWhereInput[] = [];
   const visibleWithoutRoom: Prisma.FinanceBillWhereInput[] = [];
   for (const { key: businessType } of CORE_BIZ_TYPES) {
@@ -89,15 +91,14 @@ export function financeBillNameSearchScope(
       if (businessType === 'WHOLE') visibleWithoutRoom.push({ housing: { is: null } });
       continue;
     }
-    const memberId = tenant.memberId;
     if (resolveRoomTenantNameVisible(actor, businessType, { isCreator: true })) {
-      visibleRooms.push({ businessType, creatorMemberId: memberId });
+      visibleRooms.push({ businessType, creatorMemberId: roomMemberMatch });
     }
     if (resolveRoomTenantNameVisible(actor, businessType, { isSalesman: true })) {
-      visibleRooms.push({ businessType, salesmanMemberId: memberId });
+      visibleRooms.push({ businessType, salesmanMemberId: roomMemberMatch });
     }
     if (resolveRoomTenantNameVisible(actor, businessType, { isButler: true })) {
-      visibleRooms.push({ businessType, butlerMemberId: memberId });
+      visibleRooms.push({ businessType, butlerMemberId: roomMemberMatch });
     }
   }
   return {

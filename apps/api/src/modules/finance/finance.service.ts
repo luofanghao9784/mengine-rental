@@ -484,7 +484,8 @@ export class FinanceService {
                     ...(actor.isSuperManager ? {} : {
                       OR: [
                         { remark: { not: { startsWith: ONLINE_COLLECTION_REMARK_PREFIX } } },
-                        { allocations: { none: { bill: { NOT: nameSearchScope } } } },
+                        // 系统备注会带出原名，须有可核对的分摊且每张关联账单的姓名都可见。
+                        { allocations: { some: {}, none: { bill: { isNot: nameSearchScope } } } },
                       ],
                     }),
                   },

@@ -312,6 +312,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     });
     const financeByName = await read(token, `/finance/flows?keyword=${encodeURIComponent(cycle.counterpartyName)}`);
     expect(financeByName.some(({ id }: NamedRow) => id === wechatFlow.id)).toBe(visibleName(role, cycle) === cycle.counterpartyName);
+    const financeCashByName = await read(token, `/finance/flows?keyword=${encodeURIComponent(manual.counterpartyName)}`);
+    expect(financeCashByName.some(({ id }: NamedRow) => id === cashFlow.id)).toBe(visibleName(role, manual) === manual.counterpartyName);
+    const summary = await read(token, `/finance/flows/summary?keyword=${encodeURIComponent(cycle.counterpartyName)}`);
+    expect(summary.totalCount).toBe(visibleName(role, cycle) === cycle.counterpartyName ? 1 : 0);
   });
 
   it.each(roles)('欠款明细及 Excel 搜索、旧欠款列表及 Excel（%s）', async (role) => {
