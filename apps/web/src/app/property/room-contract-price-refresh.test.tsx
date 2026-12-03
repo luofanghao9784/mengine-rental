@@ -98,14 +98,14 @@ describe('房源页取消办理、修改原合同后再次办理', () => {
       expect(readDetail).toHaveBeenCalledTimes(2);
       await act(async () => finishReload());
       await flushQueryNotifications();
-      expect.soft(rentInput(newLabel)?.value).toBe('1000.00');
+      expect(rentInput(newLabel)?.value).toBe('1000.00');
       await act(async () => form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
 
       const submits = request.mock.calls.filter(([url]) => url === `${path}/${endpoint}`);
       expect(submits).toHaveLength(1);
       const [, options] = submits[0];
       expect(options.method).toBe('POST');
-      expect.soft(options.body).toEqual({
+      expect(options.body).toEqual({
         ...(endpoint === 'renew'
           ? { newContractEnd: '2033-12-31', freeRentDays: 0 }
           : { targetRoomId: vacantRoom.id, exchangeDate: '2032-12-01', mode: 'RE_SIGN', serviceFee: '0.00' }),
