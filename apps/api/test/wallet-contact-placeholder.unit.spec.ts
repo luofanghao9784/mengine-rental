@@ -18,6 +18,7 @@ describe('界面占位统一拒绝写入明文字段', () => {
   it('清单包含产品约定、格式化函数的短值输出和没有星号的回显', () => {
     for (const value of [
       '已遮', '未填', '未绑定', '未设置', '已隐藏', '****', PATROL_UNSET_BUTLER_INSPECTOR,
+      '暂无可用应收科目',
       REDACTED_PHONE, REDACTED_MONEY, redactText('王', false, 'name'), redactText('123', false, 'idCard'),
       redactText('1', false, 'bankAccount'), redactText('12', false, 'phone'),
     ]) {
