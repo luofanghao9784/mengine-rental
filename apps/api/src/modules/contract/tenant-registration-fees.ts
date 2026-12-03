@@ -86,7 +86,10 @@ export function readRegistrationFeeRows(raw: unknown): FeeRow[] {
       const amount = money(row.amount, label);
       if (amount !== '0.00') {
         if (!uuidSchema.safeParse(row.feeSubjectId).success) invalid(`${label}：费用科目 ID 无效`);
-        fee.legacy = { feeSubjectId: row.feeSubjectId.toLowerCase(), amount, ...(typeof row.remark === 'string' ? { remark: row.remark } : {}) };
+        fee.legacy = { feeSubjectId: row.feeSubjectId.toLowerCase(), amount };
+        // 同行混传时 remark 属于新版，即使新版只是占位。
+        const hasNewFeeFields = 'costName' in row || 'costMethod' in row || 'costMoney' in row || 'dicId' in row;
+        if (!hasNewFeeFields && typeof row.remark === 'string') fee.legacy.remark = row.remark;
       }
     }
     if (fee.current || fee.legacy) rows.push(fee);
