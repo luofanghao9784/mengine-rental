@@ -8,7 +8,7 @@ import {
 } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
-  deriveLeaseTermFromDates, isValidIsoDateStr, normalizeTenantOtherDeposits, parseTenantPaymentMethod, previewQftTenantSchedule,
+  isValidIsoDateStr, normalizeTenantOtherDeposits, parseTenantPaymentMethod, previewQftTenantSchedule, resolveFeeLeaseTerm,
 } from './tenant-registration.helper';
 
 function invalid(message: string): never {
@@ -176,16 +176,15 @@ export function readFeeLease(raw: Record<string, unknown>) {
   const keys = method === -1 ? ['irregularPayList', 'incomeList', 'rentStages'] : ['incomeList', 'rentStages'];
   const tables = keys.filter((key) => raw[key] !== undefined).map((key) => readStageTable(raw[key], key));
   if (method === -1 && !tables.length) invalid('不规则分期须提供完整的手填分期表');
-  return { start, end, code, method, tables };
+  return { start, end, term: resolveFeeLeaseTerm(raw, start, end), code, method, tables };
 }
 
 /** 只供租客新登记显式调用。先重建完整租金表，再逐笔分摊；两个保存 POST 都不能信任回传的试算。 */
 export function registrationFeeSchedule(
-  raw: Record<string, unknown>, lease: ReturnType<typeof readFeeLease>, end: string,
+  raw: Record<string, unknown>, lease: ReturnType<typeof readFeeLease>,
   insideAreaSqm: string | null, earnestDeduction: string, fees: RegistrationFee[],
 ) {
-  const { start, method, code, tables } = lease;
-  const term = deriveLeaseTermFromDates(start, end);
+  const { start, end, term, method, code, tables } = lease;
   const base = {
     ...raw, ...term, leaseStarttime: start, leaseEndtime: end, leasePrice: money(raw.rentPrice ?? raw.leasePrice, '租金'),
     giveDays: raw.freeRentDays ?? raw.giveDays, paymentMethod: method, otherFees: [],

@@ -305,6 +305,21 @@ export function deriveLeaseTermFromDates(
   return { limitYear, limitMonth, limitDay: remDays };
 }
 
+export function resolveFeeLeaseTerm(raw: Record<string, unknown>, startIso: string, endIso: string) {
+  const parts = [raw.limitYear ?? 0, raw.limitMonth ?? 0, raw.limitDay ?? 0].map((value) =>
+    typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN,
+  );
+  if (parts.every((value) => Number.isSafeInteger(value) && value >= 0)) {
+    const [limitYear, limitMonth, limitDay] = parts;
+    // 与弹窗快捷期限同口径：先加整月，再加天数；合同止日包含当天。
+    const anchor = addMonthsClampedUtc(new Date(`${startIso}T00:00:00Z`), limitYear * 12 + limitMonth);
+    if (anchor.getTime() + (limitDay - 1) * 86_400_000 === Date.parse(`${endIso}T00:00:00Z`)) {
+      return { limitYear, limitMonth, limitDay };
+    }
+  }
+  return deriveLeaseTermFromDates(startIso, endIso);
+}
+
 /** 全额支付。数值 0 必须原样保留，不能再被抬成月付。 */
 export const TENANT_PAYMENT_METHOD_LUMP_SUM = 0;
 /** 不规则分期。须另带分期表，不能再被抬成月付。 */
@@ -692,9 +707,7 @@ export async function validateAndEnrichTenantPreSignInTx(
   input: NormalizedTenantInput,
 ): Promise<{
   effectiveContractEnd: string;
-  effectiveLimitYear: number;
-  effectiveLimitMonth: number;
-  effectiveLimitDay: number;
+  effectiveTerm: { limitYear: number; limitMonth: number; limitDay: number };
   resolvedChannelDicId: string | null;
   resolvedSalesmanId: string | null;
   resolvedHelperId: string | null;
@@ -752,9 +765,7 @@ export async function validateAndEnrichTenantPreSignInTx(
   }
 
   let effectiveContractEnd = input.contractEnd;
-  let effectiveLimitYear = input.limitYear;
-  let effectiveLimitMonth = input.limitMonth;
-  let effectiveLimitDay = input.limitDay;
+  let effectiveTerm = { limitYear: input.limitYear, limitMonth: input.limitMonth, limitDay: input.limitDay };
 
   if (input.rentType === 'TENANT_RECEIVABLE') {
     const pHash = hmacBlindIndex(input.counterpartyPhone);
@@ -978,10 +989,7 @@ export async function validateAndEnrichTenantPreSignInTx(
           );
         }
         if (aligned.alignedEndDate !== effectiveContractEnd) {
-          const alignedTerm = deriveLeaseTermFromDates(input.contractStart, aligned.alignedEndDate);
-          effectiveLimitYear = alignedTerm.limitYear;
-          effectiveLimitMonth = alignedTerm.limitMonth;
-          effectiveLimitDay = alignedTerm.limitDay;
+          effectiveTerm = deriveLeaseTermFromDates(input.contractStart, aligned.alignedEndDate);
         }
         effectiveContractEnd = aligned.alignedEndDate;
       } else if (
@@ -1003,9 +1011,7 @@ export async function validateAndEnrichTenantPreSignInTx(
       const check = validatePaymentMethodAgainstLeaseTerm({
         costMethod: fee.costMethod,
         costMoney: fee.costMoney,
-        limitYear: effectiveLimitYear,
-        limitMonth: effectiveLimitMonth,
-        limitDay: effectiveLimitDay,
+        ...effectiveTerm,
       });
       if (!check.valid) {
         throw new DomainHttpException(
@@ -1019,9 +1025,7 @@ export async function validateAndEnrichTenantPreSignInTx(
 
   return {
     effectiveContractEnd,
-    effectiveLimitYear,
-    effectiveLimitMonth,
-    effectiveLimitDay,
+    effectiveTerm,
     resolvedChannelDicId,
     resolvedSalesmanId,
     resolvedHelperId,

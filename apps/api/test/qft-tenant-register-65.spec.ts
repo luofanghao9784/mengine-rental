@@ -289,7 +289,10 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
           return [bill];
         });
         expect(bills.filter((b) => b.billTerm !== '押金')).toHaveLength(cycles.length);
-        return { preview: checked.json.data, saved, cycles, deposit: bills.find((b) => b.billTerm === '押金'), snapshot: contract.otherExpensesSnapshot };
+        return {
+          preview: checked.json.data, saved, cycles, deposit: bills.find((b) => b.billTerm === '押金'),
+          snapshot: contract.otherExpensesSnapshot, contractExtrasJson: contract.contractExtrasJson,
+        };
       });
     }
 
@@ -311,6 +314,29 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
       ]));
       expect([toMoneyStr(result.deposit!.receivableAmount), dateOnly(result.deposit!.billPeriodStart), dateOnly(result.deposit!.billPeriodEnd), dateOnly(result.deposit!.tradeDate)])
         .toEqual(['1000.00', '2026-12-01', '2027-11-30', '2026-12-01']);
+    });
+
+    it.each([
+      ['无费对照', '/register-tenant', [], '0.00', '3000.00'],
+      ['首期收取', '/register-tenant', [fee], '86.00', '3086.00'],
+      ['每三个月收取', '/register-tenant', [{ ...fee, costMethod: 6 }], '258.00', '3258.00'],
+      ['每三个月收取（通用保存）', '', [{ ...fee, costMethod: 6 }], '258.00', '3258.00'],
+    ] as const)('月末三个月快捷租期：%s', async (label, endpoint, otherFees, feeAmount, receivable) => {
+      const body = sampleABody(await createRoom(label), 0, {
+        leaseStarttime: '2026-11-30', leaseEndtime: '2027-02-27', limitYear: 0, limitMonth: 3, limitDay: 0, otherFees,
+      });
+      const check = await post('/register-tenant/check', body);
+      expect(check.status, check.json.error?.message).toBe(200);
+      expect(check.json.data.alignedContractEnd).toBe('2027-02-27');
+      const result = await previewAndSave(body, endpoint);
+      const extras = result.contractExtrasJson as Record<string, unknown>;
+      expect([extras.limitYear, extras.limitMonth, extras.limitDay]).toEqual([0, 3, 0]);
+      expect(result.preview.stages.map((s: { otherFeesAmount: string; stageTotalAmount: string }) => [s.otherFeesAmount, s.stageTotalAmount]))
+        .toEqual([[feeAmount, receivable]]);
+      expect(result.cycles.map((b) => [dateOnly(b.billPeriodStart), dateOnly(b.billPeriodEnd), toMoneyStr(b.receivableAmount)]))
+        .toEqual([['2026-11-30', '2027-02-27', receivable]]);
+      expect(result.cycles[0].items.filter((i) => i.level2Code === 'tenant_mgmt').map((i) => toMoneyStr(i.amount)))
+        .toEqual(otherFees.length ? [feeAmount] : []);
     });
 
     function legacyBody(room: { housingId: string; roomId: string }) {

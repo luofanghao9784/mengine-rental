@@ -353,7 +353,7 @@ function registrationCreateInput(raw: Record<string, unknown>) {
   const input = normalizeTenantCreateInput(tenant ? {
     ...raw,
     otherFees: feeRows.flatMap((row) => row.current ? [row.current] : []),
-    ...(feeLease ? { ...deriveLeaseTermFromDates(feeLease.start, feeLease.end), rentStages: feeLease.tables[0] } : {}),
+    ...(feeLease ? { ...feeLease.term, rentStages: feeLease.tables[0] } : {}),
   } : raw);
   return { input, feeRows, feeLease };
 }
@@ -1709,7 +1709,7 @@ export class ContractService {
 
       let effectiveRawInput = rawInput;
       const feeRows = rentType === 'TENANT_RECEIVABLE' ? readRegistrationFeeRows(rawInput.otherFees) : [];
-      const feeLease = feeRows.some((row) => row.current) ? readFeeLease(rawInput) : null;
+      let feeLease = feeRows.some((row) => row.current) ? readFeeLease(rawInput) : null;
       const rawStart = feeLease?.start ?? String(rawInput.leaseStarttime ?? rawInput.contractStart ?? '').trim();
       const rawEnd = feeLease?.end ?? String(rawInput.leaseEndtime ?? rawInput.contractEnd ?? '').trim();
       if (!rawStart || !rawEnd || !isValidIsoDateStr(rawStart) || !isValidIsoDateStr(rawEnd)) {
@@ -1748,13 +1748,12 @@ export class ContractService {
         }
         if (aligned.alignedEndDate !== rawEnd) {
           const derived = deriveLeaseTermFromDates(rawStart, aligned.alignedEndDate);
+          if (feeLease) feeLease = { ...feeLease, end: aligned.alignedEndDate, term: derived };
           effectiveRawInput = {
             ...rawInput,
             ...(rawInput.leaseEndtime !== undefined ? { leaseEndtime: aligned.alignedEndDate } : {}),
             ...(rawInput.contractEnd !== undefined ? { contractEnd: aligned.alignedEndDate } : {}),
-            limitYear: derived.limitYear,
-            limitMonth: derived.limitMonth,
-            limitDay: derived.limitDay,
+            ...derived,
           };
         }
       }
@@ -1770,8 +1769,7 @@ export class ContractService {
             (alignLandlordFlag === false || isQftTenantCreatePayload(rawInput))) {
           throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `租客合同到期日不能晚于房东合同到期日(${landlordHostingEndTime})`);
         }
-        const end = alignLandlordFlag && landlordHostingEndTime ? landlordHostingEndTime : rawEnd;
-        const { preview } = registrationFeeSchedule(effectiveRawInput, feeLease, end, insideAreaSqm, earnestDeduction, fees);
+        const { preview } = registrationFeeSchedule(effectiveRawInput, feeLease, insideAreaSqm, earnestDeduction, fees);
         return this.redactTenantReceivablePreviewForActor(tx, tenant, previewBusinessType, preview);
       }
       if (rentType === 'TENANT_RECEIVABLE') {
@@ -2215,7 +2213,10 @@ export class ContractService {
 
       const registrationFees = await resolveRegistrationFees(tx, tenant.companyId, feeRows);
       const feeSchedule = feeLease
-        ? registrationFeeSchedule(rawInput, feeLease, preSign.effectiveContractEnd, insideAreaSqm, earnestDeduction, registrationFees)
+        ? registrationFeeSchedule(
+            rawInput, { ...feeLease, end: preSign.effectiveContractEnd, term: preSign.effectiveTerm },
+            insideAreaSqm, earnestDeduction, registrationFees,
+          )
         : null;
       const feeSnapshot = input.rentType === 'TENANT_RECEIVABLE' ? registrationFees.map((f) => f.snapshot)
         : input.qftOtherFees.length > 0 ? input.qftOtherFees : input.legacyOtherFees;
@@ -2302,9 +2303,7 @@ export class ContractService {
             reservedCustomerId: input.reservedCustomerId,
             // 待签合同已按这笔定金扣减首期时，退款/驳回用同一身份核对已用额与剩余可退额。
             earnestDeductionBillId,
-            limitYear: preSign.effectiveLimitYear,
-            limitMonth: preSign.effectiveLimitMonth,
-            limitDay: preSign.effectiveLimitDay,
+            ...preSign.effectiveTerm,
           } as Prisma.InputJsonValue,
           salesmanMemberId: preSign.resolvedSalesmanId,
           helperMemberId: preSign.resolvedHelperId,
@@ -2371,9 +2370,7 @@ export class ContractService {
             ...(input.rentType === 'TENANT_RECEIVABLE' ? { otherFees: [] } : {}),
             leaseStarttime: input.contractStart,
             leaseEndtime: preSign.effectiveContractEnd,
-            limitYear: preSign.effectiveLimitYear,
-            limitMonth: preSign.effectiveLimitMonth,
-            limitDay: preSign.effectiveLimitDay,
+            ...preSign.effectiveTerm,
             leasePrice: input.rentPrice,
             depositMoney: input.depositMoney,
             paymentMethod: input.paymentMethodNum,
