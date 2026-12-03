@@ -783,7 +783,7 @@ export function PropertyContent() {
   });
 
   const [checkoutRoom, setCheckoutRoom] = useState<RoomRow | null>(null);
-  const [checkoutDate, setCheckoutDate] = useState(new Date().toISOString().slice(0, 10));
+  const [checkoutDate, setCheckoutDate] = useState('');
   const [checkoutTypeCode, setCheckoutTypeCode] = useState('normal_expire');
   const [checkoutAdjustments, setCheckoutAdjustments] = useState<RoomCheckoutAdjustment[]>([]);
   const [checkoutConfirmation, setCheckoutConfirmation] = useState<RoomCheckoutConfirmation | null>(null);
@@ -1919,6 +1919,7 @@ export function PropertyContent() {
         setCheckoutConfirmation(null);
         setCheckoutAdjustments((rows) => rows.length ? [] : rows);
         setCheckoutTypeCode('normal_expire');
+        setCheckoutDate(new Date().toISOString().slice(0, 10));
         // 仅在打开时重置退款账户；当前弹窗内返回试算（包括 409）仍保留草稿。
         setCheckoutBank(DEFAULT_CHECKOUT_BANK);
         setCheckoutRoom(targetRoom);
