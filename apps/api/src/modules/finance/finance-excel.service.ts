@@ -235,6 +235,7 @@ function normalizeMoneyCell(raw: string | undefined): string | null {
 }
 
 type ExcelRows = ReturnType<typeof parseUploadedExcelRows>['rows'];
+const flowDetailAllocationOrder: Prisma.FinanceFlowAllocationOrderByWithRelationInput[] = [{ createdAt: 'asc' }, { id: 'asc' }];
 
 /** 普通流水没有备注时，「备注」来自明细备注；「收支原因」则还可能来自科目名。 */
 function editedBillItemRemarkRows(rows: ExcelRows, allocations: {
@@ -242,28 +243,60 @@ function editedBillItemRemarkRows(rows: ExcelRows, allocations: {
 }[]): ExcelRows {
   const originalCells = new Map<string, Map<string, number>>();
   const itemRemarks = new Set<string>();
-  for (const { billItem } of allocations) {
+  let matchesExport = rows.length === allocations.length;
+  for (const [index, { billItem }] of allocations.entries()) {
     const subject = billItem.feeSubject?.subjectName || '';
     const detail = subject || billItem.level2Code || '综合款项';
     const remark = billItem.remark || '';
     if (remark) itemRemarks.add(remark);
-    const key = JSON.stringify([detail, remark || subject]);
+    const reason = (remark || subject).trim();
+    // 只用稳定行序确认整笔原样导回；删行、重排后的表格不能靠行序决定写入。
+    if (matchesExport) {
+      const { values } = rows[index];
+      matchesExport = values['流水明细'] === detail && values['收支原因'] === reason && values['备注'] === remark;
+    }
+    const key = JSON.stringify([detail, reason]);
     const counts = originalCells.get(key) ?? new Map<string, number>();
     counts.set(remark, (counts.get(remark) ?? 0) + 1);
     originalCells.set(key, counts);
   }
-  return rows.filter(({ values }) => {
+  if (matchesExport) return [];
+  let hasDefiniteEdit = false;
+  const possibleEdits = rows.filter(({ values }) => {
     const cell = values['备注'];
     const reason = values['收支原因'];
     const counts = originalCells.get(JSON.stringify([values['流水明细'], reason]));
-    if (!counts) return cell !== '' && !(cell === reason && itemRemarks.has(cell));
-    if (counts.size === 1) return !counts.has(cell);
-    // 同科目、同原因可能同时导出空备注和科目名；按原值的行数匹配，超出的才是编辑。
+    if (!counts || counts.size === 1) {
+      const changed = counts ? !counts.has(cell) : cell !== '' && !(cell.trim() === reason && itemRemarks.has(cell));
+      if (changed) hasDefiniteEdit = true;
+      return changed;
+    }
+    // 同一科目、原因有多种原备注：次数只能证明至少有一行改过，不能证明哪行没改。
     const remaining = counts.get(cell) ?? 0;
-    if (!remaining) return true;
-    counts.set(cell, remaining - 1);
-    return false;
+    if (remaining > 0) counts.set(cell, remaining - 1);
+    else hasDefiniteEdit = true;
+    return true;
   });
+  const distinct = new Set(possibleEdits.map(({ values }) => values['备注']));
+  return hasDefiniteEdit || distinct.size > 1 ? possibleEdits : [];
+}
+
+/** 表格没有导出版本；同组既有上次写入值、又可能有上次的回显时，不能据此撤销导入。 */
+async function couldUndoRemarkImport(
+  tx: Prisma.TransactionClient, companyId: string,
+  flow: { id: string; remark: string | null; remarkTenantName: string | null },
+  nameVisible: boolean, cell: string, couldBeItemRemark: boolean,
+): Promise<boolean> {
+  const previous = await tx.financialAuditLog.findFirst({
+    where: { companyId, entityType: 'FinanceFlowRecord', entityId: flow.id, actionCode: 'FLOW_REMARK_IMPORTED' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { beforeState: true, afterState: true },
+  });
+  if (!previous || (previous.afterState as { remark: string } | null)?.remark !== flow.remark) return false;
+  // 历史审计没有姓名模板，不能拿受限员工上传的展示文字与历史原文比较。
+  if (flow.remarkTenantName !== null && !nameVisible) return true;
+  const before = (previous.beforeState as { remark: string | null } | null)?.remark;
+  return cell === (before ?? '') || (!before && couldBeItemRemark);
 }
 
 @Injectable()
@@ -521,6 +554,7 @@ export class FinanceExcelService {
           finalAuditor: true,
           entrustPayoutOrders: true,
           allocations: {
+            orderBy: viewMode === 'items' ? flowDetailAllocationOrder : undefined,
             include: {
               bill: {
                 include: {
@@ -913,7 +947,7 @@ export class FinanceExcelService {
     input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
   ) {
     this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
-    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注', '流水明细', '收支原因']);
+    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注', '流水明细']);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -945,6 +979,7 @@ export class FinanceExcelService {
           select: {
             id: true, version: true, remark: true, remarkTenantName: true, remarkTemplate: true,
             allocations: {
+              orderBy: isItemsReport ? flowDetailAllocationOrder : undefined,
               select: {
                 bill: { select: financeBillNameSelect },
                 billItem: isItemsReport && {
@@ -980,6 +1015,14 @@ export class FinanceExcelService {
           continue;
         }
         if (!edit) continue;
+        if (group.some(({ values }) => values['备注'] === display)) {
+          const couldBeItemRemark = isItemsReport && existing.remarkTenantName === null &&
+            existing.allocations.some(({ billItem }) => billItem.remark === cell);
+          if (await couldUndoRemarkImport(tx, tenant.companyId, existing, nameVisible, cell, couldBeItemRemark)) {
+            errors.push({ rowNo: first.rowNo, message: `财务流水号「${serial}」同时包含已导入的备注和可能的旧值，本笔未导入；如需修改，请将该流水各行备注填为同一值` });
+            continue;
+          }
+        }
         const written = await tx.financeFlowRecord.updateMany({
           where: { id: existing.id, version: existing.version },
           data: { ...edit, version: { increment: 1 } },

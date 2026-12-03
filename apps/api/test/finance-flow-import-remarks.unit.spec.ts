@@ -26,7 +26,7 @@ function flow(serialNumber = serial, remark: string | null = original, itemRemar
   const storedRemark: FlowRemark = { remark, remarkTenantName: null, remarkTemplate: null };
   return {
     id: `${serialNumber}-ID`, serialNumber, version: 1, ...storedRemark,
-    store: { storeName: staff.storeId }, tradeDirection: 'RECEIVABLE', entrustPayoutOrders: [],
+    store: { storeName: staff.storeId }, tradeDirection: 'RECEIVABLE', paymentMethodCode: 'cash', entrustPayoutOrders: [],
     allocations: itemRemarks.map((itemRemark) => ({
       allocatedAmount: '1.00', bill: { tradeDirection: 'RECEIVABLE', counterpartyType: 'OTHER' },
       billItem: {
@@ -38,11 +38,17 @@ function flow(serialNumber = serial, remark: string | null = original, itemRemar
 }
 
 async function exportDetails(...flows: ReturnType<typeof flow>[]) {
-  const audit = vi.fn();
+  type AuditKey = { companyId: string; entityType: string; entityId: string; actionCode: string };
+  const audit = vi.fn<(_entry: { data: AuditKey & { beforeState: unknown; afterState: unknown } }) => void>();
   const tx = {
     businessRuleConfig: { findFirst: () => null },
     positionRole: { findFirst: () => null },
-    financialAuditLog: { create: audit },
+    financialAuditLog: {
+      create: audit,
+      findFirst: ({ where }: { where: AuditKey }) => audit.mock.calls.map(([entry]) => entry.data)
+        .reverse().find((log) => log.companyId === where.companyId && log.entityType === where.entityType &&
+          log.entityId === where.entityId && log.actionCode === where.actionCode) ?? null,
+    },
     financeFlowRecord: {
       findMany: () => flows,
       findFirst: ({ where }: { where: { AND: [unknown, { serialNumber: string }] } }) => {
@@ -74,7 +80,12 @@ async function exportDetails(...flows: ReturnType<typeof flow>[]) {
       fileName: '测试-勿用-明细.xlsx', dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
     });
   };
-  return { rows, importRows, audit };
+  const exportSummary = async () => {
+    const { buffer } = await service.exportFlowsExcel(staff, { viewMode: 'summary' });
+    const wb = XLSX.read(buffer, { type: 'buffer' });
+    return XLSX.utils.sheet_to_json<Record<string, string>>(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+  };
+  return { rows, importRows, audit, exportSummary };
 }
 
 describe('#277 同一流水多条分摊的明细备注导回', () => {
@@ -106,6 +117,45 @@ describe('#277 同一流水多条分摊的明细备注导回', () => {
     expect([record.remark, record.version]).toEqual([original, 1]);
     expect([other.remark, other.version]).toEqual([edited, 2]);
     expect(audit.mock.calls.map(([entry]) => entry.data.entityId)).toEqual([other.id]);
+  });
+
+  it('只改末行，重传同一文件不撤销已保存的备注；明确统一各行后仍可改回', async () => {
+    const record = flow();
+    const { rows, importRows, audit } = await exportDetails(record);
+    rows[1].备注 = edited;
+    expect(await importRows()).toEqual({ totalRows: 2, updatedCount: 1, notFoundSerials: [], errors: [] });
+    expect([record.remark, record.version]).toEqual([edited, 2]);
+
+    expect(await importRows()).toEqual({
+      totalRows: 2, updatedCount: 0, notFoundSerials: [],
+      errors: [{ rowNo: 2, message: `财务流水号「${serial}」同时包含已导入的备注和可能的旧值，本笔未导入；如需修改，请将该流水各行备注填为同一值` }],
+    });
+    expect([record.remark, record.version, audit.mock.calls.length]).toEqual([edited, 2, 1]);
+
+    rows[1].备注 = original;
+    expect(await importRows()).toEqual({ totalRows: 2, updatedCount: 1, notFoundSerials: [], errors: [] });
+    expect([record.remark, record.version, audit.mock.calls.length]).toEqual([original, 3, 2]);
+  });
+
+  it('只修乙的冲突后重传，甲的末行编辑仍保留，只有乙新增一次更新和审计', async () => {
+    const a = flow();
+    const b = flow('测试-勿用-流水乙');
+    const { rows, importRows, audit } = await exportDetails(a, b);
+    rows[1].备注 = edited;
+    rows[2].备注 = firstItem;
+    rows[3].备注 = secondItem;
+    expect(await importRows()).toEqual({
+      totalRows: 4, updatedCount: 1, notFoundSerials: [],
+      errors: [{ rowNo: 5, message: `财务流水号「${b.serialNumber}」与第 4 行修改后的备注不一致，本笔未导入` }],
+    });
+    expect([a.remark, a.version, b.remark, b.version]).toEqual([edited, 2, original, 1]);
+    rows[3].备注 = firstItem;
+    expect(await importRows()).toEqual({
+      totalRows: 4, updatedCount: 1, notFoundSerials: [],
+      errors: [{ rowNo: 2, message: `财务流水号「${serial}」同时包含已导入的备注和可能的旧值，本笔未导入；如需修改，请将该流水各行备注填为同一值` }],
+    });
+    expect([a.remark, a.version, b.remark, b.version]).toEqual([edited, 2, firstItem, 2]);
+    expect(audit.mock.calls.map(([entry]) => entry.data.entityId)).toEqual([a.id, b.id]);
   });
 
   it.each([{ items: [firstItem] }, { items: [firstItem, secondItem] }])('都填同一新值，只写一笔（$items）', async ({ items }) => {
@@ -142,6 +192,43 @@ describe('#277 同一流水多条分摊的明细备注导回', () => {
     rows[0].备注 = firstItem;
     expect(await importRows()).toEqual({ totalRows: 2, updatedCount: 1, notFoundSerials: [], errors: [] });
     expect(record.remark).toBe(firstItem);
+  });
+
+  it('同科目同原因：首行填新备注、末行清空，不能把清空当成首行原值', async () => {
+    const record = flow(serial, null, ['', firstItem]);
+    const { rows, importRows, audit } = await exportDetails(record);
+    expect(rows.map((r) => [r.流水明细, r.收支原因, r.备注])).toEqual([
+      [firstItem, firstItem, ''], [firstItem, firstItem, firstItem],
+    ]);
+    rows[0].备注 = edited;
+    rows[1].备注 = '';
+    expect(await importRows()).toEqual({
+      totalRows: 2, updatedCount: 0, notFoundSerials: [],
+      errors: [{ rowNo: 3, message: `财务流水号「${serial}」与第 2 行修改后的备注不一致，本笔未导入` }],
+    });
+    expect([record.remark, record.version, audit.mock.calls.length]).toEqual([null, 1, 0]);
+  });
+
+  it('同科目同原因：原样导回不报错，互换两行备注则报告冲突，两次均零写入', async () => {
+    const record = flow(serial, null, ['', firstItem]);
+    const { rows, importRows, audit } = await exportDetails(record);
+    expect(await importRows()).toEqual({ totalRows: 2, updatedCount: 0, notFoundSerials: [], errors: [] });
+    [rows[0].备注, rows[1].备注] = [rows[1].备注, rows[0].备注];
+    expect(await importRows()).toEqual({
+      totalRows: 2, updatedCount: 0, notFoundSerials: [],
+      errors: [{ rowNo: 3, message: `财务流水号「${serial}」与第 2 行修改后的备注不一致，本笔未导入` }],
+    });
+    expect([record.remark, record.version, audit.mock.calls.length]).toEqual([null, 1, 0]);
+  });
+
+  it('只给收支原因追加空格：导回后汇总备注仍为空，不提升明细备注', async () => {
+    const record = flow(serial, null, [firstItem]);
+    const { rows, importRows, audit, exportSummary } = await exportDetails(record);
+    expect([rows[0].收支原因, rows[0].备注]).toEqual([firstItem, firstItem]);
+    rows[0].收支原因 += ' ';
+    expect(await importRows()).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
+    expect((await exportSummary()).map((r) => r.备注)).toEqual(['']);
+    expect([record.remark, record.version, audit.mock.calls.length]).toEqual([null, 1, 0]);
   });
 
   it('只清空流水明细标签，未编辑的明细备注不写回流水', async () => {
