@@ -1832,6 +1832,9 @@ model FinanceFlowRecord {
   reversedFromFlowId   String?              @map("reversed_from_flow_id") @db.Uuid
   reverseReason        String?              @map("reverse_reason") @db.VarChar(255)
   remark               String?              @map("remark") @db.VarChar(255)
+  /// 线上收款时独立保存的租客姓名；空串标记无法归属的历史系统备注。
+  remarkTenantName     String?              @map("remark_tenant_name") @db.VarChar(120)
+  remarkTemplate       String?              @map("remark_template")
   idempotencyKey       String?              @map("idempotency_key") @db.VarChar(128)
   transactionAt        DateTime             @map("transaction_at") @db.Timestamptz(6)
   syncStatus           ReadSyncStatus       @default(PENDING_SYNC) @map("sync_status")

@@ -2,10 +2,12 @@ import { buildDefaultCompanyCoreFieldConfig, buildDefaultPositionCorePermissions
 import { maskPersonName, type FieldRedactionActor } from '@mengine/domain-rules';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  matchesRestrictedOnlineCollectionRemark,
+  canViewFlowRemarkName,
+  flowRemarkEditTemplate,
+  importedFlowRemark,
+  projectFlowRemark,
+  quoteFlowRemarkText,
   redactFinanceBillName,
-  redactOnlineCollectionRemark,
-  restoreImportedOnlineCollectionRemark,
   type FinanceBillNameShape,
 } from '../src/modules/finance/finance-bill-redaction';
 
@@ -107,82 +109,93 @@ describe('租客账单的姓名遮蔽', () => {
     expect(redactFinanceBillName(actor, tenant, withoutRoomOrHousing)).toBe(name);
   });
 
-  it('只遮蔽系统生成的线上收款首句中的租客姓名', () => {
+  it('系统姓名只由流水快照提供；普通手填备注不因长得像系统首句而改变', () => {
     const restricted = actorWithNamePermissions(false, false);
-    const remark = `【应收账单】2027-02-24收取${name}49.85元,1:【测试-勿用 其他费用】50.00元;`;
-    expect(redactOnlineCollectionRemark(remark, restricted, tenant, [bill])).toBe(
-      `【应收账单】2027-02-24收取${maskPersonName(name)}49.85元,1:【测试-勿用 其他费用】50.00元;`,
-    );
-    expect(redactOnlineCollectionRemark(remark, actorWithNamePermissions(true, true), tenant, [bill])).toBe(remark);
-    const manualRemark = `测试-勿用 手填备注：${name}`;
-    expect(redactOnlineCollectionRemark(manualRemark, restricted, tenant, [bill])).toBe(manualRemark);
+    expect(canViewFlowRemarkName(restricted, tenant, [bill])).toBe(false);
+    expect(canViewFlowRemarkName(actorWithNamePermissions(true, true), tenant, [bill])).toBe(true);
+    const remark = `【应收账单】2027-02-24收取${name}49.85元,手填`;
+    const manual = { remark, remarkTenantName: null, remarkTemplate: null };
+    expect(projectFlowRemark(manual, false)).toBe(remark);
+    const edited = `手填：${maskPersonName(name)}`;
+    expect(importedFlowRemark(manual, false, edited)).toEqual({ remark: edited, remarkTemplate: null });
   });
 
-  it('只把与原系统备注对应的未编辑掩码视为无需写回的展示值', () => {
-    const remark = `【应收账单】2027-02-24收取${name}99.70元,1:【信息技术服务费（商户）】-0.30元;`;
-    const exportedRemark = remark.replace(name, maskPersonName(name));
-    expect(restoreImportedOnlineCollectionRemark(exportedRemark, remark, [bill])).toBeNull();
-    expect(restoreImportedOnlineCollectionRemark(`${exportedRemark}已核对`, remark, [bill])).toBe(`${remark}已核对`);
-    expect(restoreImportedOnlineCollectionRemark(remark, remark, [bill])).toBe(remark);
-    const manualRemark = `手填：${maskPersonName(name)}`;
-    expect(restoreImportedOnlineCollectionRemark(manualRemark, `手填：${name}`, [bill])).toBe(manualRemark);
-    expect(restoreImportedOnlineCollectionRemark(exportedRemark, remark, [{ ...bill, counterpartyType: 'OTHER' }])).toBe(exportedRemark);
-  });
-
-  it('导入时只还原未编辑的姓名占位，保留修改的备注文本', () => {
-    const lead = '【应收账单】2027-02-24收取';
-    const maskedName = maskPersonName(name);
-    const remark = `${lead}${name}99.70元,已核对`;
-    const editedRemark = `${lead}${maskedName}99.70元,二次核对；${maskedName}`;
-    expect(restoreImportedOnlineCollectionRemark(editedRemark, remark, [bill])).toBe(
-      `${lead}${name}99.70元,二次核对；${maskedName}`,
-    );
-    expect(restoreImportedOnlineCollectionRemark(`${lead}${maskedName}99.70元,已核对`, remark, [bill])).toBeNull();
-    const editedName = `${lead}${maskedName}乙99.70元,已核对`;
-    expect(restoreImportedOnlineCollectionRemark(editedName, remark, [bill])).toBe(editedName);
-  });
-
-  it.each([',', '，', ' ', '\u3000', ''])('金额后分隔符为 %j 时，导出、导回及历史掩码搜索识别同一姓名位置', (separator) => {
-    const restricted = actorWithNamePermissions(false, false);
+  const amounts = ['99.70元,', '99.70元，', '99.70元 ', '99.70元　', '99.70元', ' 99.70元,', '　99.70元,', '99.70 元,', '99.70　元,'];
+  it.each(amounts)('编辑金额文字 %j 不改变结构化姓名的位置、可见文字或导回原文', (amountText) => {
     const fullName = `${name}2`;
-    const bills = [{ ...bill, counterpartyName: fullName }];
     const lead = '【应收账单】2027-02-24收取';
     const feeText = '信息技术服务费（商户）';
-    const suffix = `99.70元${separator}1:【${feeText}】-0.30元;`;
+    const suffix = `${amountText}1:【${feeText}】-0.30元;`;
     const original = lead + fullName + suffix;
     const masked = lead + maskPersonName(fullName) + suffix;
-
-    expect(redactOnlineCollectionRemark(original, restricted, tenant, bills)).toBe(masked);
-    expect(restoreImportedOnlineCollectionRemark(masked, original, bills)).toBeNull();
-    expect(restoreImportedOnlineCollectionRemark(`${masked}已核对`, original, bills)).toBe(`${original}已核对`);
-    for (const stored of [original, masked]) {
-      const remark = `${stored}已核对：${fullName}`;
-      expect(matchesRestrictedOnlineCollectionRemark(remark, feeText, restricted, tenant, bills)).toBe(true);
-      expect(matchesRestrictedOnlineCollectionRemark(remark, fullName.toLowerCase(), restricted, tenant, bills)).toBe(false);
-    }
+    const flow = { remark: original, remarkTemplate: `${lead}%n${suffix}`, remarkTenantName: fullName };
+    expect(projectFlowRemark(flow, false)).toBe(masked);
+    expect(projectFlowRemark(flow, true)).toBe(original);
+    expect(importedFlowRemark(flow, false, masked)).toBeNull();
+    expect(importedFlowRemark(flow, true, masked, flow.remarkTemplate)).toBeNull();
+    expect(importedFlowRemark(flow, true, original)).toBeNull();
+    expect(importedFlowRemark(flow, false, `${masked}已核对`)).toEqual({
+      remark: `${original}已核对`, remarkTemplate: `${flow.remarkTemplate}已核对`,
+    });
+    expect(importedFlowRemark(flow, false, `${masked}已核对；${maskPersonName(fullName)}`)?.remark)
+      .toBe(`${original}已核对；${maskPersonName(fullName)}`);
+    const edited = `${lead}${maskPersonName(fullName)}${suffix.replace('1:', '已核对；1:')}`;
+    expect(importedFlowRemark(flow, false, edited)?.remark).toBe(original.replace('1:', '已核对；1:'));
   });
 
-  it.each(['original', 'masked'] as const)('搜索可见服务费和编辑文字，排除首句及尾文隐藏姓名（%s）', (storedName) => {
-    const searchBill = { ...bill, counterpartyName: 'Alice (Chen)' };
-    const fullName = searchBill.counterpartyName;
+  it.each(['original', 'masked'] as const)('服务费和编辑文字可搜索，首句和尾文不泄露大小写不同的姓名（%s）', (storedName) => {
+    const fullName = 'Alice (Chen)';
     const leadName = storedName === 'masked' ? maskPersonName(fullName) : fullName;
     const feeText = '信息技术服务费（商户）';
-    const remark = `【应收账单】2027-02-24收取${leadName}99.70元,1:【${feeText}】-0.30元;已核对：${fullName.toUpperCase()}已确认`;
-    const restricted = actorWithNamePermissions(false, false);
-    const matches = (keyword: string) =>
-      matchesRestrictedOnlineCollectionRemark(remark, keyword.toLowerCase(), restricted, tenant, [searchBill]);
-    expect(matches(feeText)).toBe(true);
-    expect(matches('已核对')).toBe(true);
-    expect(matches('已确认')).toBe(true);
-    expect(matches(fullName)).toBe(false);
-    expect(matches(`${fullName}已确认`)).toBe(false);
-    expect(matches('已核对：已确认')).toBe(false);
+    const tail = `99.70元,1:【${feeText}】-0.30元;已核对：${fullName.toUpperCase()}已确认`;
+    const flow = {
+      remarkTenantName: fullName, remark: leadName + tail,
+      remarkTemplate: (storedName === 'masked' ? leadName : '%n') + tail,
+    };
+    const display = projectFlowRemark(flow, false)!;
+    expect(display).toContain(feeText);
+    expect(display).toContain('已核对');
+    expect(display).toContain('已确认');
+    expect(display.toLowerCase()).not.toContain(fullName.toLowerCase());
+    expect(display).not.toContain('已核对：已确认');
+    expect(flowRemarkEditTemplate(flow, false)?.toLowerCase()).not.toContain(fullName.toLowerCase());
+    expect(importedFlowRemark(flow, false, display)).toBeNull();
+    expect(importedFlowRemark(flow, false, `${display}已核对`)?.remark).toBe(`${flow.remark}已核对`);
+    expect(importedFlowRemark(flow, false, display, `${flowRemarkEditTemplate(flow, false)}已核对`)?.remark)
+      .toBe(`${flow.remark}已核对`);
+    expect(projectFlowRemark(flow, true)).toBe(flow.remark);
   });
 
-  it('系统备注无法核对关联姓名位置时不补充匹配', () => {
-    const remark = '【应收账单】2027-02-24收取另一人99.70元,1:【信息技术服务费（商户）】-0.30元;';
-    const restricted = actorWithNamePermissions(false, false);
-    expect(matchesRestrictedOnlineCollectionRemark(remark, '信息技术服务费（商户）', restricted, tenant, [bill])).toBe(false);
-    expect(matchesRestrictedOnlineCollectionRemark(remark, '信息技术服务费（商户）', restricted, tenant, [])).toBe(false);
+  it('姓名槽可移动或重复，字面量百分号及员工写的星号不作姓名解释', () => {
+    const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
+    const masked = maskPersonName(name);
+    const explicit = `说明：${quoteFlowRemarkText(`100%，%n，${masked}乙`)}；%n / %n`;
+    expect(importedFlowRemark(flow, false, projectFlowRemark(flow, false)!, explicit)).toEqual({
+      remark: `说明：100%，%n，${masked}乙；${name} / ${name}`, remarkTemplate: explicit,
+    });
+    const literal = `收取${masked}乙99.70元`;
+    expect(importedFlowRemark(flow, false, projectFlowRemark(flow, false)!, literal)?.remark).toBe(literal);
+  });
+
+  it('按模板位置编辑普通文字；跨姓名字段的自由文本改写不能将展示掩码写回', () => {
+    const name = 'Alice Chen';
+    const flow = { remarkTenantName: name, remark: `收到 ${name} 金额`, remarkTemplate: '收到 %n 金额' };
+    const masked = maskPersonName(name);
+    expect(importedFlowRemark(flow, false, `核对：${masked} 金额`)).toEqual({
+      remark: `核对：${name} 金额`, remarkTemplate: '核对：%n 金额',
+    });
+    expect(() => importedFlowRemark(flow, false, `结算，${masked}\u3000完成`)).toThrow();
+    expect(importedFlowRemark(flow, false, `收到 ${masked} 金额`, '结算，%n　完成')).toEqual({
+      remark: `结算，${name}\u3000完成`, remarkTemplate: '结算，%n　完成',
+    });
+  });
+
+  it('无法确定归属的历史系统备注保留原文，受限视图和搜索均无此文字', () => {
+    const flow = { remark: '【应收账单】收取另一人99.70元,信息技术服务费（商户）', remarkTemplate: null, remarkTenantName: '' };
+    expect(canViewFlowRemarkName(actorWithNamePermissions(true, true), tenant, [])).toBe(false);
+    expect(projectFlowRemark(flow, false)).toBeNull();
+    expect(importedFlowRemark(flow, false, '')).toBeNull();
+    expect(importedFlowRemark.bind(null, flow, false, '覆盖')).toThrow();
+    expect(projectFlowRemark(flow, true)).toBe(flow.remark);
   });
 });

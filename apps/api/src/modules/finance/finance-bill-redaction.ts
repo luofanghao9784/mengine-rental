@@ -1,4 +1,5 @@
-import { CORE_BIZ_TYPES, type CoreBizType } from '@mengine/contracts';
+import { CORE_BIZ_TYPES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
+import { HttpStatus } from '@nestjs/common';
 import {
   evaluateFieldPermissions,
   maskPersonName,
@@ -10,6 +11,7 @@ import {
 } from '@mengine/domain-rules';
 import type { AuditTodoAlert, Prisma } from '@mengine/database';
 import type { TenantContext } from '../../common/tenant.context';
+import { DomainHttpException } from '../../common/http-envelope';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import { loadCoreFieldAccessContext } from '../property/property-registration.service';
 
@@ -172,79 +174,137 @@ function redactFinanceBillAlertTitle(
   const noteStart = suffix.indexOf(noteMarker);
   if (noteStart < 0 || !bill.counterpartyName) return prefix + displayName + suffix;
   const noteOffset = noteStart + noteMarker.length;
-  const escapedName = bill.counterpartyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return prefix + displayName + suffix.slice(0, noteOffset) +
-    suffix.slice(noteOffset).replace(new RegExp(escapedName, 'giu'), () => displayName);
+    suffix.slice(noteOffset).replace(tenantMentionPattern(bill.counterpartyName), () => displayName);
 }
 
-export const ONLINE_COLLECTION_REMARK_PREFIX = '【应收账单】';
+export type FlowRemark = {
+  remark: string | null;
+  remarkTenantName: string | null;
+  remarkTemplate: string | null;
+};
 
-/** 用关联姓名或其掩码核对「收取{姓名}{金额}元」，金额后的文字不参与识别。 */
-function matchOnlineCollectionRemark(remark: string, name: string) {
-  const lead = remark.match(/^【应收账单】\d{4}-\d{2}-\d{2}收取/u)?.[0];
-  if (!lead || !name || !remark.startsWith(name, lead.length)) return null;
-  const suffix = remark.slice(lead.length + name.length);
-  return /^-?\d+(?:\.\d+)?元/u.test(suffix) ? { lead, suffix } : null;
-}
-
-/** 还原姓名位置上未改动的导出掩码；原样导回时返回 null，不写入。 */
-export function restoreImportedOnlineCollectionRemark(
-  importedRemark: string,
-  storedRemark: string,
-  bills: Iterable<Pick<FinanceBillNameShape, 'counterpartyType' | 'counterpartyName'>>,
-): string | null {
-  for (const { counterpartyType, counterpartyName: name } of bills) {
-    if (counterpartyType !== 'TENANT' || !matchOnlineCollectionRemark(storedRemark, name)) continue;
-    const maskedName = maskPersonName(name);
-    if (maskedName === name) continue;
-    const imported = matchOnlineCollectionRemark(importedRemark, maskedName);
-    if (!imported) continue;
-    const restored = imported.lead + name + imported.suffix;
-    return restored === storedRemark.trim() ? null : restored;
-  }
-  return importedRemark;
-}
-
-export function redactOnlineCollectionRemark(
-  remark: string | null | undefined,
-  actor: FieldRedactionActor,
-  tenant: Pick<TenantContext, 'memberId'>,
-  bills: Iterable<FinanceBillNameShape>,
-): string | null {
-  if (!remark) return remark ?? null;
-  for (const bill of bills) {
-    const name = bill.counterpartyName;
-    const match = matchOnlineCollectionRemark(remark, name);
-    if (!match) continue;
-    const displayName = redactFinanceBillName(actor, tenant, bill);
-    if (displayName !== name) return match.lead + displayName + match.suffix;
-  }
-  return remark;
-}
-
-/** 只对能核对姓名位置的系统备注补充匹配，包括曾把掩码存回的历史备注。 */
-export function matchesRestrictedOnlineCollectionRemark(
-  remark: string | null,
-  lowercaseKeyword: string,
+export function canViewFlowRemarkName(
   actor: FieldRedactionActor,
   tenant: Pick<TenantContext, 'memberId'>,
   bills: readonly FinanceBillNameShape[],
 ): boolean {
-  if (!remark) return false;
+  return actor.isSuperManager || (bills.length > 0 && bills.every((bill) => isFinanceBillNameVisible(actor, tenant, bill)));
+}
 
-  const hiddenNames = [...new Set(bills
-    .filter((bill) => bill.counterpartyName && !isFinanceBillNameVisible(actor, tenant, bill))
-    .map((bill) => bill.counterpartyName))];
-  for (const name of hiddenNames) {
-    const maskedName = maskPersonName(name);
-    const match = matchOnlineCollectionRemark(remark, name) ?? matchOnlineCollectionRemark(remark, maskedName);
-    if (!match) continue;
-    const display = match.lead + maskedName + match.suffix;
-    // 编辑尾文可能重复写入隐藏姓名。分段匹配，避免匹配姓名本身或跨过姓名拼出新的命中。
-    const namePattern = new RegExp(hiddenNames.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'giu');
-    return display.split(namePattern).some((part) => part.toLowerCase().includes(lowercaseKeyword));
+/** %n 是独立的姓名字段，%% 是员工文字中的百分号。 */
+export function quoteFlowRemarkText(text: string): string {
+  return text.replaceAll('%', '%%');
+}
+
+function flowRemarkParts(template: string): string[] {
+  const parts = [''];
+  for (const [token] of template.matchAll(/%n|%%|[^%]+|%/g)) {
+    if (token === '%n') parts.push('');
+    else parts[parts.length - 1] += token === '%%' ? '%' : token;
   }
-  return false;
+  return parts;
+}
+
+/** 独立姓名槽以外，员工还可能在尾文中再次手填同一姓名。 */
+function tenantMentionPattern(name: string): RegExp {
+  return new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+}
+
+export function projectFlowRemark(flow: FlowRemark, nameVisible: boolean): string | null {
+  const { remark, remarkTenantName: name, remarkTemplate } = flow;
+  if (nameVisible || name === null) return remark;
+  if (!name || remarkTemplate === null) return null;
+  const masked = maskPersonName(name);
+  const mention = tenantMentionPattern(name);
+  return flowRemarkParts(remarkTemplate).map((part) => part.replace(mention, () => masked)).join(masked);
+}
+
+export function flowRemarkEditTemplate(flow: FlowRemark, nameVisible: boolean): string | null {
+  if (flow.remarkTemplate === null || !flow.remarkTenantName || nameVisible) return flow.remarkTemplate;
+  // 只处理模板中的文字，%n 本身既不含真名也不含掩码。
+  const mention = tenantMentionPattern(flow.remarkTenantName);
+  return flowRemarkParts(flow.remarkTemplate)
+    .map((part) => part.split(mention).map(quoteFlowRemarkText).join('%n')).join('%n');
+}
+
+export const REMARK_TEMPLATE_COLUMN = '备注编辑（%n=租客姓名，%%=百分号）';
+
+/** 将展示单元格的一段文字改动应用到对应的模板文字段，不能跨越姓名字段。 */
+function editFlowRemarkText(
+  source: string, display: string, cell: string, name: string, nameVisible: boolean,
+): string | null {
+  let start = 0;
+  while (start < display.length && display[start] === cell[start]) start++;
+  let end = display.length;
+  let newEnd = cell.length;
+  while (end > start && newEnd > start && display[end - 1] === cell[newEnd - 1]) {
+    end--;
+    newEnd--;
+  }
+  const parts = flowRemarkParts(source);
+  const displayName = nameVisible ? name : maskPersonName(name);
+  const mention = tenantMentionPattern(name);
+  let offset = 0;
+  for (const [index, part] of parts.entries()) {
+    const visible = nameVisible ? part : part.replace(mention, () => displayName);
+    if (visible === part && start >= offset && end <= offset + part.length) {
+      parts[index] = part.slice(0, start - offset) + cell.slice(start, newEnd) + part.slice(end - offset);
+      return parts.map(quoteFlowRemarkText).join('%n');
+    }
+    offset += visible.length + displayName.length;
+  }
+  return null;
+}
+
+/** 备注列仍可原样导回、追加或编辑姓名槽一侧的文字。跨槽重写用独立模板列。 */
+export function importedFlowRemark(
+  flow: FlowRemark, nameVisible: boolean, cell: string, editCell?: string,
+): Pick<FlowRemark, 'remark' | 'remarkTemplate'> | null {
+  const name = flow.remarkTenantName;
+  if (nameVisible && name && cell !== flow.remark?.trim()) {
+    const masked = (projectFlowRemark(flow, false) ?? '').trim();
+    // 受限导出的报表也可能交由有权限的员工原样导回或追加。
+    if (masked && cell.startsWith(masked) &&
+        (editCell === undefined || editCell === flowRemarkEditTemplate(flow, false)?.trim())) nameVisible = false;
+  }
+  const display = projectFlowRemark(flow, nameVisible) ?? '';
+  const editTemplate = flowRemarkEditTemplate(flow, nameVisible);
+  const templateEdited = editCell !== undefined && editCell !== (editTemplate ?? '').trim();
+  if (!templateEdited && cell === display.trim()) return null;
+  if (name === null) return { remark: cell.slice(0, 255), remarkTemplate: null };
+  if (!name || flow.remarkTemplate === null) {
+    if (nameVisible) return { remark: cell.slice(0, 255), remarkTemplate: null };
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '历史系统备注无法确定姓名，请由可查看姓名的员工编辑');
+  }
+
+  const source = flow.remarkTemplate;
+  let next: string;
+  if (templateEdited) {
+    const importedRaw = flowRemarkParts(editCell).join(name);
+    const importedDisplay = projectFlowRemark({ ...flow, remark: importedRaw, remarkTemplate: editCell }, nameVisible);
+    if (cell !== display.trim() && cell !== importedDisplay?.trim()) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注与编辑列同时改变，请重新导出后只修改一列');
+    }
+    next = editTemplate && editCell.startsWith(editTemplate)
+      ? source + editCell.slice(editTemplate.length)
+      : editCell;
+  } else if (display && cell.startsWith(display)) {
+    next = source + quoteFlowRemarkText(cell.slice(display.length));
+  } else {
+    const edited = editFlowRemarkText(source, display, cell, name, nameVisible);
+    if (edited === null && !(nameVisible && editCell === undefined)) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR,
+        `请在「${REMARK_TEMPLATE_COLUMN}」列修改整段系统备注`);
+    }
+    // 独立的旧两列导入模板仍允许有权限员工录入普通文字；姓名快照不接受 Excel 赋值。
+    next = edited ?? quoteFlowRemarkText(cell);
+  }
+  const remark = flowRemarkParts(next).join(name);
+  if (Array.from(remark).length > 255) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '流水备注不能超过255字');
+  }
+  return remark === flow.remark && next === source ? null : { remark, remarkTemplate: next };
 }
 
 /**
