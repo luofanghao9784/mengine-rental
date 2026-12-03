@@ -186,17 +186,19 @@ describe('整租管理的租客扫码登记弹窗（#207）', () => {
   });
 });
 
-describe('房源页添加欠费（#258）', () => {
+describe('房源页添加欠费（#258、#269）', () => {
   it.each([
-    { name: '整租在租列表', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'table', leaseState: 'LEASED' },
-    { name: '合租在租房态卡', Page: SharedHouseRentPage, businessType: 'JOINT', view: 'grid', leaseState: 'LEASED' },
-    { name: '集中式到期未退且姓名脱敏的房态卡', Page: CentralizedHouseRentPage, businessType: 'CENTRALIZED', view: 'grid', leaseState: 'EXPIRED' },
-    { name: '整租在租经典分屏回调', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'classic', leaseState: 'LEASED' },
-    { name: '整租空置经典分屏回调', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'classic', leaseState: 'VACANT' },
-  ])('$name 按租赁状态显示并提交收费对象', async ({ Page, businessType, view, leaseState }) => {
+    { name: '整租在租列表', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'table', leaseState: 'LEASED', opensBeforeMidnight: true },
+    { name: '合租在租房态卡', Page: SharedHouseRentPage, businessType: 'JOINT', view: 'grid', leaseState: 'LEASED', opensBeforeMidnight: false },
+    { name: '集中式到期未退且姓名脱敏的房态卡', Page: CentralizedHouseRentPage, businessType: 'CENTRALIZED', view: 'grid', leaseState: 'EXPIRED', opensBeforeMidnight: false },
+    { name: '整租在租经典分屏回调', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'classic', leaseState: 'LEASED', opensBeforeMidnight: true },
+    { name: '整租空置经典分屏回调', Page: ExclusiveHouseRentPage, businessType: 'WHOLE', view: 'classic', leaseState: 'VACANT', opensBeforeMidnight: false },
+  ])('$name 显示收费对象和上海发生日，并提交选中的科目', async ({ Page, businessType, view, leaseState, opensBeforeMidnight }) => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2032-10-27T08:00:00Z'));
+    const beforeMidnight = new Date('2032-10-27T15:59:59Z');
+    const afterMidnight = new Date('2032-10-27T16:00:00Z');
+    vi.setSystemTime(beforeMidnight);
     const inLease = leaseState !== 'VACANT';
     const nameVisible = leaseState !== 'EXPIRED';
     const tenantName = '测试-勿用-租客';
@@ -215,9 +217,16 @@ describe('房源页添加欠费（#258）', () => {
       availableActions: [],
       _fieldPermissions: { viewTenantsName: nameVisible },
     };
-    const subject = { id: '测试-勿用-其他费用', groupCode: '122', subjectCode: 'other_misc' };
+    const subject = {
+      id: '测试-勿用-其他费用', groupCode: '122', subjectCode: 'other_misc', subjectName: '测试-勿用 其他费用', tradeDirection: null,
+    };
+    const electricity = {
+      id: '测试-勿用-电费', groupCode: '104', subjectCode: 'electricity_fee', subjectName: '测试-勿用 电费', tradeDirection: null,
+    };
+    const rent = { id: '测试-勿用-房租', subjectName: '测试-勿用 房租', tradeDirection: 'RECEIVABLE' };
+    const payable = { id: '测试-勿用-应付', subjectName: '测试-勿用 应付', tradeDirection: 'PAYABLE' };
     roomQueries.rooms = [room];
-    roomQueries.feeSubjects = [subject];
+    roomQueries.feeSubjects = [electricity, rent, payable, subject];
     roomQueries.invalidateQueries.mockClear();
     vi.mocked(apiRequest).mockClear();
     const host = document.createElement('div');
@@ -235,10 +244,26 @@ describe('房源页添加欠费（#258）', () => {
         await act(async () => more.click());
       }
       const add = Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim() === '添加欠费')!;
+      if (!opensBeforeMidnight) vi.setSystemTime(afterMidnight);
       await act(async () => add.click());
 
       const amountInput = host.querySelector<HTMLInputElement>('input[placeholder="例如 200 或 200.50"]')!;
       const form = amountInput.form!;
+      const defaultDate = opensBeforeMidnight ? '2032-10-27' : '2032-10-28';
+      const dateInput = form.querySelector<HTMLInputElement>('#room-arrears-trade-date')!;
+      expect(dateInput.value).toBe(defaultDate);
+      vi.setSystemTime(afterMidnight);
+      const subjectSelect = form.querySelector<HTMLSelectElement>('#room-arrears-fee-subject')!;
+      const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      expect(subjectSelect.value).toBe('');
+      expect(Array.from(subjectSelect.options, (option) => option.value)).toEqual(['', electricity.id, rent.id, subject.id]);
+      expect(submit.disabled).toBe(true);
+      await act(async () => {
+        subjectSelect.value = subject.id;
+        subjectSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(subjectSelect.selectedOptions[0].textContent).toBe(subject.subjectName);
+
       const counterpartyInput = form.querySelector<HTMLInputElement>('#room-arrears-counterparty')!;
       expect(counterpartyInput.readOnly).toBe(inLease);
       expect(counterpartyInput.required).toBe(!inLease);
@@ -248,8 +273,10 @@ describe('房源页添加欠费（#258）', () => {
         input.dispatchEvent(new Event('input', { bubbles: true }));
       });
       if (!inLease) await enter(counterpartyInput, manualName);
+      const submittedDate = inLease ? defaultDate : '2032-10-26';
+      if (!inLease) await enter(dateInput, submittedDate);
       await enter(amountInput, '50');
-      await act(async () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+      await act(async () => submit.click());
 
       expect(apiRequest).toHaveBeenCalledTimes(1);
       expect(apiRequest).toHaveBeenCalledWith('/api/v1/finance/bills/room-arrears', expect.objectContaining({
@@ -260,10 +287,10 @@ describe('房源页添加欠费（#258）', () => {
           housingId: room.housingId,
           roomId: room.id,
           ...(!inLease && { counterpartyName: manualName }),
-          tradeDate: '2032-10-27',
+          tradeDate: submittedDate,
           items: [{
             feeSubjectId: subject.id,
-            itemTradeDate: '2032-10-27',
+            itemTradeDate: submittedDate,
             amount: '50.00',
             costBearingParty: 'TENANT',
             remark: `${room.houseCode}-${room.roomNumber} 追加欠费账单`,

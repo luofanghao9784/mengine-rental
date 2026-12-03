@@ -5,6 +5,7 @@ import {
   BatchRemindBillsRequestSchema,
   BatchSettleBillsRequestSchema,
   CreateEntrustPayoutRequestSchema,
+  CreateFinanceBillItemInputSchema,
   CreateFinanceBillRequestSchema,
   CreateFinanceCollectionRecordRequestSchema,
   CreateLedgerEntryRequestSchema,
@@ -20,6 +21,7 @@ import {
   UpdateInvoiceStatusRequestSchema,
   uuidSchema,
 } from '@mengine/contracts';
+import { z } from 'zod';
 import { sendExcelReply } from '../../common/excel.util';
 import { paginated } from '../../common/http-envelope';
 import { CurrentTenant, RequirePermission, type TenantContext } from '../../common/tenant.context';
@@ -29,9 +31,12 @@ import { parseFinanceDateRange, parseFinanceFlowCashierStatus, parseFinancePagin
 import { FinanceService } from './finance.service';
 
 const CreateRoomArrearsRequestSchema = CreateFinanceBillRequestSchema
-  .pick({ storeId: true, housingId: true, counterpartyName: true, tradeDate: true, items: true })
-  .partial({ counterpartyName: true })
-  .extend({ roomId: uuidSchema })
+  .pick({ storeId: true, housingId: true, counterpartyName: true, tradeDate: true })
+  .partial({ counterpartyName: true, tradeDate: true })
+  .extend({
+    roomId: uuidSchema,
+    items: z.array(CreateFinanceBillItemInputSchema.partial({ itemTradeDate: true })).min(1),
+  })
   .strict();
 
 @Controller('api/v1/finance')

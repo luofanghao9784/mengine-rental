@@ -45,7 +45,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
-import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt, lockBillBalance, overdueBillWhere, updateBillBalance } from './bill-balance';
+import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt, lockBillBalance, overdueBillWhere, resolveRoomArrearsDates, updateBillBalance } from './bill-balance';
 import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
@@ -134,8 +134,13 @@ export interface CreateBillInput {
 }
 
 type CreateRoomArrearsInput = Pick<
-  CreateBillInput, 'storeId' | 'housingId' | 'tradeDate' | 'items'
-> & { roomId: string; counterpartyName?: string };
+  CreateBillInput, 'storeId' | 'housingId'
+> & {
+  roomId: string;
+  counterpartyName?: string;
+  tradeDate?: string;
+  items: Array<Omit<CreateBillInput['items'][number], 'itemTradeDate'> & { itemTradeDate?: string }>;
+};
 
 export interface SettleBillInput {
   walletId?: string | null;
@@ -1211,9 +1216,11 @@ export class FinanceService {
 
   async createRoomArrears(tenant: TenantContext, input: CreateRoomArrearsInput) {
     assertNoContactDisplayPlaceholder(input.counterpartyName, '收付款人');
+    const datedBill = resolveRoomArrearsDates(input, new Date());
     const bill = await this.prisma.withTenant(tenant.companyId, (tx) =>
       this.createBillInTx(tx, tenant, {
         ...input,
+        ...datedBill,
         counterpartyName: input.counterpartyName ?? '',
         sourceType: 'MANUAL_ENTRY',
         tradeDirection: 'RECEIVABLE',
@@ -1512,8 +1519,15 @@ export class FinanceService {
     let totalReceivable = toDecimal('0.00');
     let totalLate = toDecimal('0.00');
     for (const it of input.items) {
-      if (!subjMap.has(it.feeSubjectId)) {
+      const subject = subjMap.get(it.feeSubjectId);
+      if (!subject) {
         throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `Unknown feeSubjectId ${it.feeSubjectId}`);
+      }
+      if (
+        options?.linkCurrentRoomTenant &&
+        (!subject.isActive || (subject.tradeDirection !== null && subject.tradeDirection !== input.tradeDirection))
+      ) {
+        throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '请选择有效的应收科目');
       }
       const net = toDecimal(it.amount)
         .minus(it.couponMoney)

@@ -30,7 +30,13 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { AUTH_CODES, ExecuteCheckoutRequestSchema, isContactDisplayPlaceholder, type DeliveryAssetsSnapshot } from '@mengine/contracts';
+import {
+  AUTH_CODES,
+  ExecuteCheckoutRequestSchema,
+  formatReserveCustomerShanghaiDate,
+  isContactDisplayPlaceholder,
+  type DeliveryAssetsSnapshot,
+} from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -770,6 +776,8 @@ export function PropertyContent() {
   const [addMemoRoom, setAddMemoRoom] = useState<RoomRow | null>(null);
   const [billForm, setBillForm] = useState({
     counterpartyName: '',
+    tradeDate: '',
+    feeSubjectId: '',
     amount: '',
     remark: '',
   });
@@ -1147,18 +1155,20 @@ export function PropertyContent() {
     [orgMembers],
   );
 
-  const { data: feeSubjects } = useQuery({
+  const { data: feeSubjects, isLoading: feeSubjectsLoading, isError: feeSubjectsFailed } = useQuery({
     queryKey: ['fee-subjects', personalViewIdentityKey],
     enabled: Boolean(profile && billModalRoom),
     retry: false,
-    queryFn: async () => {
-      try {
-        return (await apiRequest<{ id: string; groupCode: string; subjectCode: string; subjectName: string }[]>('/api/v1/finance/fee-subjects')).data;
-      } catch {
-        return [];
-      }
-    },
+    queryFn: async () => (await apiRequest<{
+      id: string;
+      subjectName: string;
+      tradeDirection: 'RECEIVABLE' | 'PAYABLE' | null;
+    }[]>('/api/v1/finance/fee-subjects')).data,
   });
+  const roomArrearsSubjects = feeSubjects?.filter(
+    (subject) => subject.tradeDirection === null || subject.tradeDirection === 'RECEIVABLE',
+  ) ?? [];
+  const selectedRoomArrearsSubject = roomArrearsSubjects.find((subject) => subject.id === billForm.feeSubjectId);
 
   // Lookup active contract for drawer & inline card/row actions (checkout / exchange / sublease / renew / extend)
   const activeTargetRoom =
@@ -1433,9 +1443,7 @@ export function PropertyContent() {
 
   const handleAddRoomArrears = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!billModalRoom) return;
-    const subj = feeSubjects?.find((s) => s.groupCode === '104' || s.subjectCode === 'electricity_fee') || feeSubjects?.[0];
-    if (!subj) return;
+    if (!billModalRoom || !billForm.tradeDate || !selectedRoomArrearsSubject) return;
     setModalError(null);
     try {
       await apiRequest('/api/v1/finance/bills/room-arrears', {
@@ -1446,11 +1454,11 @@ export function PropertyContent() {
           housingId: billModalRoom.housingId,
           roomId: billModalRoom.id,
           ...(!billUsesCurrentTenant && { counterpartyName: billForm.counterpartyName.trim() || '房间账单对象' }),
-          tradeDate: new Date().toISOString().slice(0, 10),
+          tradeDate: billForm.tradeDate,
           items: [
             {
-              feeSubjectId: subj.id,
-              itemTradeDate: new Date().toISOString().slice(0, 10),
+              feeSubjectId: selectedRoomArrearsSubject.id,
+              itemTradeDate: billForm.tradeDate,
               amount: normalizeMoneyInput(billForm.amount),
               costBearingParty: 'TENANT',
               remark: billForm.remark.trim(),
@@ -1949,6 +1957,8 @@ export function PropertyContent() {
       case 'add_arrears':
         setBillForm({
           counterpartyName: '',
+          tradeDate: formatReserveCustomerShanghaiDate(new Date()),
+          feeSubjectId: '',
           amount: '',
           remark: `${targetRoom.houseCode}-${targetRoom.roomNumber} 追加欠费账单`,
         });
@@ -4460,6 +4470,38 @@ export function PropertyContent() {
                 />
               </div>
               <div>
+                <label htmlFor="room-arrears-trade-date" className="text-[12px] font-medium text-[#526077]">发生日</label>
+                <input
+                  id="room-arrears-trade-date"
+                  type="date"
+                  required
+                  value={billForm.tradeDate}
+                  onChange={(e) => setBillForm({ ...billForm, tradeDate: e.target.value })}
+                  className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]"
+                />
+              </div>
+              <div>
+                <label htmlFor="room-arrears-fee-subject" className="text-[12px] font-medium text-[#526077]">应收科目</label>
+                <select
+                  id="room-arrears-fee-subject"
+                  required
+                  disabled={roomArrearsSubjects.length === 0}
+                  value={selectedRoomArrearsSubject?.id ?? ''}
+                  onChange={(e) => setBillForm({ ...billForm, feeSubjectId: e.target.value })}
+                  className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] bg-white px-2.5 text-[13px]"
+                >
+                  <option value="" disabled>
+                    {feeSubjectsLoading ? '科目加载中'
+                      : feeSubjectsFailed ? '科目加载失败'
+                      : roomArrearsSubjects.length === 0 ? '暂无可用应收科目'
+                      : '请选择应收科目'}
+                  </option>
+                  {roomArrearsSubjects.map((subject) => (
+                    <option key={subject.id} value={subject.id}>{subject.subjectName}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
                 <label className="text-[12px] font-medium text-[#526077]">应收金额 (元)</label>
                 <input required placeholder="例如 200 或 200.50" value={billForm.amount} onChange={(e) => setBillForm({ ...billForm, amount: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px] font-mono" />
               </div>
@@ -4471,7 +4513,7 @@ export function PropertyContent() {
                 <button type="button" onClick={() => setBillModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
                   取消
                 </button>
-                <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">
+                <button type="submit" disabled={!selectedRoomArrearsSubject} className="mw-btn-primary px-4 py-2 text-[13px] font-medium disabled:opacity-50">
                   确认入账
                 </button>
               </div>
