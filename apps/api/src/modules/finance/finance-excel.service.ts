@@ -19,9 +19,12 @@ import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
   financeBillNameSearchScope,
+  financeBillNameSelect,
+  canViewFlowRemarkName,
+  importedFlowRemark,
   loadFinanceRedactionActor,
+  projectFlowRemark,
   redactFinanceBillName,
-  redactOnlineCollectionRemark,
   resolveFinanceBillAmountVisible,
 } from './finance-bill-redaction';
 
@@ -530,7 +533,8 @@ export class FinanceExcelService {
                 : '未支出';
           const payoutNote = f.entrustPayoutOrders.map((p) => `${p.orderNo}(¥${p.finalNetAmount})`).join('; ');
           const allocs = f.allocations.length > 0 ? f.allocations : [null];
-          const remark = redactOnlineCollectionRemark(f.remark, actor, tenant, f.allocations.map(({ bill }) => bill));
+          const nameVisible = canViewFlowRemarkName(actor, tenant, f.allocations.map(({ bill }) => bill));
+          const remark = projectFlowRemark(f, nameVisible);
 
           for (const alloc of allocs) {
             const bill = alloc?.bill;
@@ -576,7 +580,7 @@ export class FinanceExcelService {
               PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
               f.wallet?.walletName || '',
               f.outTradeNo || '',
-              remark || item?.remark || '',
+              remark || (f.remarkTenantName === null ? item?.remark || '' : ''),
               fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
               fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
               cashierText,
@@ -592,6 +596,7 @@ export class FinanceExcelService {
       }
 
       const rows: Array<Array<string | number>> = flows.map((f) => {
+        const nameVisible = canViewFlowRemarkName(actor, tenant, f.allocations.map(({ bill }) => bill));
         const isRecv = f.tradeDirection === 'RECEIVABLE';
         const firstBill = f.allocations[0]?.bill;
         const housing = firstBill?.housing;
@@ -633,7 +638,7 @@ export class FinanceExcelService {
           PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
           f.wallet?.walletName || '',
           f.outTradeNo || '',
-          redactOnlineCollectionRemark(f.remark, actor, tenant, f.allocations.map(({ bill }) => bill)) || '',
+          projectFlowRemark(f, nameVisible) ?? '',
           fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
           fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
           cashierText,
@@ -893,7 +898,7 @@ export class FinanceExcelService {
     input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
   ) {
     this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
-    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000);
+    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注']);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -903,25 +908,55 @@ export class FinanceExcelService {
     }
 
     const notFoundSerials: string[] = [];
+    const errors: Array<{ rowNo: number; message: string }> = [];
+    const isItemsReport = headers.includes('流水明细');
+    let totalRows = 0;
     let updatedCount = 0;
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
-      for (const { values } of rows) {
+      const actor = await loadFinanceRedactionActor(tx, tenant);
+      for (const { rowNo, values } of rows) {
         const serial = (values['财务流水号'] || '').trim();
-        const remark = (values['备注'] || '').trim();
+        const cell = values['备注'] || '';
         if (!serial || serial.startsWith('示例：')) continue;
+        totalRows += 1;
 
         const existing = await tx.financeFlowRecord.findFirst({
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
+          select: {
+            id: true, version: true, remark: true, remarkTenantName: true, remarkTemplate: true,
+            allocations: {
+              select: {
+                bill: { select: financeBillNameSelect },
+                billItem: isItemsReport && { select: { remark: true } },
+              },
+            },
+          },
         });
         if (!existing) {
           notFoundSerials.push(serial);
           continue;
         }
-        await tx.financeFlowRecord.update({
-          where: { id: existing.id },
-          data: { remark: remark.slice(0, 255), version: { increment: 1 } },
+        // 普通流水未填备注时，明细报表把该账单明细的备注同时显示在「收支原因」和「备注」。
+        if (isItemsReport && !existing.remark && existing.remarkTenantName === null && cell.trim() === values['收支原因'] &&
+            existing.allocations.some(({ billItem }) => billItem.remark === cell)) {
+          continue;
+        }
+        const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
+        let edit;
+        try {
+          edit = importedFlowRemark(existing, nameVisible, cell);
+        } catch (err) {
+          if (!(err instanceof DomainHttpException)) throw err;
+          errors.push({ rowNo, message: err.message });
+          continue;
+        }
+        if (!edit) continue;
+        const written = await tx.financeFlowRecord.updateMany({
+          where: { id: existing.id, version: existing.version },
+          data: { ...edit, version: { increment: 1 } },
         });
+        if (!written.count) throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, '流水已更新，请重新导出');
         await appendAuditLog(tx, {
           companyId: tenant.companyId,
           entityType: 'FinanceFlowRecord',
@@ -930,16 +965,17 @@ export class FinanceExcelService {
           actorMemberId: tenant.memberId,
           requestId: tenant.requestId,
           beforeState: { remark: existing.remark ?? null },
-          afterState: { remark },
+          afterState: { remark: edit.remark },
         });
         updatedCount += 1;
       }
     });
 
     return {
-      totalRows: updatedCount + notFoundSerials.length,
+      totalRows,
       updatedCount,
       notFoundSerials,
+      errors,
     };
   }
 

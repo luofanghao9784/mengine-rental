@@ -1603,7 +1603,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     );
     expect(stored).toMatchObject({ roomId: former.roomId, contractId: null, counterpartyName });
     const restrictedToken = await roomArrearsStaff(former.storeId, false);
-    await expectRoomArrearsBillReads(restrictedToken, stored, CHECKOUT_DATE, counterpartyName);
+    await expectRoomArrearsBillReads(restrictedToken, stored, CHECKOUT_DATE, maskPersonName(counterpartyName));
   });
 
   it('清单#2 R2财务与R3店长：浦东 v2 租客合同 preview+checkout 200；他店 404', async () => {

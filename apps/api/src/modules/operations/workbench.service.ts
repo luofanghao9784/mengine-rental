@@ -7,7 +7,7 @@ import {
   SaveWorkbenchViewSchema,
 } from '@mengine/contracts';
 import { Prisma, type TenantTxClient } from '@mengine/database';
-import { addMoney, buildRoomDataScopeWhere, redactMoney, subMoney, toDecimal, toMoneyStr } from '@mengine/domain-rules';
+import { addMoney, buildRoomDataScopeWhere, redactMoney, redactText, subMoney, toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import {
   buildContractOperationalScopeWhere,
   buildFinanceBillScopeWhere,
@@ -21,6 +21,14 @@ import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import {
+  financeBillNameRelations,
+  loadFinanceBillAlertTitles,
+  loadFinanceRedactionActor,
+  redactFinanceBillName,
+  resolveTenantNameVisible,
+  roomTenantNameSelect,
+} from '../finance/finance-bill-redaction';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -207,6 +215,7 @@ export class WorkbenchService {
         announcements,
         members,
         deliveries,
+        billNameActor,
       ] = await Promise.all([
         tx.room.findMany({
           where: roomScopeWhere,
@@ -223,12 +232,13 @@ export class WorkbenchService {
           where: buildContractOperationalScopeWhere(tenant),
           include: {
             salesman: { select: { id: true, displayName: true } },
-            room: { select: { ownerFloorPrice: true, pricingAmount: true } },
+            room: { select: { ...roomTenantNameSelect, ownerFloorPrice: true, pricingAmount: true } },
           },
           orderBy: { createdAt: 'desc' },
         }),
         tx.financeBill.findMany({
           where: { AND: [buildFinanceBillScopeWhere(tenant), { billStatus: { not: 'CANCELLED' } }] },
+          include: financeBillNameRelations,
           orderBy: [{ tradeDate: 'asc' }, { createdAt: 'desc' }],
         }),
         tx.financeFlowRecord.findMany({
@@ -331,6 +341,7 @@ export class WorkbenchService {
           where: unrestricted ? {} : { room: primaryRoomScope },
           select: { roomId: true },
         }),
+        loadFinanceRedactionActor(tx, tenant),
       ]);
 
       const scopedRoomIds = new Set(rooms.map((r) => r.id));
@@ -571,7 +582,7 @@ export class WorkbenchService {
         const billRowSummary = {
           id: b.id,
           billCode: b.billCode,
-          counterpartyName: b.counterpartyName,
+          counterpartyName: redactFinanceBillName(billNameActor, tenant, b),
           counterpartyType: b.counterpartyType,
           propertyAddress: b.propertyAddressSnapshot || '手工记账',
           tradeDate: tradeStr,
@@ -709,7 +720,11 @@ export class WorkbenchService {
       const mapContractReminder = (c: (typeof contracts)[number]) => ({
         id: c.id,
         contractNo: c.contractNo,
-        counterpartyName: c.counterpartyNameSnapshot,
+        counterpartyName: redactText(
+          c.counterpartyNameSnapshot,
+          resolveTenantNameVisible(billNameActor, tenant, c.room, c.businessType),
+          'name',
+        ) ?? c.counterpartyNameSnapshot,
         propertyAddress: c.propertyAddressSnapshot,
         contractEnd: toShanghaiDateStr(c.contractEnd),
         rentPrice: toMoneyStr(c.rentPrice),
@@ -948,12 +963,13 @@ export class WorkbenchService {
         return Array.from(m.entries()).map(([label, count]) => ({ label, count }));
       };
 
+      const alertTitles = await loadFinanceBillAlertTitles(tx, tenant, alerts, billNameActor);
       const todoItems = [
         ...alerts.map((a) => ({
           id: a.id,
           source: 'ALERT' as const,
           typeLabel: a.alertType,
-          title: a.summaryText,
+          title: alertTitles.get(a.id) ?? a.summaryText,
           amount: a.amountInvolved ? toMoneyStr(a.amountInvolved) : null,
           createdAt: a.createdAt.toISOString(),
           isRead: a.isAcknowledged,

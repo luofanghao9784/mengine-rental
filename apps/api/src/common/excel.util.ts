@@ -44,6 +44,7 @@ export function buildQftExcelBuffer(
 export function parseUploadedExcelRows(
   dataBase64: string,
   maxRows = 5000,
+  untrimmedHeaders: readonly string[] = [],
 ): { headers: string[]; rows: Array<{ rowNo: number; values: Record<string, string> }> } {
   const cleaned = dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
   const buffer = Buffer.from(cleaned, 'base64');
@@ -95,9 +96,9 @@ export function parseUploadedExcelRows(
     for (let c = 0; c < headers.length; c += 1) {
       const h = headers[c];
       if (!h) continue;
-      const cellStr = String(rawRow[c] ?? '').trim();
-      if (cellStr !== '') hasContent = true;
-      values[h] = cellStr;
+      const cellStr = String(rawRow[c] ?? '');
+      if (cellStr.trim() !== '') hasContent = true;
+      values[h] = untrimmedHeaders.includes(h) ? cellStr : cellStr.trim();
     }
     if (!hasContent) continue;
     rows.push({ rowNo: i + 1, values });

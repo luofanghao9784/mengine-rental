@@ -55,6 +55,12 @@ import { preAuditMatchesOrder } from '../../common/work-order-pre-audit';
 import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import {
+  financeBillNameSelect,
+  isFinanceBillNameVisible,
+  loadFinanceRedactionActor,
+  redactFinanceBillName,
+} from '../finance/finance-bill-redaction';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -2637,6 +2643,7 @@ export class OperationsService {
     filters: { channel?: string; auditStatus?: string; keyword?: string },
   ) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const actor = await loadFinanceRedactionActor(tx, tenant);
       const flows = await tx.financeFlowRecord.findMany({
         where: {
           AND: [buildFinanceFlowScopeWhere(tenant), { isReversed: false, tradeDirection: 'RECEIVABLE' }],
@@ -2648,7 +2655,7 @@ export class OperationsService {
               bill: {
                 select: {
                   billCode: true,
-                  counterpartyName: true,
+                  ...financeBillNameSelect,
                   propertyAddressSnapshot: true,
                   sourceType: true,
                 },
@@ -2690,7 +2697,10 @@ export class OperationsService {
             f.serialNumber,
             f.outTradeNo ?? '',
             f.store.storeName,
-            ...f.allocations.map((a) => `${a.bill.billCode} ${a.bill.counterpartyName} ${a.bill.propertyAddressSnapshot ?? ''}`),
+            ...f.allocations.map(({ bill }) => {
+              const searchableName = isFinanceBillNameVisible(actor, tenant, bill) ? bill.counterpartyName : '';
+              return `${bill.billCode} ${searchableName} ${bill.propertyAddressSnapshot ?? ''}`;
+            }),
           ]
             .join(' ')
             .toLowerCase();
@@ -2722,7 +2732,9 @@ export class OperationsService {
           ledgerStatus: f.ledgerStatus,
           transactionAt: f.transactionAt.toISOString(),
           billCodes: Array.from(new Set(f.allocations.map((a) => a.bill.billCode))),
-          counterpartyName: f.allocations[0]?.bill.counterpartyName ?? '在线散客交款',
+          counterpartyName: f.allocations[0]
+            ? redactFinanceBillName(actor, tenant, f.allocations[0].bill)
+            : '在线散客交款',
           propertyAddress: f.allocations[0]?.bill.propertyAddressSnapshot ?? f.store.storeName,
           sourceType: f.allocations[0]?.bill.sourceType ?? null,
         })),

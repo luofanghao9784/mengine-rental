@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
-import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
 import { Prisma, type Room } from '@mengine/database';
 import {
   addMoney,
@@ -49,20 +49,23 @@ import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt,
 import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
+import { summarizeFinanceFlows } from './finance-flow-summary';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   financeBillNameSearchScope,
-  isRoomTenantBill,
+  financeBillNameSelect,
+  canViewFlowRemarkName,
   loadFinanceRedactionActor,
-  ONLINE_COLLECTION_REMARK_PREFIX,
+  projectFlowRemark,
+  quoteFlowRemarkText,
   redactBillAmount,
   redactBillAmounts,
   redactFinanceBillName,
-  redactOnlineCollectionRemark,
   resolveFinanceBillAmountVisible,
   roomTenantNameSelect,
   type FinanceBillNameShape,
   type FinanceBillRedactionShape,
+  type FlowRemark,
 } from './finance-bill-redaction';
 import { sortBillItemsForSettlement } from './finance-settlement-order';
 import { redactLegacyArrearsPayload } from './arrears.service';
@@ -92,6 +95,16 @@ export type FinanceFlowListFilters = {
   startDate?: string;
   endDate?: string;
 };
+
+const flowListMatchSelect = {
+  id: true,
+  transactionAt: true,
+  tradeDirection: true,
+  tradeAmount: true,
+  natureCode: true,
+} satisfies Prisma.FinanceFlowRecordSelect;
+
+type FinanceFlowListMatch = Prisma.FinanceFlowRecordGetPayload<{ select: typeof flowListMatchSelect }>;
 
 export interface CreateBillInput {
   storeId?: string;
@@ -441,11 +454,12 @@ export class FinanceService {
     };
   }
 
-  private buildFinanceFlowListWhere(
+  private async resolveFinanceFlowListSearch(
+    tx: Prisma.TransactionClient,
     tenant: TenantContext,
     filters: FinanceFlowListFilters,
     actor: FieldRedactionActor,
-  ): Prisma.FinanceFlowRecordWhereInput {
+  ): Promise<{ where: Prisma.FinanceFlowRecordWhereInput; projectedMatches: FinanceFlowListMatch[] }> {
     const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
     const natureWhere: Prisma.FinanceFlowRecordWhereInput =
       filters.natureCode === 'REVERSAL'
@@ -453,9 +467,7 @@ export class FinanceService {
         : filters.natureCode === 'NORMAL'
           ? { isReversed: false, natureCode: 'NORMAL' }
           : {};
-    const nameSearchScope = filters.keyword ? financeBillNameSearchScope(actor, tenant) : {};
-
-    return {
+    const where: Prisma.FinanceFlowRecordWhereInput = {
       AND: [
         flowScopeWhere,
         natureWhere,
@@ -479,42 +491,82 @@ export class FinanceService {
               },
             ]
           : []),
-        ...(filters.keyword
-          ? [
-              {
-                OR: [
-                  { serialNumber: { contains: filters.keyword, mode: 'insensitive' as const } },
-                  {
-                    remark: { contains: filters.keyword, mode: 'insensitive' as const },
-                    ...(actor.isSuperManager ? {} : {
-                      OR: [
-                        { remark: { not: { startsWith: ONLINE_COLLECTION_REMARK_PREFIX } } },
-                        { allocations: { none: { bill: { NOT: nameSearchScope } } } },
-                      ],
-                    }),
-                  },
-                  {
-                    allocations: {
-                      some: {
-                        bill: {
-                          OR: [
-                            {
-                              ...nameSearchScope,
-                              counterpartyName: { contains: filters.keyword, mode: 'insensitive' as const },
-                            },
-                            { propertyAddressSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
-                            { houseCodeSnapshot: { contains: filters.keyword, mode: 'insensitive' as const } },
-                          ],
-                        },
-                      },
-                    },
-                  },
-                ],
-              },
-            ]
-          : []),
       ],
     };
+    const { keyword } = filters;
+    if (!keyword) return { where, projectedMatches: [] };
+
+    const nameSearchScope = financeBillNameSearchScope(actor, tenant);
+    const hiddenBill = { bill: { isNot: nameSearchScope } };
+    const textMatch = { contains: keyword, mode: 'insensitive' as const };
+    // 冲正单没有复制原单备注；关联搜索只能读取当前员工数据范围内的原单。
+    const reversalOf = (remarkWhere: Prisma.FinanceFlowRecordWhereInput): Prisma.FinanceFlowRecordWhereInput => ({
+      natureCode: 'REVERSAL', reversedFrom: { is: { AND: [flowScopeWhere, remarkWhere] } },
+    });
+    const visibleRemark = {
+      remark: textMatch,
+      ...(actor.isSuperManager ? {} : {
+        OR: [{ remarkTenantName: null }, { allocations: { some: {}, none: hiddenBill } }],
+      }),
+    };
+    const matches: Prisma.FinanceFlowRecordWhereInput[] = [
+      { serialNumber: textMatch },
+      visibleRemark,
+      reversalOf(visibleRemark),
+      {
+        allocations: {
+          some: {
+            bill: {
+              OR: [
+                { ...nameSearchScope, counterpartyName: textMatch },
+                { propertyAddressSnapshot: textMatch },
+                { houseCodeSnapshot: textMatch },
+              ],
+            },
+          },
+        },
+      },
+    ];
+    const directWhere = { AND: [where, { OR: matches }] };
+    if (actor.isSuperManager) return { where: directWhere, projectedMatches: [] };
+
+    // 补入可见备注的命中；候选流水仍受相同的门店、状态、日期等条件限制。
+    const needsProjection = {
+      remarkTemplate: { not: null }, OR: [
+        { allocations: { some: hiddenBill } }, { allocations: { none: {} } },
+      ],
+    };
+    const remarkSelect = { remark: true, remarkTenantName: true, remarkTemplate: true } as const;
+    const [candidates, reversals] = await Promise.all([
+      tx.financeFlowRecord.findMany({
+        where: { AND: [where, needsProjection] },
+        select: { ...flowListMatchSelect, ...remarkSelect },
+      }),
+      tx.financeFlowRecord.findMany({
+        where: { AND: [where, reversalOf(needsProjection)] },
+        select: { ...flowListMatchSelect, reversedFrom: { select: remarkSelect } },
+      }),
+    ]);
+    const searchText = keyword.toLowerCase();
+    const matchesRemark = (flow: FlowRemark) => projectFlowRemark(flow, false)?.toLowerCase().includes(searchText);
+    const projectedMatches = [
+      ...candidates.filter(matchesRemark),
+      ...reversals.filter(({ reversedFrom }) => reversedFrom && matchesRemark(reversedFrom)),
+    ];
+    return { where: directWhere, projectedMatches };
+  }
+
+  private async loadFinanceFlowListMatches(
+    tx: Prisma.TransactionClient,
+    where: Prisma.FinanceFlowRecordWhereInput,
+    projectedMatches: FinanceFlowListMatch[],
+  ): Promise<FinanceFlowListMatch[]> {
+    const directMatches = await tx.financeFlowRecord.findMany({ where, select: flowListMatchSelect });
+    if (projectedMatches.length === 0) return directMatches;
+    // 按同一份去重结果分页、汇总；常见关键词也无需把全量命中 ID 放进 SQL。
+    const byId = new Map(directMatches.map((flow) => [flow.id, flow]));
+    for (const flow of projectedMatches) byId.set(flow.id, flow);
+    return Array.from(byId.values());
   }
 
   private async getFinancePolicyInTx(tx: Prisma.TransactionClient, companyId: string) {
@@ -561,7 +613,9 @@ export class FinanceService {
       isReversed: boolean;
       reversedFromFlowId: string | null;
       reverseReason: string | null;
-      remark?: string | null;
+      remark: string | null;
+      remarkTenantName: string | null;
+      remarkTemplate: string | null;
       transactionAt: Date;
       createdAt?: Date;
       version: number;
@@ -570,6 +624,8 @@ export class FinanceService {
         bill: FinanceBillNameShape & {
           id: string;
           billCode: string;
+          sourceType: string;
+          tradeDirection: string;
           houseCodeSnapshot?: string | null;
           propertyAddressSnapshot: string | null;
           tradeDate?: Date;
@@ -667,7 +723,7 @@ export class FinanceService {
       reversedFromFlowId: f.reversedFromFlowId,
       reverseReason: f.reverseReason,
       remark: actor
-        ? redactOnlineCollectionRemark(f.remark, actor, tenant, f.allocations?.map(({ bill }) => bill) ?? [])
+        ? projectFlowRemark(f, canViewFlowRemarkName(actor, tenant, f.allocations?.map(({ bill }) => bill) ?? []))
         : f.remark ?? null,
       transactionAt: f.transactionAt.toISOString(),
       createdAt: f.createdAt ? f.createdAt.toISOString().slice(0, 10) : f.transactionAt.toISOString().slice(0, 10),
@@ -743,7 +799,10 @@ export class FinanceService {
           room: { select: roomTenantNameSelect },
           contract: { select: { counterpartyPhoneMasked: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
-          flowAllocations: { include: { flow: true, billItem: { select: { tradeDirection: true } } } },
+          flowAllocations: { include: {
+            flow: { include: { allocations: { select: { bill: { select: financeBillNameSelect } } } } },
+            billItem: { select: { tradeDirection: true } },
+          } },
           collectionRecords: {
             orderBy: [{ registeredAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
             include: { registeredBy: { select: { displayName: true } } },
@@ -845,7 +904,8 @@ export class FinanceService {
         } : {}),
         items: detailItems,
         flows: bill.flowAllocations.map((al) => {
-          const remark = redactOnlineCollectionRemark(al.flow.remark, actor, tenant, [bill]);
+          const nameVisible = canViewFlowRemarkName(actor, tenant, al.flow.allocations.map(({ bill }) => bill));
+          const remark = projectFlowRemark(al.flow, nameVisible);
           return {
             id: al.flow.id,
             billItemId: al.billItemId,
@@ -998,11 +1058,9 @@ export class FinanceService {
             billCode: true,
             houseCodeSnapshot: true,
             sourceType: true,
-            counterpartyName: true,
-            counterpartyType: true,
             contractId: true,
             roomId: true,
-            room: { select: roomTenantNameSelect },
+            ...financeBillNameSelect,
             propertyAddressSnapshot: true,
             tradeDate: true,
             tradeDirection: true,
@@ -1026,7 +1084,7 @@ export class FinanceService {
       where: { id: flowId },
       include: this.flowSerializeInclude,
     });
-    const actor = flow.allocations.some(({ bill }) => isRoomTenantBill(bill))
+    const actor = flow.remarkTenantName !== null || flow.allocations.some(({ bill }) => bill.counterpartyType === 'TENANT')
       ? await loadFinanceRedactionActor(tx, tenant)
       : undefined;
     return this.serializeFlow(flow, tenant, actor);
@@ -1036,15 +1094,15 @@ export class FinanceService {
   private async redactStoredFlowRemark(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    flow: { id: string; remark: string | null },
+    flow: FlowRemark & { id: string },
   ) {
-    if (tenant.isSuperManager || !flow.remark?.startsWith(ONLINE_COLLECTION_REMARK_PREFIX)) return flow.remark;
+    if (tenant.isSuperManager || flow.remarkTenantName === null) return flow.remark;
     const allocations = await tx.financeFlowAllocation.findMany({
       where: { flowId: flow.id },
       select: { bill: this.flowSerializeInclude.allocations.include.bill },
     });
     const actor = await loadFinanceRedactionActor(tx, tenant);
-    return redactOnlineCollectionRemark(flow.remark, actor, tenant, allocations.map(({ bill }) => bill));
+    return projectFlowRemark(flow, canViewFlowRemarkName(actor, tenant, allocations.map(({ bill }) => bill)));
   }
 
   /** 账单明细里可作为分摊基数的金额字段；amount 可能已是扣券净额，也可能仍是未扣券原额。 */
@@ -1242,7 +1300,7 @@ export class FinanceService {
   async createLedgerEntry(
     tenant: TenantContext,
     input: {
-      businessType?: 'WHOLE' | 'JOINT' | 'CENTRALIZED' | 'OTHER';
+      businessType?: CoreBizType | 'OTHER';
       counterpartyType: 'TENANT' | 'LANDLORD' | 'STAFF' | 'STORE' | 'OTHER';
       propertyAddress: string;
       counterpartyName: string;
@@ -1343,7 +1401,7 @@ export class FinanceService {
                 .join(' / ')
                 .slice(0, 255) || undefined,
           })),
-        });
+        }, { ledgerBusinessType: input.businessType === 'OTHER' ? undefined : input.businessType });
 
         billIds.push(bill.id);
         billCodes.push(bill.billCode);
@@ -1407,7 +1465,7 @@ export class FinanceService {
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
     input: CreateBillInput,
-    options?: { linkCurrentRoomTenant: boolean },
+    options?: { linkCurrentRoomTenant?: boolean; ledgerBusinessType?: CoreBizType },
   ) {
     const storeId = input.storeId ?? defaultWorkStoreId(tenant);
     const linkedStore = workStoreWhere(tenant, storeId);
@@ -1510,6 +1568,7 @@ export class FinanceService {
         roomId: input.roomId ?? null,
         contractId,
         sourceType: input.sourceType,
+        ledgerBusinessType: options?.ledgerBusinessType,
         tradeDirection: input.tradeDirection,
         counterpartyType: input.counterpartyType,
         counterpartyName,
@@ -1686,10 +1745,9 @@ export class FinanceService {
     const serviceFee = computeTechnologyServiceFee(payAmt, channelFeeRate);
     const netAmount = computeNetAfterTechnologyServiceFee(payAmt, channelFeeRate);
     const hasServiceFee = toDecimal(serviceFee).gt(0);
-    const onlineRemark = hasServiceFee
+    const onlineRemark = hasServiceFee && !checkoutRemark
       ? this.buildOnlineCollectionRemark(bill, input, netAmount, serviceFee)
       : null;
-    const flowRemark = checkoutRemark || onlineRemark;
     const flow = await tx.financeFlowRecord.create({
       data: {
         companyId: tenant.companyId,
@@ -1702,7 +1760,7 @@ export class FinanceService {
         natureCode: 'NORMAL',
         tradeAmount: netAmount,
         companyServiceFee: serviceFee,
-        remark: flowRemark,
+        ...(onlineRemark ?? { remark: checkoutRemark }),
         idempotencyKey,
         transactionAt: new Date(input.transactionAt),
       },
@@ -1762,7 +1820,7 @@ export class FinanceService {
     input: SettleBillInput,
     netAmount: string,
     serviceFee: string,
-  ): string {
+  ) {
     const paidAt = input.transactionAt.slice(0, 10);
     const itemLines = bill.items
       .map(
@@ -1771,12 +1829,21 @@ export class FinanceService {
       )
       .join('');
     const feeLine = `${bill.items.length + 1}:【${TECHNOLOGY_SERVICE_FEE_NAME}】-${serviceFee}元;`;
-    const prefix = `${ONLINE_COLLECTION_REMARK_PREFIX}${paidAt}收取${bill.counterpartyName}${netAmount}元,`;
-    const full = `${prefix}${itemLines}${feeLine}`;
-    if (full.length <= 255) return full;
+    const lead = `【应收账单】${paidAt}收取`;
+    const prefix = lead + bill.counterpartyName;
+    let suffix = `${netAmount}元,${itemLines}${feeLine}`;
     // 备注字段上限 255：优先保留首句与末尾服务费行，避免服务费被截掉。
-    const keep = Math.max(0, 255 - feeLine.length - 1);
-    return `${full.slice(0, keep)}…${feeLine}`;
+    if (prefix.length + suffix.length > 255) {
+      const keep = Math.max(0, 255 - prefix.length - feeLine.length - 1);
+      suffix = `${suffix.slice(0, keep)}…${feeLine}`;
+    }
+    return {
+      remark: prefix + suffix,
+      ...(bill.counterpartyType === 'TENANT' && bill.counterpartyName && {
+        remarkTenantName: bill.counterpartyName,
+        remarkTemplate: `${quoteFlowRemarkText(lead)}%n${quoteFlowRemarkText(suffix)}`,
+      }),
+    };
   }
 
   async markBillReceivedWithoutFlow(tenant: TenantContext, billId: string, tradeAmount: string) {
@@ -1981,32 +2048,12 @@ export class FinanceService {
   async getFlowListSummary(tenant: TenantContext, filters: FinanceFlowListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      const where = this.buildFinanceFlowListWhere(tenant, filters, actor);
-      const totalCount = await tx.financeFlowRecord.count({ where });
-      const flows = await tx.financeFlowRecord.findMany({
-        where,
-        select: { id: true, tradeDirection: true, tradeAmount: true },
-      });
-      const incomeItems = flows
-        .filter((f) => f.tradeDirection !== 'PAYABLE')
-        .map((f) => ({
-          amount: toMoneyStr(f.tradeAmount),
-          visible: this.resolveFinanceFlowAmountVisible(actor, f),
-        }));
-      const expenseItems = flows
-        .filter((f) => f.tradeDirection === 'PAYABLE')
-        .map((f) => ({
-          amount: toMoneyStr(f.tradeAmount),
-          visible: this.resolveFinanceFlowAmountVisible(actor, f),
-        }));
-      const incomeTotal = redactAggregate(incomeItems);
-      const expenseTotal = redactAggregate(expenseItems);
-      const balance =
-        incomeTotal === REDACTED_MONEY || expenseTotal === REDACTED_MONEY
-          ? redactAggregate([{ amount: '0', visible: false }])
-          : toMoneyStr(toDecimal(incomeTotal).minus(toDecimal(expenseTotal)));
-      return { incomeTotal, expenseTotal, balance, totalCount };
-    });
+      const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
+      const flows = await this.loadFinanceFlowListMatches(tx, where, projectedMatches);
+      return summarizeFinanceFlows(flows.map((flow) => ({
+        ...flow, visible: this.resolveFinanceFlowAmountVisible(actor, flow),
+      })));
+    }, filters.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async batchTransitionFlowAudit(
@@ -2052,16 +2099,24 @@ export class FinanceService {
   async listFlows(tenant: TenantContext, filters: FinanceFlowListFilters, page = 1, pageSize = 30) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      const where = this.buildFinanceFlowListWhere(tenant, filters, actor);
+      const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
+      const offset = (page - 1) * pageSize;
+      const allMatches = projectedMatches.length > 0
+        ? await this.loadFinanceFlowListMatches(tx, where, projectedMatches)
+        : null;
+      const pageIds = allMatches
+        ?.sort((a, b) => b.transactionAt.getTime() - a.transactionAt.getTime() || a.id.localeCompare(b.id))
+        .slice(offset, offset + pageSize)
+        .map(({ id }) => id);
       const [items, total] = await Promise.all([
         tx.financeFlowRecord.findMany({
-          where,
+          where: pageIds ? { id: { in: pageIds } } : where,
           include: this.flowSerializeInclude,
-          orderBy: { transactionAt: 'desc' },
-          skip: (page - 1) * pageSize,
+          orderBy: [{ transactionAt: 'desc' }, { id: 'asc' }],
+          skip: pageIds ? 0 : offset,
           take: pageSize,
         }),
-        tx.financeFlowRecord.count({ where }),
+        allMatches?.length ?? tx.financeFlowRecord.count({ where }),
       ]);
       return {
         items: items.map((f) => {
@@ -2077,7 +2132,7 @@ export class FinanceService {
         }),
         total,
       };
-    });
+    }, filters.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async updateBill(
@@ -2235,7 +2290,7 @@ export class FinanceService {
       }
 
       const serialized = this.serializeBill(updated);
-      serialized.counterpartyName = redactFinanceBillName(actor, tenant, updated);
+      serialized.counterpartyName = redactFinanceBillName(actor, tenant, { ...updated, housing: bill.housing });
       return redactBillAmounts(serialized, amountVisible);
     });
   }
@@ -3095,6 +3150,7 @@ export class FinanceService {
           },
           salesman: { select: { displayName: true } },
           contract: { select: { counterpartyPhoneMasked: true } },
+          room: { select: roomTenantNameSelect },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: { flow: { select: { transactionAt: true } } } },
         },

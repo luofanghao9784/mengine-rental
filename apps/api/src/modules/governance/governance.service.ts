@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { ContractStatusSchema, ERROR_CODES, uuidSchema } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { addMoney, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, REDACTED_MONEY, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
+import { addMoney, maskPersonName, maskPhone, NEW_CONTRACT_LIFECYCLE_VERSION, REDACTED_MONEY, toDecimal, toMoneyStr, type CheckoutAdjustmentItem } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import {
   buildFinanceBillScopeWhere,
@@ -19,6 +19,12 @@ import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
 import { getCouponRentBalance } from '../finance/bill-item-balance';
+import {
+  loadFinanceBillAlertTitles,
+  loadFinanceRedactionActor,
+  resolveTenantNameVisible,
+  roomTenantNameSelect,
+} from '../finance/finance-bill-redaction';
 import { assertContractAllowsFinance, contractAuditSelect } from '../finance/finance.service';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import {
@@ -122,6 +128,28 @@ const DEFAULT_SMS_TEMPLATES: SmsTemplateItem[] = [
 export class GovernanceService {
   constructor(private readonly prisma: TenantPrismaService) {}
 
+  private async loadVisibleCheckoutContractIds(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    approvals: readonly { bizScene: string; bizEntityType: string; bizEntityId: string }[],
+  ): Promise<Set<string>> {
+    const contractIds = approvals
+      .filter((a) => a.bizScene === 'TENANT_CHECKOUT' && a.bizEntityType === 'ContractTreaty')
+      .map((a) => a.bizEntityId);
+    if (tenant.isSuperManager || contractIds.length === 0) return new Set();
+
+    const [actor, contracts] = await Promise.all([
+      loadFinanceRedactionActor(tx, tenant),
+      tx.contractTreaty.findMany({
+        where: { id: { in: contractIds }, rentType: 'TENANT_RECEIVABLE' },
+        select: { id: true, businessType: true, room: { select: roomTenantNameSelect } },
+      }),
+    ]);
+    return new Set(contracts
+      .filter((contract) => resolveTenantNameVisible(actor, tenant, contract.room, contract.businessType))
+      .map((contract) => contract.id));
+  }
+
   /**
    * 退房试算基线仅供服务端校验。列表与详情按工单金额权限投影工单审批快照，
    * 避免只有审批查看权、没有财务账单查看权的员工读到精确费用。
@@ -130,6 +158,7 @@ export class GovernanceService {
     tenant: TenantContext,
     bizScene: string,
     payloadSnapshot: Prisma.JsonValue | null,
+    checkoutNameVisible: boolean,
   ): Prisma.JsonValue | null {
     if (payloadSnapshot === null || typeof payloadSnapshot !== 'object' || Array.isArray(payloadSnapshot)) {
       return payloadSnapshot;
@@ -140,6 +169,15 @@ export class GovernanceService {
       delete snapshot.legacyTenantBillLineKeys;
       delete snapshot.debtTransferHash;
       delete snapshot.tenantV2RefundBaseline;
+      const name = snapshot.counterpartyName;
+      if (!checkoutNameVisible && typeof name === 'string' && name.trim()) {
+        snapshot.counterpartyName = maskPersonName(name);
+        // 同名户名也可能来自银行的大写写法，避免从快照的另一列读回。
+        if (typeof snapshot.refundAccountName === 'string' &&
+            snapshot.refundAccountName.trim().toLowerCase() === name.trim().toLowerCase()) {
+          snapshot.refundAccountName = snapshot.counterpartyName;
+        }
+      }
       return snapshot;
     }
     if (bizScene !== 'REPAIR_CREDIT_POST' || workOrderMoneyVisible(tenant)) {
@@ -262,6 +300,7 @@ export class GovernanceService {
         }),
         tx.approvalInstance.count({ where }),
       ]);
+      const visibleCheckoutContractIds = await this.loadVisibleCheckoutContractIds(tx, tenant, items);
 
       return {
         items: items.map((a) => ({
@@ -273,7 +312,9 @@ export class GovernanceService {
           requiredAuthCode: a.requiredAuthCode,
           auditStatus: a.auditStatus,
           currentStepNo: a.currentStepNo,
-          payloadSnapshot: this.projectApprovalPayloadSnapshot(tenant, a.bizScene, a.payloadSnapshot),
+          payloadSnapshot: this.projectApprovalPayloadSnapshot(
+            tenant, a.bizScene, a.payloadSnapshot, tenant.isSuperManager || visibleCheckoutContractIds.has(a.bizEntityId),
+          ),
           submittedAt: a.submittedAt.toISOString(),
           version: a.version,
         })),
@@ -308,6 +349,7 @@ export class GovernanceService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Approval instance not found');
       }
       await this.assertApprovalInScope(tx, tenant, a);
+      const visibleCheckoutContractIds = await this.loadVisibleCheckoutContractIds(tx, tenant, [a]);
       return {
         id: a.id,
         approvalNo: a.approvalNo,
@@ -317,7 +359,9 @@ export class GovernanceService {
         requiredAuthCode: a.requiredAuthCode,
         auditStatus: a.auditStatus,
         currentStepNo: a.currentStepNo,
-        payloadSnapshot: this.projectApprovalPayloadSnapshot(tenant, a.bizScene, a.payloadSnapshot),
+        payloadSnapshot: this.projectApprovalPayloadSnapshot(
+          tenant, a.bizScene, a.payloadSnapshot, tenant.isSuperManager || visibleCheckoutContractIds.has(a.bizEntityId),
+        ),
         submittedAt: a.submittedAt.toISOString(),
         decidedAt: a.decidedAt?.toISOString() ?? null,
         version: a.version,
@@ -1086,13 +1130,14 @@ export class GovernanceService {
         where,
         orderBy: [{ isAcknowledged: 'asc' }, { createdAt: 'desc' }],
       });
+      const titles = await loadFinanceBillAlertTitles(tx, tenant, items);
       return items.map((al) => ({
         id: al.id,
         alertType: al.alertType,
         severity: al.severity,
         entityType: al.entityType,
         entityId: al.entityId,
-        summaryText: al.summaryText,
+        summaryText: titles.get(al.id) ?? al.summaryText,
         amountInvolved: al.amountInvolved ? toMoneyStr(al.amountInvolved) : null,
         isAcknowledged: al.isAcknowledged,
         createdAt: al.createdAt.toISOString(),
@@ -1114,13 +1159,14 @@ export class GovernanceService {
           acknowledgedAt: new Date(),
         },
       });
+      const titles = await loadFinanceBillAlertTitles(tx, tenant, [updated]);
       return {
         id: updated.id,
         alertType: updated.alertType,
         severity: updated.severity,
         entityType: updated.entityType,
         entityId: updated.entityId,
-        summaryText: updated.summaryText,
+        summaryText: titles.get(updated.id) ?? updated.summaryText,
         amountInvolved: updated.amountInvolved ? toMoneyStr(updated.amountInvolved) : null,
         isAcknowledged: updated.isAcknowledged,
         createdAt: updated.createdAt.toISOString(),
