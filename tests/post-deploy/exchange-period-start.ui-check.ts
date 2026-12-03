@@ -4,6 +4,7 @@ import type { ApiClient } from '../e2e/lib/api-client.js';
 import { WEB_BASE_URL } from '../e2e/lib/env.js';
 import { clickText, field, fieldValue, NetworkLog, openContractAction, readText, switchToPudong } from './browser.js';
 import { apiData, createRental, createVacantHousing, fixtureApi, settle } from './fixtures.js';
+import { billQuery } from './network-match.js';
 
 const modal = '[data-testid="tenant-room-exchange-modal"]';
 const detail = '[role="dialog"][aria-label="查看详情"]';
@@ -38,7 +39,7 @@ async function openBill(code: string) {
   await clickText(browser, 'main', '全部');
   const cursor = network.mark();
   await browser.fill(search, code);
-  const list = await network.next(cursor, 'bills', '全部账单按完整单号查询');
+  const list = await network.next(cursor, 'bills', '全部账单按完整单号查询', billQuery(code, null));
   expect([list.status, list.query.get('keyword'), list.query.get('quickFilter')]).toEqual([200, code, null]);
   expect((await network.data<{ billCode: string }[]>(list)).map((bill) => bill.billCode)).toEqual([code]);
   await clickText(browser, `${billTable} tbody tr:only-child`, '查看');
@@ -78,8 +79,10 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
   }
   const from = network.mark();
   await clickText(browser, modal, '保存');
-  const call = await network.next(from, 'exchange', '按原账期首日换房');
-  expect([call.method, call.path]).toEqual(['POST', `/api/v1/contracts/${source.contractId}/exchange`]);
+  const exchangePath = `/api/v1/contracts/${source.contractId}/exchange`;
+  const call = await network.next(from, 'exchange', '按原账期首日换房',
+    ({ method, path }) => method === 'POST' && path === exchangePath);
+  expect([call.method, call.path]).toEqual(['POST', exchangePath]);
   expect(call.body).toMatchObject({ targetRoomId: target.roomId, exchangeDate: term.start });
   expect(call.status).toBe(paid ? 409 : 200);
   if (paid) {
@@ -104,7 +107,7 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
   await browser.click(`${detail} [aria-label="关闭详情弹窗"]`);
   const cursor = network.mark();
   await clickText(browser, 'main', '待收');
-  const list = await network.next(cursor, 'bills', '待收按原账单号查询');
+  const list = await network.next(cursor, 'bills', '待收按原账单号查询', billQuery(source.rent.billCode, 'PENDING_RECV'));
   expect([list.status, list.query.get('keyword'), list.query.get('quickFilter')]).toEqual([200, source.rent.billCode, 'PENDING_RECV']);
   expect(await network.data(list)).toEqual([]);
   await browser.waitForText('当前筛选条件下暂无账单记录');

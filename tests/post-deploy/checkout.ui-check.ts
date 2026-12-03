@@ -13,6 +13,7 @@ import {
   addFixtureArrears, apiData, createRental, feeSubjects, fixtureApi, NOV_END, NOV_MID,
   settle, shiftDay, type Rental,
 } from './fixtures.js';
+import type { Call } from './network-match.js';
 
 interface Line {
   key: string;
@@ -60,29 +61,48 @@ const roomDate = `${dialog} input[type="date"]`;
 const nextRoomStep = () => clickText(browser, dialog, '下一步：核对退款账户');
 const confirmRoom = () => clickText(browser, dialog, '确认退房平账并释放房间');
 
-async function preview(from: number, rental: Rental, step: string, date: string, method = 'GET') {
-  const call = await network.next(from, 'checkout-preview', step);
-  expect({ method: call.method, path: call.path }, `${step} 试算请求`).toEqual({
-    method, path: `/api/v1/contracts/${rental.contractId}/checkout-preview`,
-  });
-  const sentDate = call.query.get('actualCheckoutDate') ?? (call.body as CheckoutBody | null)?.actualCheckoutDate;
+function previewDate({ query, body }: Pick<Call, 'query' | 'body'>) {
+  return query.get('actualCheckoutDate') ?? (body as CheckoutBody | null)?.actualCheckoutDate;
+}
+
+interface PreviewMatch {
+  method?: 'GET' | 'POST';
+  params?: Record<string, string>;
+  firstForContract?: boolean;
+}
+
+async function preview(
+  from: number, rental: Rental, step: string, date: string,
+  { method = 'GET', params = {}, firstForContract = false }: PreviewMatch = {},
+) {
+  const path = `/api/v1/contracts/${rental.contractId}/checkout-preview`;
+  const queryParams = Object.entries(params);
+  const call = await network.next(from, 'checkout-preview', step, (entry) =>
+    entry.method === method && entry.path === path &&
+    // 首次打开场景校验首笔试算的日期；其他场景等待本次输入对应的试算。
+    (firstForContract || previewDate(entry) === date) &&
+    queryParams.every(([key, value]) => entry.query.get(key) === value),
+  );
+  expect({ method: call.method, path: call.path }, `${step} 试算请求`).toEqual({ method, path });
+  const sentDate = previewDate(call);
   expect(sentDate, `${step} 试算日期`).toBe(date);
   expect(call.status, `${step} 试算 HTTP ${call.path}，日期 ${sentDate}`).toBe(200);
   return call;
 }
 
 async function submit(from: number, rental: Rental, step: string, date: string, status = 200) {
-  const call = await network.next(from, 'checkout', step);
+  const path = `/api/v1/contracts/${rental.contractId}/checkout`;
+  const call = await network.next(from, 'checkout', step, (entry) => entry.method === 'POST' && entry.path === path);
   const body = call.body as CheckoutBody;
   expect({ method: call.method, path: call.path, date: body?.actualCheckoutDate }, `${step} 提交合同与日期`).toEqual({
-    method: 'POST', path: `/api/v1/contracts/${rental.contractId}/checkout`, date,
+    method: 'POST', path, date,
   });
   expect(call.status, `${step} POST HTTP；提交日期 ${body.actualCheckoutDate}，性质 ${body.checkoutNature ?? '房源页'}`).toBe(status);
   return { call, body };
 }
 
-async function roomPreview(from: number, rental: Rental, date: string, step: string) {
-  return preview(from, rental, step, date, 'POST');
+async function roomPreview(from: number, rental: Rental, date: string, step: string, { firstForContract = false } = {}) {
+  return preview(from, rental, step, date, { method: 'POST', firstForContract });
 }
 
 it('#266 房源页退房：跨房、带入申请及同房 409 均保留正确日期', async () => {
@@ -103,7 +123,7 @@ it('#266 房源页退房：跨房、带入申请及同房 409 均保留正确日
   expect(d0, '#266.1 A 默认实际退房日').toMatch(/^\d{4}-\d{2}-\d{2}$/);
   expect(d0, '#266.1 A 默认实际退房日与 D1、申请日不同').not.toBe(edited);
   expect(d0).not.toBe(applied);
-  await roomPreview(from, a, d0!, '#266.1 A 首笔试算 D0');
+  await roomPreview(from, a, d0!, '#266.1 A 首笔试算 D0', { firstForContract: true });
   from = network.mark();
   await browser.fill(roomDate, edited);
   await roomPreview(from, a, edited, '#266.2 A 改 D1 试算');
@@ -116,7 +136,7 @@ it('#266 房源页退房：跨房、带入申请及同房 409 均保留正确日
   from = network.mark();
   await openRoomAction(browser, b, '退房');
   expect(await fieldValue(browser, roomDate), '#266.3 B 默认日不串 A 草稿').toBe(d0);
-  await roomPreview(from, b, d0!, '#266.3 B 首笔试算');
+  await roomPreview(from, b, d0!, '#266.3 B 首笔试算', { firstForContract: true });
   await clickText(browser, dialog, '取消');
   await openRoomAction(browser, a, '退房');
   await browser.waitForText(`小程序退房申请：${applied}`);
@@ -129,7 +149,7 @@ it('#266 房源页退房：跨房、带入申请及同房 409 均保留正确日
   from = network.mark();
   await openRoomAction(browser, b, '退房');
   expect(await fieldValue(browser, roomDate), '#266.5 B 不串 A 小程序申请日').toBe(d0);
-  await roomPreview(from, b, d0!, '#266.5 B 重开试算仍为 D0');
+  await roomPreview(from, b, d0!, '#266.5 B 重开试算仍为 D0', { firstForContract: true });
   await nextRoomStep();
   from = network.mark();
   await confirmRoom();
@@ -137,7 +157,7 @@ it('#266 房源页退房：跨房、带入申请及同房 409 均保留正确日
 
   from = network.mark();
   await openRoomAction(browser, a, '退房');
-  await roomPreview(from, a, d0!, '#266.4 A 重开默认日');
+  await roomPreview(from, a, d0!, '#266.4 A 重开默认日', { firstForContract: true });
   from = network.mark();
   await browser.fill(roomDate, edited);
   await roomPreview(from, a, edited, '#266.4 A 冲突前试算');
@@ -195,8 +215,8 @@ function netRefund(body: CheckoutBody) {
 }
 
 async function contractPreview(from: number, rental: Rental, step: string, expected: Record<string, string> = {}, date = NOV_END) {
-  const call = await preview(from, rental, step, date);
   const params = { checkoutNature: 'NORMAL', ...expected };
+  const call = await preview(from, rental, step, date, { params });
   const actual = Object.fromEntries(Object.keys(params).map((key) => [key, call.query.get(key)]));
   expect(actual, `${step} 试算参数`).toEqual(params);
   return call;
@@ -223,7 +243,9 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   from = network.mark();
   await clickText(browser, dialog, '关闭');
   await openContractCheckout(browser, b);
-  const firstB = await preview(from, b, '#234.2 关闭 A 后 B 首笔试算', new Date().toISOString().slice(0, 10));
+  const firstB = await preview(from, b, '#234.2 关闭 A 后 B 首笔试算', new Date().toISOString().slice(0, 10), {
+    firstForContract: true,
+  });
   assertNoFields([...firstB.query.keys()], electricKeys, '#234.2 B 首笔试算');
   expect(network.submissionsSince(from), '#234.1 A 关闭且未提交').toEqual([]);
 
@@ -372,7 +394,7 @@ it('#269 / #276 添加欠费：上海发生日、应收科目及退房计入边�
   await browser.fill(await field(browser, 'form:has(#room-arrears-trade-date)', '摘要备注'), `${rental.label}欠费点检`);
   let from = network.mark();
   await clickText(browser, 'form:has(#room-arrears-trade-date)', '确认入账');
-  const created = await network.next(from, 'room-arrears', '#269.3 确认入账');
+  const created = await network.next(from, 'room-arrears', '#269.3 确认入账', ({ method }) => method === 'POST');
   expect(created.method, '#269.3 入账方法').toBe('POST');
   expect(created.status, '#269.3 入账 HTTP').toBe(201);
   expect(created.body, '#269.3 入账请求日期、科目与金额').toMatchObject({
@@ -404,7 +426,7 @@ it('#269 / #276 添加欠费：上海发生日、应收科目及退房计入边�
   from = network.mark();
   await openRoomAction(browser, rental, '退房');
   const defaultDay = (await fieldValue(browser, roomDate))!;
-  const initial = await roomPreview(from, rental, defaultDay, '#269.5 首次打开试算');
+  const initial = await roomPreview(from, rental, defaultDay, '#269.5 首次打开试算', { firstForContract: true });
   for (const [date, amount, includes] of [[yesterday, '0.00', false], [today, '50.00', true]] as const) {
     const step = `#269.5 / #276 实际退房日 ${date}：欠费应计入 ${amount}`;
     let call = initial;
