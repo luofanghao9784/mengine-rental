@@ -65,4 +65,4 @@ fi
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-pnpm exec vitest run --config tests/post-deploy/vitest.config.ts
+pnpm exec vitest run --config tests/post-deploy/ui-check.config.ts
