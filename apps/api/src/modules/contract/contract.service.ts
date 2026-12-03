@@ -798,7 +798,11 @@ export class ContractService {
       (!coreCtx ||
         party === 'LANDLORD' ||
         canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'endDate', selfMatch));
-    const canSeeGiveDays = perms.viewGiveDays;
+    const canSeeGiveDays =
+      perms.viewGiveDays &&
+      (!coreCtx ||
+        party === 'LANDLORD' ||
+        canAccessContractCoreField(tenant, coreCtx, c.businessType, 'TENANT', 'bonusDays', selfMatch));
 
     return {
       perms,
@@ -1453,7 +1457,7 @@ export class ContractService {
         freeRentDays: canSeeGiveDays ? c.freeRentDays : '***',
         ...paymentTiming,
         ...(isTenantContract ? {
-          priceUnit: c.priceUnit,
+          priceUnit: canSeePrice ? c.priceUnit : null,
           paymentMethodCode: canSeePaymentMethod ? c.paymentMethodCode : null,
           // 修改／完善只读此处按职位字段权限裁剪的条款。
           paymentTiming: canSeePaymentMethod ? paymentTiming : null,

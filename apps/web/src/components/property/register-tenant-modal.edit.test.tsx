@@ -143,11 +143,15 @@ describe('修改／完善租客弹窗', () => {
     return element<HTMLInputElement>(`input[placeholder="${placeholder}"]`);
   }
 
+  function fieldGroup(label: string) {
+    const group = [...container.querySelectorAll('label')]
+      .find((el) => el.textContent?.trim().endsWith(label))?.parentElement;
+    if (!group) throw new Error(`未找到字段：${label}`);
+    return group;
+  }
+
   function rentInput() {
-    const label = [...container.querySelectorAll('label')]
-      .find((el) => el.textContent?.trim().endsWith('出房价格'));
-    if (!label?.parentElement) throw new Error('未找到出房价格');
-    return element<HTMLInputElement>('input', label.parentElement);
+    return element<HTMLInputElement>('input', fieldGroup('出房价格'));
   }
 
   function billingSelect(currentLabel: string) {
@@ -390,6 +394,35 @@ describe('修改／完善租客弹窗', () => {
       method: 'PUT', body: { mode: 'UPDATE', version: 1 },
     }));
     expectNoBillPreview();
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 出房价格不可见时不回显日租单位或登记默认单位', (mode) => {
+    renderModal(mode, { priceUnit: 'PER_DAY' });
+    expect(billingSelect('元/天').disabled).toBe(mode === 'perfect');
+
+    for (const priceUnit of ['PER_DAY', null]) {
+      renderModal(mode, { rentPrice: null, priceUnit, _fieldPermissions: { viewLeasePrice: true } });
+
+      const unit = element<HTMLButtonElement>('button[role="combobox"]', fieldGroup('出房价格'));
+      expect(rentInput().value).toBe('无权查看');
+      expect(unit.disabled).toBe(true);
+      expect(unit.textContent?.trim()).toBe('—');
+    }
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 续约免租天数遵循详情裁剪，即使跨业务汇总可见', (mode) => {
+    const renewal = {
+      businessType: 'WHOLE',
+      contractNature: 'RENEWAL',
+      _fieldPermissions: { viewGiveDays: true },
+    };
+    renderModal(mode, { ...renewal, giveDays: 0, freeRentDays: 9 });
+    expect(element<HTMLInputElement>('input', fieldGroup('赠送免租天数 (天)')).value).toBe('9');
+
+    renderModal(mode, { ...renewal, giveDays: '***', freeRentDays: '***' });
+    const days = element<HTMLInputElement>('input', fieldGroup('赠送免租天数 (天)'));
+    expect(days.value).toBe('无权查看');
+    expect(days.disabled).toBe(true);
   });
 
   it('完善租客可更换已有协助人员，以 PERFECT 提交并在表单显示拒绝原因', async () => {

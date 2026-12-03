@@ -2653,7 +2653,7 @@ export function RegisterTenantModal({
                       />
                       <MwSelect
                         size="sm"
-                        value={isEditOrPerfect ? editPriceUnit : priceUnit}
+                        value={isPriceRestricted ? '' : isEditOrPerfect ? editPriceUnit : priceUnit}
                         disabled={isPriceRestricted || isEditPriceUnavailable || isPerfect}
                         placeholder={isEditOrPerfect ? '—' : undefined}
                         onChange={(e) => {

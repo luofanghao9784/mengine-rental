@@ -2,6 +2,7 @@ import {
   AUTH_CODES,
   buildDefaultCompanyCoreFieldConfig,
   buildDefaultPositionCorePermissions,
+  syncLegacyFieldMaskingFromCore,
   type CoreBizType,
   type CoreField3BizMatrix,
 } from '@mengine/contracts';
@@ -32,7 +33,7 @@ const tenant: TenantContext = {
 
 const staff: TenantContext = {
   ...tenant,
-  authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.WHOLE_TENANT_UPDATE],
+  authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE, AUTH_CODES.WHOLE_TENANT_UPDATE],
   isSuperManager: false,
   dataRange: 'STORE',
   fieldMaskingConfig: {
@@ -47,30 +48,37 @@ const staff: TenantContext = {
 function contractFixture({
   businessType = 'WHOLE',
   creatorMemberId = 'other-member',
+  priceUnit = 'PER_HALF_MONTH',
+  renewal = false,
   paymentMethodCode = '-1',
   escalationType = 3,
+  companyCoreConfig = buildDefaultCompanyCoreFieldConfig(),
   corePermissions = buildDefaultPositionCorePermissions(false),
 }: {
   businessType?: CoreBizType;
   creatorMemberId?: string;
+  priceUnit?: string;
+  renewal?: boolean;
   paymentMethodCode?: string;
   escalationType?: number;
+  companyCoreConfig?: CoreField3BizMatrix;
   corePermissions?: CoreField3BizMatrix;
 } = {}) {
-  const companyCoreConfig = buildDefaultCompanyCoreFieldConfig();
   Object.assign(companyCoreConfig.WHOLE.tenantFields, {
     paymentMethod: true,
     escalationClause: true,
     rentDetail: true,
     paymentInfo: true,
   });
+  const giveDays = renewal ? 0 : 7;
+  const freeRentDays = renewal ? 9 : 7;
   const stage = {
     payCount: 1,
     startDate: new Date('2026-12-01'),
     endDate: new Date('2027-03-31'),
     dueDate: new Date('2026-12-08'),
     stageAmount: '8000.00',
-    freeRentDays: 7,
+    freeRentDays,
   };
   const increase = { startDate: '2027-04-01', endDate: '2027-11-30', amount: '120.00' };
   const otherDeposit = { costName: '测试-勿用 门禁卡押金', costMethod: 1, costMoney: '123.00' };
@@ -84,6 +92,7 @@ function contractFixture({
     businessType,
     creatorMemberId,
     contractType: 'PAPER_ARCHIVE',
+    contractNature: renewal ? 'RENEWAL' : 'NEW_SIGN',
     contractStatus: 'ACTIVE',
     signStatus: 'SIGNED',
     housing: { deletedAt: null },
@@ -91,20 +100,21 @@ function contractFixture({
     contractStart: new Date('2026-12-01'),
     contractEnd: new Date('2027-11-30'),
     rentPrice: '1000.00',
-    priceUnit: 'PER_HALF_MONTH',
+    priceUnit,
     depositMoney: '1500.00',
     paymentMethodCode,
     escalationType,
     escalationConfig: escalationType === 3 ? { irregularIncreaseList: [increase] } : null,
     contractExtrasJson: {
+      ...(renewal ? { giveDays, freeRentDays } : {}),
       ...(escalationType === 0 ? { annualEscalationPct: 5 } : {}),
       ...(escalationType === 1 || escalationType === 2 ? { escalationValues: [0, 7.5] } : {}),
     },
     advanceType: 'FIXED',
     advanceDays: 0,
     fixedDay: 8,
-    giveDays: 7,
-    freeRentDays: 7,
+    giveDays,
+    freeRentDays,
     otherDeposits: [otherDeposit],
     otherExpensesSnapshot: [otherFee, { feeSubjectId: legacyFeeId, amount: '95.00' }],
     rentStages: [stage],
@@ -167,6 +177,50 @@ describe('租客合同计费条款详情与保存', () => {
       otherDeposits: [{ costMoney: '***' }],
       otherFees: [{ costMoney: '***' }, { costMoney: '***' }],
     });
+  });
+
+  it('整租出房价格受保护时，详情与修改返回均隐藏实际日租单位', async () => {
+    const companyCoreConfig = buildDefaultCompanyCoreFieldConfig();
+    companyCoreConfig.WHOLE.tenantFields.leasePrice = true;
+    const { service, id, update } = contractFixture({ companyCoreConfig, priceUnit: 'PER_DAY' });
+    const maskedPrice = { _fieldPermissions: { viewLeasePrice: true }, rentPrice: null, priceUnit: null };
+
+    await expect(service.getContractDetail(staff, id)).resolves.toMatchObject(maskedPrice);
+    await expect(service.updateTenantContract(staff, id, {
+      mode: 'UPDATE', version: 1, leasePrice: '1000.00', priceUnit: 'PER_MONTH',
+    })).rejects.toMatchObject({ status: 403 });
+    expect(update).not.toHaveBeenCalled();
+    await expect(service.updateTenantContract(staff, id, { mode: 'UPDATE', version: 1 }))
+      .resolves.toMatchObject({ ...maskedPrice, version: 2 });
+    await expect(service.getContractDetail(tenant, id)).resolves.toMatchObject({ rentPrice: '1000.00', priceUnit: 'PER_DAY' });
+  });
+
+  it.each([
+    { reason: '只有跨业务汇总查看权', creatorMemberId: 'other-member', days: { giveDays: '***', freeRentDays: '***' } },
+    { reason: '享有录入人本人豁免', creatorMemberId: staff.memberId, days: { giveDays: 0, freeRentDays: 9 } },
+  ])('续约赠送天数在详情与完善返回中按整租权限投影：$reason', async ({ creatorMemberId, days }) => {
+    const companyCoreConfig = buildDefaultCompanyCoreFieldConfig();
+    companyCoreConfig.WHOLE.tenantFields.bonusDays = true;
+    const corePermissions = buildDefaultPositionCorePermissions(false);
+    corePermissions.WHOLE.creatorSelfBypass = true;
+    corePermissions.WHOLE.tenantFields.paymentMethod = true;
+    corePermissions.WHOLE.tenantFields.rentDetail = true;
+    const fieldMaskingConfig = syncLegacyFieldMaskingFromCore(corePermissions, companyCoreConfig);
+    const actor = { ...staff, fieldMaskingConfig };
+    const { service, id } = contractFixture({
+      companyCoreConfig, corePermissions, creatorMemberId, renewal: true, priceUnit: 'PER_MONTH',
+    });
+    const expected = {
+      _fieldPermissions: { viewGiveDays: true },
+      ...days,
+      contractExtrasJson: days,
+      rentStages: [{ freeRentDays: days.freeRentDays }],
+      irregularPaymentStages: [{ freeRentDays: days.freeRentDays }],
+    };
+
+    await expect(service.getContractDetail(actor, id)).resolves.toMatchObject(expected);
+    await expect(service.updateTenantContract(actor, id, { mode: 'PERFECT', version: 1 }))
+      .resolves.toMatchObject({ ...expected, version: 2 });
   });
 
   it.each([
