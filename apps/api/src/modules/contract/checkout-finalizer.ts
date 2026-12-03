@@ -467,6 +467,12 @@ export async function finalizeCheckoutInTx(
   requestId: string | undefined,
   params: FinalizeCheckoutParams,
 ) {
+  // 房间添加欠费持有同一合同锁：先串行化，再读取欠款与核对冻结金额。
+  await tx.$queryRaw`
+    SELECT id FROM contract_treaties
+    WHERE id = ${params.contractId}::uuid AND rent_type = 'TENANT_RECEIVABLE' AND deleted_at IS NULL
+    FOR NO KEY UPDATE
+  `;
   const c = await tx.contractTreaty.findFirst({ where: { id: params.contractId, deletedAt: null } });
   if (!c) {
     throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');

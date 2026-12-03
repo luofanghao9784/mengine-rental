@@ -18,6 +18,7 @@ import {
   SettleBillRequestSchema,
   UpdateFinanceBillRequestSchema,
   UpdateInvoiceStatusRequestSchema,
+  uuidSchema,
 } from '@mengine/contracts';
 import { sendExcelReply } from '../../common/excel.util';
 import { paginated } from '../../common/http-envelope';
@@ -26,6 +27,12 @@ import { ParseOptionalUuidPipe, ZodValidationPipe } from '../../common/zod-valid
 import { FinanceExcelService } from './finance-excel.service';
 import { parseFinanceDateRange, parseFinanceFlowCashierStatus, parseFinancePagination } from './finance-query-params';
 import { FinanceService } from './finance.service';
+
+const CreateRoomArrearsRequestSchema = CreateFinanceBillRequestSchema
+  .pick({ storeId: true, housingId: true, counterpartyName: true, tradeDate: true, items: true })
+  .partial({ counterpartyName: true })
+  .extend({ roomId: uuidSchema })
+  .strict();
 
 @Controller('api/v1/finance')
 export class FinanceController {
@@ -73,6 +80,16 @@ export class FinanceController {
     body: ReturnType<typeof CreateFinanceBillRequestSchema.parse>,
   ) {
     return this.financeService.createBill(tenant, body);
+  }
+
+  @Post('bills/room-arrears')
+  @RequirePermission(AUTH_CODES.FINANCE_BILL_CREATE)
+  createRoomArrears(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(CreateRoomArrearsRequestSchema))
+    body: ReturnType<typeof CreateRoomArrearsRequestSchema.parse>,
+  ) {
+    return this.financeService.createRoomArrears(tenant, body);
   }
 
   @Post('ledger-entries')

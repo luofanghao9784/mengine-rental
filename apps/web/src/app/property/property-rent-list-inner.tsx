@@ -158,6 +158,8 @@ import { useDebouncedValue } from '@/lib/use-debounced-value';
 import { formatVacantDaysCardBadge, formatVacantDaysTableCell } from '@/lib/vacant-days-display';
 import { BUSINESS_TYPE_LABELS, ROOM_LEASE_BADGES } from '@/lib/labels';
 
+const DEFAULT_CHECKOUT_BANK = { accountName: '', bankName: '中国工商银行', accountNo: '' };
+
 interface RoomRow {
   id: string;
   housingId: string;
@@ -761,6 +763,7 @@ export function PropertyContent() {
   const [transferStoreDefaultStoreId, setTransferStoreDefaultStoreId] = useState<string>('');
 
   const [billModalRoom, setBillModalRoom] = useState<RoomRow | null>(null);
+  const billUsesCurrentTenant = billModalRoom?.leaseState === 'LEASED' || billModalRoom?.leaseState === 'EXPIRED';
   const [quickAccountingRoom, setQuickAccountingRoom] = useState<RoomRow | null>(null);
   const [addDepositRoom, setAddDepositRoom] = useState<RoomRow | null>(null);
   const [addFollowRoom, setAddFollowRoom] = useState<RoomRow | null>(null);
@@ -777,7 +780,7 @@ export function PropertyContent() {
   const [checkoutAdjustments, setCheckoutAdjustments] = useState<RoomCheckoutAdjustment[]>([]);
   const [checkoutConfirmation, setCheckoutConfirmation] = useState<RoomCheckoutConfirmation | null>(null);
   const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
-  const [checkoutBank, setCheckoutBank] = useState({ accountName: '', bankName: '中国工商银行', accountNo: '' });
+  const [checkoutBank, setCheckoutBank] = useState(DEFAULT_CHECKOUT_BANK);
 
   // Additional QFT Room Drawer Modals
   const [refundDepositRoom, setRefundDepositRoom] = useState<RoomRow | null>(null);
@@ -1428,24 +1431,21 @@ export function PropertyContent() {
     void queryClient.invalidateQueries({ queryKey: ['room-stats'] });
   };
 
-  const handleQuickBill = async (e: React.FormEvent) => {
+  const handleAddRoomArrears = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!billModalRoom) return;
     const subj = feeSubjects?.find((s) => s.groupCode === '104' || s.subjectCode === 'electricity_fee') || feeSubjects?.[0];
     if (!subj) return;
     setModalError(null);
     try {
-      await apiRequest('/api/v1/finance/bills', {
+      await apiRequest('/api/v1/finance/bills/room-arrears', {
         method: 'POST',
         withIdempotency: true,
         body: {
           storeId: billModalRoom.storeId,
           housingId: billModalRoom.housingId,
           roomId: billModalRoom.id,
-          tradeDirection: 'RECEIVABLE',
-          sourceType: 'MANUAL_ENTRY',
-          counterpartyType: 'TENANT',
-          counterpartyName: billForm.counterpartyName.trim() || billModalRoom.activeTenantNameMasked || '房间账单对象',
+          ...(!billUsesCurrentTenant && { counterpartyName: billForm.counterpartyName.trim() || '房间账单对象' }),
           tradeDate: new Date().toISOString().slice(0, 10),
           items: [
             {
@@ -1460,6 +1460,7 @@ export function PropertyContent() {
       });
       setBillModalRoom(null);
       setStatusNotice('已为房间生成快速应收/欠费账单');
+      void queryClient.invalidateQueries({ queryKey: ['room-checkout-preview'] });
     } catch (err) {
       setModalError((err as Error).message);
     }
@@ -1910,6 +1911,8 @@ export function PropertyContent() {
         setCheckoutConfirmation(null);
         setCheckoutAdjustments((rows) => rows.length ? [] : rows);
         setCheckoutTypeCode('normal_expire');
+        // 仅在打开时重置退款账户；当前弹窗内返回试算（包括 409）仍保留草稿。
+        setCheckoutBank(DEFAULT_CHECKOUT_BANK);
         setCheckoutRoom(targetRoom);
         break;
       case 'renew':
@@ -1944,7 +1947,7 @@ export function PropertyContent() {
         break;
       case 'add_arrears':
         setBillForm({
-          counterpartyName: targetRoom.activeTenantNameMasked || '',
+          counterpartyName: '',
           amount: '',
           remark: `${targetRoom.houseCode}-${targetRoom.roomNumber} 追加欠费账单`,
         });
@@ -4435,17 +4438,25 @@ export function PropertyContent() {
           />
         )}
 
-        {/* Quick Bill Modal from Room */}
+        {/* 房间添加欠费 */}
         {billModalRoom && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
-            <form onSubmit={(e) => void handleQuickBill(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
+            <form onSubmit={(e) => void handleAddRoomArrears(e)} className="w-full max-w-md space-y-3.5 rounded-[20px] bg-white p-6 shadow-2xl">
               <h3 className="text-[16px] font-semibold text-[#191b2e]">
                 添加欠费 — {billModalRoom.houseCode} · {billModalRoom.roomNumber}
               </h3>
               {renderModalError()}
               <div>
-                <label className="text-[12px] font-medium text-[#526077]">收费对象</label>
-                <input required placeholder="请输入收费对象姓名" value={billForm.counterpartyName} onChange={(e) => setBillForm({ ...billForm, counterpartyName: e.target.value })} className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
+                <label htmlFor="room-arrears-counterparty" className="text-[12px] font-medium text-[#526077]">收费对象</label>
+                <input
+                  id="room-arrears-counterparty"
+                  readOnly={billUsesCurrentTenant}
+                  required={!billUsesCurrentTenant}
+                  placeholder={billUsesCurrentTenant ? '按当前租客合同入账' : '请输入收费对象姓名'}
+                  value={billUsesCurrentTenant ? (billModalRoom.activeTenantNameMasked ?? '') : billForm.counterpartyName}
+                  onChange={billUsesCurrentTenant ? undefined : (e) => setBillForm({ ...billForm, counterpartyName: e.target.value })}
+                  className="mt-1 h-[38px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px] read-only:bg-[#f6f8fb]"
+                />
               </div>
               <div>
                 <label className="text-[12px] font-medium text-[#526077]">应收金额 (元)</label>
