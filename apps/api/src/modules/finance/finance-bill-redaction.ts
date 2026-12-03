@@ -243,45 +243,19 @@ function editFlowRemarkTemplate(parts: string[], name: string, nameVisible: bool
   const edited: string[] = [];
   let offset = 0;
   for (const literal of parts.slice(0, -1)) {
-    let end = offset + literal.length;
-    if (!cell.startsWith(name, end)) {
-      // 文字段排版允许更改空格、逗号；从左侧消费已存文字，不搜索单元格中的姓名。
+    let prefix = literal;
+    if (!cell.startsWith(literal + name, offset)) {
+      // 只有文字段容忍排版差异，紧接其后的姓名必须逐字匹配快照。
       const chars = Array.from(literal.replace(/\s/g, ''), (c) => /[,，]/.test(c) ? '[,，]' : escapeRegExp(c));
-      const prefix = new RegExp(`^\\s*${chars.join('\\s*')}\\s*`).exec(cell.slice(offset));
-      if (!prefix) break;
-      end = offset + prefix[0].length - (name.length - name.trimStart().length);
-      if (end < offset || !cell.startsWith(name, end)) break;
+      const layout = chars.map((char) => `\\s*${char}`).join('');
+      const match = new RegExp(`^(${layout}\\s*)${escapeRegExp(name)}`, 'u').exec(cell.slice(offset));
+      if (!match) return null;
+      prefix = match[1];
     }
-    edited.push(cell.slice(offset, end));
-    offset = end + name.length;
+    edited.push(prefix);
+    offset += prefix.length + name.length;
   }
-  if (edited.length === parts.length - 1) {
-    edited.push(cell.slice(offset));
-  } else {
-    // 左边界改变时先完整匹配该槽之后的已存文字及其余槽。
-    const [left, right, ...rest] = parts.slice(edited.length);
-    const tail = [right, ...rest].join(name);
-    if (!cell.endsWith(tail)) return null;
-    const gap = cell.slice(offset, cell.length - tail.length);
-    const pos = gap.indexOf(name);
-    if (pos < 0 || pos !== gap.lastIndexOf(name)) return null;
-    const after = gap.slice(pos + name.length);
-    // 通常只改了左文字段；若槽两边都插字，原有首尾文字必须仍能界定整个插入区。
-    if (after && (!left || !right || !gap.slice(0, pos).startsWith(left))) return null;
-    edited.push(gap.slice(0, pos), after + right, ...rest);
-  }
-
-  // 固定相邻槽；两侧文字之间若还能放下另一处快照，旧偏移便不能证明归属。
-  // 只用第二个位置否决写入，不用它提取姓名或重建模板。
-  const hasAlternative = edited.slice(1).some((right, i) => {
-    const betweenSlots = edited[i] + name + right;
-    return betweenSlots.indexOf(name) !== betweenSlots.lastIndexOf(name);
-  });
-  if (hasAlternative) {
-    // 唯一例外：所有文字段都只调整了排版；去除排版后各槽的前缀长度完全确定。
-    const content = (text: string) => text.replace(/\s/g, '').replaceAll('，', ',');
-    if (!name.trim() || edited.some((part, i) => content(part) !== content(parts[i]))) return null;
-  }
+  edited.push(cell.slice(offset));
   return edited.map(quoteFlowRemarkText).join('%n');
 }
 

@@ -199,18 +199,15 @@ describe('租客账单的姓名遮蔽', () => {
     });
   });
 
-  it('文字段可编辑；缺少原槽边界或替换姓名时整行拒绝', () => {
+  it('改写槽前文字或替换姓名时整行拒绝', () => {
     const name = 'Alice Chen';
     const flow = { remarkTenantName: name, remark: `收到 ${name} 金额`, remarkTemplate: '收到 %n 金额' };
     const masked = maskPersonName(name);
     expect(importError(flow, false, `核对：${masked} 金额`)).toBe(maskedEditMessage);
-    expect(importedFlowRemark(flow, true, `核对：${name} 金额`)).toEqual({
-      remark: `核对：${name} 金额`, remarkTemplate: '核对：%n 金额',
-    });
+    // 老板 t453s3648 方案：即使姓名唯一、尾文未变，也不能改写槽前文字。
+    expect(importError(flow, true, `核对：${name} 金额`)).toBe(slotError);
     expect(importError(flow, false, `结算，${masked}\u3000完成`)).toBe(maskedEditMessage);
-    expect(importedFlowRemark(flow, true, `结算，${name}\u3000完成`)).toEqual({
-      remark: `结算，${name}\u3000完成`, remarkTemplate: '结算，%n　完成',
-    });
+    expect(importError(flow, true, `结算，${name}\u3000完成`)).toBe(slotError);
     for (const replacement of ['经办人乙', 'A***', '%n', '']) {
       const cell = `收到 ${replacement} 金额，手填：${masked}`;
       expect(importError(flow, false, cell)).toBe(maskedEditMessage);
@@ -254,32 +251,65 @@ describe('租客账单的姓名遮蔽', () => {
   });
 
   it.each([
-    ['李明', '李明华代付；租客李明'],
-    ['李明', '李明（代）租客李明'],
-    ['李明', '李明华代付；租客李明；经办人李明'],
-    ['李明', '李明；代付人李明华'],
-    ['李', '李华代付；租客李'],
-    ['Alice', 'Alice Chen paid for Alice'],
-    ['叠叠', '叠叠叠'],
-  ])('费用尾文前有多个可能的姓名位置：%s / %s', (name, people) => {
+    ['李明', '家属李明华代付的'],
+    ['李明', ''],
+    ['李明', '张李明'],
+    ['李明', '王华'],
+    ['李明', '李华'],
+    ['Alice', 'ALICE'],
+  ])('不把 %s 的姓名引用写到替换文字 %j 中', (name, people) => {
     const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
     expect(importError(flow, true, `收取${people}99.70元`)).toBe(slotError);
   });
 
+  it.each([
+    ['李明', '李明华', '收取%n华99.70元'],
+    ['Alice', 'Alice Chen', '收取%n Chen99.70元'],
+    ['李明', '李明华代付；租客李明', '收取%n华代付；租客李明99.70元'],
+    ['李明', '李明（代）租客李明', '收取%n（代）租客李明99.70元'],
+    ['李明', '李明华代付；租客李明；经办人李明', '收取%n华代付；租客李明；经办人李明99.70元'],
+    ['李明', '李明；代付人李明华', '收取%n；代付人李明华99.70元'],
+    ['李', '李华代付；租客李', '收取%n华代付；租客李99.70元'],
+    ['Alice', 'Alice Chen paid for Alice', '收取%n Chen paid for Alice99.70元'],
+    ['叠叠', '叠叠叠', '收取%n叠99.70元'],
+  ])('老板 t453s3648 方案：姓名原位原样，其后文字自由（%s / %s）', (name, people, remarkTemplate) => {
+    const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
+    const remark = `收取${people}99.70元`;
+    // 老板 t453s3648 方案：姓名原位原样，其后文字自由；紧接姓名的文字也按尾文保存。
+    expect(importedFlowRemark(flow, true, remark)).toEqual({ remark, remarkTemplate });
+  });
+
   it.each(['李明', '李', 'Alice'])('姓名前后的单一引用及尾部追加的同名文字：%s', (name) => {
     const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
-    for (const template of ['收取代付；租客%n99.70元', '收取%n（代）99.70元', '收取租客%n（已核对）99.70元', `收取%n99.70元；经办人${name}`]) {
+    // 老板 t453s3648 方案：姓名前插字必须跳过，即使没有第二个同名候选。
+    for (const template of ['收取代付；租客%n99.70元', '收取租客%n（已核对）99.70元']) {
+      expect(importError(flow, true, template.replace('%n', name))).toBe(slotError);
+    }
+    for (const template of ['收取%n（代）99.70元', `收取%n99.70元；经办人${name}`]) {
       const cell = template.replace('%n', name);
       expect(importedFlowRemark(flow, true, cell)).toEqual({ remark: cell, remarkTemplate: template });
     }
   });
 
-  it('多槽逐一验证；不能把第二个槽留在代付人处', () => {
+  it('多槽逐一验证；最后一个姓名原位保留时尾文可再写同名', () => {
     const flow = { remarkTenantName: '李', remarkTemplate: '%n已确认；收取%n99.70元', remark: '李已确认；收取李99.70元' };
-    expect(importError(flow, true, '李已确认；收取李华代付；租客李99.70元')).toBe(slotError);
-    expect(importedFlowRemark(flow, true, '李已确认；收取租客李99.70元')).toEqual({
-      remark: '李已确认；收取租客李99.70元', remarkTemplate: '%n已确认；收取租客%n99.70元',
+    expect(importedFlowRemark(flow, true, '李已确认；收取李华代付；租客李99.70元')).toEqual({
+      remark: '李已确认；收取李华代付；租客李99.70元', remarkTemplate: '%n已确认；收取%n华代付；租客李99.70元',
     });
+    // 老板 t453s3648 方案：第二个槽之前的文字也必须与模板一致。
+    expect(importError(flow, true, '李已确认；收取租客李99.70元')).toBe(slotError);
+    expect(importError(flow, true, '李已确认；支付李99.70元')).toBe(slotError);
+  });
+
+  it.each([['李明', '李明华'], ['Alice', 'Alice Chen']])('槽后改写的尾文可以再次提及 %s 和 %s', (name, payer) => {
+    const template = '收取，%n，租客%n99.70元,服务费';
+    const flow = { remarkTenantName: name, remarkTemplate: template, remark: template.replaceAll('%n', name) };
+    const tail = `99.70元，服务费；${name}已核对，复核人：${payer}`;
+    const cell = ` 收 取, ${name},\u3000租客${name}${tail}`;
+    const edit = importedFlowRemark(flow, true, cell);
+    expect(edit).toEqual({ remark: cell, remarkTemplate: ` 收 取, %n,\u3000租客%n${tail}` });
+    expect(edit!.remarkTemplate!.replaceAll('%n', name)).toBe(cell);
+    expect(importedFlowRemark({ ...flow, ...edit }, true, cell)).toBeNull();
   });
 
   it('已存尾文有同名文字时，单纯整理逗号和空格仍保留原槽', () => {

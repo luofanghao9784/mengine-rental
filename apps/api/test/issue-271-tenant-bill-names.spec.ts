@@ -493,6 +493,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     totalRows: 1, updatedCount: 0, notFoundSerials: [],
     errors: [{ rowNo: 2, message: '备注含脱敏姓名，请在页面上修改或请有权限的同事处理' }],
   };
+  const skippedNamePosition = {
+    totalRows: 1, updatedCount: 0, notFoundSerials: [],
+    errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
+  };
 
   it('流水账、未出纳和红冲按各自命中行抵消真实冲正，搜索可见备注与列表一致', async () => {
     const visible = users.get('visible')!.token;
@@ -733,19 +737,19 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         revisedRemark = await checkRestrictedEdit(index % 2 ? 'items' : 'summary', edited);
         previousAmount = amount;
       }
-      // 两侧都要整段重写时，分两次保留可验证的边界；最终模板不再包含原首句。
+      // 老板 t453s3648 方案：即使拆成两次编辑也不能改写姓名前的文字段。
       const rewritten = `到账\u3000${name}\u300099.70 元 / ${feeText}`;
       const beforeRewrite = await remarkState();
       const unanchored = await importEditedRow(visibleToken, 'items', stored.serialNumber, revisedRemark, rewritten);
-      expect(unanchored.json().data).toEqual({
-        totalRows: 1, updatedCount: 0, notFoundSerials: [],
-        errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
-      });
+      expect(unanchored.json().data).toEqual(skippedNamePosition);
       expect(await remarkState()).toEqual(beforeRewrite);
       const newLead = `到账\u3000${revisedRemark.slice(revisedRemark.indexOf(name))}`;
-      await editExportedRemark(visibleToken, 'items', stored.serialNumber, revisedRemark, newLead);
-      await editExportedRemark(visibleToken, 'items', stored.serialNumber, newLead, rewritten);
-      revisedRemark = rewritten;
+      const changedLead = await importEditedRow(visibleToken, 'items', stored.serialNumber, revisedRemark, newLead);
+      expect(changedLead.json().data).toEqual(skippedNamePosition);
+      expect(await remarkState()).toEqual(beforeRewrite);
+      const newTail = revisedRemark.slice(0, revisedRemark.indexOf(name)) + rewritten.slice(rewritten.indexOf(name));
+      await editExportedRemark(visibleToken, 'items', stored.serialNumber, revisedRemark, newTail);
+      revisedRemark = newTail;
       for (const viewMode of ['summary', 'items']) {
         revisedRemark = await checkRestrictedEdit(viewMode, revisedRemark);
       }
@@ -878,8 +882,8 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
-  it.each([['李明', '李明华'], ['李', '李华'], ['Alice', 'Alice Chen']])(
-    '汇总及明细导入无掩码备注，不能把 %s 的引用移给 %s', async (name, payer) => {
+  it.each([['李明', '华'], ['李', '华'], ['Alice', ' Chen']])(
+    '汇总及明细导入无掩码备注，老板 t453s3648 方案：姓名原位原样，其后文字自由（%s + %j）', async (name, suffix) => {
       const hidden = users.get('hidden')!.token;
       const visible = users.get('visible')!.token;
       try {
@@ -891,22 +895,45 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         const saved = await readRemarkState(flowId);
         const visibleRemark = saved.remark!;
         const maskedRemark = visibleRemark.replace(name, maskPersonName(name));
+        const payer = name + suffix;
         for (const viewMode of ['summary', 'items']) {
-          const prefix = `${payer}代付；租客${name}`;
           for (const [exporter, importer, people] of [
-            [visible, visible, prefix], [hidden, hidden, prefix], [hidden, visible, prefix],
-            [visible, visible, `${name}（代）租客${name}`], [visible, visible, `${prefix}；经办人${name}`],
-            [visible, visible, `${name}；代付人${payer}`],
+            [hidden, hidden, `${payer}代付；租客${name}`],
+            [visible, visible, `家属${payer}代付的`], [hidden, visible, `家属${payer}代付的`],
+            [visible, visible, ''], [visible, visible, `张${name}`],
+            [hidden, visible, '王华'], [visible, visible, name === '李' ? '王华' : '李华'], [visible, visible, 'ALICE'],
           ]) {
             const result = await importEditedRow(exporter, viewMode, serialNumber,
               exporter === hidden ? maskedRemark : visibleRemark, visibleRemark.replace(name, people), importer);
-            expect(result.json().data).toEqual({
-              totalRows: 1, updatedCount: 0, notFoundSerials: [],
-              errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
-            });
+            expect(result.json().data).toEqual(skippedNamePosition);
             expect(await readRemarkState(flowId)).toEqual(saved);
           }
         }
+        let after = saved;
+        const saveTailEdit = async (exporter: string, viewMode: string, amountText: string) => {
+          const previous = after.remark!;
+          const displayed = exporter === hidden ? previous.replaceAll(name, maskPersonName(name)) : previous;
+          const remark = visibleRemark.replace('99.70元,', amountText);
+          const remarkTemplate = saved.remarkTemplate!.replace('99.70元,', amountText);
+          const result = await importEditedRow(exporter, viewMode, serialNumber, displayed, remark, visible);
+          expect(result.json().data).toEqual({ totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] });
+          after = { remark, remarkTemplate, remarkTenantName: name, version: after.version + 1 };
+          expect(await readRemarkState(flowId)).toEqual(after);
+        };
+        for (const viewMode of ['summary', 'items']) {
+          for (const [exporter, text] of [
+            [visible, suffix], [visible, `${suffix}代付；租客${name}`], [visible, `（代）租客${name}`],
+            [hidden, `${suffix}代付；租客${name}`], [visible, `${suffix}代付；租客${name}；经办人${name}`],
+            [visible, `；代付人${payer}`],
+          ]) {
+            await saveTailEdit(exporter, viewMode, `${text}99.70元,`);
+          }
+        }
+        await saveTailEdit(hidden, 'items', `99.70元，已核对：${name}；复核人：${payer}`);
+        const edited = after.remark!;
+        const unchanged = await importEditedRow(visible, 'summary', serialNumber, edited, edited);
+        expect(unchanged.json().data).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
+        expect(await readRemarkState(flowId)).toEqual(after);
       } finally {
         for (const token of [hidden, visible]) await switchStore(token, storeId);
       }
