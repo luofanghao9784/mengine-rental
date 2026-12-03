@@ -20,6 +20,17 @@ export const overdueBillWhere = {
   NOT: { debtAmount: { lte: 0 }, items: { some: carriedBillItemWhere } },
 } satisfies Prisma.FinanceBillWhereInput;
 
+export function resolveRoomArrearsDates<Item extends { itemTradeDate?: string }>(
+  input: { tradeDate?: string; items: Item[] },
+  now: Date,
+) {
+  const tradeDate = input.tradeDate ?? shanghaiContractToday(now).toISOString().slice(0, 10);
+  return {
+    tradeDate,
+    items: input.items.map((item) => ({ ...item, itemTradeDate: item.itemTradeDate ?? tradeDate })),
+  };
+}
+
 export function carriedBillOverdueFields(
   tradeDate: Date, debtAmount: DecimalInput, asOf: Date, lastReceiptAt: Date | null = null,
 ) {

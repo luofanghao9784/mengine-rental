@@ -5,7 +5,7 @@ import XLSX from 'xlsx';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   AUTH_CODES,
   buildDefaultCompanyCoreFieldConfig,
@@ -196,6 +196,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   const housingIds: string[] = [];
   const roomIds: string[] = [];
   const roomArrearsFixtures: Array<{ roomId: string; id: string }> = [];
+  const roomArrearsSubjectIds: string[] = [];
   const flowIds: string[] = [];
   const positionIds: string[] = [];
   const userIds: string[] = [];
@@ -1140,6 +1141,9 @@ describe('租客退房 v2 权限清单与金额核对', () => {
           await tx.financeBillItem.deleteMany({ where: { billId: { in: billIds } } });
           await tx.financeBill.deleteMany({ where: { id: { in: billIds } } });
         }
+        if (roomArrearsSubjectIds.length > 0) {
+          await tx.feeSubject.deleteMany({ where: { id: { in: roomArrearsSubjectIds } } });
+        }
         if (contractIds.length > 0) {
           await tx.financeFlowAllocation.deleteMany({ where: { bill: { contractId: { in: contractIds } } } });
           await tx.financeBillItem.deleteMany({ where: { bill: { contractId: { in: contractIds } } } });
@@ -1192,7 +1196,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
 
   async function roomArrearsBody(
     room: { storeId: string; housingId: string; roomId: string },
-    tradeDate: string,
+    tradeDate?: string,
   ) {
     const subject = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
       tx.feeSubject.findFirstOrThrow({ where: { groupCode: '122', subjectCode: 'other_misc' } }),
@@ -1201,13 +1205,84 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       storeId: room.storeId,
       housingId: room.housingId,
       roomId: room.roomId,
-      tradeDate,
+      ...(tradeDate === undefined ? {} : { tradeDate }),
       items: [{
-        feeSubjectId: subject.id, itemTradeDate: tradeDate, amount: '50.00',
+        feeSubjectId: subject.id, amount: '50.00',
+        ...(tradeDate === undefined ? {} : { itemTradeDate: tradeDate }),
         costBearingParty: 'TENANT', remark: '测试-勿用 其他费用',
       }],
     };
   }
+
+  it('#269 缺省发生日按上海日历入账，账单与明细日期一致并落入所选科目', async () => {
+    const room = await insertTenantSeasonV2Fixture({ label: '#269-上海发生日', lifecycleVersion: 1 });
+    roomArrearsFixtures.push(room);
+    const body = await roomArrearsBody(room);
+    // 回到当日上海零点，确保 UTC 仍是前一天，且不会把测试登录令牌推到过期。
+    const date = new Date().toISOString().slice(0, 10);
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(`${date}T00:00:00+08:00`) });
+    let added: ApiResult;
+    try {
+      added = await req('POST', '/api/v1/finance/bills/room-arrears', { token: adminToken, body });
+    } finally {
+      vi.useRealTimers();
+    }
+    const { feeSubjectId } = body.items[0];
+    expect(added.status, JSON.stringify(added.json)).toBe(201);
+    expect(added.json.data).toMatchObject({
+      contractId: room.id,
+      tradeDate: date,
+      items: [{ feeSubjectId, itemTradeDate: date, level1Code: '122', level2Code: 'other_misc' }],
+    });
+    const stored = await reloadCheckoutBill(previewOf(added).id!);
+    const storedDate = new Date(`${date}T00:00:00Z`);
+    expect(stored).toMatchObject({
+      tradeDate: storedDate,
+      tradeDirection: 'RECEIVABLE',
+      items: [{ feeSubjectId, itemTradeDate: storedDate, tradeDirection: 'RECEIVABLE', level2Code: 'other_misc' }],
+    });
+  });
+
+  it('#269 拒绝不存在、已停用、仅应付的科目，不写账单', async () => {
+    const room = await insertTenantSeasonV2Fixture({ label: '#269-非法科目', lifecycleVersion: 1 });
+    roomArrearsFixtures.push(room);
+    const body = await roomArrearsBody(room, CHECKOUT_DATE);
+    const [payable, inactive] = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const payable = await tx.feeSubject.findFirstOrThrow({
+        where: { isActive: true, tradeDirection: 'PAYABLE', subjectCode: 'landlord_utility' },
+      });
+      const inactive = await tx.feeSubject.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          groupCode: '122',
+          subjectCode: `测试-勿用-${randomUUID()}`,
+          subjectName: '测试-勿用 停用应收科目',
+          tradeDirection: 'RECEIVABLE',
+          isActive: false,
+        },
+      });
+      return [payable, inactive] as const;
+    });
+    roomArrearsSubjectIds.push(inactive.id);
+
+    for (const [feeSubjectId, message] of [
+      [randomUUID(), 'Unknown feeSubjectId'],
+      [inactive.id, '请选择有效的应收科目'],
+      [payable.id, '请选择有效的应收科目'],
+    ]) {
+      const result = await req('POST', '/api/v1/finance/bills/room-arrears', {
+        token: adminToken,
+        body: { ...body, items: [{ ...body.items[0], feeSubjectId }] },
+      });
+      expect(result.status, JSON.stringify(result.json)).toBe(400);
+      expect(result.json.error?.code).toBe('VALIDATION_ERROR');
+      expect(result.json.error?.message).toContain(message);
+    }
+    const manualBills = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.financeBill.count({ where: { roomId: room.roomId, sourceType: 'MANUAL_ENTRY' } }),
+    );
+    expect(manualBills).toBe(0);
+  });
 
   async function roomArrearsStaff(storeId: string, canViewTenantName: boolean) {
     const { token } = await createStaff({
