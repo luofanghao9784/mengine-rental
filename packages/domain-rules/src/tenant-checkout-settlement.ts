@@ -371,5 +371,5 @@ export function formatTenantCheckoutSettlementRemark(
 
 /** 注释中的金额数字替换为 REDACTED_MONEY，避免无金额权限者从注释反推 */
 export function redactSettlementCommentNumbers(comment: string): string {
-  return comment.replace(/\d+(?:\.\d+)?/g, REDACTED_MONEY);
+  return comment.replace(/[0-9０-９]+(?:[.．][0-9０-９]+)?/g, REDACTED_MONEY);
 }

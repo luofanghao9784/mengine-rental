@@ -9,6 +9,7 @@ import { hashPassword, REDACTED_MONEY, redactSettlementCommentNumbers } from '@m
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import type { Prisma } from '@mengine/database';
 import { AppModule } from '../src/app.module';
+import { buildQftExcelBuffer } from '../src/common/excel.util';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -860,6 +861,61 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
         }));
       }
     }
+  });
+
+  it.each([
+    ['未出纳', 'RECEIVABLE'],
+    ['流水账', 'PAYABLE'],
+    ['冲红', 'PAYABLE'],
+  ] as const)('%s：导入所见金额占位后超管复查原备注和版本', async (tab, direction) => {
+    const serialNumber = `${EXTRA_TAG}-304-${tab}`;
+    const original = '测试-勿用 1.【预存电费】-80.50';
+    const flow = await prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.financeFlowRecord.create({
+      data: {
+        companyId: DEMO_IDS.companyAlpha, storeId: storePudong, serialNumber, tradeDirection: direction,
+        paymentMethodCode: 'cash', tradeAmount: '80.50', transactionAt: new Date('2035-06-15'),
+        remark: original, cashierStatus: tab === '未出纳' ? 'PENDING' : 'APPROVED', isReversed: tab === '冲红',
+      },
+    }));
+    createdFlowIds.push(flow.id);
+    const qs = new URLSearchParams({ storeId: storePudong, keyword: serialNumber });
+    if (tab === '冲红') qs.set('natureCode', 'REVERSAL');
+    if (tab === '未出纳') {
+      qs.set('natureCode', 'NORMAL');
+      qs.set('cashierStatus', 'PENDING');
+    }
+    async function readRemark(token: string) {
+      const result = await req('GET', `/api/v1/finance/flows?${qs}`, { token });
+      expect(result.status).toBe(200);
+      expect(result.json.data).toHaveLength(1);
+      expect(result.json.data[0].serialNumber).toBe(serialNumber);
+      return result.json.data[0] as { remark: string; version: number };
+    }
+    async function importCell(token: string, cell: string) {
+      const buffer = buildQftExcelBuffer(['财务流水号', '备注'], [[serialNumber, cell]]);
+      const result = await req('POST', '/api/v1/finance/flows/import-remarks', {
+        token, body: { fileName: '测试-勿用-流水备注.xlsx', dataBase64: buffer.toString('base64') },
+      });
+      expect(result.status).toBe(200);
+      return result.json.data;
+    }
+    const restricted = direction === 'PAYABLE' ? r3FlowPartialToken : r6Token;
+    const { remark: displayed } = await readRemark(restricted);
+    expect(displayed).toBe(`测试-勿用 ${REDACTED_MONEY}.【预存电费】-${REDACTED_MONEY}`);
+    const unchanged = { remark: original, version: flow.version };
+    const skipped = { totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] };
+    expect(await importCell(restricted, displayed)).toEqual(skipped);
+    expect(await readRemark(adminToken)).toMatchObject(unchanged);
+
+    const edited = `${displayed} 已核对`;
+    expect(await importCell(restricted, edited)).toEqual({
+      ...skipped, errors: [{ rowNo: 2, message: '备注含脱敏金额，请由可查看该方向金额的员工修改' }],
+    });
+    expect(await readRemark(adminToken)).toMatchObject(unchanged);
+
+    const allowed = direction === 'RECEIVABLE' ? r3FlowPartialToken : r3PartialToken;
+    expect(await importCell(allowed, edited)).toEqual({ ...skipped, updatedCount: 1 });
+    expect(await readRemark(adminToken)).toMatchObject({ remark: edited, version: flow.version + 1 });
   });
 
   it('清单3 存在不可见行时账单汇总各字段为星号占位', async () => {

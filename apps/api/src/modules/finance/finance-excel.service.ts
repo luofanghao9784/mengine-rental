@@ -907,7 +907,7 @@ export class FinanceExcelService {
         const existing = await tx.financeFlowRecord.findFirst({
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
           select: {
-            id: true, version: true, remark: true, remarkTenantName: true, remarkTemplate: true,
+            id: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
             allocations: {
               select: {
                 bill: { select: financeBillNameSelect },
@@ -928,7 +928,8 @@ export class FinanceExcelService {
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
         let edit;
         try {
-          edit = importedFlowRemark(existing, nameVisible, cell);
+          const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, existing);
+          edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;
           errors.push({ rowNo, message: err.message });

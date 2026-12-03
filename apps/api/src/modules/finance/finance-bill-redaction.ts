@@ -3,7 +3,9 @@ import { HttpStatus } from '@nestjs/common';
 import {
   evaluateFieldPermissions,
   maskPersonName,
+  REDACTED_MONEY,
   redactMoney,
+  redactSettlementCommentNumbers,
   resolveBillAmountVisible,
   resolveFieldVisible,
   type FieldRedactionActor,
@@ -259,16 +261,20 @@ function editFlowRemarkTemplate(parts: string[], name: string, nameVisible: bool
 }
 
 export function importedFlowRemark(
-  flow: FlowRemark, nameVisible: boolean, cell: string,
+  flow: FlowRemark, nameVisible: boolean, cell: string, amountVisible: boolean,
 ): Pick<FlowRemark, 'remark' | 'remarkTemplate'> | null {
   const name = flow.remarkTenantName;
   const display = projectFlowRemark(flow, nameVisible) ?? '';
-  if (cell === display) return null;
+  // 原报表和页面上的金额遮蔽展示均可原样导回，二者都不应覆盖存储的备注。
+  if (cell === display || (!amountVisible && cell === redactSettlementCommentNumbers(display))) return null;
   if (name) {
     const masked = maskPersonName(name);
     if ((!nameVisible || name !== masked) && cell.includes(masked)) {
       throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注含脱敏姓名，请在页面上修改或请有权限的同事处理');
     }
+  }
+  if (!amountVisible && cell.includes(REDACTED_MONEY)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注含脱敏金额，请由可查看该方向金额的员工修改');
   }
   const source = flow.remarkTemplate;
   const hasNameTemplate = !!name && source !== null;
