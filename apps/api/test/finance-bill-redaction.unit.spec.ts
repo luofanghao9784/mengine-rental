@@ -1,4 +1,4 @@
-import { buildDefaultCompanyCoreFieldConfig, buildDefaultPositionCorePermissions } from '@mengine/contracts';
+import { buildDefaultCompanyCoreFieldConfig, buildDefaultPositionCorePermissions, type CoreBizType } from '@mengine/contracts';
 import { maskPersonName, type FieldRedactionActor } from '@mengine/domain-rules';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -13,12 +13,9 @@ vi.mock('../src/modules/property/property-registration.service', () => ({
 
 const tenant = { memberId: 'test-member' };
 const bill = {
-  roomId: 'test-room',
-  contractId: 'test-contract',
   counterpartyType: 'TENANT',
-  sourceType: 'MANUAL_ENTRY',
-  tradeDirection: 'RECEIVABLE',
   counterpartyName: '测试-勿用 租客甲',
+  housing: { businessType: 'WHOLE' },
   room: {
     businessType: 'JOINT',
     creatorMemberId: null,
@@ -41,7 +38,7 @@ function actorWithNamePermissions(fieldFlag: boolean, coreGrant: boolean): Field
   };
 }
 
-describe('房间欠费账单的租客姓名遮蔽', () => {
+describe('租客账单的姓名遮蔽', () => {
   it('房间业务类型对应的核心权限与姓名开关均通过时可见，超管仍可见', () => {
     expect(redactFinanceBillName(actorWithNamePermissions(false, true), tenant, bill)).toBe(maskPersonName(name));
     expect(redactFinanceBillName(actorWithNamePermissions(true, false), tenant, bill)).toBe(maskPersonName(name));
@@ -63,13 +60,36 @@ describe('房间欠费账单的租客姓名遮蔽', () => {
 
   it.each([
     { contractId: null },
-    { roomId: null },
-    { counterpartyType: 'LANDLORD' },
-    { sourceType: 'CONTRACT_CYCLE' },
+    { roomId: null, room: null },
+    { sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE' },
     { tradeDirection: 'PAYABLE' },
+  ])('租客账单不因来源、方向或缺少关联而跳过遮蔽（%j）', (billVariant) => {
+    expect(redactFinanceBillName(actorWithNamePermissions(false, false), tenant, { ...bill, ...billVariant })).toBe(maskPersonName(name));
+  });
+
+  it.each([
+    { counterpartyType: 'LANDLORD' },
+    { counterpartyType: 'OTHER' },
   ])('不修改范围以外的账单姓名（%j）', (outsideScope) => {
     expect(redactFinanceBillName(actorWithNamePermissions(false, false), tenant, { ...bill, ...outsideScope })).toBe(name);
   });
+
+  it.each([['JOINT', 'JOINT'], ['WHOLE', 'WHOLE'], [null, 'WHOLE']] as const)(
+    '无房间按房源业务类型（%s）判定；无房源按整租，不使用录单人例外',
+    (housingType: CoreBizType | null, businessType: CoreBizType) => {
+      const actor = actorWithNamePermissions(true, false);
+      actor.companyCoreConfig[businessType].tenantFields.tenantName = true;
+      actor.companyCoreConfig[businessType].salesmanSelfBypass = true;
+      actor.positionCorePerms[businessType].salesmanSelfBypass = true;
+      const withoutRoom = {
+        ...bill, room: null, housing: housingType ? { businessType: housingType } : null,
+        salesmanMemberId: tenant.memberId,
+      };
+      expect(redactFinanceBillName(actor, tenant, withoutRoom)).toBe(maskPersonName(name));
+      actor.positionCorePerms[businessType].tenantFields.tenantName = true;
+      expect(redactFinanceBillName(actor, tenant, withoutRoom)).toBe(name);
+    },
+  );
 
   it('只遮蔽系统生成的线上收款首句中的租客姓名', () => {
     const restricted = actorWithNamePermissions(false, false);

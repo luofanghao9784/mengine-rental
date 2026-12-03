@@ -70,6 +70,11 @@ import { RoomMediaService } from './room-media.service';
 import { FinanceService } from '../finance/finance.service';
 import { getCouponRentBalance } from '../finance/bill-item-balance';
 import {
+  financeBillNameRelations,
+  isFinanceBillNameVisible,
+  type FinanceBillNameShape,
+} from '../finance/finance-bill-redaction';
+import {
   collectionStatusLabel,
   formatBillValidityPeriod,
   isBillExcludedFromSummary,
@@ -4111,6 +4116,8 @@ export class PropertyService {
                   select: {
                     billCode: true,
                     counterpartyName: true,
+                    counterpartyType: true,
+                    ...financeBillNameRelations,
                     sourceType: true,
                     billTerm: true,
                     tradeDirection: true,
@@ -4272,6 +4279,7 @@ export class PropertyService {
         tenant,
       );
       const fp = projectedRoom._fieldPermissions;
+      const billNameActor = { isSuperManager: tenant.isSuperManager, fieldFlags: fp, ...coreCtx };
       const selfMatch = {
         isCreator: room.creatorMemberId === tenant.memberId,
         isSalesman: room.salesmanMemberId === tenant.memberId,
@@ -4448,12 +4456,13 @@ export class PropertyService {
         );
       };
 
-      const canSeeBillCounterpartyName = (b: {
+      const canSeeBillCounterpartyName = (b: FinanceBillNameShape & {
         tradeDirection: string;
         sourceType?: string;
         salesmanMemberId: string | null;
         butlerMemberId: string | null;
       }) => {
+        if (b.counterpartyType === 'TENANT') return isFinanceBillNameVisible(billNameActor, tenant, b);
         if (b.sourceType === 'DEPOSIT_EARNEST') {
           const bSelf = billSelfButlerMatch(b);
           return (
@@ -4560,7 +4569,7 @@ export class PropertyService {
           tradeDirection: b.tradeDirection,
           counterpartyType: b.counterpartyType,
           counterpartyName: b.counterpartyName
-            ? canSeeBillCounterpartyName(b)
+            ? canSeeBillCounterpartyName({ ...b, room, housing: room.housing })
               ? b.counterpartyName
               : maskPersonName(b.counterpartyName)
             : b.counterpartyName,
@@ -5261,6 +5270,7 @@ export class PropertyService {
         tx.financeBill.findMany({
           where: { OR: [{ housingId }, { roomId: { in: roomIds } }], deletedAt: null },
           include: {
+            ...financeBillNameRelations,
             items: {
               select: {
                 level2Code: true,
@@ -5351,6 +5361,7 @@ export class PropertyService {
           : [];
 
       const perms = evaluateFieldPermissions(tenant);
+      const billNameActor = { isSuperManager: tenant.isSuperManager, fieldFlags: perms, ...coreCtx };
       const workOrderAmountVisible = workOrderMoneyVisible(tenant);
       const selfMatch = {
         isCreator: housing.creatorMemberId === tenant.memberId,
@@ -5486,13 +5497,7 @@ export class PropertyService {
       const canSeeTenantName =
         perms.viewTenantsName &&
         canAccessCoreField(tenant, coreCtx, housing.businessType, 'TENANT', 'tenantName', selfMatch);
-      const canSeeBillCounterpartyNameBundle = (b: {
-        tradeDirection: string;
-        sourceType?: string;
-        roomId?: string | null;
-        salesmanMemberId?: string | null;
-        butlerMemberId?: string | null;
-      }) => {
+      const canSeeBillCounterpartyNameBundle = (b: (typeof bills)[number]) => {
         if (b.sourceType === 'DEPOSIT_EARNEST') {
           const bSelf = billSelfButlerMatchBundle(b);
           return (
@@ -5520,6 +5525,12 @@ export class PropertyService {
             bSelf,
           )
         );
+      };
+      const formatBillName = (b: (typeof bills)[number], canSeeOtherPartyName: () => boolean) => {
+        const visible = b.counterpartyType === 'TENANT'
+          ? isFinanceBillNameVisible(billNameActor, tenant, b)
+          : canSeeOtherPartyName();
+        return b.counterpartyName && !visible ? maskPersonName(b.counterpartyName) : b.counterpartyName;
       };
 
       const roomLabelMap = new Map(housing.rooms.map((r) => [r.id, r.roomNumber]));
@@ -5741,7 +5752,6 @@ export class PropertyService {
         otherPlans: bills
           .filter((b) => b.sourceType !== 'CONTRACT_CYCLE')
           .map((b) => {
-            const canSeeBillName = canSeeBillCounterpartyNameBundle(b);
             const maskBillAmount = !(b.tradeDirection === 'PAYABLE'
               ? canSeeBillPayableAmount(b)
               : b.tradeDirection === 'RECEIVABLE'
@@ -5750,11 +5760,7 @@ export class PropertyService {
             return {
               id: b.id,
               billCode: b.billCode,
-              counterpartyName: b.counterpartyName
-                ? canSeeBillName
-                  ? b.counterpartyName
-                  : maskPersonName(b.counterpartyName)
-                : b.counterpartyName,
+              counterpartyName: formatBillName(b, () => canSeeBillCounterpartyNameBundle(b)),
               tradeDate: b.tradeDate.toISOString().slice(0, 10),
               receivableAmount: maskBillAmount ? '***' : toMoneyStr(b.receivableAmount),
               debtAmount: maskBillAmount ? '***' : toMoneyStr(b.debtAmount),
@@ -5826,11 +5832,7 @@ export class PropertyService {
             return {
               id: b.id,
               billCode: b.billCode,
-              counterpartyName: b.counterpartyName
-                ? canSeeTenantName
-                  ? b.counterpartyName
-                  : maskPersonName(b.counterpartyName)
-                : b.counterpartyName,
+              counterpartyName: formatBillName(b, () => canSeeTenantName),
               tradeDate: b.tradeDate.toISOString().slice(0, 10),
               receivableAmount: maskReceivableAmount ? '***' : toMoneyStr(b.receivableAmount),
               debtAmount: maskReceivableAmount ? '***' : toMoneyStr(b.debtAmount),
@@ -5849,11 +5851,7 @@ export class PropertyService {
               id: b.id,
               billCode: b.billCode,
               billTerm: b.billTerm,
-              counterpartyName: b.counterpartyName
-                ? canSeeLandlordName
-                  ? b.counterpartyName
-                  : maskPersonName(b.counterpartyName)
-                : b.counterpartyName,
+              counterpartyName: formatBillName(b, () => canSeeLandlordName),
               tradeDate: b.tradeDate.toISOString().slice(0, 10),
               receivableAmount: maskPayableAmount ? '***' : toMoneyStr(b.receivableAmount),
               debtAmount: maskPayableAmount ? '***' : toMoneyStr(b.debtAmount),
@@ -5864,7 +5862,6 @@ export class PropertyService {
         arrearsBills: bills
           .filter((b) => toDecimal(b.debtAmount).gt(0) && ['PENDING', 'PARTIAL', 'OVERDUE'].includes(b.billStatus))
           .map((b) => {
-            const canSeeBillName = canSeeBillCounterpartyNameBundle(b);
             const maskBillAmount = !(b.tradeDirection === 'PAYABLE'
               ? canSeeBillPayableAmount(b)
               : b.tradeDirection === 'RECEIVABLE'
@@ -5873,11 +5870,7 @@ export class PropertyService {
             return {
               id: b.id,
               billCode: b.billCode,
-              counterpartyName: b.counterpartyName
-                ? canSeeBillName
-                  ? b.counterpartyName
-                  : maskPersonName(b.counterpartyName)
-                : b.counterpartyName,
+              counterpartyName: formatBillName(b, () => canSeeBillCounterpartyNameBundle(b)),
               tradeDate: b.tradeDate.toISOString().slice(0, 10),
               debtAmount: maskBillAmount ? '***' : toMoneyStr(b.debtAmount),
               overdueDays: b.overdueDays,

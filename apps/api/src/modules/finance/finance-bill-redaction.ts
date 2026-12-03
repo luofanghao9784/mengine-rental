@@ -8,7 +8,7 @@ import {
   type FieldRedactionActor,
   type FieldRedactionSelfMatch,
 } from '@mengine/domain-rules';
-import type { Prisma } from '@mengine/database';
+import type { AuditTodoAlert, Prisma } from '@mengine/database';
 import type { TenantContext } from '../../common/tenant.context';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import { loadCoreFieldAccessContext } from '../property/property-registration.service';
@@ -20,29 +20,19 @@ export const roomTenantNameSelect = {
   butlerMemberId: true,
 } satisfies Prisma.RoomSelect;
 
-const roomTenantBillKind = {
-  sourceType: 'MANUAL_ENTRY',
-  tradeDirection: 'RECEIVABLE',
-  counterpartyType: 'TENANT',
-} as const;
+export const financeBillNameRelations = {
+  room: { select: roomTenantNameSelect },
+  housing: { select: { businessType: true } },
+} satisfies Prisma.FinanceBillInclude;
 
 export type FinanceBillNameShape = {
-  sourceType: string;
-  tradeDirection: string;
   counterpartyType: string;
-  contractId: string | null;
-  roomId: string | null;
   counterpartyName: string;
-  room: Prisma.RoomGetPayload<{ select: typeof roomTenantNameSelect }> | null;
+  room: RoomTenantNameTarget | null;
+  housing: { businessType: CoreBizType } | null;
 };
 
-export function isRoomTenantBill(bill: FinanceBillNameShape): boolean {
-  // 专用入口与同形的通用开单共用账单来源；空置手填没有合同。
-  return bill.contractId !== null && bill.roomId !== null &&
-    bill.sourceType === roomTenantBillKind.sourceType &&
-    bill.tradeDirection === roomTenantBillKind.tradeDirection &&
-    bill.counterpartyType === roomTenantBillKind.counterpartyType;
-}
+type RoomTenantNameTarget = Prisma.RoomGetPayload<{ select: typeof roomTenantNameSelect }>;
 
 function resolveRoomTenantNameVisible(
   actor: FieldRedactionActor,
@@ -52,19 +42,35 @@ function resolveRoomTenantNameVisible(
   return resolveFieldVisible(actor, { party: 'TENANT', businessType, field: 'name', selfMatch });
 }
 
+export function resolveTenantNameVisible(
+  actor: FieldRedactionActor,
+  tenant: Pick<TenantContext, 'memberId'>,
+  room: RoomTenantNameTarget | null,
+  fallbackBusinessType: CoreBizType = 'WHOLE',
+): boolean {
+  return resolveRoomTenantNameVisible(actor, room?.businessType ?? fallbackBusinessType, room ? {
+    isCreator: room.creatorMemberId === tenant.memberId,
+    isSalesman: room.salesmanMemberId === tenant.memberId,
+    isButler: room.butlerMemberId === tenant.memberId,
+  } : undefined);
+}
+
+export function isFinanceBillNameVisible(
+  actor: FieldRedactionActor,
+  tenant: Pick<TenantContext, 'memberId'>,
+  bill: FinanceBillNameShape,
+): boolean {
+  return bill.counterpartyType !== 'TENANT' || resolveTenantNameVisible(actor, tenant, bill.room, bill.housing?.businessType);
+}
+
 export function redactFinanceBillName(
   actor: FieldRedactionActor,
   tenant: Pick<TenantContext, 'memberId'>,
   bill: FinanceBillNameShape,
 ): string {
-  if (actor.isSuperManager || !isRoomTenantBill(bill)) return bill.counterpartyName;
-  const room = bill.room;
-  const visible = room && resolveRoomTenantNameVisible(actor, room.businessType, {
-    isCreator: room.creatorMemberId === tenant.memberId,
-    isSalesman: room.salesmanMemberId === tenant.memberId,
-    isButler: room.butlerMemberId === tenant.memberId,
-  });
-  return visible ? bill.counterpartyName : maskPersonName(bill.counterpartyName);
+  return !bill.counterpartyName || isFinanceBillNameVisible(actor, tenant, bill)
+    ? bill.counterpartyName
+    : maskPersonName(bill.counterpartyName);
 }
 
 /** 关键词只匹配可见姓名，避免从列表、条数或导出结果反推受保护的姓名。 */
@@ -75,9 +81,12 @@ export function financeBillNameSearchScope(
   if (actor.isSuperManager) return {};
 
   const visibleRooms: Prisma.RoomWhereInput[] = [];
+  const visibleWithoutRoom: Prisma.FinanceBillWhereInput[] = [];
   for (const { key: businessType } of CORE_BIZ_TYPES) {
     if (resolveRoomTenantNameVisible(actor, businessType)) {
       visibleRooms.push({ businessType });
+      visibleWithoutRoom.push({ housing: { is: { businessType } } });
+      if (businessType === 'WHOLE') visibleWithoutRoom.push({ housing: { is: null } });
       continue;
     }
     const memberId = tenant.memberId;
@@ -93,10 +102,63 @@ export function financeBillNameSearchScope(
   }
   return {
     OR: [
-      { NOT: { ...roomTenantBillKind, contractId: { not: null }, roomId: { not: null } } },
+      { counterpartyType: { not: 'TENANT' } },
       ...(visibleRooms.length > 0 ? [{ room: { is: { OR: visibleRooms } } }] : []),
+      ...(visibleWithoutRoom.length > 0 ? [{ room: { is: null }, OR: visibleWithoutRoom }] : []),
     ],
   };
+}
+
+type FinanceBillAlert = Pick<AuditTodoAlert, 'id' | 'entityType' | 'entityId' | 'alertType' | 'summaryText'>;
+
+/** 告警可在账单软删除后继续读取，按当前读取人的字段权限投影历史标题。 */
+export async function loadFinanceBillAlertTitles(
+  tx: Prisma.TransactionClient,
+  tenant: TenantContext,
+  alerts: readonly FinanceBillAlert[],
+  redactionActor?: FieldRedactionActor,
+): Promise<Map<string, string>> {
+  const billAlerts = alerts.filter((a) => a.entityType === 'FinanceBill' &&
+    (a.alertType === 'BILL_AMOUNT_MODIFIED' || a.alertType === 'BILL_DELETED'));
+  if (tenant.isSuperManager || billAlerts.length === 0) return new Map();
+
+  const [actor, bills] = await Promise.all([
+    redactionActor ?? loadFinanceRedactionActor(tx, tenant),
+    tx.financeBill.findMany({
+      where: { id: { in: billAlerts.map((a) => a.entityId) } },
+      select: { id: true, billCode: true, counterpartyName: true, counterpartyType: true, ...financeBillNameRelations },
+    }),
+  ]);
+  const billsById = new Map(bills.map((bill) => [bill.id, bill]));
+  return new Map(billAlerts.map((alert) => [
+    alert.id,
+    redactFinanceBillAlertTitle(actor, tenant, alert, billsById.get(alert.entityId)),
+  ]));
+}
+
+function redactFinanceBillAlertTitle(
+  actor: FieldRedactionActor,
+  tenant: Pick<TenantContext, 'memberId'>,
+  alert: FinanceBillAlert,
+  bill: (FinanceBillNameShape & { billCode: string }) | undefined,
+): string {
+  const isDelete = alert.alertType === 'BILL_DELETED';
+  const action = isDelete ? '高敏操作：账单已被删除作废' : '账单应收金额已修改';
+  if (!bill) return action;
+  if (isFinanceBillNameVisible(actor, tenant, bill)) return alert.summaryText;
+
+  const prefix = `${isDelete ? '高敏操作：' : ''}账单 ${bill.billCode} (`;
+  const originalName = prefix + bill.counterpartyName;
+  const nameEnd = isDelete ? ' ¥' : ') 应收金额由 ¥';
+  if (!alert.summaryText.startsWith(originalName + nameEnd)) return `${action}（${bill.billCode}）`;
+  const displayName = redactFinanceBillName(actor, tenant, bill);
+  const suffix = alert.summaryText.slice(originalName.length);
+  const noteMarker = isDelete ? '，原因：' : '，备注：';
+  const noteStart = suffix.indexOf(noteMarker);
+  if (noteStart < 0 || !bill.counterpartyName) return prefix + displayName + suffix;
+  const noteOffset = noteStart + noteMarker.length;
+  return prefix + displayName + suffix.slice(0, noteOffset) +
+    suffix.slice(noteOffset).replaceAll(bill.counterpartyName, displayName);
 }
 
 export const ONLINE_COLLECTION_REMARK_PREFIX = '【应收账单】';

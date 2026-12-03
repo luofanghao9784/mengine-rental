@@ -1,10 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { normalizeCoreField3BizMatrix, type ArrearsRecordsQuery, type CoreBizType } from '@mengine/contracts';
+import type { ArrearsRecordsQuery, CoreBizType } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
   arrearsBillHasDepositSignal,
   classifyArrearsCategory,
-  evaluateFieldPermissions,
   matchesArrearsCategory,
   matchesArrearsOverdueTerm,
   matchesArrearsRepaymentFilter,
@@ -24,6 +23,11 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
+import {
+  isFinanceBillNameVisible,
+  loadFinanceRedactionActor,
+  roomTenantNameSelect,
+} from './finance-bill-redaction';
 
 const ARREARS_FIELD_PENDING = '-';
 /** 与合同列表导出一致：无电话权限时全遮蔽（非 maskPhone 二次掩码）。 */
@@ -42,6 +46,7 @@ type ArrearsBillDb = Prisma.FinanceBillGetPayload<{
       };
     };
     salesman: { select: { displayName: true } };
+    room: { select: typeof roomTenantNameSelect };
     contract: { select: { counterpartyPhoneMasked: true } };
     items: { include: { feeSubject: { select: { subjectName: true } } } };
     flowAllocations: { include: { flow: { select: { transactionAt: true } } } };
@@ -84,27 +89,6 @@ function settledAfterOverdue(bill: ArrearsBillDb): boolean {
   return lastDay > tradeDay;
 }
 
-async function loadArrearsRedactionActor(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<FieldRedactionActor> {
-  const [companyRule, position] = await Promise.all([
-    tx.businessRuleConfig.findFirst({
-      where: { companyId: tenant.companyId, ruleDomain: 'CRM_PROTECT', ruleKey: 'RBAC_CORE_FIELDS_CONFIG' },
-      select: { rulePayload: true },
-    }),
-    tenant.positionId
-      ? tx.positionRole.findFirst({
-          where: { id: tenant.positionId, deletedAt: null },
-          select: { corePermissions: true },
-        })
-      : Promise.resolve(null),
-  ]);
-  return {
-    isSuperManager: tenant.isSuperManager,
-    fieldFlags: evaluateFieldPermissions(tenant),
-    companyCoreConfig: normalizeCoreField3BizMatrix(companyRule?.rulePayload, 'ALL_TRUE'),
-    positionCorePerms: normalizeCoreField3BizMatrix(position?.corePermissions, 'COMPANY_DEFAULT'),
-  };
-}
-
 function resolveBillAmountVisibleForArrears(
   actor: FieldRedactionActor,
   tenant: TenantContext,
@@ -128,10 +112,10 @@ function resolveBillAmountVisibleForArrears(
 }
 
 function resolveCounterpartyNameVisible(actor: FieldRedactionActor, tenant: TenantContext, bill: ArrearsBillDb): boolean {
+  if (bill.counterpartyType === 'TENANT') return isFinanceBillNameVisible(actor, tenant, bill);
   const party = bill.tradeDirection === 'PAYABLE' ? 'LANDLORD' : 'TENANT';
-  const flagParty = bill.counterpartyType === 'LANDLORD' ? 'LANDLORD' : bill.counterpartyType === 'TENANT' ? 'TENANT' : party;
   return resolveFieldVisible(actor, {
-    party: flagParty,
+    party: bill.counterpartyType === 'LANDLORD' ? 'LANDLORD' : party,
     businessType: coreBizType(bill.housing?.businessType),
     field: 'name',
     selfMatch: billSelfMatch(tenant, bill),
@@ -254,7 +238,7 @@ export async function redactLegacyArrearsPayload<T extends LegacyArrearsRedactIt
   },
   bills: ArrearsBillDb[],
 ): Promise<typeof payload> {
-  const actor = await loadArrearsRedactionActor(tx, tenant);
+  const actor = await loadFinanceRedactionActor(tx, tenant);
   const billById = new Map(bills.map((b) => [b.id, b]));
   const visibilities: boolean[] = [];
   const items = payload.items.map((item, index) => {
@@ -315,6 +299,7 @@ export class ArrearsService {
       },
     },
     salesman: { select: { displayName: true } },
+    room: { select: roomTenantNameSelect },
     contract: { select: { counterpartyPhoneMasked: true } },
     items: { include: { feeSubject: { select: { subjectName: true } } } },
     flowAllocations: { include: { flow: { select: { transactionAt: true } } } },
@@ -341,7 +326,7 @@ export class ArrearsService {
         orderBy: [{ overdueDays: 'desc' }, { tradeDate: 'asc' }],
       });
 
-      const actor = await loadArrearsRedactionActor(tx, tenant);
+      const actor = await loadFinanceRedactionActor(tx, tenant);
       const keyword = query.keyword?.trim().toLowerCase() ?? '';
       const filtered = bills.filter((bill) => {
         if (!matchesArrearsCategory(query.category, bill)) return false;

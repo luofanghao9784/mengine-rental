@@ -52,7 +52,7 @@ import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   financeBillNameSearchScope,
-  isRoomTenantBill,
+  financeBillNameRelations,
   loadFinanceRedactionActor,
   ONLINE_COLLECTION_REMARK_PREFIX,
   redactBillAmount,
@@ -565,6 +565,8 @@ export class FinanceService {
         bill: FinanceBillNameShape & {
           id: string;
           billCode: string;
+          sourceType: string;
+          tradeDirection: string;
           houseCodeSnapshot?: string | null;
           propertyAddressSnapshot: string | null;
           tradeDate?: Date;
@@ -975,7 +977,7 @@ export class FinanceService {
             counterpartyType: true,
             contractId: true,
             roomId: true,
-            room: { select: roomTenantNameSelect },
+            ...financeBillNameRelations,
             propertyAddressSnapshot: true,
             tradeDate: true,
             tradeDirection: true,
@@ -999,7 +1001,7 @@ export class FinanceService {
       where: { id: flowId },
       include: this.flowSerializeInclude,
     });
-    const actor = flow.allocations.some(({ bill }) => isRoomTenantBill(bill))
+    const actor = flow.allocations.some(({ bill }) => bill.counterpartyType === 'TENANT')
       ? await loadFinanceRedactionActor(tx, tenant)
       : undefined;
     return this.serializeFlow(flow, tenant, actor);
@@ -2177,7 +2179,7 @@ export class FinanceService {
       }
 
       const serialized = this.serializeBill(updated);
-      serialized.counterpartyName = redactFinanceBillName(actor, tenant, updated);
+      serialized.counterpartyName = redactFinanceBillName(actor, tenant, { ...updated, housing: bill.housing });
       return redactBillAmounts(serialized, amountVisible);
     });
   }
@@ -3027,6 +3029,7 @@ export class FinanceService {
           },
           salesman: { select: { displayName: true } },
           contract: { select: { counterpartyPhoneMasked: true } },
+          room: { select: roomTenantNameSelect },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: { flow: { select: { transactionAt: true } } } },
         },
