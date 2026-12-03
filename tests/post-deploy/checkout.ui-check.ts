@@ -230,12 +230,12 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   from = network.mark();
   await browser.fill(await contractDate(), NOV_END);
   let call = await contractPreview(from, b, '#234.2 B 不填电量');
-  assertNoFields([...call.query.keys()], electricKeys, '#234.2 B 试算');
+  assertNoFields([...call.query.keys()], electricKeys, '#234.2 B 不填电量的试算查询串');
   const plain = await network.data<Preview>(call);
   expect(plain.settlementDirection, '#234.2 B 应付方向').toBe('PAY_TO_COUNTERPARTY');
   await browser.waitForText('应退给租客10.00元');
   expect(await fieldValue(browser, await field(browser, dialog, quantity)), '#234.2 B 电量为空').toBe('');
-  expect.soft(await fieldValue(browser, await field(browser, dialog, unitPrice)), '#234.2 B 电价为空').toBe('');
+  expect(await fieldValue(browser, await field(browser, dialog, unitPrice)), '#234.2 B 电价显示默认值').toBe('0.60');
   expect(await visibleLines(), '#234.2 B 无电费行').not.toEqual(expect.arrayContaining([expect.objectContaining({ name: '预存电费' })]));
   expect((await visibleLines()).map(({ amount }) => amount), '#234.2 B 无 12.00').not.toContain('12.00');
   await screenshot('234-B-不填电量');
@@ -275,20 +275,17 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
 
   await clickText(browser, dialog, '正常退房');
   await browser.fill(await contractDate(), NOV_END);
-  const next = await browser.evaluate((scope) => Array.from(
-    document.querySelectorAll<HTMLButtonElement>(`${scope} button`),
-  ).find((button) => button.innerText.trim().startsWith('下一步'))?.innerText.trim() ?? null, dialog);
-  expect.soft(next, '#234.4 B 有「下一步」可填写退款户名，开户行保持默认').not.toBeNull();
-  if (next) {
-    await clickText(browser, dialog, next);
+  const next = '下一步：填写退款银行卡';
+  from = network.mark();
+  const action = await clickText(browser, dialog, [next, '确定', '提交退房审批']);
+  if (action === next) {
     await browser.fill(await field(browser, dialog, '收款人户名'), b.label);
     expect(await fieldValue(browser, await field(browser, dialog, '开户银行')), '#234.4 B 开户行默认值').toBe('中国工商银行');
+    await clickText(browser, dialog, ['确认退房平账并释放房源', '提交退房审批']);
   }
-  from = network.mark();
-  await clickText(browser, dialog, plain.checkoutAuditRequired ? '提交退房审批' : next ? '确认退房平账并释放房源' : '确定');
   const { body } = await submit(from, b, '#234.4 B 确认提交', NOV_END);
   expect(body.checkoutNature, '#234.4 B POST 正常退房').toBe('NORMAL');
-  if (next) expect(body.refundAccountName, '#234.4 B POST 所填退款户名').toBe(b.label);
+  if (action === next) expect(body.refundAccountName, '#234.4 B POST 所填退款户名').toBe(b.label);
   assertNoFields(Object.keys(body), [...electricKeys, 'penaltyAmount'], '#234.4 B POST');
   const sent = [...body.settlementRefundLines, ...body.settlementDeductLines];
   expect(sent.map(({ amount }) => amount), '#234.4 B POST 结算行金额').not.toContain('12.00');

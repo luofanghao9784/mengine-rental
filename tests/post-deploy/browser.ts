@@ -21,25 +21,30 @@ async function waitFor<T>(step: string, read: () => T | Promise<T>): Promise<Non
   throw new Error(`${step}：期望目标出现，实际未出现`);
 }
 
-async function locate(browser: CdpBrowser, scope: string, selector: string, text: string, parent?: string) {
-  await waitFor(`${scope} → ${text}`, () => browser.evaluate((scope, selector, text, parent) => {
+async function locate(browser: CdpBrowser, scope: string, selector: string, text: string | readonly string[], parent?: string) {
+  const labels = typeof text === 'string' ? [text] : text;
+  const label = await waitFor(`${scope} → ${labels.join(' / ')}`, () => browser.evaluate((scope, selector, labels, parent) => {
     const elements = Array.from(document.querySelectorAll<HTMLElement>(`${scope} ${selector}`));
-    const element = elements.find((el) => el.innerText.trim() === text && el.getClientRects().length);
+    const element = elements.find((el) =>
+      labels.includes(el.innerText.trim()) && el.getClientRects().length && getComputedStyle(el).visibility === 'visible',
+    );
     const match = parent ? element?.closest(parent) : element;
-    if (!match) return false;
+    if (!element || !match) return undefined;
     document.querySelector('[data-post-deploy-target]')?.removeAttribute('data-post-deploy-target');
     match.setAttribute('data-post-deploy-target', '');
-    return true;
-  }, scope, selector, text, parent));
-  return target;
+    return element.innerText.trim();
+  }, scope, selector, labels, parent));
+  return { selector: target, label };
 }
 
-export async function clickText(browser: CdpBrowser, scope: string, text: string, selector = 'button:not(:disabled)') {
-  await browser.click(await locate(browser, scope, selector, text));
+export async function clickText(browser: CdpBrowser, scope: string, text: string | readonly string[], selector = 'button:not(:disabled)') {
+  const { selector: button, label } = await locate(browser, scope, selector, text);
+  await browser.click(button);
+  return label;
 }
 
 export async function field(browser: CdpBrowser, scope: string, label: string) {
-  const marker = await locate(browser, scope, 'label', label);
+  const { selector: marker } = await locate(browser, scope, 'label', label);
   return `${scope} :has(> label${marker}) > input`;
 }
 
@@ -76,7 +81,7 @@ export async function openContractCheckout(browser: CdpBrowser, rental: Rental) 
   const list = '[data-tenant-contract-list]';
   await browser.fill(`${list} input[aria-label="综合查询"]`, rental.contractNo);
   await clickText(browser, list, '搜索');
-  const row = await locate(browser, list, 'td', `${rental.label}租客`, 'tr');
+  const { selector: row } = await locate(browser, list, 'td', `${rental.label}租客`, 'tr');
   await clickText(browser, row, '更多');
   await clickText(browser, '[data-row-menu]', '退房');
   await browser.waitForText(`租客退房 — ${rental.contractNo}`);
