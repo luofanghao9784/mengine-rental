@@ -69,17 +69,18 @@ export async function settle(client: ApiClient, bill: Bill, amount: string, date
   }, { headers: { 'Idempotency-Key': uniqueTag('post-deploy-settle') } }));
 }
 
-export async function createRental(
+const fixturePhone = () => `138${randomInt(10_000_000, 100_000_000)}`;
+
+export async function createVacantHousing(
   client: ApiClient,
   name: string,
-  options: { start: string; end: string; coupon?: boolean },
-): Promise<Rental> {
+  options: { start: string; end: string },
+) {
   const stateFile = process.env.POST_DEPLOY_STATE;
   if (!stateFile) throw new Error('请通过 scripts/post-deploy/run-ui-check.sh 创建可清理夹具');
   const state = JSON.parse(readFileSync(stateFile, 'utf8')) as { prefix: string; housingIds: string[] };
   const label = `${state.prefix}${name}`;
   const storeId = DEMO_IDS.storePudong;
-  const phone = () => `138${randomInt(10_000_000, 100_000_000)}`;
   const { id: housingId } = apiData(`${name} 登记房源`, await client.post<{ id: string }>('/api/v1/housings/register', {
     storeId,
     communityId: DEMO_IDS.communityAlpha1,
@@ -91,7 +92,7 @@ export async function createRental(
     defaultPricingAmount: '100.00',
     landlordNature: 'PERSONAL',
     landlordName: `${label}房东`,
-    landlordPhone: phone(),
+    landlordPhone: fixturePhone(),
     hostingStartTime: options.start,
     hostingEndTime: shiftDay(options.end, 365),
     joePrice: '100.00',
@@ -105,6 +106,15 @@ export async function createRental(
   }>(`/api/v1/housings/${housingId}`));
   expect(rooms, `${name} 房间数`).toHaveLength(1);
   const roomId = rooms[0].id;
+  return { label, housingId, houseCode, roomId };
+}
+
+export async function createRental(
+  client: ApiClient,
+  name: string,
+  options: { start: string; end: string; coupon?: boolean },
+): Promise<Rental> {
+  const { label, housingId, houseCode, roomId } = await createVacantHousing(client, name, options);
   const { id: contractId, contractNo } = apiData(`${name} 登记租客合同`, await client.post<{
     id: string; contractNo: string;
   }>('/api/v1/contracts/register-tenant', {
@@ -115,7 +125,7 @@ export async function createRental(
     registrationType: 'NEW_SIGN',
     tenantNature: 'PERSONAL',
     name: `${label}租客`,
-    phone: phone(),
+    phone: fixturePhone(),
     identityType: 'ID_CARD',
     idCard: generateChineseIdCard(randomInt(18, 65), 'M', new Date(`${shiftDay(options.start, -randomInt(0, 365))}T00:00:00Z`)),
     leaseStarttime: options.start,

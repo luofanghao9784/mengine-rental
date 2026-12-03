@@ -78,13 +78,17 @@ export async function openRoomPage(browser: CdpBrowser) {
 }
 
 export async function openContractCheckout(browser: CdpBrowser, rental: Rental) {
+  await openContractAction(browser, rental, '退房');
+}
+
+export async function openContractAction(browser: CdpBrowser, rental: Rental, action: '换房' | '退房') {
   const list = '[data-tenant-contract-list]';
   await browser.fill(`${list} input[aria-label="综合查询"]`, rental.contractNo);
   await clickText(browser, list, '搜索');
   const { selector: row } = await locate(browser, list, 'td', `${rental.label}租客`, 'tr');
   await clickText(browser, row, '更多');
-  await clickText(browser, '[data-row-menu]', '退房');
-  await browser.waitForText(`租客退房 — ${rental.contractNo}`);
+  await clickText(browser, '[data-row-menu]', action);
+  await browser.waitForText(`租客${action} — ${rental.contractNo}`);
 }
 
 export async function switchToPudong(browser: CdpBrowser, network: NetworkLog) {
@@ -113,7 +117,7 @@ export async function switchToPudong(browser: CdpBrowser, network: NetworkLog) {
   )));
 }
 
-type Endpoint = 'checkout-preview' | 'checkout' | 'room-arrears' | 'work-context';
+type Endpoint = 'checkout-preview' | 'checkout' | 'exchange' | 'bills' | 'room-arrears' | 'work-context';
 
 interface Call {
   id: string;
@@ -148,10 +152,10 @@ export class NetworkLog {
       const { requestId: id, request, response } = params;
       if (method === 'Network.requestWillBeSent' && request) {
         const url = new URL(request.url);
-        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout)|finance\/bills\/(room-arrears)|auth\/(work-context))$/);
+        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
         if (!endpoint || (endpoint[3] && request.method !== 'PUT')) return;
         const call = {
-          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3]) as Endpoint,
+          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3] ?? endpoint[4]) as Endpoint,
           method: request.method, path: url.pathname, query: url.searchParams,
           body: request.postData ? JSON.parse(request.postData) as unknown : null,
         };

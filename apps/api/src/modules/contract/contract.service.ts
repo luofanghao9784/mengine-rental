@@ -335,6 +335,7 @@ import {
   type TenantCheckoutRuntimeParams,
 } from './tenant-checkout-runtime';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
+import { reconcileExchangeCycleBills } from './exchange-cycle-bills';
 import {
   canManageContractSettings,
   contractTypesForMedium,
@@ -4809,6 +4810,28 @@ export class ContractService {
       assertRoomAreaForUnitPrice(priceUnit, targetRoom.insideAreaSqm);
       const effDeposit = isOriginal ? toMoneyStr(oldC.depositMoney) : input.newDepositMoney;
       const effMethod = isOriginal ? (oldC.paymentMethodCode || 'monthly') : input.paymentMethodCode;
+      const newEnd = oldC.contractEnd > exDate ? oldC.contractEnd : new Date(exDate.getTime() + 180 * 86400000);
+      const endStr = newEnd.toISOString().slice(0, 10);
+      // 换房账期仍锚定换房日；非月价使用同样锚定日期、能识别单价单位的试算。
+      const stages = priceUnit === 'PER_MONTH'
+        ? generateContractRentStages({
+            contractStart: input.exchangeDate,
+            contractEnd: endStr,
+            rentPrice: effRent,
+            paymentMethodCode: effMethod,
+            freeRentDays: 0,
+          })
+        : previewTenantReceivableBills({
+            leaseStarttime: input.exchangeDate,
+            leaseEndtime: endStr,
+            leasePrice: effRent,
+            priceUnit,
+            insideAreaSqm: targetRoom.insideAreaSqm,
+            paymentMethod: paymentMethodCodeToNumber(effMethod),
+            depositMoney: '0.00',
+            advanceDay: 0,
+          }).stages.map(tenantRentStageForBilling);
+      const changedBills = await reconcileExchangeCycleBills(tx, tenant, oldC, input.exchangeDate, stages);
 
       await tx.contractTreaty.update({
         where: { id: oldC.id, version: oldC.version },
@@ -4818,18 +4841,6 @@ export class ContractService {
           checkoutTypeCode: isOriginal ? 'change_transfer' : 'room_exchange',
           version: { increment: 1 },
         },
-      });
-
-      // Cancel un-due future bills on old contract
-      await tx.financeBill.updateMany({
-        where: {
-          contractId: oldC.id,
-          deletedAt: null,
-          sourceType: 'CONTRACT_CYCLE',
-          billStatus: 'PENDING',
-          OR: [{ billPeriodStart: { gt: exDate } }, { AND: [{ billPeriodStart: null }, { tradeDate: { gt: exDate } }] }],
-        },
-        data: { billStatus: 'CANCELLED', version: { increment: 1 } },
       });
 
       if (oldC.roomId) {
@@ -4852,7 +4863,6 @@ export class ContractService {
 
       const gates = await loadContractAuditGates(tx, tenant.companyId);
       const newContractState = automaticallySignedContract('TENANT_RECEIVABLE', gates, new Date());
-      const newEnd = oldC.contractEnd > exDate ? oldC.contractEnd : new Date(exDate.getTime() + 180 * 86400000);
       const newNo = `HT-HF-${Date.now().toString().slice(-7)}-${randomUUID().slice(0, 3).toUpperCase()}`;
       const newContract = await tx.contractTreaty.create({
         data: {
@@ -4891,26 +4901,6 @@ export class ContractService {
       });
       await enqueueContractSignAudit(tx, tenant, newContract);
 
-      const endStr = newEnd.toISOString().slice(0, 10);
-      // 换房账期仍锚定换房日；非月价使用同样锚定日期、能识别单价单位的试算。
-      const stages = priceUnit === 'PER_MONTH'
-        ? generateContractRentStages({
-            contractStart: input.exchangeDate,
-            contractEnd: endStr,
-            rentPrice: effRent,
-            paymentMethodCode: effMethod,
-            freeRentDays: 0,
-          })
-        : previewTenantReceivableBills({
-            leaseStarttime: input.exchangeDate,
-            leaseEndtime: endStr,
-            leasePrice: effRent,
-            priceUnit,
-            insideAreaSqm: targetRoom.insideAreaSqm,
-            paymentMethod: paymentMethodCodeToNumber(effMethod),
-            depositMoney: '0.00',
-            advanceDay: 0,
-          }).stages.map(tenantRentStageForBilling);
       for (const s of stages) {
         await tx.contractRentStage.create({
           data: {
@@ -4974,8 +4964,9 @@ export class ContractService {
         actionCode: 'CONTRACT_ROOM_EXCHANGED',
         actorMemberId: tenant.memberId,
         requestId: tenant.requestId,
-        beforeState: { oldContractId: oldC.id, oldRoomId: oldC.roomId },
-        afterState: { newContractId: newContract.id, targetRoomId: targetRoom.id, mode: input.mode ?? 'RE_SIGN' },
+        beforeState: { oldContractId: oldC.id, oldRoomId: oldC.roomId, bills: changedBills.map((c) => c.before) },
+        afterState: { newContractId: newContract.id, targetRoomId: targetRoom.id, mode: input.mode ?? 'RE_SIGN',
+          bills: changedBills.map((c) => c.after) },
       });
 
       return newContract.id;

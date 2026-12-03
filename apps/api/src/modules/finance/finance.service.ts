@@ -174,6 +174,27 @@ export function assertContractAllowsFinance(
   }
 }
 
+export async function getFinancePolicyInTx(tx: Prisma.TransactionClient, companyId: string) {
+  const configs = await tx.businessRuleConfig.findMany({
+    where: { companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'FINANCE_POLICY' },
+    orderBy: { updatedAt: 'desc' },
+  });
+  const merged: Record<string, unknown> = {};
+  for (const c of configs.reverse()) {
+    Object.assign(merged, (c.rulePayload || {}) as Record<string, unknown>);
+  }
+  return {
+    noUpdateMoney: Boolean(merged.noUpdateMoney ?? merged.forbidModifyReceivable ?? false),
+    directDeleteFinance:
+      merged.directDeleteFinance !== undefined
+        ? Boolean(merged.directDeleteFinance)
+        : merged.forbidDirectDeleteFlow !== undefined
+          ? !merged.forbidDirectDeleteFlow
+          : true,
+    pictureSet: Boolean(merged.pictureSet ?? false),
+  };
+}
+
 @Injectable()
 export class FinanceService {
   constructor(private readonly prisma: TenantPrismaService) {}
@@ -567,27 +588,6 @@ export class FinanceService {
     const byId = new Map(directMatches.map((flow) => [flow.id, flow]));
     for (const flow of projectedMatches) byId.set(flow.id, flow);
     return Array.from(byId.values());
-  }
-
-  private async getFinancePolicyInTx(tx: Prisma.TransactionClient, companyId: string) {
-    const configs = await tx.businessRuleConfig.findMany({
-      where: { companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'FINANCE_POLICY' },
-      orderBy: { updatedAt: 'desc' },
-    });
-    const merged: Record<string, unknown> = {};
-    for (const c of configs.reverse()) {
-      Object.assign(merged, (c.rulePayload || {}) as Record<string, unknown>);
-    }
-    return {
-      noUpdateMoney: Boolean(merged.noUpdateMoney ?? merged.forbidModifyReceivable ?? false),
-      directDeleteFinance:
-        merged.directDeleteFinance !== undefined
-          ? Boolean(merged.directDeleteFinance)
-          : merged.forbidDirectDeleteFlow !== undefined
-            ? !merged.forbidDirectDeleteFlow
-            : true,
-      pictureSet: Boolean(merged.pictureSet ?? false),
-    };
   }
 
   private serializeFlow(
@@ -1695,7 +1695,7 @@ export class FinanceService {
       throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, `Cannot settle bill in status ${bill.billStatus}`);
     }
 
-    const policy = await this.getFinancePolicyInTx(tx, tenant.companyId);
+    const policy = await getFinancePolicyInTx(tx, tenant.companyId);
     if (policy.pictureSet && input.evidencePictureUrls.length === 0) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -2190,7 +2190,7 @@ export class FinanceService {
         if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
           throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '已结清或已作废账单不可改价');
         }
-        const policy = await this.getFinancePolicyInTx(tx, tenant.companyId);
+        const policy = await getFinancePolicyInTx(tx, tenant.companyId);
         if (policy.noUpdateMoney) {
           throw new DomainHttpException(
             HttpStatus.CONFLICT,
@@ -2323,7 +2323,7 @@ export class FinanceService {
         );
       }
 
-      const policy = await this.getFinancePolicyInTx(tx, tenant.companyId);
+      const policy = await getFinancePolicyInTx(tx, tenant.companyId);
       if (!policy.directDeleteFinance) {
         throw new DomainHttpException(
           HttpStatus.CONFLICT,
