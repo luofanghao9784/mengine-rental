@@ -131,10 +131,11 @@ describe('合同弹窗搬家后的请求等价', () => {
         body: init?.body ?? null,
         withIdempotency: init?.withIdempotency === true,
       });
-      if (path.includes('checkout-preview')) {
+      const checkoutPreview = /^\/api\/v1\/contracts\/([^/]+)\/checkout-preview\?/.exec(path);
+      if (checkoutPreview) {
         return {
           data: {
-            contractId: CONTRACT.id,
+            contractId: checkoutPreview[1],
             depositHeld: '1500.00',
             proratedRentAmount: '0.00',
             unpaidBillsTotal: '0.00',
@@ -583,6 +584,57 @@ describe('合同弹窗搬家后的请求等价', () => {
     expect(inputByLabel(host, '收款人户名').value).toBe('');
     expect(inputByLabel(host, '开户银行').value).toBe('中国工商银行');
     expect(inputByLabel(host, '退款银行卡号').value).toBe('');
+  });
+
+  it('#266 合同弹窗切换合同后，第一笔试算与提交均使用新合同的默认退房日', async () => {
+    const defaultDate = '2032-01-01';
+    const editedDate = '2032-01-15';
+    const contractB = {
+      ...CONTRACT,
+      id: '测试-勿用-contract-b',
+      contractNo: '测试-勿用-合同B',
+      counterpartyNameSnapshot: '测试-勿用 B房租客',
+      version: 4,
+    };
+    const onClose = vi.fn();
+    const onCompleted = vi.fn();
+    const renderCheckout = async (contract: typeof CONTRACT) => {
+      await act(async () => {
+        root.render(
+          <Harness>
+            <ContractCheckoutModal contract={contract} onClose={onClose} onCompleted={onCompleted} />
+          </Harness>,
+        );
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(`${defaultDate}T12:00:00Z`));
+    await renderCheckout(CONTRACT);
+    await setInputValue(inputByLabel(host, '实际退房日'), editedDate);
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(recordedCalls().at(-1)).toMatchObject({
+      path: `/api/v1/contracts/${CONTRACT.id}/checkout-preview?actualCheckoutDate=${editedDate}`,
+      method: 'GET',
+    });
+
+    await renderCheckout(contractB);
+    expect(inputByLabel(host, '实际退房日').value).toBe(defaultDate);
+    const previewPath = `/api/v1/contracts/${contractB.id}/checkout-preview?`;
+    expect(recordedCalls().filter((call) => call.path.startsWith(previewPath))).toEqual([
+      { path: `${previewPath}actualCheckoutDate=${defaultDate}`, method: 'GET', body: null, withIdempotency: false },
+    ]);
+    await clickText(host, '下一步：填写退款银行卡');
+    await clickText(host, '确认退房平账并释放房源');
+    expect(postCalls(legacyCheckoutSuffix)).toEqual([
+      {
+        path: `/api/v1/contracts/${contractB.id}${legacyCheckoutSuffix}`,
+        method: 'POST',
+        withIdempotency: true,
+        body: expect.objectContaining({ actualCheckoutDate: defaultDate, version: contractB.version }),
+      },
+    ]);
   });
 
   it('遮蔽金额不会变成续约或换房的默认值，换房不提交星号或 0.00', async () => {

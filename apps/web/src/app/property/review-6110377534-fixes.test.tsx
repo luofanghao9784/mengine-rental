@@ -908,7 +908,7 @@ describe('#219 房源页「更多 → 退房」', () => {
     id: '测试-勿用-room-b', roomNumber: '测试-勿用 B房',
     activeContractId: '测试-勿用-contract-checkout-b', counterpartyNameSnapshot: '测试-勿用 B房租客',
   };
-  type CheckoutEntry = 'card' | 'list' | 'quick';
+  type CheckoutEntry = 'card' | 'list' | 'quick' | 'operation';
   const contractId = roomA.activeContractId;
   const contractPath = `/api/v1/contracts/${contractId}`;
   const contractBPath = `/api/v1/contracts/${roomB.activeContractId}`;
@@ -965,7 +965,8 @@ describe('#219 房源页「更多 → 退房」', () => {
   const click = async (name: string) => {
     await act(async () => buttonByText(host, name).click());
   };
-  const trialCalls = () => mockState.apiRequest.mock.calls.filter(([path]) => path === `${contractPath}/checkout-preview`);
+  const trialCalls = (target = contractPath) =>
+    mockState.apiRequest.mock.calls.filter(([path]) => path === `${target}/checkout-preview`);
   const submitCalls = () => mockState.apiRequest.mock.calls.filter(([path]) => isCheckoutPath(path));
 
   function refundInputs() {
@@ -996,7 +997,7 @@ describe('#219 房源页「更多 → 退房」', () => {
     } else {
       const more = entry === 'card'
         ? target.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!
-        : buttonByText(target, '更多');
+        : buttonByText(target, entry === 'operation' ? '操作' : '更多');
       await act(async () => more.click());
       await click('退房');
     }
@@ -1132,6 +1133,95 @@ describe('#219 房源页「更多 → 退房」', () => {
     await click(next);
     expect(host.textContent).toContain(`步骤 2/2：确认退款银行账户 — 测试-勿用 房源 · ${roomB.roomNumber}`);
     expect(refundInputs().map((input) => input.value)).toEqual(['', '中国工商银行', '']);
+  });
+
+  it.each([
+    { businessType: 'WHOLE', entry: 'card', nextEntry: 'card', finishA: 'submit' },
+    { businessType: 'JOINT', entry: 'card', nextEntry: 'quick', finishA: 'cancel' },
+    { businessType: 'JOINT', entry: 'list', nextEntry: 'list', finishA: 'cancel' },
+    { businessType: 'JOINT', entry: 'operation', nextEntry: 'operation', finishA: 'cancelApplication' },
+  ] as const)('#266 $businessType $entry → $nextEntry ($finishA)：B 房按默认日期试算并提交', async ({
+    businessType, entry, nextEntry, finishA,
+  }) => {
+    const editedDate = '2032-01-15';
+    const message = '测试-勿用 结算账单已变化，请重新试算后再提交退房';
+    const submit = vi.fn().mockResolvedValue({ contractStatus: 'CHECKING_OUT' });
+    if (finishA === 'submit') {
+      submit.mockRejectedValueOnce(new ApiClientError(409, 'CONFLICT', message));
+    }
+    const trial = vi.fn().mockReturnValue({
+      ...legacyPreview,
+      ...(finishA === 'cancelApplication' && {
+        latestWechatCheckout: {
+          id: '测试-勿用-checkout-application-a',
+          requestType: 'CHECKOUT',
+          expectedDate: editedDate,
+          reason: null,
+          refundAccountName: null,
+          refundBankName: null,
+          refundBranchName: null,
+          refundAccountMasked: null,
+        },
+      }),
+    });
+    const dateInput = () => {
+      const label = Array.from(host.querySelectorAll('label')).find((el) => el.textContent === '实际退房日');
+      const input = label?.parentElement?.querySelector('input[type="date"]');
+      if (!(input instanceof HTMLInputElement)) throw new Error('找不到实际退房日');
+      return input;
+    };
+    const previewRequest = (target: string, actualCheckoutDate: string) => [
+      `${target}/checkout-preview`,
+      expect.objectContaining({ method: 'POST', body: { actualCheckoutDate, adjustments: [] } }),
+    ];
+
+    await openCheckout(businessType, trial, submit, entry);
+    expect(dateInput().value).toBe(date);
+    if (finishA === 'cancelApplication') {
+      await click('带入申请信息');
+    } else {
+      await act(async () => setInputValue(dateInput(), editedDate));
+    }
+    await advance();
+    expect(dateInput().value).toBe(editedDate);
+    expect(trialCalls()).toEqual([previewRequest(contractPath, date), previewRequest(contractPath, editedDate)]);
+    await click(next);
+    if (finishA === 'submit') {
+      await click(confirm);
+      await advance();
+      expect(host.textContent).toContain(message);
+      expect(host.textContent).toContain('步骤 1/2：退房清算试算');
+      expect(dateInput().value).toBe(editedDate);
+      expect(trialCalls()).toEqual([
+        previewRequest(contractPath, date),
+        previewRequest(contractPath, editedDate),
+        previewRequest(contractPath, editedDate),
+      ]);
+      await click(next);
+      await click(confirm);
+      expect(submitCalls().map(([, init]) => init?.body?.actualCheckoutDate)).toEqual([editedDate, editedDate]);
+      expect(host.textContent).toContain('已提交退房审批单');
+    } else {
+      await click('上一步');
+      expect(dateInput().value).toBe(editedDate);
+      await click('取消');
+      expect(submitCalls()).toEqual([]);
+    }
+    expect(host.textContent).not.toContain('退房清算试算');
+    expect(host.textContent).not.toContain('确认退款银行账户');
+
+    // 提交场景跨 UTC 日再开 B，默认日期应按打开时计算。
+    const roomBDate = finishA === 'submit' ? '2032-01-02' : date;
+    vi.setSystemTime(new Date(`${roomBDate}T12:00:00Z`));
+    await openRoomCheckout(roomB, nextEntry);
+    expect(dateInput().value).toBe(roomBDate);
+    expect(trialCalls(contractBPath)).toEqual([previewRequest(contractBPath, roomBDate)]);
+    await click(next);
+    await click(confirm);
+    expect(mockState.apiRequest).toHaveBeenCalledWith(
+      `${contractBPath}/checkout?previewBillLineKeys=${legacyPreview.previewBillLineKeys}`,
+      expect.objectContaining({ method: 'POST', body: expect.objectContaining({ actualCheckoutDate: roomBDate }) }),
+    );
   });
 
   it.each([
