@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { AUTH_CODES, buildDefaultPositionCorePermissions, normalizeCoreField3BizMatrix } from '@mengine/contracts';
 import type { Prisma, TenantTxClient } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { hashPassword, maskPersonName } from '@mengine/domain-rules';
+import { hashPassword, maskPersonName, REDACTED_MONEY } from '@mengine/domain-rules';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -39,6 +39,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
   const users = new Map<Role, User>();
   const housingId = randomUUID();
   const ledgerStoreId = randomUUID();
+  const reversalStoreId = randomUUID();
   const roomIds = { own: randomUUID(), other: randomUUID() };
   const contractIds = { own: randomUUID(), other: randomUUID() };
   const approvalIds = { own: randomUUID(), other: randomUUID() };
@@ -101,12 +102,14 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     const memberId = await prisma!.withTenant(companyId, async (tx) => {
       const corePermissions = buildDefaultPositionCorePermissions(true);
       corePermissions.JOINT.tenantFields.tenantName = role !== 'roomSalesman';
-      const permissions = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: authCodes } } });
+      const permissions = await tx.platformPermissionCatalog.findMany({
+        where: { authCode: { in: role === 'visible' ? [...authCodes, AUTH_CODES.FINANCE_FLOW_REVERSE] : authCodes } },
+      });
       const position = await tx.positionRole.create({
         data: {
           companyId, roleCode: displayName, roleName: displayName, dataRange: 'COMPANY',
           corePermissions: corePermissions as unknown as Prisma.InputJsonValue,
-          fieldMaskingConfig: { viewTenantsName: role !== 'hidden', viewLeasePrice: true },
+          fieldMaskingConfig: { viewTenantsName: role !== 'hidden', viewLeasePrice: true, viewHouseJoePrice: role === 'visible' },
         },
       });
       await tx.positionPermission.createMany({
@@ -272,6 +275,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
           await tx.businessRuleConfig.update({ where: { id }, data });
         }
         await tx.auditTodoAlert.deleteMany({ where: { entityType: 'FinanceBill', entityId: { in: billIds } } });
+        await tx.auditTodoAlert.deleteMany({ where: { entityType: 'FinanceFlowRecord', entityId: { in: flowIds } } });
         await tx.financeFlowRecord.deleteMany({ where: { id: { in: flowIds } } });
         await tx.financeBillItem.deleteMany({ where: { billId: { in: billIds } } });
         await tx.financeBill.deleteMany({ where: { id: { in: billIds } } });
@@ -279,7 +283,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         await tx.contractTreaty.deleteMany({ where: { id: { in: Object.values(contractIds) } } });
         await tx.room.deleteMany({ where: { id: { in: Object.values(roomIds) } } });
         await tx.housing.deleteMany({ where: { id: housingId } });
-        await tx.storeFront.deleteMany({ where: { id: ledgerStoreId } });
+        await tx.storeFront.deleteMany({ where: { id: { in: [ledgerStoreId, reversalStoreId] } } });
         await tx.companyMember.deleteMany({ where: { userId: { in: userIds } } });
         await tx.positionRole.deleteMany({ where: { roleCode: { in: roles.map((role) => `${label}-${role}`) } } });
       });
@@ -424,26 +428,44 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
   });
 
   async function createLedgerEntry(
-    { counterpartyName, businessType, online = false }: {
-      counterpartyName: string; businessType?: 'WHOLE' | 'JOINT'; online?: boolean;
+    { counterpartyName, businessType, paymentMethodCode, direction = 'RECEIVABLE', entryStoreId }: {
+      counterpartyName: string; businessType?: 'WHOLE' | 'JOINT'; paymentMethodCode?: 'online_collect' | 'cash';
+      direction?: 'RECEIVABLE' | 'PAYABLE'; entryStoreId?: string;
     },
   ) {
+    const settled = Boolean(paymentMethodCode);
     const subject = await prisma!.withTenant(companyId, (tx) => tx.feeSubject.findFirstOrThrow({
-      where: { tradeDirection: 'RECEIVABLE', subjectCode: 'rent' },
+      where: { tradeDirection: direction, subjectCode: direction === 'RECEIVABLE' ? 'rent' : 'landlord_rent' },
     }));
     const response = await request(users.get('visible')!.token, '/finance/ledger-entries', 'POST', {
-      businessType, counterpartyType: 'TENANT', counterpartyName, propertyAddress: online ? `${address} 收取` : address,
-      storeId: online ? ledgerStoreId : storeId, tradeDate: '2099-01-02',
-      settled: online, generateFlow: online, paymentMethodCode: online ? 'online_collect' : undefined,
-      rows: [{ direction: 'RECEIVABLE', feeSubjectId: subject.id, receivableAmount: '100.00', realAmount: online ? '100.00' : '0.00' }],
+      businessType, counterpartyType: 'TENANT', counterpartyName, propertyAddress: settled ? `${address} 收取` : address,
+      storeId: entryStoreId ?? (settled ? ledgerStoreId : storeId), tradeDate: '2099-01-02',
+      settled, generateFlow: settled, paymentMethodCode,
+      rows: [{ direction, feeSubjectId: subject.id, receivableAmount: '100.00', realAmount: settled ? '100.00' : '0.00' }],
     });
     expect(response.statusCode, response.body).toBe(201);
     const data = response.json().data as { billIds: string[]; billCodes: string[]; flowIds: string[] };
     billIds.push(...data.billIds);
     flowIds.push(...data.flowIds);
     expect(data.billIds).toHaveLength(1);
-    if (online) expect(data.flowIds).toHaveLength(1);
+    if (settled) expect(data.flowIds).toHaveLength(1);
     return { id: data.billIds[0], billCode: data.billCodes[0], flowId: data.flowIds[0] };
+  }
+
+  async function reverseFlow(flowId: string) {
+    const { token } = users.get('visible')!;
+    const { version } = await readRemarkState(flowId);
+    const response = await app!.inject({
+      method: 'POST', url: `/api/v1/finance/flows/${flowId}/reverse`,
+      headers: { authorization: `Bearer ${token}`, 'idempotency-key': randomUUID() },
+      payload: { version, reverseReason: '测试-勿用：抵消原流水' },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    const reversal = response.json().data;
+    flowIds.push(reversal.id);
+    expect(reversal.reversedFromFlowId).toBe(flowId);
+    expect(reversal.natureCode).toBe('REVERSAL');
+    return reversal as { id: string; serialNumber: string };
   }
 
   it.each(['JOINT', 'WHOLE', undefined] as const)('无房源记账按已存的业务类型（%s）显示和搜索姓名', async (businessType) => {
@@ -471,6 +493,55 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     totalRows: 1, updatedCount: 0, notFoundSerials: [],
     errors: [{ rowNo: 2, message: '备注含脱敏姓名，请在页面上修改或请有权限的同事处理' }],
   };
+
+  it('流水账、未出纳和红冲按各自命中行抵消真实冲正，搜索可见备注与列表一致', async () => {
+    const visible = users.get('visible')!.token;
+    const hidden = users.get('hidden')!.token;
+    await prisma!.withTenant(companyId, (tx) => tx.storeFront.create({
+      data: { id: reversalStoreId, companyId, cityId: DEMO_IDS.cityShanghai, storeCode: `${label}-rev`, storeName: `${label}-rev` },
+    }));
+    const check = async (token: string, query: string, ids: string[], incomeTotal: string, expenseTotal: string, balance: string) => {
+      const filters = `?storeId=${reversalStoreId}${query}`;
+      const rows: NamedRow[] = await read(token, `/finance/flows${filters}`);
+      expect(rows.map(({ id }) => id).sort()).toEqual([...ids].sort());
+      expect(await read(token, `/finance/flows/summary${filters}`)).toEqual({ totalCount: ids.length, incomeTotal, expenseTotal, balance });
+    };
+    try {
+      for (const token of [visible, hidden]) await switchStore(token, reversalStoreId);
+      const entry = { businessType: 'JOINT', entryStoreId: reversalStoreId, counterpartyName: '张小明', paymentMethodCode: 'online_collect' } as const;
+      const { flowId: income } = await createLedgerEntry(entry);
+      const { flowId: expense } = await createLedgerEntry({ ...entry, direction: 'PAYABLE', paymentMethodCode: 'cash' });
+      const { flowId: other } = await createLedgerEntry({ ...entry, counterpartyName: '王华' });
+      const pending = '&cashierStatus=PENDING&natureCode=NORMAL';
+      const reversals = '&natureCode=REVERSAL';
+      const keyword = (text: string) => `&keyword=${encodeURIComponent(text)}`;
+      const receipt = keyword('收取张**99.70元');
+      await check(hidden, pending + receipt, [income], '99.70', '0.00', '99.70');
+      const [originalIncome] = await read(visible, `/finance/flows?storeId=${reversalStoreId}${keyword('收取张小明99.70元')}`);
+      expect(originalIncome.companyServiceFee).toBe('0.30');
+      const [originalExpense] = await read(visible, `/finance/flows?storeId=${reversalStoreId}&tradeDirection=PAYABLE`);
+      const credit = await reverseFlow(income);
+      const debit = await reverseFlow(expense);
+      expect(credit.serialNumber.startsWith(`${originalIncome.serialNumber}-REV-`)).toBe(true);
+      for (const view of ['', reversals]) {
+        for (const search of [keyword(originalIncome.serialNumber), receipt]) {
+          await check(hidden, view + search, [income, credit.id], '0.00', '0.00', '0.00');
+        }
+        await check(visible, view + keyword('收取张小明99.70元'), [income, credit.id], '0.00', '0.00', '0.00');
+        await check(hidden, view + keyword('张小明'), [], '0.00', '0.00', '0.00');
+        await check(visible, view + keyword(originalExpense.serialNumber), [expense, debit.id], '0.00', '0.00', '0.00');
+      }
+      await check(hidden, pending + receipt, [], '0.00', '0.00', '0.00');
+      await check(visible, pending, [other], '99.70', '0.00', '99.70');
+      await check(visible, reversals, [income, credit.id, expense, debit.id], '0.00', '0.00', '0.00');
+      await check(visible, '', [income, credit.id, expense, debit.id, other], '99.70', '0.00', '99.70');
+      await check(visible, keyword(debit.serialNumber), [debit.id], '0.00', '-100.00', '100.00');
+      await check(hidden, keyword(debit.serialNumber), [debit.id], '0.00', REDACTED_MONEY, REDACTED_MONEY);
+      await check(hidden, receipt + '&endDate=2099-01-01', [credit.id], '-99.70', '0.00', '-99.70');
+    } finally {
+      for (const token of [visible, hidden]) await switchStore(token, storeId);
+    }
+  });
 
   async function importEditedRow(
     token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string, importToken = token,
@@ -501,7 +572,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     try {
       for (const token of tokens) await switchStore(token, ledgerStoreId);
       const name = '张小明';
-      const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: name, online: true });
+      const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: name, paymentMethodCode: 'online_collect' });
       const stored = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
       const feeText = '信息技术服务费（商户）';
       const path = '/finance/flows';
@@ -680,7 +751,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       }
 
       const confirmName = `${label} Confirmed Ledger Name`;
-      const { flowId: confirmedId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: confirmName, online: true });
+      const { flowId: confirmedId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: confirmName, paymentMethodCode: 'online_collect' });
       const confirmed = await prisma!.withTenant(companyId, (tx) =>
         tx.financeFlowRecord.findUniqueOrThrow({ where: { id: confirmedId } }));
       const confirmation = `${confirmName}已确认 / ${confirmName.toUpperCase()}`;
@@ -723,26 +794,29 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         });
       }
 
-      // 冲正页也包含已冲正的原流水，原备注和分摊仍在原流水上。
+      // 冲正页按原单的可见备注命中整对，备注和分摊仍只保存在原单。
       const reversalFilters = `${storeFilter}&natureCode=REVERSAL`;
-      await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.update({ where: { id: flowId }, data: { isReversed: true } }));
+      const firstReversal = await reverseFlow(flowId);
       expect(await read(hiddenToken, path + search(feeText, reversalFilters))).toMatchObject([
         { id: flowId, tradeAmount: '99.70', remark: revisedRemark.replace(name, maskPersonName(name)) },
+        { id: firstReversal.id, tradeAmount: '99.70', remark: null },
       ]);
-      expect(await read(hiddenToken, `${path}/summary${search(feeText, reversalFilters)}`)).toMatchObject({
-        totalCount: 1, incomeTotal: '99.70', expenseTotal: '0.00', balance: '99.70',
+      expect(await read(hiddenToken, `${path}/summary${search(feeText, reversalFilters)}`)).toEqual({
+        totalCount: 2, incomeTotal: '0.00', expenseTotal: '0.00', balance: '0.00',
       });
       expect(await read(hiddenToken, path + search(name, reversalFilters))).toEqual([]);
       expect(await read(hiddenToken, `${path}/summary${search(name, reversalFilters)}`)).toMatchObject({ totalCount: 0, incomeTotal: '0.00' });
-      await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.update({ where: { id: confirmedId }, data: { isReversed: true } }));
+      const secondReversal = await reverseFlow(confirmedId);
       const reversedRows = await read(hiddenToken, path + search(feeText, reversalFilters));
-      expect(reversedRows).toHaveLength(2);
+      expect(reversedRows).toHaveLength(4);
       expect(reversedRows).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: flowId, tradeAmount: '99.70', remark: revisedRemark.replace(name, maskPersonName(name)) }),
         expect.objectContaining({ id: confirmedId, tradeAmount: '99.70' }),
+        expect.objectContaining({ id: firstReversal.id, tradeAmount: '99.70', remark: null }),
+        expect.objectContaining({ id: secondReversal.id, tradeAmount: '99.70', remark: null }),
       ]));
-      expect(await read(hiddenToken, `${path}/summary${search(feeText, reversalFilters)}`)).toMatchObject({
-        totalCount: 2, incomeTotal: '199.40', expenseTotal: '0.00', balance: '199.40',
+      expect(await read(hiddenToken, `${path}/summary${search(feeText, reversalFilters)}`)).toEqual({
+        totalCount: 4, incomeTotal: '0.00', expenseTotal: '0.00', balance: '0.00',
       });
       expect(await read(hiddenToken, path + search(confirmName, reversalFilters))).toEqual([]);
       expect(await read(hiddenToken, `${path}/summary${search(confirmName, reversalFilters)}`)).toMatchObject({
@@ -758,7 +832,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     const visible = users.get('visible')!.token;
     try {
       for (const token of [hidden, visible]) await switchStore(token, ledgerStoreId);
-      const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: '张小明', online: true });
+      const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: '张小明', paymentMethodCode: 'online_collect' });
       const before = await readRemarkState(flowId);
       const fees = '99.70元,1:【房租】100.00元;2:【信息技术服务费（商户）】-0.30元;';
       expect(before.remarkTenantName).toBe('张小明');
@@ -778,7 +852,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
           }
         }
       }
-      const li = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: '李明', online: true });
+      const li = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: '李明', paymentMethodCode: 'online_collect' });
       const saved = await readRemarkState(li.flowId);
       const liSerial = (await read(visible, `/finance/flows${filters}&keyword=${encodeURIComponent('李明')}`))[0].serialNumber;
       const maskedRemark = saved.remark!.replace('李明', '李*');
@@ -792,8 +866,50 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         remark: saved.remark + reviewer, remarkTemplate: saved.remarkTemplate + reviewer,
         remarkTenantName: '李明', version: saved.version + 1,
       });
+      const correctedReviewer = '；复核人：王华';
+      const corrected = await importEditedRow(visible, 'items', liSerial, saved.remark + reviewer, saved.remark + correctedReviewer);
+      expect(corrected.json().data).toEqual({ totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] });
+      expect(await readRemarkState(li.flowId)).toEqual({
+        remark: saved.remark + correctedReviewer, remarkTemplate: saved.remarkTemplate + correctedReviewer,
+        remarkTenantName: '李明', version: saved.version + 2,
+      });
     } finally {
       for (const token of [hidden, visible]) await switchStore(token, storeId);
     }
   });
+
+  it.each([['李明', '李明华'], ['李', '李华'], ['Alice', 'Alice Chen']])(
+    '汇总及明细导入无掩码备注，不能把 %s 的引用移给 %s', async (name, payer) => {
+      const hidden = users.get('hidden')!.token;
+      const visible = users.get('visible')!.token;
+      try {
+        for (const token of [hidden, visible]) await switchStore(token, ledgerStoreId);
+        const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: name, paymentMethodCode: 'online_collect' });
+        const { serialNumber } = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
+          where: { id: flowId }, select: { serialNumber: true },
+        }));
+        const saved = await readRemarkState(flowId);
+        const visibleRemark = saved.remark!;
+        const maskedRemark = visibleRemark.replace(name, maskPersonName(name));
+        for (const viewMode of ['summary', 'items']) {
+          const prefix = `${payer}代付；租客${name}`;
+          for (const [exporter, importer, people] of [
+            [visible, visible, prefix], [hidden, hidden, prefix], [hidden, visible, prefix],
+            [visible, visible, `${name}（代）租客${name}`], [visible, visible, `${prefix}；经办人${name}`],
+            [visible, visible, `${name}；代付人${payer}`],
+          ]) {
+            const result = await importEditedRow(exporter, viewMode, serialNumber,
+              exporter === hidden ? maskedRemark : visibleRemark, visibleRemark.replace(name, people), importer);
+            expect(result.json().data).toEqual({
+              totalRows: 1, updatedCount: 0, notFoundSerials: [],
+              errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
+            });
+            expect(await readRemarkState(flowId)).toEqual(saved);
+          }
+        }
+      } finally {
+        for (const token of [hidden, visible]) await switchStore(token, storeId);
+      }
+    },
+  );
 });

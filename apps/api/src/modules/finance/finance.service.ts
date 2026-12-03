@@ -49,6 +49,7 @@ import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt,
 import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
+import { summarizeFinanceFlows } from './finance-flow-summary';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   financeBillNameSearchScope,
@@ -100,6 +101,7 @@ const flowListMatchSelect = {
   transactionAt: true,
   tradeDirection: true,
   tradeAmount: true,
+  natureCode: true,
 } satisfies Prisma.FinanceFlowRecordSelect;
 
 type FinanceFlowListMatch = Prisma.FinanceFlowRecordGetPayload<{ select: typeof flowListMatchSelect }>;
@@ -497,17 +499,20 @@ export class FinanceService {
     const nameSearchScope = financeBillNameSearchScope(actor, tenant);
     const hiddenBill = { bill: { isNot: nameSearchScope } };
     const textMatch = { contains: keyword, mode: 'insensitive' as const };
+    // 冲正单没有复制原单备注；关联搜索只能读取当前员工数据范围内的原单。
+    const reversalOf = (remarkWhere: Prisma.FinanceFlowRecordWhereInput): Prisma.FinanceFlowRecordWhereInput => ({
+      natureCode: 'REVERSAL', reversedFrom: { is: { AND: [flowScopeWhere, remarkWhere] } },
+    });
+    const visibleRemark = {
+      remark: textMatch,
+      ...(actor.isSuperManager ? {} : {
+        OR: [{ remarkTenantName: null }, { allocations: { some: {}, none: hiddenBill } }],
+      }),
+    };
     const matches: Prisma.FinanceFlowRecordWhereInput[] = [
       { serialNumber: textMatch },
-      {
-        remark: textMatch,
-        ...(actor.isSuperManager ? {} : {
-          OR: [
-            { remarkTenantName: null },
-            { allocations: { some: {}, none: hiddenBill } },
-          ],
-        }),
-      },
+      visibleRemark,
+      reversalOf(visibleRemark),
       {
         allocations: {
           some: {
@@ -526,20 +531,28 @@ export class FinanceService {
     if (actor.isSuperManager) return { where: directWhere, projectedMatches: [] };
 
     // 补入可见备注的命中；候选流水仍受相同的门店、状态、日期等条件限制。
-    const candidates = await tx.financeFlowRecord.findMany({
-      where: { AND: [where, { remarkTemplate: { not: null }, OR: [
+    const needsProjection = {
+      remarkTemplate: { not: null }, OR: [
         { allocations: { some: hiddenBill } }, { allocations: { none: {} } },
-      ] }] },
-      select: {
-        ...flowListMatchSelect,
-        remark: true,
-        remarkTenantName: true,
-        remarkTemplate: true,
-      },
-    });
+      ],
+    };
+    const remarkSelect = { remark: true, remarkTenantName: true, remarkTemplate: true } as const;
+    const [candidates, reversals] = await Promise.all([
+      tx.financeFlowRecord.findMany({
+        where: { AND: [where, needsProjection] },
+        select: { ...flowListMatchSelect, ...remarkSelect },
+      }),
+      tx.financeFlowRecord.findMany({
+        where: { AND: [where, reversalOf(needsProjection)] },
+        select: { ...flowListMatchSelect, reversedFrom: { select: remarkSelect } },
+      }),
+    ]);
     const searchText = keyword.toLowerCase();
-    const projectedMatches = candidates.filter((flow) =>
-      projectFlowRemark(flow, false)?.toLowerCase().includes(searchText));
+    const matchesRemark = (flow: FlowRemark) => projectFlowRemark(flow, false)?.toLowerCase().includes(searchText);
+    const projectedMatches = [
+      ...candidates.filter(matchesRemark),
+      ...reversals.filter(({ reversedFrom }) => reversedFrom && matchesRemark(reversedFrom)),
+    ];
     return { where: directWhere, projectedMatches };
   }
 
@@ -2037,25 +2050,9 @@ export class FinanceService {
       const actor = await loadFinanceRedactionActor(tx, tenant);
       const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
       const flows = await this.loadFinanceFlowListMatches(tx, where, projectedMatches);
-      const incomeItems = flows
-        .filter((f) => f.tradeDirection !== 'PAYABLE')
-        .map((f) => ({
-          amount: toMoneyStr(f.tradeAmount),
-          visible: this.resolveFinanceFlowAmountVisible(actor, f),
-        }));
-      const expenseItems = flows
-        .filter((f) => f.tradeDirection === 'PAYABLE')
-        .map((f) => ({
-          amount: toMoneyStr(f.tradeAmount),
-          visible: this.resolveFinanceFlowAmountVisible(actor, f),
-        }));
-      const incomeTotal = redactAggregate(incomeItems);
-      const expenseTotal = redactAggregate(expenseItems);
-      const balance =
-        incomeTotal === REDACTED_MONEY || expenseTotal === REDACTED_MONEY
-          ? redactAggregate([{ amount: '0', visible: false }])
-          : toMoneyStr(toDecimal(incomeTotal).minus(toDecimal(expenseTotal)));
-      return { incomeTotal, expenseTotal, balance, totalCount: flows.length };
+      return summarizeFinanceFlows(flows.map((flow) => ({
+        ...flow, visible: this.resolveFinanceFlowAmountVisible(actor, flow),
+      })));
     }, filters.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
