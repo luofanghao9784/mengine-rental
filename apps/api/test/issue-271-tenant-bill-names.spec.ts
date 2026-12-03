@@ -513,20 +513,69 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         remark: stored.remark, version: stored.version, remarkTenantName: name, remarkTemplate: stored.remarkTemplate,
       });
 
-      const editExportedRemark = async (
-        token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string,
+      const importEditedRow = async (
+        token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string, importToken = token,
       ) => {
         const rows = await exportRows(token, `${path}/export${filters}&viewMode=${viewMode}`);
         const row = rows.find((row) => row.财务流水号 === serialNumber);
         expect(row).toMatchObject({ 备注: expectedRemark });
         const workbook = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet([{ ...row, 备注: editedRemark }]));
-        const imported = await request(token, `${path}/import-remarks`, 'POST', {
+        const imported = await request(importToken, `${path}/import-remarks`, 'POST', {
           fileName: `${viewMode}.xlsx`, dataBase64: XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }),
         });
         expect(imported.statusCode, imported.body).toBe(200);
+        return imported;
+      };
+      const editExportedRemark = async (
+        token: string, viewMode: string, serialNumber: string, expectedRemark: string, editedRemark: string,
+      ) => {
+        const imported = await importEditedRow(token, viewMode, serialNumber, expectedRemark, editedRemark);
         expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 1, notFoundSerials: [] });
       };
+
+      const remarkState = () => prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
+        where: { id: flowId }, select: { remark: true, remarkTemplate: true, remarkTenantName: true, version: true },
+      }));
+      const masked = maskPersonName(name);
+      for (const viewMode of ['summary', 'items']) {
+        const before = await remarkState();
+        const displayed = before.remark!.replace(name, masked);
+        for (const unsafe of [
+          displayed.replace(`收取${masked}99.70元`, `收取99.70元，付款人：${masked}`),
+          displayed.replace(masked, `经办人李四（复核人${masked}）`),
+        ]) {
+          const result = await importEditedRow(hiddenToken, viewMode, stored.serialNumber, displayed, unsafe);
+          expect(result.json().data).toEqual({
+            totalRows: 1, updatedCount: 0, notFoundSerials: [],
+            errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
+          });
+          expect(await remarkState()).toEqual(before);
+        }
+
+        const [from, to] = viewMode === 'summary' ? ['99.70元,', '99.70元，'] : ['99.70元，', '99.70元,'];
+        const delegated = await importEditedRow(hiddenToken, viewMode, stored.serialNumber,
+          displayed, displayed.replace(from, to), visibleToken);
+        expect(delegated.json().data).toEqual({ totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [] });
+        expect(await remarkState()).toEqual({
+          remark: before.remark!.replace(from, to), remarkTemplate: before.remarkTemplate!.replace(from, to),
+          remarkTenantName: name, version: before.version + 1,
+        });
+      }
+
+      const beforeSpacing = await remarkState();
+      const padded = beforeSpacing.remark!.replace('99.70元,', ' 99.70　元，') + '　';
+      const paddedDisplay = padded.replace(name, masked);
+      await editExportedRemark(hiddenToken, 'summary', stored.serialNumber, displayedRemark, paddedDisplay);
+      const afterSpacing = {
+        remark: padded, remarkTemplate: padded.replace(name, '%n'), remarkTenantName: name, version: beforeSpacing.version + 1,
+      };
+      expect(await remarkState()).toEqual(afterSpacing);
+      const unchanged = await importEditedRow(hiddenToken, 'items', stored.serialNumber, paddedDisplay, paddedDisplay);
+      expect(unchanged.json().data).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
+      expect(await remarkState()).toEqual(afterSpacing);
+      await editExportedRemark(hiddenToken, 'items', stored.serialNumber, paddedDisplay, displayedRemark);
+      expect(await remarkState()).toEqual({ ...beforeSpacing, version: beforeSpacing.version + 2 });
 
       const checkRestrictedEdit = async (viewMode: string, originalRemark: string) => {
         const exportedRemark = originalRemark.replace(name, maskPersonName(name));
@@ -575,9 +624,18 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         revisedRemark = await checkRestrictedEdit(index % 2 ? 'items' : 'summary', edited);
         previousAmount = amount;
       }
-      // 跨过姓名槽重写两侧文字，不使用日期、收取或原首句的任何分隔符。
+      // 两侧都要整段重写时，分两次保留可验证的边界；最终模板不再包含原首句。
       const rewritten = `到账\u3000${name}\u300099.70 元 / ${feeText}`;
-      await editExportedRemark(visibleToken, 'items', stored.serialNumber, revisedRemark, rewritten);
+      const beforeRewrite = await remarkState();
+      const unanchored = await importEditedRow(visibleToken, 'items', stored.serialNumber, revisedRemark, rewritten);
+      expect(unanchored.json().data).toEqual({
+        totalRows: 1, updatedCount: 0, notFoundSerials: [],
+        errors: [{ rowNo: 2, message: '无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值' }],
+      });
+      expect(await remarkState()).toEqual(beforeRewrite);
+      const newLead = `到账\u3000${revisedRemark.slice(revisedRemark.indexOf(name))}`;
+      await editExportedRemark(visibleToken, 'items', stored.serialNumber, revisedRemark, newLead);
+      await editExportedRemark(visibleToken, 'items', stored.serialNumber, newLead, rewritten);
       revisedRemark = rewritten;
       for (const viewMode of ['summary', 'items']) {
         revisedRemark = await checkRestrictedEdit(viewMode, revisedRemark);

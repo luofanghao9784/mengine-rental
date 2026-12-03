@@ -898,7 +898,7 @@ export class FinanceExcelService {
     input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
   ) {
     this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
-    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000);
+    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注']);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -908,15 +908,16 @@ export class FinanceExcelService {
     }
 
     const notFoundSerials: string[] = [];
+    const errors: Array<{ rowNo: number; message: string }> = [];
     const isItemsReport = headers.includes('流水明细');
     let totalRows = 0;
     let updatedCount = 0;
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      for (const { values } of rows) {
+      for (const { rowNo, values } of rows) {
         const serial = (values['财务流水号'] || '').trim();
-        const cell = (values['备注'] || '').trim();
+        const cell = values['备注'] || '';
         if (!serial || serial.startsWith('示例：')) continue;
         totalRows += 1;
 
@@ -937,12 +938,19 @@ export class FinanceExcelService {
           continue;
         }
         // 普通流水未填备注时，明细报表把该账单明细的备注同时显示在「收支原因」和「备注」。
-        if (isItemsReport && !existing.remark && existing.remarkTenantName === null && cell === values['收支原因'] &&
-            existing.allocations.some(({ billItem }) => billItem.remark?.trim() === cell)) {
+        if (isItemsReport && !existing.remark && existing.remarkTenantName === null && cell.trim() === values['收支原因'] &&
+            existing.allocations.some(({ billItem }) => billItem.remark === cell)) {
           continue;
         }
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
-        const edit = importedFlowRemark(existing, nameVisible, cell);
+        let edit;
+        try {
+          edit = importedFlowRemark(existing, nameVisible, cell);
+        } catch (err) {
+          if (!(err instanceof DomainHttpException)) throw err;
+          errors.push({ rowNo, message: err.message });
+          continue;
+        }
         if (!edit) continue;
         const written = await tx.financeFlowRecord.updateMany({
           where: { id: existing.id, version: existing.version },
@@ -967,6 +975,7 @@ export class FinanceExcelService {
       totalRows,
       updatedCount,
       notFoundSerials,
+      errors,
     };
   }
 

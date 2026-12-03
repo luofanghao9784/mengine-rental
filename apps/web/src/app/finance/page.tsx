@@ -1034,6 +1034,7 @@ function FinanceContent() {
           totalRows: number;
           updatedCount: number;
           notFoundSerials: string[];
+          errors: Array<{ rowNo: number; message: string }>;
         }>('/api/v1/finance/flows/import-remarks', {
           method: 'POST',
           body: { fileName: file.name, dataBase64, expectedWorkContext },
@@ -1041,6 +1042,7 @@ function FinanceContent() {
         setImportResult({
           summary: `共解析 ${res.data.totalRows} 行：成功更新 ${res.data.updatedCount} 笔流水备注，未匹配流水号 ${res.data.notFoundSerials.length} 条`,
           notFound: res.data.notFoundSerials,
+          errors: res.data.errors,
         });
       } else if (importModalKind === 'payouts') {
         const res = await apiRequest<{

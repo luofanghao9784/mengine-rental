@@ -120,6 +120,7 @@ describe('租客账单的姓名遮蔽', () => {
   });
 
   const amounts = ['99.70元,', '99.70元，', '99.70元 ', '99.70元　', '99.70元', ' 99.70元,', '　99.70元,', '99.70 元,', '99.70　元,'];
+  const slotError = /^无法确定原租客姓名的位置，已跳过；请重新导出并保留原姓名位置和展示值$/;
   it.each(amounts)('编辑金额文字 %j 不改变结构化姓名的位置、可见文字或导回原文', (amountText) => {
     const fullName = `${name}2`;
     const lead = '【应收账单】2027-02-24收取';
@@ -187,7 +188,7 @@ describe('租客账单的姓名遮蔽', () => {
     expect(importedFlowRemark({ ...flow, ...edit }, false, cell)).toBeNull();
   });
 
-  it('按模板位置编辑姓名两侧的普通文字；被替换的引用不再带出真名', () => {
+  it('文字段可编辑；缺少原槽边界或替换姓名时整行拒绝', () => {
     const name = 'Alice Chen';
     const flow = { remarkTenantName: name, remark: `收到 ${name} 金额`, remarkTemplate: '收到 %n 金额' };
     const masked = maskPersonName(name);
@@ -199,13 +200,12 @@ describe('租客账单的姓名遮蔽', () => {
     });
     for (const replacement of ['经办人乙', 'A***', '%n', '']) {
       const cell = `收到 ${replacement} 金额，手填：${masked}`;
-      const edit = importedFlowRemark(flow, false, cell);
-      expect(edit).toEqual({ remark: cell, remarkTemplate: cell.replace('%n', '%%n') });
-      expect(importedFlowRemark({ ...flow, ...edit }, false, cell)).toBeNull();
+      expect(() => importedFlowRemark(flow, false, cell)).toThrow(slotError);
+      expect(importedFlowRemark(flow, false, `收到 ${masked} 金额`)).toBeNull();
     }
   });
 
-  it('插入的相同掩码与原引用按上下文区分；引用被替换后不会从第二次上传中重建', () => {
+  it('新输入的相同掩码是字面量；不删除原引用，也不从无引用的历史备注重建', () => {
     const flow = { remarkTenantName: name, remark: `收取${name}99.70元`, remarkTemplate: '收取%n99.70元' };
     const masked = maskPersonName(name);
     const inserted = `核对：${masked}乙；${masked}99.70元，到账`;
@@ -214,10 +214,47 @@ describe('租客账单的姓名遮蔽', () => {
       remarkTemplate: `核对：${masked}乙；%n99.70元，到账`,
     });
     const replacement = '收取经手人乙99.70元';
-    const replaced = importedFlowRemark(flow, false, replacement);
-    expect(replaced).toEqual({ remark: replacement, remarkTemplate: replacement });
+    expect(() => importedFlowRemark(flow, false, replacement)).toThrow(slotError);
+    const replaced = { remark: replacement, remarkTemplate: replacement };
     const literal = `收取${masked}乙99.70元`;
     expect(importedFlowRemark({ ...flow, ...replaced }, false, literal)).toEqual({ remark: literal, remarkTemplate: literal });
+  });
+
+  const original = {
+    remarkTenantName: '张小明', remark: '收取张小明99.70元,服务费', remarkTemplate: '收取%n99.70元,服务费',
+  };
+  it.each(amounts)('受限导出后整理金额为 %j，本人或有权限同事导回都保留姓名槽', (amountText) => {
+    const cell = `收取张**${amountText}服务费`;
+    for (const nameVisible of [false, true]) {
+      const edit = importedFlowRemark(original, nameVisible, cell);
+      expect(edit).toEqual(amountText === '99.70元,' ? null : {
+        remark: `收取张小明${amountText}服务费`, remarkTemplate: `收取%n${amountText}服务费`,
+      });
+      expect(importedFlowRemark({ ...original, ...edit }, nameVisible, cell)).toBeNull();
+    }
+  });
+
+  it.each(['收取99.70元，付款人：张**', '收取经办人李四（复核人张**）99.70元',
+    '收取张***99.70元', '收取张**乙；张**99.70元', '收取张**乙；张**另列金额', '收取99.70元', '收取张*99.70元',
+  ])('移动、替换、增减掩码或边界冲突时不提供写入值：%s', (edited) => {
+    for (const nameVisible of [false, true]) {
+      expect(() => importedFlowRemark(original, nameVisible, `${edited},服务费`)).toThrow(slotError);
+    }
+  });
+
+  it('不能用模板文字中的已有掩码补回被删除的姓名槽，也不能只更新一部分槽', () => {
+    const flow = { ...original, remarkTemplate: '手填张**；收取%n99.70元', remark: '手填张**；收取张小明99.70元' };
+    expect(() => importedFlowRemark(flow, false, '手填张**99.70元')).toThrow(slotError);
+    const twoSlots = { ...original, remarkTemplate: '收取%n99.70元；付款人%n', remark: '收取张小明99.70元；付款人张小明' };
+    expect(() => importedFlowRemark(twoSlots, false, '收取张** 99.70元；付款人李四（复核人张**）')).toThrow(slotError);
+  });
+
+  it('受限报表追加的掩码、真名与 %n 均作为文字；保留单元格首尾空格', () => {
+    const cell = '　收取张**99.70元，服务费；已核对：张** / 张小明 / %n ';
+    expect(importedFlowRemark(original, true, cell)).toEqual({
+      remark: '　收取张小明99.70元，服务费；已核对：张** / 张小明 / %n ',
+      remarkTemplate: '　收取%n99.70元，服务费；已核对：张** / 张小明 / %%n ',
+    });
   });
 
   it('无法确定归属的历史系统备注保留原文，受限视图和搜索均无此文字', () => {
