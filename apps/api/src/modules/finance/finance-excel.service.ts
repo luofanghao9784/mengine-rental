@@ -19,7 +19,9 @@ import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
   financeBillNameSearchScope,
+  isUnchangedMaskedOnlineCollectionRemark,
   loadFinanceRedactionActor,
+  ONLINE_COLLECTION_REMARK_PREFIX,
   redactFinanceBillName,
   redactOnlineCollectionRemark,
   resolveFinanceBillAmountVisible,
@@ -903,6 +905,7 @@ export class FinanceExcelService {
     }
 
     const notFoundSerials: string[] = [];
+    let totalRows = 0;
     let updatedCount = 0;
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
@@ -910,13 +913,24 @@ export class FinanceExcelService {
         const serial = (values['财务流水号'] || '').trim();
         const remark = (values['备注'] || '').trim();
         if (!serial || serial.startsWith('示例：')) continue;
+        totalRows += 1;
 
         const existing = await tx.financeFlowRecord.findFirst({
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
+          select: { id: true, remark: true },
         });
         if (!existing) {
           notFoundSerials.push(serial);
           continue;
+        }
+        if (existing.remark?.startsWith(ONLINE_COLLECTION_REMARK_PREFIX)) {
+          const allocations = await tx.financeFlowAllocation.findMany({
+            where: { flowId: existing.id },
+            select: { bill: { select: { counterpartyType: true, counterpartyName: true } } },
+          });
+          if (isUnchangedMaskedOnlineCollectionRemark(remark, existing.remark, allocations.map(({ bill }) => bill))) {
+            continue;
+          }
         }
         await tx.financeFlowRecord.update({
           where: { id: existing.id },
@@ -937,7 +951,7 @@ export class FinanceExcelService {
     });
 
     return {
-      totalRows: updatedCount + notFoundSerials.length,
+      totalRows,
       updatedCount,
       notFoundSerials,
     };

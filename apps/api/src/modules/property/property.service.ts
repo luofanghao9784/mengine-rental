@@ -71,6 +71,7 @@ import { FinanceService } from '../finance/finance.service';
 import { getCouponRentBalance } from '../finance/bill-item-balance';
 import {
   financeBillNameRelations,
+  financeBillNameSelect,
   isFinanceBillNameVisible,
   type FinanceBillNameShape,
 } from '../finance/finance-bill-redaction';
@@ -4116,9 +4117,7 @@ export class PropertyService {
                 bill: {
                   select: {
                     billCode: true,
-                    counterpartyName: true,
-                    counterpartyType: true,
-                    ...financeBillNameRelations,
+                    ...financeBillNameSelect,
                     sourceType: true,
                     billTerm: true,
                     tradeDirection: true,

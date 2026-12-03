@@ -19,6 +19,7 @@ const address = `${label} 房源`;
 const authCodes = [
   AUTH_CODES.MODULE_HOME,
   AUTH_CODES.LEASE_HOUSING_VIEW,
+  AUTH_CODES.FINANCE_BILL_CREATE,
   AUTH_CODES.FINANCE_BILL_VIEW,
   AUTH_CODES.FINANCE_FLOW_VIEW,
   AUTH_CODES.APPROVAL_BUSINESS_VIEW,
@@ -29,6 +30,7 @@ type Role = (typeof roles)[number];
 type User = { token: string; memberId: string };
 type BillRef = { id: string; billCode: string; counterpartyName: string };
 type NamedRow = { id: string; counterpartyName: string };
+const tenantName = (room: 'own' | 'other') => `${label} Alice Chen-${room}`;
 
 describe('#271 员工读取各出口时统一按房间业务员及姓名字段权限脱敏', () => {
   let app: NestFastifyApplication | undefined;
@@ -36,6 +38,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
   const userIds: string[] = [];
   const users = new Map<Role, User>();
   const housingId = randomUUID();
+  const ledgerStoreId = randomUUID();
   const roomIds = { own: randomUUID(), other: randomUUID() };
   const contractIds = { own: randomUUID(), other: randomUUID() };
   const approvalIds = { own: randomUUID(), other: randomUUID() };
@@ -51,9 +54,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
   let wechatFlow: Awaited<ReturnType<typeof addFlow>>;
   let cashFlow: Awaited<ReturnType<typeof addFlow>>;
   let priceAlert: Awaited<ReturnType<typeof addAlert>>;
+  let priceAlertForHidden: Awaited<ReturnType<typeof addAlert>>;
   let deleteAlert: Awaited<ReturnType<typeof addAlert>>;
 
-  function request(token: string, path: string, method: 'GET' | 'POST' = 'GET', payload?: object) {
+  function request(token: string, path: string, method: 'GET' | 'POST' | 'PUT' = 'GET', payload?: object) {
     return app!.inject({
       method, url: `/api/v1${path}`, payload,
       headers: token ? { authorization: `Bearer ${token}` } : {},
@@ -91,7 +95,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         data: {
           companyId, roleCode: displayName, roleName: displayName, dataRange: 'COMPANY',
           corePermissions: corePermissions as unknown as Prisma.InputJsonValue,
-          fieldMaskingConfig: { viewTenantsName: role !== 'hidden' },
+          fieldMaskingConfig: { viewTenantsName: role !== 'hidden', viewLeasePrice: true },
         },
       });
       await tx.positionPermission.createMany({
@@ -121,7 +125,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         id, companyId, storeId, housingId, roomId: roomIds[room], contractId: contractIds[room],
         billCode: `${label}-${suffix}`, sourceType, tradeDirection: 'RECEIVABLE',
         salesmanMemberId: users.get(room === 'own' ? 'visible' : 'roomSalesman')!.memberId,
-        counterpartyType: 'TENANT', counterpartyName: `${label} 租客-${room}`,
+        counterpartyType: 'TENANT', counterpartyName: tenantName(room),
         propertyAddressSnapshot: address, houseCodeSnapshot: `${label}-${suffix}`,
         tradeDate, receivableAmount: '80.00', debtAmount: extra.realAmount ? '60.00' : '80.00',
         billStatus: extra.deletedAt ? 'CANCELLED' : extra.realAmount ? 'PARTIAL' : 'PENDING',
@@ -151,14 +155,18 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     });
   }
 
-  function addAlert(tx: TenantTxClient, bill: BillRef, alertType: 'BILL_AMOUNT_MODIFIED' | 'BILL_DELETED') {
+  function addAlert(
+    tx: TenantTxClient, bill: BillRef, alertType: 'BILL_AMOUNT_MODIFIED' | 'BILL_DELETED',
+    targetRole: Role = alertType === 'BILL_DELETED' ? 'hidden' : 'visible',
+  ) {
+    const note = `${label} ${bill.counterpartyName} / ${bill.counterpartyName.toUpperCase()}`;
     const summaryText = alertType === 'BILL_DELETED'
-      ? `高敏操作：账单 ${bill.billCode} (${bill.counterpartyName} ¥80.00) 已被删除作废，原因：${label} ${bill.counterpartyName}`
-      : `账单 ${bill.billCode} (${bill.counterpartyName}) 应收金额由 ¥60.00 修改为 ¥80.00`;
+      ? `高敏操作：账单 ${bill.billCode} (${bill.counterpartyName} ¥80.00) 已被删除作废，原因：${note}`
+      : `账单 ${bill.billCode} (${bill.counterpartyName}) 应收金额由 ¥60.00 修改为 ¥80.00，备注：${note}`;
     return tx.auditTodoAlert.create({
       data: {
         companyId, entityType: 'FinanceBill', entityId: bill.id, alertType, summaryText,
-        targetMemberId: users.get(alertType === 'BILL_DELETED' ? 'hidden' : 'visible')!.memberId,
+        targetMemberId: users.get(targetRole)!.memberId,
       },
     });
   }
@@ -179,12 +187,17 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       });
       const companyCore = normalizeCoreField3BizMatrix(rule.rulePayload, 'ALL_TRUE');
       companyCore.JOINT.tenantFields.tenantName = true;
+      companyCore.WHOLE.tenantFields.tenantName = true;
+      companyCore.CENTRALIZED.tenantFields.tenantName = true;
       companyCore.JOINT.salesmanSelfBypass = true;
       await tx.businessRuleConfig.update({
         where: { id: rule.id }, data: { rulePayload: companyCore as unknown as Prisma.InputJsonValue },
       });
       previousCompanyCore = { id: rule.id, rulePayload: rule.rulePayload as Prisma.InputJsonValue, updatedAt: rule.updatedAt };
 
+      await tx.storeFront.create({
+        data: { id: ledgerStoreId, companyId, cityId: DEMO_IDS.cityShanghai, storeCode: label, storeName: label },
+      });
       await tx.housing.create({
         data: {
           id: housingId, companyId, storeId, communityId: DEMO_IDS.communityAlpha1,
@@ -192,7 +205,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         },
       });
       for (const room of ['own', 'other'] as const) {
-        const name = `${label} 租客-${room}`;
+        const name = tenantName(room);
         await tx.room.create({
           data: {
             id: roomIds[room], companyId, storeId, housingId, businessType: 'JOINT',
@@ -216,7 +229,8 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
             bizEntityType: 'ContractTreaty', bizEntityId: contractIds[room], applicantMemberId: users.get('visible')!.memberId,
             requiredAuthCode: AUTH_CODES.APPROVAL_BUSINESS_DECIDE,
             payloadSnapshot: {
-              counterpartyName: name, refundAccountName: name, legacyTenantBillLineKeys: label, netRefundOrCollect: '80.00',
+              counterpartyName: name, refundAccountName: room === 'other' ? name.toUpperCase() : name,
+              legacyTenantBillLineKeys: label, netRefundOrCollect: '80.00',
             },
           },
         });
@@ -232,6 +246,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       wechatFlow = await addFlow(tx, cycleBill, 'wechat_online');
       cashFlow = await addFlow(tx, manualBill, 'cash');
       priceAlert = await addAlert(tx, cycle, 'BILL_AMOUNT_MODIFIED');
+      priceAlertForHidden = await addAlert(tx, cycle, 'BILL_AMOUNT_MODIFIED', 'hidden');
       deleteAlert = await addAlert(tx, removed, 'BILL_DELETED');
     });
   });
@@ -252,6 +267,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         await tx.contractTreaty.deleteMany({ where: { id: { in: Object.values(contractIds) } } });
         await tx.room.deleteMany({ where: { id: { in: Object.values(roomIds) } } });
         await tx.housing.deleteMany({ where: { id: housingId } });
+        await tx.storeFront.deleteMany({ where: { id: ledgerStoreId } });
         await tx.companyMember.deleteMany({ where: { userId: { in: userIds } } });
         await tx.positionRole.deleteMany({ where: { roleCode: { in: roles.map((role) => `${label}-${role}`) } } });
       });
@@ -284,8 +300,11 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     expectNames(lists.duePay, role, settlement);
     expectNames(lists.expiredTenant, role, { ...cycle, id: contractIds.other }, { ...manual, id: contractIds.own });
     const todos = [...overview.todos.unread, ...overview.todos.read];
-    for (const [alert, bill] of [[priceAlert, cycle], [deleteAlert, removed]] as const) {
-      const expectedTitle = alert.summaryText.replaceAll(bill.counterpartyName, visibleName(role, bill));
+    for (const [alert, bill] of [[priceAlert, cycle], [priceAlertForHidden, cycle], [deleteAlert, removed]] as const) {
+      const name = visibleName(role, bill);
+      const expectedTitle = name === bill.counterpartyName
+        ? alert.summaryText
+        : alert.summaryText.replaceAll(bill.counterpartyName, name).replaceAll(bill.counterpartyName.toUpperCase(), name);
       expect(todos.find(({ id }) => id === alert.id)).toMatchObject({ title: expectedTitle });
       if (alert.targetMemberId === users.get(role)!.memberId) {
         const alerts = await read(token, '/audit-alerts');
@@ -364,10 +383,11 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     const approvals = await read(token, '/approvals?bizScene=TENANT_CHECKOUT&pageSize=100');
     for (const [id, bill] of [[approvalIds.other, cycle], [approvalIds.own, manual]] as const) {
       const detail = await read(token, `/approvals/${id}`);
+      const name = visibleName(role, bill);
       const projection = {
         payloadSnapshot: {
-          counterpartyName: visibleName(role, bill),
-          refundAccountName: visibleName(role, bill),
+          counterpartyName: name,
+          refundAccountName: id === approvalIds.other && name === bill.counterpartyName ? name.toUpperCase() : name,
           netRefundOrCollect: '80.00',
         },
       };
@@ -386,8 +406,107 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     expect(stored.bill.counterpartyName).toBe(cycle.counterpartyName);
     expect(stored.alert.summaryText).toBe(priceAlert.summaryText);
     expect(stored.approval.payloadSnapshot).toMatchObject({
-      counterpartyName: cycle.counterpartyName, refundAccountName: cycle.counterpartyName,
+      counterpartyName: cycle.counterpartyName, refundAccountName: cycle.counterpartyName.toUpperCase(),
       legacyTenantBillLineKeys: label,
     });
+  });
+
+  async function createLedgerEntry(
+    { counterpartyName, businessType, online = false }: {
+      counterpartyName: string; businessType?: 'WHOLE' | 'JOINT'; online?: boolean;
+    },
+  ) {
+    const subject = await prisma!.withTenant(companyId, (tx) => tx.feeSubject.findFirstOrThrow({
+      where: { tradeDirection: 'RECEIVABLE', subjectCode: 'rent' },
+    }));
+    const response = await request(users.get('visible')!.token, '/finance/ledger-entries', 'POST', {
+      businessType, counterpartyType: 'TENANT', counterpartyName, propertyAddress: online ? `${address} 收取` : address,
+      storeId: online ? ledgerStoreId : storeId, tradeDate: '2099-01-02',
+      settled: online, generateFlow: online, paymentMethodCode: online ? 'online_collect' : undefined,
+      rows: [{ direction: 'RECEIVABLE', feeSubjectId: subject.id, receivableAmount: '100.00', realAmount: online ? '100.00' : '0.00' }],
+    });
+    expect(response.statusCode, response.body).toBe(201);
+    const data = response.json().data as { billIds: string[]; billCodes: string[]; flowIds: string[] };
+    billIds.push(...data.billIds);
+    flowIds.push(...data.flowIds);
+    expect(data.billIds).toHaveLength(1);
+    if (online) expect(data.flowIds).toHaveLength(1);
+    return { id: data.billIds[0], billCode: data.billCodes[0], flowId: data.flowIds[0] };
+  }
+
+  it.each(['JOINT', 'WHOLE', undefined] as const)('无房源记账按已存的业务类型（%s）显示和搜索姓名', async (businessType) => {
+    const name = `${label} Manual Ledger ${businessType ?? 'unknown'}`;
+    const bill = await createLedgerEntry({ counterpartyName: name, businessType });
+    const stored = await prisma!.withTenant(companyId, (tx) => tx.financeBill.findUniqueOrThrow({ where: { id: bill.id } }));
+    expect(stored).toMatchObject({
+      ledgerBusinessType: businessType ?? null, roomId: null, housingId: null, counterpartyName: name,
+    });
+    for (const role of ['roomSalesman', 'visible'] as const) {
+      const { token } = users.get(role)!;
+      const canSeeName = role === 'visible' || businessType === 'WHOLE';
+      const expectedName = canSeeName ? name : maskPersonName(name);
+      const list = await read(token, `/finance/bills?keyword=${encodeURIComponent(bill.billCode)}`);
+      expect(list.find(({ id }: NamedRow) => id === bill.id)).toMatchObject({ counterpartyName: expectedName });
+      const byName = await read(token, `/finance/bills?keyword=${encodeURIComponent(name)}`);
+      expect(byName.some(({ id }: NamedRow) => id === bill.id)).toBe(canSeeName);
+      expect(await read(token, `/finance/bills/${bill.id}`)).toMatchObject({ counterpartyName: expectedName });
+    }
+  });
+
+  it('未出纳流水按可见系统备注计入列表和收入，两种原样导回的报表都保留原备注', async () => {
+    const visibleToken = users.get('visible')!.token;
+    const hiddenToken = users.get('hidden')!.token;
+    const wholeNameToken = users.get('roomSalesman')!.token;
+    const tokens = [visibleToken, hiddenToken, wholeNameToken];
+    const switchStore = async (token: string, id: string) => {
+      const response = await request(token, '/auth/work-context', 'PUT', { mode: 'STORE', storeId: id });
+      expect(response.statusCode, response.body).toBe(200);
+    };
+    try {
+      for (const token of tokens) await switchStore(token, ledgerStoreId);
+      const name = `${label} Online Ledger Name`;
+      const { flowId } = await createLedgerEntry({ businessType: 'JOINT', counterpartyName: name, online: true });
+      const stored = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
+      const feeText = '信息技术服务费（商户）';
+      const path = '/finance/flows';
+      const filters = `?cashierStatus=PENDING&storeId=${ledgerStoreId}`;
+      const search = (keyword: string) => `${filters}&keyword=${encodeURIComponent(keyword)}`;
+      expect(stored.remark).toContain(`收取${name}99.70元,`);
+      expect(stored.remark).toContain(feeText);
+      const displayedRemark = stored.remark!.replace(name, maskPersonName(name));
+      const expectedRow = { id: flowId, counterpartyName: maskPersonName(name), tradeAmount: '99.70', remark: displayedRemark };
+      expect(await read(hiddenToken, path + search(stored.serialNumber))).toMatchObject([expectedRow]);
+      expect(await read(hiddenToken, path + search(feeText))).toMatchObject([expectedRow]);
+      expect(await read(hiddenToken, `${path}/summary${search(feeText)}`)).toMatchObject({
+        totalCount: 1, incomeTotal: '99.70', expenseTotal: '0.00', balance: '99.70',
+      });
+      expect(await read(hiddenToken, `${path}${search(feeText)}&page=2&pageSize=1`)).toEqual([]);
+      expect(await read(hiddenToken, path + search('收取'))).toMatchObject([expectedRow]);
+      expect(await read(hiddenToken, `${path}/summary${search('收取')}`)).toMatchObject({ totalCount: 1, incomeTotal: '99.70' });
+      expect(await read(hiddenToken, path + search(name))).toEqual([]);
+      expect(await read(hiddenToken, `${path}/summary${search(name)}`)).toMatchObject({ totalCount: 0, incomeTotal: '0.00' });
+      expect(await read(wholeNameToken, path + search(feeText))).toMatchObject([expectedRow]);
+      expect(await read(wholeNameToken, path + search(name))).toEqual([]);
+      expect(await read(wholeNameToken, `${path}/summary${search(name)}`)).toMatchObject({ totalCount: 0, incomeTotal: '0.00' });
+      expect(await read(visibleToken, path + search(name))).toMatchObject([{ id: flowId, remark: stored.remark }]);
+
+      for (const viewMode of ['summary', 'items']) {
+        const exported = await request(hiddenToken, `${path}/export${filters}&viewMode=${viewMode}`);
+        expect(exported.statusCode).toBe(200);
+        const workbook = XLSX.read(exported.rawPayload, { type: 'buffer' });
+        const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
+        expect(rows).toMatchObject([{ 财务流水号: stored.serialNumber, 备注: displayedRemark }]);
+        const imported = await request(hiddenToken, `${path}/import-remarks`, 'POST', {
+          fileName: `${viewMode}.xlsx`, dataBase64: exported.rawPayload.toString('base64'),
+        });
+        expect(imported.statusCode, imported.body).toBe(200);
+        expect(imported.json().data).toMatchObject({ totalRows: 1, updatedCount: 0, notFoundSerials: [] });
+        expect(await read(visibleToken, path + search(stored.serialNumber))).toMatchObject([{ id: flowId, remark: stored.remark }]);
+      }
+      const saved = await prisma!.withTenant(companyId, (tx) => tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId } }));
+      expect(saved).toMatchObject({ remark: stored.remark, version: stored.version });
+    } finally {
+      for (const token of tokens) await switchStore(token, storeId);
+    }
   });
 });

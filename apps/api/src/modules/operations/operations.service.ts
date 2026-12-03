@@ -56,7 +56,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import {
-  financeBillNameRelations,
+  financeBillNameSelect,
   isFinanceBillNameVisible,
   loadFinanceRedactionActor,
   redactFinanceBillName,
@@ -2655,9 +2655,7 @@ export class OperationsService {
               bill: {
                 select: {
                   billCode: true,
-                  counterpartyName: true,
-                  counterpartyType: true,
-                  ...financeBillNameRelations,
+                  ...financeBillNameSelect,
                   propertyAddressSnapshot: true,
                   sourceType: true,
                 },

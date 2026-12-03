@@ -172,8 +172,9 @@ export class GovernanceService {
       const name = snapshot.counterpartyName;
       if (!checkoutNameVisible && typeof name === 'string' && name.trim()) {
         snapshot.counterpartyName = maskPersonName(name);
-        // 缺省户名使用同一份租客真名，避免从快照的另一列读回。
-        if (typeof snapshot.refundAccountName === 'string' && snapshot.refundAccountName.trim() === name.trim()) {
+        // 同名户名也可能来自银行的大写写法，避免从快照的另一列读回。
+        if (typeof snapshot.refundAccountName === 'string' &&
+            snapshot.refundAccountName.trim().toLowerCase() === name.trim().toLowerCase()) {
           snapshot.refundAccountName = snapshot.counterpartyName;
         }
       }

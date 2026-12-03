@@ -1679,6 +1679,7 @@ model FinanceBill {
   contractId              String?        @map("contract_id") @db.Uuid
   workOrderId             String?        @map("work_order_id") @db.Uuid
   sourceType              BillSourceType @map("source_type")
+  ledgerBusinessType      BusinessType?  @map("ledger_business_type")
   tradeDirection          TradeDirection @map("trade_direction")
   counterpartyType        String         @map("counterparty_type") @db.VarChar(32)
   counterpartyName        String         @map("counterparty_name") @db.VarChar(120)

@@ -25,12 +25,14 @@ export const financeBillNameRelations = {
   housing: { select: { businessType: true } },
 } satisfies Prisma.FinanceBillInclude;
 
-export type FinanceBillNameShape = {
-  counterpartyType: string;
-  counterpartyName: string;
-  room: RoomTenantNameTarget | null;
-  housing: { businessType: CoreBizType } | null;
-};
+export const financeBillNameSelect = {
+  counterpartyType: true,
+  counterpartyName: true,
+  ledgerBusinessType: true,
+  ...financeBillNameRelations,
+} satisfies Prisma.FinanceBillSelect;
+
+export type FinanceBillNameShape = Prisma.FinanceBillGetPayload<{ select: typeof financeBillNameSelect }>;
 
 type RoomTenantNameTarget = Prisma.RoomGetPayload<{ select: typeof roomTenantNameSelect }>;
 
@@ -46,7 +48,7 @@ export function resolveTenantNameVisible(
   actor: FieldRedactionActor,
   tenant: Pick<TenantContext, 'memberId'>,
   room: RoomTenantNameTarget | null,
-  fallbackBusinessType: CoreBizType = 'WHOLE',
+  fallbackBusinessType: CoreBizType,
 ): boolean {
   return resolveRoomTenantNameVisible(actor, room?.businessType ?? fallbackBusinessType, room ? {
     isCreator: room.creatorMemberId === tenant.memberId,
@@ -55,12 +57,21 @@ export function resolveTenantNameVisible(
   } : undefined);
 }
 
+function canViewAllTenantNames(actor: FieldRedactionActor): boolean {
+  return CORE_BIZ_TYPES.every(({ key }) => resolveRoomTenantNameVisible(actor, key));
+}
+
 export function isFinanceBillNameVisible(
   actor: FieldRedactionActor,
   tenant: Pick<TenantContext, 'memberId'>,
   bill: FinanceBillNameShape,
 ): boolean {
-  return bill.counterpartyType !== 'TENANT' || resolveTenantNameVisible(actor, tenant, bill.room, bill.housing?.businessType);
+  if (bill.counterpartyType !== 'TENANT') return true;
+  const businessType = bill.room?.businessType ?? bill.housing?.businessType ?? bill.ledgerBusinessType;
+  // 无法推断历史手工账单的业务类型，只有各类姓名均可见时才放出全名。
+  return businessType
+    ? resolveTenantNameVisible(actor, tenant, bill.room, businessType)
+    : canViewAllTenantNames(actor);
 }
 
 export function redactFinanceBillName(
@@ -88,7 +99,7 @@ export function financeBillNameSearchScope(
     if (resolveRoomTenantNameVisible(actor, businessType)) {
       visibleRooms.push({ businessType });
       visibleWithoutRoom.push({ housing: { is: { businessType } } });
-      if (businessType === 'WHOLE') visibleWithoutRoom.push({ housing: { is: null } });
+      visibleWithoutRoom.push({ housing: { is: null }, ledgerBusinessType: { equals: businessType, not: null } });
       continue;
     }
     if (resolveRoomTenantNameVisible(actor, businessType, { isCreator: true })) {
@@ -100,6 +111,9 @@ export function financeBillNameSearchScope(
     if (resolveRoomTenantNameVisible(actor, businessType, { isButler: true })) {
       visibleRooms.push({ businessType, butlerMemberId: roomMemberMatch });
     }
+  }
+  if (canViewAllTenantNames(actor)) {
+    visibleWithoutRoom.push({ housing: { is: null }, ledgerBusinessType: null });
   }
   return {
     OR: [
@@ -127,7 +141,7 @@ export async function loadFinanceBillAlertTitles(
     redactionActor ?? loadFinanceRedactionActor(tx, tenant),
     tx.financeBill.findMany({
       where: { id: { in: billAlerts.map((a) => a.entityId) } },
-      select: { id: true, billCode: true, counterpartyName: true, counterpartyType: true, ...financeBillNameRelations },
+      select: { id: true, billCode: true, ...financeBillNameSelect },
     }),
   ]);
   const billsById = new Map(bills.map((bill) => [bill.id, bill]));
@@ -158,11 +172,23 @@ function redactFinanceBillAlertTitle(
   const noteStart = suffix.indexOf(noteMarker);
   if (noteStart < 0 || !bill.counterpartyName) return prefix + displayName + suffix;
   const noteOffset = noteStart + noteMarker.length;
+  const escapedName = bill.counterpartyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return prefix + displayName + suffix.slice(0, noteOffset) +
-    suffix.slice(noteOffset).replaceAll(bill.counterpartyName, displayName);
+    suffix.slice(noteOffset).replace(new RegExp(escapedName, 'giu'), () => displayName);
 }
 
 export const ONLINE_COLLECTION_REMARK_PREFIX = '【应收账单】';
+
+/** 对照导出可能写出的展示值，即使在导出、导入间更换了账号或权限。 */
+export function isUnchangedMaskedOnlineCollectionRemark(
+  importedRemark: string,
+  storedRemark: string | null,
+  bills: Iterable<Pick<FinanceBillNameShape, 'counterpartyType' | 'counterpartyName'>>,
+): boolean {
+  const masked = projectOnlineCollectionRemark(storedRemark, bills, (bill) =>
+    bill.counterpartyType === 'TENANT' ? maskPersonName(bill.counterpartyName) : bill.counterpartyName);
+  return masked !== storedRemark && masked?.trim() === importedRemark;
+}
 
 export function redactOnlineCollectionRemark(
   remark: string | null | undefined,
@@ -170,13 +196,21 @@ export function redactOnlineCollectionRemark(
   tenant: Pick<TenantContext, 'memberId'>,
   bills: Iterable<FinanceBillNameShape>,
 ): string | null {
+  return projectOnlineCollectionRemark(remark, bills, (bill) => redactFinanceBillName(actor, tenant, bill));
+}
+
+function projectOnlineCollectionRemark<T extends { counterpartyName: string }>(
+  remark: string | null | undefined,
+  bills: Iterable<T>,
+  displayNameOf: (bill: T) => string,
+): string | null {
   if (!remark) return remark ?? null;
   const lead = remark.match(/^【应收账单】\d{4}-\d{2}-\d{2}收取/u)?.[0];
-  if (!lead || actor.isSuperManager) return remark;
+  if (!lead) return remark;
   for (const bill of bills) {
     const name = bill.counterpartyName;
-    if (remark.startsWith(name, lead.length)) {
-      const displayName = redactFinanceBillName(actor, tenant, bill);
+    if (name && remark.startsWith(name, lead.length)) {
+      const displayName = displayNameOf(bill);
       if (displayName !== name) return lead + displayName + remark.slice(lead.length + name.length);
     }
   }
