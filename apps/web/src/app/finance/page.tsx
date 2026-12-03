@@ -2454,9 +2454,9 @@ function FinanceContent() {
                         </span>
                       </>
                     ) : flowListSummaryFailed ? (
-                      <span>流水合计加载失败：—</span>
+                      <span>收支余额统计加载失败：—</span>
                     ) : (
-                      <span>流水合计加载中…</span>
+                      <span>收支余额统计加载中…</span>
                     )}
                   </div>
                 )}
