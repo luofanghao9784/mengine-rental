@@ -292,6 +292,11 @@ import {
   resolveCheckoutSettlementDirection,
 } from './checkout-finalizer';
 import {
+  hashCheckoutDebtTransfers,
+  planTenantCheckoutDebtTransfers,
+  tenantCheckoutDebtLineTotal,
+} from './tenant-checkout-context';
+import {
   redactTenantCheckoutSettlementForActor,
   resolveTenantV2CheckoutSettlement,
   type TenantCheckoutRuntimeParams,
@@ -3706,7 +3711,7 @@ export class ContractService {
         energyDeductTotal: options?.energyDeductTotal,
       };
 
-      const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams) : null;
+      const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum) : null;
       const preview = tenantV2Resolved
         ? tenantV2Resolved.preview
         : calculateCheckoutPreview({
@@ -3960,7 +3965,7 @@ export class ContractService {
           previewBillLineKeys: input.previewBillLineKeys,
           checkoutRemark: input.checkoutRemark,
         };
-        const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams) : null;
+        const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum) : null;
         const preview = tenantV2Resolved
           ? tenantV2Resolved.preview
           : calculateCheckoutPreview({
@@ -4005,6 +4010,9 @@ export class ContractService {
           payloadSnapshot.checkoutRemark = input.checkoutRemark ?? null;
           if (tenantV2Resolved) {
             payloadSnapshot.tenantV2Settlement = tenantV2Resolved.settlement;
+            payloadSnapshot.debtTransferHash = hashCheckoutDebtTransfers(
+              planTenantCheckoutDebtTransfers(unpaidBills, tenantCheckoutDebtLineTotal(tenantV2Resolved.settlement)),
+            );
           }
         }
         await tx.approvalInstance.create({

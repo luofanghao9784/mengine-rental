@@ -88,11 +88,12 @@ function assertBillLinesCurrent(
 
 async function loadTenantV2CheckoutInput(
   tx: Prisma.TransactionClient,
-  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  contractId: string,
   params: TenantCheckoutRuntimeParams,
   depositHeld: string,
+  unpaidDebt: string,
 ) {
-  const ctx = await loadTenantV2CheckoutContext(tx, contract, params.actualCheckoutDate, depositHeld);
+  const ctx = await loadTenantV2CheckoutContext(tx, contractId, params.actualCheckoutDate);
 
   const extraRefundLines: Array<{ feeName: string; amount: string; comment: string; periodLabel: null }> = [];
   if (toDecimal(ctx.futureCollectedRefundTotal).gt(0)) {
@@ -117,7 +118,7 @@ async function loadTenantV2CheckoutInput(
     prepaidElectricity: params.prepaidElectricity
       ? { ...params.prepaidElectricity, checkoutDate: params.actualCheckoutDate }
       : null,
-    unpaidDebt: ctx.unpaidDebt,
+    unpaidDebt,
     penaltyAmount: params.penaltyAmount,
     energyDeductTotal: params.energyDeductTotal,
     extraRefundLines: [...extraRefundLines, ...adjRefund],
@@ -131,9 +132,10 @@ export async function assertFrozenTenantV2CheckoutLineKeysCurrent(
   contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
   params: TenantCheckoutRuntimeParams,
   depositHeld: string,
+  unpaidDebt: string,
 ) {
   if (!params.settlementDeductLines?.length && !params.settlementRefundLines?.length) return;
-  const { input } = await loadTenantV2CheckoutInput(tx, contract, params, depositHeld);
+  const { input } = await loadTenantV2CheckoutInput(tx, contract.id, params, depositHeld, unpaidDebt);
   // 审批批准只复核原提交行是否仍存在，金额继续使用提交时的冻结结果。
   assertTenantV2CheckoutLineKeysCurrent(params, calculateTenantCheckoutSettlement(input));
 }
@@ -142,9 +144,10 @@ export async function resolveTenantV2CheckoutSettlement(
   tx: Prisma.TransactionClient,
   contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
   params: TenantCheckoutRuntimeParams,
+  unpaidDebt: string,
 ) {
   const depositHeld = await computeCheckoutDeposit(tx, contract);
-  const { ctx, input } = await loadTenantV2CheckoutInput(tx, contract, params, depositHeld);
+  const { ctx, input } = await loadTenantV2CheckoutInput(tx, contract.id, params, depositHeld, unpaidDebt);
   const defaults = calculateTenantCheckoutSettlement(input);
   const billRefunds = defaults.refundLines.filter(isBillRefund);
   const isDebt = (line: TenantCheckoutSettlementLineInput) => line.key === 'unpaid_debt';
@@ -166,7 +169,7 @@ export async function resolveTenantV2CheckoutSettlement(
   const preview: CheckoutPreviewResult = {
     depositHeld,
     proratedRentAmount: settlement.occupiedRentAmount,
-    unpaidBillsTotal: ctx.unpaidDebt,
+    unpaidBillsTotal: unpaidDebt,
     extraDeductTotal: addMoney(
       addMoney(params.penaltyAmount ?? '0.00', params.energyDeductTotal ?? '0.00'),
       sumAdjustments(params.adjustments, 'DEDUCT'),

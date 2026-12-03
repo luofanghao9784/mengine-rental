@@ -4094,6 +4094,7 @@ export class PropertyService {
                 earnestMoney: true,
                 discountMoney: true,
                 rentFreeMoney: true,
+                arrearsCarryMoney: true,
                 remark: true,
                 feeSubject: { select: { subjectName: true } },
               },
@@ -6233,7 +6234,8 @@ export class PropertyService {
       items: Array<{
         level2Code: string | null;
         remark: string | null;
-        amount: unknown;
+        amount: Prisma.Decimal;
+        arrearsCarryMoney: Prisma.Decimal;
         feeSubject: { subjectName: string | null } | null;
       }>;
     };
@@ -6253,6 +6255,7 @@ export class PropertyService {
               level2Code: true,
               remark: true,
               amount: true,
+              arrearsCarryMoney: true,
               feeSubject: { select: { subjectName: true } },
             },
           },
@@ -6287,7 +6290,7 @@ export class PropertyService {
           level2Code: it.level2Code,
           remark: it.remark,
           subjectName: it.feeSubject?.subjectName ?? null,
-          amount: String(it.amount),
+          amount: subMoney(it.amount, it.arrearsCarryMoney),
         })) ?? [];
       const split = isPayable
         ? { rent: '0.00', deposit: '0.00', other: '0.00' }

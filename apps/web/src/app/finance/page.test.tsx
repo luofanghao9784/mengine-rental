@@ -931,6 +931,29 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(dialog.textContent?.includes('(实收0.00 待收80.00)')).toBe(false);
   });
 
+  it('欠租结转后详情保留历史应收，基本信息和租金明细均显示待收 0.00', async () => {
+    billCatalog = [fixtureBill({
+      sourceType: 'CONTRACT_CYCLE', billStatus: 'SETTLED', receivableAmount: '0.00', debtAmount: '0.00',
+    })];
+    detailOverrides = {
+      originalReceivableAmount: '90.00',
+      items: [fixtureBillItem({
+        subjectName: '测试-勿用 房租', amount: '90.00', realAmount: '0.00', couponMoney: '10.00', outstandingAmount: '0.00',
+      })],
+    };
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+
+    const dialog = host.querySelector('[role="dialog"][aria-label="查看详情"]')!;
+    const basic = dialog.querySelector('section[aria-label="基本信息"]')!;
+    expect(basic.textContent).toContain('待平账金额：+¥0.00');
+    expect(basic.textContent).toContain('应收金额：+¥90.00');
+    const rent = rowByText(dialog.querySelector('section[aria-label="明细"]')!, '测试-勿用 房租');
+    expect(rent.cells[1]!.textContent).toBe('¥90.00');
+    expect(rent.cells[2]!.textContent).toBe('(实收0.00 待收0.00)');
+    expect(buttonsByText(dialog, '核销平账')).toHaveLength(0);
+  });
+
   it('抵券已入账的两行明细待收为 40.00、50.00，合计等于账单欠款 90.00', async () => {
     billCatalog = [fixtureBill({ receivableAmount: '90.00', debtAmount: '90.00' })];
     detailOverrides = {

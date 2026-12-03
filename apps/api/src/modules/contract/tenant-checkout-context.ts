@@ -1,7 +1,12 @@
-import { Prisma } from '@mengine/database';
-import { toMoneyStr } from '@mengine/domain-rules';
-import type { ProratedFeeInput } from '@mengine/domain-rules';
-import { computeAccruedUnpaidBills, computeCheckoutDebtSum } from './checkout-finalizer';
+import { createHash } from 'node:crypto';
+import type { Prisma } from '@mengine/database';
+import {
+  toDecimal,
+  toMoneyStr,
+  type DecimalInput,
+  type ProratedFeeInput,
+  type TenantCheckoutSettlementResult,
+} from '@mengine/domain-rules';
 
 type CycleBill = {
   id: string;
@@ -25,9 +30,9 @@ function billPeriodBounds(bill: CycleBill): { start: string; end: string } | nul
 }
 
 function sumItemReal(bill: CycleBill, level2Code: string): string {
-  let sum = new Prisma.Decimal(0);
+  let sum = toDecimal(0);
   for (const item of bill.items) {
-    if (item.level2Code === level2Code) sum = sum.plus(item.realAmount);
+    if (item.level2Code === level2Code) sum = sum.plus(toDecimal(item.realAmount));
   }
   return toMoneyStr(sum);
 }
@@ -44,25 +49,53 @@ function findContainingCycleBill(bills: CycleBill[], checkoutDate: string): Cycl
 }
 
 export interface TenantCheckoutBillContext {
-  unpaidDebt: string;
-  depositHeld: string;
   proratedRent: ProratedFeeInput | null;
   propertyMgmt: ProratedFeeInput | null;
   futureCollectedRefundTotal: string;
 }
 
+type TenantCheckoutDebtBill = { tradeDirection: string; debtAmount: DecimalInput };
+
+export function tenantCheckoutDebtLineTotal(settlement: Pick<TenantCheckoutSettlementResult, 'deductLines'>) {
+  return settlement.deductLines.reduce(
+    (total, line) => line.key === 'unpaid_debt' && toDecimal(line.amount).gt(0) ? total.plus(line.amount) : total,
+    toDecimal(0),
+  );
+}
+
+/** 人工调低欠款行时，按原账单应收日从早到晚结转；超出原欠款的金额不冲减其他账单。 */
+export function planTenantCheckoutDebtTransfers<T extends TenantCheckoutDebtBill>(
+  unpaidBillsInTradeDateOrder: readonly T[],
+  debtToTransfer: DecimalInput,
+) {
+  let remaining = toDecimal(debtToTransfer);
+  const transfers: Array<{ bill: T; amount: string }> = [];
+  for (const bill of unpaidBillsInTradeDateOrder) {
+    if (remaining.lte(0)) break;
+    const debt = toDecimal(bill.debtAmount);
+    if (bill.tradeDirection !== 'RECEIVABLE' || debt.lte(0)) continue;
+    const amount = remaining.lt(debt) ? remaining : debt;
+    transfers.push({ bill, amount: toMoneyStr(amount) });
+    remaining = remaining.minus(amount);
+  }
+  return transfers;
+}
+
+export function hashCheckoutDebtTransfers(
+  transfers: ReadonlyArray<{ bill: { id: string; debtAmount: DecimalInput }; amount: string }>,
+) {
+  const values = transfers.map(({ bill, amount }) => [bill.id, toMoneyStr(bill.debtAmount), amount]);
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+}
+
 export async function loadTenantV2CheckoutContext(
   tx: Prisma.TransactionClient,
-  contract: { id: string; rentType: string },
+  contractId: string,
   checkoutDate: string,
-  depositHeld: string,
 ): Promise<TenantCheckoutBillContext> {
-  const unpaidBills = await computeAccruedUnpaidBills(tx, contract.id, checkoutDate);
-  const unpaidDebt = computeCheckoutDebtSum(unpaidBills, contract.rentType as 'TENANT_RECEIVABLE');
-
   const cycleBills = await tx.financeBill.findMany({
     where: {
-      contractId: contract.id,
+      contractId,
       deletedAt: null,
       sourceType: 'CONTRACT_CYCLE',
       billStatus: { notIn: ['CANCELLED'] },
@@ -84,7 +117,7 @@ export async function loadTenantV2CheckoutContext(
   if (current) {
     const bounds = billPeriodBounds(current)!;
     const rentCollected = sumItemReal(current, 'rent');
-    if (new Prisma.Decimal(rentCollected).gt(0)) {
+    if (toDecimal(rentCollected).gt(0)) {
       proratedRent = {
         collectedAmount: rentCollected,
         periodStart: bounds.start,
@@ -93,7 +126,7 @@ export async function loadTenantV2CheckoutContext(
       };
     }
     const mgmtCollected = sumItemReal(current, 'tenant_mgmt');
-    if (new Prisma.Decimal(mgmtCollected).gt(0)) {
+    if (toDecimal(mgmtCollected).gt(0)) {
       propertyMgmt = {
         collectedAmount: mgmtCollected,
         periodStart: bounds.start,
@@ -103,20 +136,18 @@ export async function loadTenantV2CheckoutContext(
     }
   }
 
-  let futureCollectedRefundTotal = new Prisma.Decimal(0);
+  let futureCollectedRefundTotal = toDecimal(0);
   for (const bill of cycleBills) {
     const bounds = billPeriodBounds(bill);
     if (!bounds || bounds.start <= checkoutDate) continue;
     for (const item of bill.items) {
       if (item.level2Code === 'rent' || item.level2Code === 'tenant_mgmt') {
-        futureCollectedRefundTotal = futureCollectedRefundTotal.plus(item.realAmount);
+        futureCollectedRefundTotal = futureCollectedRefundTotal.plus(toDecimal(item.realAmount));
       }
     }
   }
 
   return {
-    unpaidDebt,
-    depositHeld,
     proratedRent,
     propertyMgmt,
     futureCollectedRefundTotal: toMoneyStr(futureCollectedRefundTotal),
