@@ -66,17 +66,20 @@ const closed: ContractRowActionDecision = {
 const ROWS: LandlordContractRow[] = [
   row({
     id: 'landlord-active',
+    contractKind: 'LEASE',
     displayStatus: '合约中',
     rowActions: { ...closed, view: true, checkout: true, renew: true },
   }),
   row({
     id: 'landlord-sign',
+    contractKind: null,
     displayStatus: '待签字',
     signedAt: null,
     rowActions: { ...closed, sign: true, checkout: true, renew: true },
   }),
   row({
     id: 'landlord-paper-unuploaded',
+    contractKind: 'NON_LEASE',
     displayStatus: '合约中',
     contractType: 'PAPER_ARCHIVE',
     isUploaded: false,
@@ -252,12 +255,12 @@ describe('房东合同列表对齐 F2', () => {
     const cells = Array.from(host.querySelectorAll('tbody tr')).map((tr) =>
       Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim()),
     );
-    expect(cells[0]?.[2]).toBe('待采集');
+    expect(cells[0]?.[2]).toBe('租赁合同');
     expect(cells[0]?.[3]).toBe('电子合同');
     expect(cells[0]?.[11]).toBe('2026-11-26');
     expect(cells[0]?.[12]).toBe('2026-11-27');
     expect(cells[0]?.[13]).toBe('整租');
-    expect(cells[2]?.[2]).toBe('待采集');
+    expect(cells[2]?.[2]).toBe('非租赁合同');
     expect(cells[2]?.[3]).toBe('纸质合同');
     expect(cells[2]?.[8]).toBe('***');
     expect(cells[2]?.[9]).toBe('***');
@@ -432,7 +435,7 @@ describe('房东合同列表对齐 F2', () => {
     expect(signRow?.querySelectorAll('button').length ?? 0).toBe(0);
   });
 
-  it('合同类型列显示电子合同/纸质合同，合同种类列统一待采集', async () => {
+  it('合同类型仍按媒介；合同种类有值用中文，NULL 和旧响应缺键沿用占位', async () => {
     await mount();
     const cellsOf = (parts: string[]) => {
       const tr = rowByText(...parts);
@@ -441,7 +444,7 @@ describe('房东合同列表对齐 F2', () => {
     expect(cellsOf(['合约中', '测试-勿用 房东A'])[3]).toBe('电子合同');
     expect(cellsOf(['未上传纸质'])[3]).toBe('纸质合同');
     const kinds = Array.from(host.querySelectorAll('tbody tr')).map((tr) => Array.from(tr.querySelectorAll('td'))[2]?.textContent?.trim());
-    expect(kinds).toEqual(['待采集', '待采集', '待采集', '待采集', '待采集', '待采集']);
+    expect(kinds).toEqual(['租赁合同', '待采集', '非租赁合同', '待采集', '待采集', '待采集']);
   });
 
   it('未上传纸质行没有查看，主按钮上传，更多为上传/退房/续约/更多', async () => {

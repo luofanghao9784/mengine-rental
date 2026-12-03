@@ -4,8 +4,10 @@ import {
   AUTH_CODES,
   ERROR_CODES,
   isContactDisplayPlaceholder,
+  landlordContractKindLabel,
   PriceUnitSchema,
   uuidSchema,
+  type ContractClassification,
   type ContractTabStatus,
   type PriceUnit,
 } from '@mengine/contracts';
@@ -400,15 +402,14 @@ interface ContractListQuery {
 }
 
 /**
- * 合同类别（双方合同 / 三方合同）已在 F1 采集，但本库没有对应字段；
- * 前端按原文铺出选项，筛选能力标待采集，这里不收窄结果。
+ * 合同类别选项已在 F1 采集；筛选接通留给 issue#202。
  */
 function contractCategoryWhere(_category: string | undefined): Prisma.ContractTreatyWhereInput {
   return {};
 }
 
 /**
- * 合同种类（租赁合同 / 非租赁合同）已在 F1/F2 采集，但本库没有对应字段；
+ * 合同种类（租赁合同 / 非租赁合同）已在 F1/F2 采集；筛选接通留给 issue#202。
  * 电子合同 / 纸质合同是合同类型，用 contractType。这里不收窄结果。
  */
 function contractKindWhere(_kind: string | undefined): Prisma.ContractTreatyWhereInput {
@@ -864,7 +865,7 @@ export class ContractService {
   }
 
   private serializeContractSummary(
-    c: {
+    c: ContractClassification & {
       id: string;
       contractNo: string;
       housingId: string;
@@ -939,6 +940,8 @@ export class ContractService {
       rentType: c.rentType,
       businessType: c.businessType,
       contractType: c.contractType,
+      contractCategory: c.contractCategory,
+      contractKind: c.contractKind,
       contractNature: canSeeContractNature ? (c.contractNature ?? 'NEW_SIGN') : '***',
       contractStatus: c.contractStatus,
       lifecycleVersion: c.lifecycleVersion,
@@ -1204,7 +1207,7 @@ export class ContractService {
         return [
           c.store.storeName,
           displayStatus,
-          '待采集',
+          landlordContractKindLabel(c.contractKind),
           typeMap[c.contractType] || '电子合同',
           natureCell,
           addr,
@@ -2279,6 +2282,8 @@ export class ContractService {
           businessType: input.businessType,
           contractType: input.contractType,
           contractNature: input.contractNature,
+          contractCategory: null,
+          contractKind: null,
           storeId: housing.storeId,
           housingId: housing.id,
           roomId: input.roomId,
@@ -3525,6 +3530,8 @@ export class ContractService {
           businessType: parent.businessType,
           contractType: input.contractType ?? parent.contractType,
           contractNature: 'RENEWAL',
+          contractCategory: null,
+          contractKind: null,
           storeId: parent.storeId,
           housingId: parent.housingId,
           roomId: parent.roomId,
@@ -4856,6 +4863,8 @@ export class ContractService {
           businessType: targetRoom.businessType,
           contractType: oldC.contractType,
           contractNature: 'ROOM_EXCHANGE',
+          contractCategory: null,
+          contractKind: null,
           storeId: targetRoom.storeId,
           housingId: targetRoom.housingId,
           roomId: targetRoom.id,
@@ -5069,6 +5078,8 @@ export class ContractService {
           businessType: oldC.businessType,
           contractType: 'SUBLEASE_AGREEMENT',
           contractNature: 'SUBLEASE',
+          contractCategory: null,
+          contractKind: null,
           storeId: oldC.storeId,
           housingId: oldC.housingId,
           roomId: oldC.roomId,

@@ -104,6 +104,21 @@ export const ContractStatusSchema = z.enum([
   'SETTLED_CLOSED',
   'TERMINATED',
 ]);
+export const ContractTreatyCategorySchema = z.enum(['TWO_PARTY', 'THREE_PARTY']);
+export const ContractTreatyKindSchema = z.enum(['LEASE', 'NON_LEASE']);
+export const ContractClassificationSchema = z.object({
+  contractCategory: ContractTreatyCategorySchema.nullable(),
+  contractKind: ContractTreatyKindSchema.nullable(),
+});
+export type ContractClassification = z.infer<typeof ContractClassificationSchema>;
+const contractKindLabels: Record<z.infer<typeof ContractTreatyKindSchema>, string> = {
+  LEASE: '租赁合同',
+  NON_LEASE: '非租赁合同',
+};
+/** 房东列表与导出共用。全房通的空值文案待核，暂沿用本系统占位。 */
+export function landlordContractKindLabel(kind: ContractClassification['contractKind'] | undefined): string {
+  return kind == null ? '待采集' : contractKindLabels[kind];
+}
 export const TradeDirectionSchema = z.enum(['RECEIVABLE', 'PAYABLE']);
 export const BillStatusSchema = z.enum(['PENDING', 'OVERDUE', 'PARTIAL', 'SETTLED', 'CANCELLED', 'BAD_DEBT']);
 export const FlowAuditStageStatusSchema = z.enum(['PENDING', 'APPROVED', 'REJECTED', 'SKIPPED']);

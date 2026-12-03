@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { landlordContractKindLabel } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Download, Plus, Search } from 'lucide-react';
 import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
@@ -49,11 +50,6 @@ interface Counts {
   activeCount: number;
   renewedCount: number;
   settledCount: number;
-}
-
-/** F2：合同种类（租赁 / 非租赁）本库暂无字段，列表单元格标待采集。 */
-function kindLabel(): string {
-  return '待采集';
 }
 
 /** F2：合同类型 = 电子合同 / 纸质合同（contractType）。 */
@@ -257,7 +253,7 @@ export function LandlordContractList({
           至
           <input aria-label="结束日期" type="date" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
         </label>
-        {/* F2：合同种类 = 租赁合同 / 非租赁合同；本库暂无字段，选项铺出，筛选能力待采集。 */}
+        {/* F2：合同种类 = 租赁合同 / 非租赁合同；筛选接通留给 issue#202。 */}
         <FilterSelect label="合同种类" value={contractKind} onChange={setContractKind} onPage={() => setPage(1)} pending>
           <option value="">请选择</option>
           <option value="LEASE">租赁合同</option>
@@ -347,7 +343,7 @@ export function LandlordContractList({
                   <tr key={row.id}>
                     <td>{row.storeName || '—'}</td>
                     <td>{row.displayBadge ? `${row.displayStatus} ${row.displayBadge}` : row.displayStatus}</td>
-                    <td>{kindLabel()}</td>
+                    <td>{landlordContractKindLabel(row.contractKind)}</td>
                     <td>{typeLabel(row.contractType)}</td>
                     <td>{row.propertyAddressSnapshot}</td>
                     <td>{row.counterpartyNameSnapshot}</td>
