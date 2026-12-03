@@ -164,12 +164,11 @@ export class GovernanceService {
       return payloadSnapshot;
     }
     if (bizScene === 'TENANT_CHECKOUT') {
+      // 审批列表和详情只展示业务快照，内部试算基线和结转指纹不属于业务字段。
       const snapshot = { ...payloadSnapshot };
-      if ('legacyTenantBillLineKeys' in snapshot || 'debtTransferHash' in snapshot) {
-        // 审批列表和详情只展示业务快照，内部试算基线和结转指纹不属于业务字段。
-        delete snapshot.legacyTenantBillLineKeys;
-        delete snapshot.debtTransferHash;
-      }
+      delete snapshot.legacyTenantBillLineKeys;
+      delete snapshot.debtTransferHash;
+      delete snapshot.tenantV2RefundBaseline;
       const name = snapshot.counterpartyName;
       if (!checkoutNameVisible && typeof name === 'string' && name.trim()) {
         snapshot.counterpartyName = maskPersonName(name);
@@ -515,6 +514,7 @@ export class GovernanceService {
                 : undefined,
               checkoutRemark: snap.checkoutRemark != null ? String(snap.checkoutRemark) : undefined,
               frozenTenantV2Settlement: frozen,
+              frozenTenantV2RefundBaseline: typeof snap.tenantV2RefundBaseline === 'string' ? snap.tenantV2RefundBaseline : undefined,
               frozenDebtTransferHash: typeof snap.debtTransferHash === 'string' ? snap.debtTransferHash : undefined,
               frozenUnpaidBillsTotal: typeof preview?.unpaidBillsTotal === 'string' ? preview.unpaidBillsTotal : undefined,
               ...(legacyTenant ? {

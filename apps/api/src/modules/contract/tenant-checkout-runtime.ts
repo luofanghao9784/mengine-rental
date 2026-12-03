@@ -8,11 +8,13 @@ import {
   subMoney,
   calculateTenantCheckoutSettlement,
   hasStaleTenantCheckoutLineKeys,
+  hmacBlindIndex,
   isTenantCheckoutFutureBillRefund,
   redactAggregate,
   redactSettlementCommentNumbers,
   resolveFieldVisible,
   toDecimal,
+  toMoneyStr,
   type CheckoutAdjustmentItem,
   type CheckoutPreviewResult,
   type FieldRedactionActor,
@@ -23,7 +25,7 @@ import {
 import { REDACTED_MONEY } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import type { FinalizeCheckoutParams, TenantCheckoutSettlementLineInput } from './checkout-finalizer';
-import { computeCheckoutDeposit } from './checkout-finalizer';
+import { assertCheckoutApprovalBaseline, computeCheckoutDeposit } from './checkout-finalizer';
 import { loadTenantV2CheckoutContext } from './tenant-checkout-context';
 
 export interface TenantCheckoutRuntimeParams extends FinalizeCheckoutParams {
@@ -49,6 +51,19 @@ const refundConflictMessage = '应退金额已变化，请重新试算后再提�
 function isBillRefund(line: TenantCheckoutSettlementLineInput) {
   return line.key === 'deposit' || line.key === 'remaining_rent' || line.key === 'remaining_property_mgmt' ||
     isTenantCheckoutFutureBillRefund(line);
+}
+
+/** 冻结实收驱动的默认应退行；经办人改过或删掉的行仍按原始试算基线核对。 */
+export function tenantV2CheckoutRefundBaseline(
+  contractId: string,
+  checkoutDate: string,
+  defaultRefundLines: readonly TenantCheckoutSettlementLine[],
+): string {
+  const amounts = defaultRefundLines
+    .filter(isBillRefund)
+    .map(({ key, amount }) => `${key}:${toMoneyStr(amount)}`)
+    .sort();
+  return hmacBlindIndex(JSON.stringify(['tenant-v2-checkout-refunds', contractId, checkoutDate, amounts]));
 }
 
 function assertTenantV2CheckoutLineKeysCurrent(
@@ -127,17 +142,20 @@ async function loadTenantV2CheckoutInput(
   return { ctx, input };
 }
 
-export async function assertFrozenTenantV2CheckoutLineKeysCurrent(
+export async function assertFrozenTenantV2CheckoutCurrent(
   tx: Prisma.TransactionClient,
-  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  contractId: string,
   params: TenantCheckoutRuntimeParams,
   depositHeld: string,
   unpaidDebt: string,
 ) {
-  if (!params.settlementDeductLines?.length && !params.settlementRefundLines?.length) return;
-  const { input } = await loadTenantV2CheckoutInput(tx, contract.id, params, depositHeld, unpaidDebt);
-  // 审批批准只复核原提交行是否仍存在，金额继续使用提交时的冻结结果。
-  assertTenantV2CheckoutLineKeysCurrent(params, calculateTenantCheckoutSettlement(input));
+  const { input } = await loadTenantV2CheckoutInput(tx, contractId, params, depositHeld, unpaidDebt);
+  const current = calculateTenantCheckoutSettlement(input);
+  assertTenantV2CheckoutLineKeysCurrent(params, current);
+  assertCheckoutApprovalBaseline(
+    params.frozenTenantV2RefundBaseline,
+    tenantV2CheckoutRefundBaseline(contractId, params.actualCheckoutDate, current.refundLines),
+  );
 }
 
 export async function resolveTenantV2CheckoutSettlement(
@@ -178,7 +196,12 @@ export async function resolveTenantV2CheckoutSettlement(
     netRefundOrCollect: settlement.netRefundOrCollect,
   };
 
-  return { preview, settlement, billLineKeys };
+  return {
+    preview,
+    settlement,
+    billLineKeys,
+    refundBaseline: tenantV2CheckoutRefundBaseline(contract.id, params.actualCheckoutDate, defaults.refundLines),
+  };
 }
 
 async function resolveFeeSubject(
