@@ -28,7 +28,7 @@ import { sortBillItemsForSettlement } from '../finance/finance-settlement-order'
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
 import { hashCheckoutDebtTransfers, planTenantCheckoutDebtTransfers, tenantCheckoutDebtLineTotal } from './tenant-checkout-context';
 import {
-  assertFrozenTenantV2CheckoutLineKeysCurrent,
+  assertFrozenTenantV2CheckoutCurrent,
   createTenantV2CheckoutSettlementBill,
   resolveTenantV2CheckoutSettlement,
   type TenantCheckoutRuntimeParams,
@@ -66,6 +66,7 @@ export interface FinalizeCheckoutParams {
   checkoutRemark?: string | null;
   /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
   frozenTenantV2Settlement?: TenantCheckoutSettlementResult;
+  frozenTenantV2RefundBaseline?: string;
   frozenDebtTransferHash?: string;
   frozenUnpaidBillsTotal?: string;
   /** undefined 为直接退房；null 为无法核对基线的历史审批。 */
@@ -282,17 +283,24 @@ export function legacyTenantCheckoutBillLineKeys(
   return hmacBlindIndex(JSON.stringify(['legacy-tenant-checkout', contractId, actualCheckoutDate, billKeys, preview]));
 }
 
+export function assertCheckoutApprovalBaseline(submitted: string | null | undefined, current: string): void {
+  if (submitted === current) return;
+  throw new DomainHttpException(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.CONFLICT,
+    '退房试算基线已变化或缺失，请重新试算并提交退房（须先驳回原审批）',
+  );
+}
+
 export function assertLegacyTenantCheckoutBaseline(
   submitted: string | null | undefined,
   current: string,
   action: 'submit' | 'approve' = 'submit',
 ): void {
+  if (action === 'approve') return assertCheckoutApprovalBaseline(submitted, current);
   // 与 v2 一样兼容没有回传基线的旧 API 调用方。
-  if (submitted === current || (action === 'submit' && submitted === undefined)) return;
-  const message = action === 'approve'
-    ? '退房试算基线已变化或缺失，请重新试算并提交退房（须先驳回原审批）'
-    : '结算账单已变化，请重新试算后再提交退房';
-  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, message);
+  if (submitted === current || submitted === undefined) return;
+  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '结算账单已变化，请重新试算后再提交退房');
 }
 
 /**
@@ -488,17 +496,29 @@ export async function finalizeCheckoutInTx(
     throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
   }
 
+  const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
+  if (isTenantV2) {
+    // 退款与结转都要在财务核销的余额锁内复核；包括尚未收款的未来账单和独立押金单。
+    const bills = await tx.financeBill.findMany({
+      where: { contractId: c.id, deletedAt: null },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+    });
+    for (const { id } of bills) {
+      await lockBillBalance(tx, id);
+    }
+  }
+
   const checkoutDateCutoff = new Date(`${params.actualCheckoutDate}T23:59:59Z`);
   const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, params.actualCheckoutDate);
   const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
-  const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
   const runtimeParams = params as TenantCheckoutRuntimeParams;
   let tenantV2Settlement = isTenantV2 ? params.frozenTenantV2Settlement ?? null : null;
   let preview: ReturnType<typeof calculateCheckoutPreview>;
   if (isTenantV2 && tenantV2Settlement) {
     const depositHeld = await computeCheckoutDeposit(tx, c);
-    await assertFrozenTenantV2CheckoutLineKeysCurrent(tx, c, runtimeParams, depositHeld, debtSum);
+    await assertFrozenTenantV2CheckoutCurrent(tx, c.id, runtimeParams, depositHeld, debtSum);
     preview = {
       depositHeld,
       proratedRentAmount: tenantV2Settlement.occupiedRentAmount,
@@ -542,9 +562,11 @@ export async function finalizeCheckoutInTx(
       throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '待审批期间欠款已变化，请驳回后重新试算并提交退房');
     }
   }
-  // 与批量核销采用相同的锁顺序；锁前读到的余额仍由写回版本复核。
-  for (const billId of transfers.map(({ bill }) => bill.id).sort()) {
-    await lockBillBalance(tx, billId);
+  // v1 仍只锁结转的账单；与批量核销采用相同的锁顺序，锁前读到的余额由写回版本复核。
+  if (!isTenantV2) {
+    for (const billId of transfers.map(({ bill }) => bill.id).sort()) {
+      await lockBillBalance(tx, billId);
+    }
   }
 
   // Cancel un-due future cycle bills whose period has not yet begun after checkout date
