@@ -16,6 +16,7 @@ import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import {
   REDACTED_MONEY,
   REDACTED_PHONE,
+  TENANT_CHECKOUT_FUTURE_REFUND,
   calculateTenantCheckoutSettlement,
   encryptPii,
   hashPassword,
@@ -196,6 +197,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   const housingIds: string[] = [];
   const roomIds: string[] = [];
   const roomArrearsFixtures: Array<{ roomId: string; id: string }> = [];
+  const issue252OutboxIds: string[] = [];
   const flowIds: string[] = [];
   const positionIds: string[] = [];
   const userIds: string[] = [];
@@ -441,6 +443,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     withSeasonBill?: boolean;
     periodStart?: string;
     periodEnd?: string;
+    contractEnd?: string;
     paymentMethodCode?: string;
     rentPrice?: string;
   }): Promise<{
@@ -512,7 +515,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
           counterpartyPhoneHash: hmacBlindIndex(phone),
           counterpartyPhoneMasked: maskPhone(phone),
           contractStart: new Date(`${periodStart}T00:00:00.000Z`),
-          contractEnd: new Date(`${periodEnd}T00:00:00.000Z`),
+          contractEnd: new Date(`${input.contractEnd ?? periodEnd}T00:00:00.000Z`),
           rentPrice,
           depositMoney,
           paymentMethodCode,
@@ -1119,6 +1122,9 @@ describe('租客退房 v2 权限清单与金额核对', () => {
   afterAll(async () => {
     if (tenantPrisma) {
       await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+        if (issue252OutboxIds.length > 0) {
+          await tx.domainOutboxEvent.deleteMany({ where: { aggregateId: { in: issue252OutboxIds } } });
+        }
         if (roomArrearsFixtures.length > 0) {
           const rooms = roomArrearsFixtures.map(({ roomId }) => roomId);
           const contracts = roomArrearsFixtures.map(({ id }) => id);
@@ -2313,6 +2319,260 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     } finally {
       await setTenantCheckoutGate(false);
     }
+  });
+
+  const issue252CheckoutDate = '2026-11-30';
+
+  async function insertIssue252Fixture(businessType: 'WHOLE' | 'JOINT', subjectCode: 'rent' | 'deposit' = 'rent') {
+    const current = await insertTenantSeasonV2Fixture({
+      label: '测试-勿用 #252',
+      businessType,
+      periodStart: '2026-11-01',
+      periodEnd: issue252CheckoutDate,
+      contractEnd: '2026-12-31',
+      paymentMethodCode: 'monthly',
+      rentCollected: '100.00',
+      mgmtCollected: '0.00',
+      depositMoney: subjectCode === 'deposit' ? '50.00' : '0.00',
+    });
+    issue252OutboxIds.push(current.id, current.roomId);
+    const bill = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      const subject = await tx.feeSubject.findFirstOrThrow({ where: { groupCode: '121', subjectCode } });
+      const periodStart = new Date('2026-12-01T00:00:00Z');
+      return tx.financeBill.create({
+        data: {
+          companyId: DEMO_IDS.companyAlpha,
+          billCode: `ZD-TC-252-${current.id.slice(0, 8)}`,
+          storeId: current.storeId,
+          housingId: current.housingId,
+          roomId: current.roomId,
+          contractId: current.id,
+          sourceType: 'CONTRACT_CYCLE',
+          tradeDirection: 'RECEIVABLE',
+          counterpartyType: 'TENANT',
+          counterpartyName: current.name,
+          propertyAddressSnapshot: '测试-勿用 #252',
+          billTerm: subjectCode === 'rent' ? '2/2期' : '押金',
+          billPeriodStart: periodStart,
+          billPeriodEnd: new Date('2026-12-31T00:00:00Z'),
+          tradeDate: periodStart,
+          receivableAmount: '100.00',
+          debtAmount: '100.00',
+          items: {
+            create: {
+              companyId: DEMO_IDS.companyAlpha,
+              billItemCode: `ZDMX-TC-252-${current.id.slice(0, 8)}`,
+              feeSubjectId: subject.id,
+              level1Code: subject.groupCode,
+              level2Code: subject.subjectCode,
+              tradeDirection: 'RECEIVABLE',
+              itemTradeDate: periodStart,
+              amount: '100.00',
+            },
+          },
+        },
+      });
+    });
+    issue252OutboxIds.push(bill.id);
+    return { ...current, bill };
+  }
+
+  async function issue252Trial(contractId: string, entry: 'GET' | 'POST') {
+    const result = entry === 'GET'
+      ? await tenantPreview(contractId, adminToken, { actualCheckoutDate: issue252CheckoutDate })
+      : await req('POST', `/api/v1/contracts/${contractId}/checkout-preview`, {
+          token: adminToken, body: { actualCheckoutDate: issue252CheckoutDate, adjustments: [] },
+        });
+    expect(result.status, JSON.stringify(result.json)).toBe(200);
+    const preview = previewOf(result);
+    expect(preview.unpaidBillsTotal).toBe('0.00');
+    return preview;
+  }
+
+  function submitIssue252(contractId: string, version: number, preview: PreviewData) {
+    const query = new URLSearchParams({ previewBillLineKeys: preview.previewBillLineKeys! });
+    return req('POST', `/api/v1/contracts/${contractId}/checkout?${query}`, {
+      token: adminToken,
+      body: {
+        actualCheckoutDate: issue252CheckoutDate,
+        checkoutTypeCode: 'normal_expire',
+        version,
+        settlementRefundLines: preview.settlement!.refundLines,
+        settlementDeductLines: preview.settlement!.deductLines,
+      },
+    });
+  }
+
+  async function receiveIssue252Bill(bill: { id: string; version: number }) {
+    const receipt = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, {
+      token: adminToken,
+      headers: { 'Idempotency-Key': `test-issue-252-${randomUUID()}` },
+      body: {
+        paymentMethodCode: 'cash',
+        tradeAmount: '100.00',
+        transactionAt: new Date().toISOString(),
+        evidencePictureUrls: [],
+        version: bill.version,
+      },
+    });
+    expect(receipt.status, JSON.stringify(receipt.json)).toBe(200);
+    const { id } = receipt.json.data as { id: string };
+    flowIds.push(id);
+    issue252OutboxIds.push(id);
+    const settled = await reloadCheckoutBill(bill.id);
+    expect(settled.billStatus).toBe('SETTLED');
+    expect(toMoneyStr(settled.items[0]!.realAmount)).toBe('100.00');
+  }
+
+  async function issue252PendingApproval(contractId: string) {
+    const approval = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+      tx.approvalInstance.findFirstOrThrow({
+        where: { bizEntityId: contractId, bizScene: 'TENANT_CHECKOUT', auditStatus: 'PENDING' },
+      }),
+    );
+    issue252OutboxIds.push(approval.id);
+    return approval;
+  }
+
+  function decideIssue252(approval: { id: string; version: number }, decision: 'APPROVE' | 'REJECT') {
+    return req('POST', `/api/v1/approvals/${approval.id}/decision`, {
+      token: adminToken, body: { decision, version: approval.version },
+    });
+  }
+
+  async function expectIssue252ApprovalConflict(
+    approval: { id: string; version: number },
+    contract: { id: string; roomId: string; version: number },
+  ) {
+    const decision = await decideIssue252(approval, 'APPROVE');
+    expect(decision.status, JSON.stringify(decision.json)).toBe(409);
+    expect(decision.json.error).toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('请重新试算') });
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
+      expect(await tx.approvalInstance.findUniqueOrThrow({
+        where: { id: approval.id }, include: { steps: true },
+      })).toMatchObject({ auditStatus: 'PENDING', version: approval.version, steps: [] });
+      expect(await tx.contractTreaty.findUniqueOrThrow({ where: { id: contract.id } })).toMatchObject({
+        contractStatus: 'CHECKING_OUT', version: contract.version + 1, checkoutAt: null,
+      });
+      expect(await tx.room.findUniqueOrThrow({ where: { id: contract.roomId } })).toMatchObject({
+        leaseState: 'LEASED', activeContractId: contract.id, treatCheckOut: true,
+      });
+    });
+    expect(await settlementBills(contract.id)).toEqual([]);
+  }
+
+  it.each([
+    { entry: 'GET', businessType: 'WHOLE', subjectCode: 'rent', before: '0.00', after: '100.00' },
+    { entry: 'POST', businessType: 'JOINT', subjectCode: 'rent', before: '0.00', after: '100.00' },
+    { entry: 'POST', businessType: 'JOINT', subjectCode: 'deposit', before: '50.00', after: '150.00' },
+  ] as const)('#252 $businessType/$entry 待审期间核销 $subjectCode，驳回重提后多退 100.00', async ({
+    entry, businessType, subjectCode, before, after,
+  }) => {
+    await setTenantCheckoutGate(true);
+    try {
+      const current = await insertIssue252Fixture(businessType, subjectCode);
+      const original = await issue252Trial(current.id, entry);
+      expect(original.settlement?.refundTotal).toBe(before);
+      const submitted = await submitIssue252(current.id, current.version, original);
+      expect(submitted.status, JSON.stringify(submitted.json)).toBe(200);
+      expect(previewOf(submitted).contractStatus).toBe('CHECKING_OUT');
+      const approval = await issue252PendingApproval(current.id);
+      expect(approval.payloadSnapshot).toMatchObject({
+        tenantV2RefundBaseline: expect.stringMatching(/^[a-f0-9]{64}$/),
+        tenantV2Settlement: { refundTotal: before },
+      });
+      const detail = await req('GET', `/api/v1/approvals/${approval.id}`, { token: adminToken });
+      expect(detail.status).toBe(200);
+      expect(detail.json.data).toHaveProperty('payloadSnapshot.tenantV2Settlement.refundTotal', before);
+      expect(detail.json.data).not.toHaveProperty('payloadSnapshot.tenantV2RefundBaseline');
+
+      await receiveIssue252Bill(current.bill);
+      await expectIssue252ApprovalConflict(approval, current);
+      const rejected = await decideIssue252(approval, 'REJECT');
+      expect(rejected.status, JSON.stringify(rejected.json)).toBe(200);
+      const restored = await req('GET', `/api/v1/contracts/${current.id}`, { token: adminToken });
+      expect(restored.status).toBe(200);
+      expect(restored.json.data).toMatchObject({ contractStatus: 'ACTIVE', version: current.version + 2 });
+
+      const fresh = await issue252Trial(current.id, entry);
+      expect(fresh.settlement?.refundLines).toMatchObject([
+        subjectCode === 'rent'
+          ? { feeName: TENANT_CHECKOUT_FUTURE_REFUND.feeName, amount: '100.00' }
+          : { key: 'deposit', amount: '150.00' },
+      ]);
+      expect(fresh.settlement?.netRefundOrCollect).toBe(after);
+      const resubmitted = await submitIssue252(current.id, previewOf(restored).version!, fresh);
+      expect(resubmitted.status, JSON.stringify(resubmitted.json)).toBe(200);
+      const nextApproval = await issue252PendingApproval(current.id);
+      const approved = await decideIssue252(nextApproval, 'APPROVE');
+      expect(approved.status, JSON.stringify(approved.json)).toBe(200);
+      await expectCheckoutSettlementBill(current.id, {
+        direction: 'PAYABLE',
+        amount: after,
+        lines: [{ level1Code: '121', level2Code: 'deposit', tradeDirection: 'PAYABLE', amount: after }],
+      });
+    } finally {
+      await setTenantCheckoutGate(false);
+    }
+  });
+
+  it.each([
+    { name: '新版待审且无新收款照常批准', legacy: false },
+    { name: '旧待审有冻结结算但缺少退款基线时返回 409', legacy: true },
+  ])('#252 $name', async ({ legacy }) => {
+    await setTenantCheckoutGate(true);
+    try {
+      const current = await insertIssue252Fixture('WHOLE');
+      const preview = await issue252Trial(current.id, 'GET');
+      const submitted = await submitIssue252(current.id, current.version, preview);
+      expect(submitted.status, JSON.stringify(submitted.json)).toBe(200);
+      const approval = await issue252PendingApproval(current.id);
+      if (legacy) {
+        const snapshot = { ...(approval.payloadSnapshot as Prisma.JsonObject) };
+        expect(snapshot).toMatchObject({ tenantV2Settlement: { refundTotal: '0.00', netRefundOrCollect: '0.00' } });
+        delete snapshot.tenantV2RefundBaseline;
+        await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.approvalInstance.update({
+          where: { id: approval.id }, data: { payloadSnapshot: snapshot as Prisma.InputJsonObject },
+        }));
+        await expectIssue252ApprovalConflict(approval, current);
+        expect((await reloadCheckoutBill(current.bill.id)).billStatus).toBe('PENDING');
+      } else {
+        const approved = await decideIssue252(approval, 'APPROVE');
+        expect(approved.status, JSON.stringify(approved.json)).toBe(200);
+        const closed = await req('GET', `/api/v1/contracts/${current.id}`, { token: adminToken });
+        expect(closed.json.data).toMatchObject({ contractStatus: 'SETTLED_CLOSED' });
+        expect((await reloadCheckoutBill(current.bill.id)).billStatus).toBe('CANCELLED');
+        expect(await settlementBills(current.id)).toEqual([]);
+      }
+    } finally {
+      await setTenantCheckoutGate(false);
+    }
+  });
+
+  it.each([
+    { entry: 'GET', businessType: 'WHOLE' },
+    { entry: 'POST', businessType: 'JOINT' },
+  ] as const)('#252 $businessType/$entry 直接退房：旧试算返回 409，重算后退未来账期实收 100.00', async ({
+    entry, businessType,
+  }) => {
+    const current = await insertIssue252Fixture(businessType);
+    const original = await issue252Trial(current.id, entry);
+    expect(original.settlement?.refundLines).toEqual([]);
+    await receiveIssue252Bill(current.bill);
+    const stale = await submitIssue252(current.id, current.version, original);
+    expect(stale.status, JSON.stringify(stale.json)).toBe(409);
+    expect(stale.json.error).toMatchObject({ code: 'CONFLICT', message: expect.stringContaining('请重新试算') });
+    expect(await settlementBills(current.id)).toEqual([]);
+
+    const fresh = await issue252Trial(current.id, entry);
+    const done = await submitIssue252(current.id, current.version, fresh);
+    expect(done.status, JSON.stringify(done.json)).toBe(200);
+    expect(previewOf(done).contractStatus).toBe('SETTLED_CLOSED');
+    await expectCheckoutSettlementBill(current.id, {
+      direction: 'PAYABLE',
+      amount: '100.00',
+      lines: [{ level1Code: '121', level2Code: 'deposit', tradeDirection: 'PAYABLE', amount: '100.00' }],
+    });
   });
 
   it('审批开：提交违约金600预存电后审批通过，结算单与提交预览逐行一致', async () => {

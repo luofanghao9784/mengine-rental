@@ -4010,6 +4010,7 @@ export class ContractService {
           payloadSnapshot.checkoutRemark = input.checkoutRemark ?? null;
           if (tenantV2Resolved) {
             payloadSnapshot.tenantV2Settlement = tenantV2Resolved.settlement;
+            payloadSnapshot.tenantV2RefundBaseline = tenantV2Resolved.refundBaseline;
             payloadSnapshot.debtTransferHash = hashCheckoutDebtTransfers(
               planTenantCheckoutDebtTransfers(unpaidBills, tenantCheckoutDebtLineTotal(tenantV2Resolved.settlement)),
             );
