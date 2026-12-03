@@ -2742,7 +2742,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         beforePostpone: 'FIXED',
         fixedDay: 15,
         giveDays: 5,
-        otherFees: [{ costName: '物业费', costMethod: 1, costMoney: '100.00' }],
+        otherFees: [{ costName: '物管费', costMethod: 1, costMoney: '100.00' }],
       },
     });
     expect(tPrev.status).toBe(200);
@@ -2785,7 +2785,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         leasePrice: '4000.00',
         depositMoney: '4000.00',
         paymentMethod: 1,
-        otherFees: [{ costName: '年付服务费', costMethod: 15, costMoney: '1200.00' }],
+        otherFees: [{ costName: '服务费', costMethod: 15, costMoney: '1200.00' }],
       },
     });
     expect(badFeeCycle.status).toBe(400);
@@ -2902,7 +2902,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         depositMoney: '3000.00',
         paymentMethod: 12,
         alignLandlord: true,
-        otherFees: [{ costName: '年付服务费', costMethod: 15, costMoney: '500.00' }],
+        otherFees: [{ costName: '服务费', costMethod: 15, costMoney: '500.00' }],
       },
     });
     expect(extendSign.status).toBe(201);
@@ -3427,7 +3427,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         rentPrice: '3000.00',
         depositMoney: '3000.00',
         paymentMethodCode: 'monthly',
-        otherFees: [{ costName: '年付服务费', costMethod: 15, costMoney: '600.00' }],
+        otherFees: [{ costName: '服务费', costMethod: 15, costMoney: '600.00' }],
       },
     });
     expect(badFeeNoLimit.status).toBe(400);
@@ -3500,7 +3500,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         paymentMethodCode: 'monthly',
         salesmanMemberId: DEMO_IDS.memberAlphaAgent,
         helperMemberId: DEMO_IDS.memberAlphaMgr,
-        otherFees: [{ costName: '季度保洁费', costMethod: 6, costMoney: '150.00' }],
+        otherFees: [{ costName: '服务费', costMethod: 6, costMoney: '150.00' }],
       },
     });
     expect(okSignFiled.status).toBe(201);
@@ -5693,7 +5693,7 @@ describe('M2 Backend Leasing Core (F1-F9 + M3 Sync)', () => {
         depositMoney: '3800.00',
         paymentMethod: 1,
         alignLandlord: false,
-        otherFees: [{ costName: '年付服务费', costMethod: 15, costMoney: '600.00' }],
+        otherFees: [{ costName: '服务费', costMethod: 15, costMoney: '600.00' }],
       },
     });
     expect(badFeePrev.status).toBe(400);

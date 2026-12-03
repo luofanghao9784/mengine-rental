@@ -1,10 +1,12 @@
 import 'reflect-metadata';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { toMoneyStr } from '@mengine/domain-rules';
+import { AUTH_CODES } from '@mengine/contracts';
+import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, toMoneyStr } from '@mengine/domain-rules';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -192,6 +194,7 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
     const bills = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.financeBill.findMany({
         where: { contractId, deletedAt: null },
+        include: { items: true },
         orderBy: [{ tradeDate: 'asc' }, { createdAt: 'asc' }],
       }),
     );
@@ -205,6 +208,9 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
       .filter((bill) => bill.billTerm !== '押金')
       .sort((a, b) => a.tradeDate.getTime() - b.tradeDate.getTime());
     expect(rentBills).toHaveLength(4);
+    expect(rentBills.map((bill) => bill.items.map((item) => item.level2Code))).toEqual([
+      ['rent'], ['rent'], ['rent'], ['rent'],
+    ]);
     expect(rentBills.map((bill) => toMoneyStr(bill.receivableAmount))).toEqual([
       '3000.00',
       '3000.00',
@@ -239,6 +245,264 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
       '3000.00',
       '3000.00',
     ]);
+  });
+
+  describe('#278 登记试算与周期应收', () => {
+    const companyId = DEMO_IDS.companyAlpha;
+    const fee = { costName: '物管费', costMethod: 1, costMoney: '86.00', remark: `${TEST_PREFIX} 物管` };
+    const stages = expectedStages.map(({ payCount, startDate, endDate, dueDate }) => ({
+      payCount, startDate, endDate, dueDate, freeRentDays: 0, stageAmount: '3000.00',
+    }));
+    const contracts = '/api/v1/contracts';
+    const irregular = stages.map((s) => ({ ...s, stageAmount: `${3100 + s.payCount}.09` }));
+    const post = (suffix: string, body: unknown, token = adminToken) => req('POST', contracts + suffix, { token, body });
+
+    async function rejectAll(body: { roomId: string } & Record<string, unknown>, message: RegExp, token = adminToken) {
+      for (const endpoint of ['/preview-bills', '/register-tenant', '']) {
+        const res = await post(endpoint, body, token);
+        expect(res.status, endpoint).toBe(400);
+        expect(res.json.error.message).toMatch(message);
+      }
+      await tenantPrisma.withTenant(companyId, async (tx) => {
+        const roomId = body.roomId;
+        expect(await tx.contractTreaty.count({ where: { roomId } })).toBe(0);
+        expect(await tx.contractRentStage.count({ where: { contract: { roomId } } })).toBe(0);
+        expect(await tx.financeBill.count({ where: { roomId } })).toBe(0);
+        expect(await tx.financeBillItem.count({ where: { bill: { roomId } } })).toBe(0);
+      });
+    }
+
+    async function previewAndSave(body: Record<string, unknown>, suffix = '/register-tenant', token = adminToken) {
+      const checked = await post('/preview-bills', body, token);
+      expect(checked.status, checked.json.error?.message).toBe(200);
+      const created = await post(suffix, body, token);
+      expect(created.status, created.json.error?.message).toBe(201);
+      const contractId: string = created.json.data.id;
+      return tenantPrisma.withTenant(companyId, async (tx) => {
+        const contract = await tx.contractTreaty.findUniqueOrThrow({ where: { id: contractId } });
+        const saved = await tx.contractRentStage.findMany({ where: { contractId }, orderBy: { payCount: 'asc' } });
+        const bills = await tx.financeBill.findMany({ where: { contractId }, include: { items: true } });
+        const cycles = saved.flatMap((s) => {
+          if (!s.generatedBillId) return [];
+          const bill = bills.find((b) => b.id === s.generatedBillId)!;
+          expect(toMoneyStr(bill.debtAmount)).toBe(toMoneyStr(bill.receivableAmount));
+          return [bill];
+        });
+        expect(bills.filter((b) => b.billTerm !== '押金')).toHaveLength(cycles.length);
+        return { preview: checked.json.data, saved, cycles, deposit: bills.find((b) => b.billTerm === '押金'), snapshot: contract.otherExpensesSnapshot };
+      });
+    }
+
+    it.each([false, true])('样例 A：租金与费用逐行，合同押金另单；首期抵尽=%s', async (deduct) => {
+      const result = await previewAndSave(sampleABody(await createRoom('周期费用'), 0, {
+        otherFees: [fee], incomeList: stages, couponAmount: deduct ? '3000.00' : '0.00',
+      }));
+      const first = deduct ? '86.00' : '3086.00';
+      expect(result.preview.stages[0]).toMatchObject({ grossRentAmount: '3000.00', otherFeesAmount: '86.00', stageTotalAmount: first });
+      expect(result.saved.map((s) => toMoneyStr(s.stageAmount))).toEqual(stages.map((s) => s.stageAmount));
+      expect(result.cycles.map((b) => toMoneyStr(b.receivableAmount))).toEqual([first, '3000.00', '3000.00', '3000.00']);
+      expect(result.cycles.map((b) => [dateOnly(b.billPeriodStart), dateOnly(b.billPeriodEnd), dateOnly(b.tradeDate)]))
+        .toEqual(stages.map((s) => [s.startDate, s.endDate, s.dueDate]));
+      const lines = result.cycles[0].items.map((i) => ({ ...i, amount: toMoneyStr(i.amount) }));
+      expect(lines).toHaveLength(2);
+      expect(lines).toEqual(expect.arrayContaining([
+        expect.objectContaining({ level2Code: 'rent', amount: deduct ? '0.00' : '3000.00' }),
+        expect.objectContaining({ level1Code: '57', level2Code: 'tenant_mgmt', amount: '86.00', remark: fee.remark, tradeDirection: 'RECEIVABLE', costBearingParty: 'TENANT' }),
+      ]));
+      expect([toMoneyStr(result.deposit!.receivableAmount), dateOnly(result.deposit!.billPeriodStart), dateOnly(result.deposit!.billPeriodEnd), dateOnly(result.deposit!.tradeDate)])
+        .toEqual(['1000.00', '2026-12-01', '2027-11-30', '2026-12-01']);
+    });
+
+    function legacyBody(room: { housingId: string; roomId: string }) {
+      return { ...room, rentType: 'TENANT_RECEIVABLE', businessType: 'WHOLE', counterpartyName: `${TEST_PREFIX} 旧式季付`, counterpartyPhone: nextPhone(),
+        contractStart: '2026-12-01', contractEnd: '2027-11-30', rentPrice: '1000.00', depositMoney: '1000.00', paymentMethodCode: 'quarterly', otherFees: [fee] };
+    }
+
+    it('旧英文季付仍按季初应收，通用 POST 与核对同表', async () => {
+      const result = await previewAndSave(legacyBody(await createRoom('旧式季付')), '');
+      expect(result.preview.stages.map((s: { dueDate: string }) => s.dueDate)).toEqual(stages.map((s) => s.startDate));
+      expect(result.cycles.map((b) => dateOnly(b.tradeDate))).toEqual(stages.map((s) => s.startDate));
+      expect(result.preview.stages[0].stageTotalAmount).toBe('3086.00');
+      expect(result.cycles.map((b) => toMoneyStr(b.receivableAmount))).toEqual(['3086.00', '3000.00', '3000.00', '3000.00']);
+    });
+
+    it.each(['irregularPayList', 'incomeList', 'rentStages', '多表'])('不规则分期 %s 按期号规范化，保留手填应收日与金额', async (key) => {
+      const reversed = [...irregular].reverse();
+      const tables = key === '多表' ? { irregularPayList: reversed, incomeList: irregular, rentStages: reversed } : { [key]: reversed };
+      const result = await previewAndSave(sampleABody(await createRoom('手填表'), 0, { ...tables, paymentMethod: -1, otherFees: [fee] }));
+      const expected = ['3187.09', '3102.09', '3103.09', '3104.09'];
+      expect(result.preview.stages.map((s: { stageTotalAmount: string }) => s.stageTotalAmount)).toEqual(expected);
+      expect(result.cycles.map((b) => toMoneyStr(b.receivableAmount))).toEqual(expected);
+      expect(result.saved.map((s) => [dateOnly(s.dueDate), toMoneyStr(s.stageAmount)])).toEqual(irregular.map((s) => [s.dueDate, s.stageAmount]));
+    });
+
+    it.each([
+      { irregularPayList: irregular, incomeList: [{ ...irregular[0], stageAmount: '3101.08' }, ...irregular.slice(1)] },
+      { incomeList: irregular, rentStages: [{ ...irregular[0], dueDate: '2026-12-02' }, ...irregular.slice(1)] },
+      { rentStages: irregular.slice(0, 3) },
+      { irregularPayList: [{ ...irregular[0], stageAmount: undefined }, ...irregular.slice(1)] },
+      { rentStages: [{ ...irregular[0], endDate: '2027-03-01' }, ...irregular.slice(1)] },
+      { incomeList: [{ ...irregular[0], endDate: '2027-02-27' }, ...irregular.slice(1)] },
+    ])('不规则分期不完整或冲突时整单拒绝 %#', async (tables) => {
+      await rejectAll(sampleABody(await createRoom('无效分期'), 0, { ...tables, paymentMethod: -1, otherFees: [fee] }), /期/);
+    });
+
+    it('规则分期不接收与服务端不一致的回传表', async () => {
+      await rejectAll(sampleABody(await createRoom('规则冲突'), 0, { incomeList: irregular, otherFees: [fee] }), /期/);
+    });
+
+    it('英文 monthly 121 个月：指出第 121 个月未覆盖，不得把尾月费堆进第 120 期', async () => {
+      await rejectAll({ ...legacyBody(await createRoom('超长租期')), contractEnd: '2036-12-31', paymentMethodCode: 'monthly',
+        otherFees: [{ ...fee, costMethod: 4, costMoney: '10.00' }] }, /2036-12/);
+    });
+
+    it.each([
+      ['非法金额', { ...fee, costMoney: '86元' }, 3, /物管费.*金额/],
+      ['不收费也须先验金额', { ...fee, costMethod: 0, costMoney: '86元' }, 3, /物管费.*金额/],
+      ['单期退还', { ...fee, costMethod: 2 }, 0, /物管费.*退还/],
+      ['多期退还', { ...fee, costMethod: 2 }, 3, /物管费.*退还/],
+      ['无效科目', { ...fee, feeSubjectId: randomUUID() }, 3, /物管费.*科目/],
+      ['无效方式', { ...fee, costMethod: '1.5' }, 3, /物管费.*方式/],
+    ] as const)('%s 时核对和两个 POST 均拒绝', async (label, row, paymentMethod, message) => {
+      await rejectAll(sampleABody(await createRoom(label), 0, { otherFees: [row], paymentMethod }), message);
+    });
+
+    it.each(['空白', '零额', '方式0', '同行占位', '同行等价', '分行不同科目', '分行同科目', '同行冲突', '同格式两笔'])('混传：%s', async (kind) => {
+      const subjects = await tenantPrisma.withTenant(companyId, (tx) => tx.feeSubject.findMany({ where: { groupCode: '57' } }));
+      const management = subjects.find((s) => s.subjectCode === 'tenant_mgmt')!.id;
+      const service = subjects.find((s) => s.subjectCode === 'tenant_service')!.id;
+      const legacy = { feeSubjectId: management, amount: '20.00' };
+      let otherFees: Record<string, unknown>[] = [fee, legacy];
+      let expected = '3020.00';
+      let feeCount = 1;
+      switch (kind) {
+        case '空白': otherFees = [{ ...fee, costMoney: '' }, legacy]; break;
+        case '零额': otherFees = [{ ...fee, costMoney: '0.00' }, legacy]; break;
+        case '方式0': otherFees = [{ ...fee, costMethod: 0 }, legacy]; break;
+        case '同行占位': otherFees = [{ ...legacy, ...fee, costMethod: 0 }]; break;
+        case '同行等价': otherFees = [{ ...fee, feeSubjectId: management, amount: '86' }]; expected = '3086.00'; break;
+        case '分行不同科目': otherFees = [fee, { ...legacy, feeSubjectId: service }]; expected = '3106.00'; feeCount = 2; break;
+        case '同行冲突': otherFees = [{ ...fee, ...legacy }]; break;
+        case '同格式两笔': otherFees = [fee, fee]; expected = '3172.00'; feeCount = 2; break;
+      }
+      const body = sampleABody(await createRoom(kind), 0, { otherFees });
+      if (kind === '分行同科目' || kind === '同行冲突') return rejectAll(body, /同笔|冲突|同一/);
+      const result = await previewAndSave(body);
+      expect(result.preview.stages[0].stageTotalAmount).toBe(expected);
+      expect(toMoneyStr(result.cycles[0].receivableAmount)).toBe(expected);
+      expect(result.cycles[0].items.filter((i) => i.level2Code !== 'rent')).toHaveLength(feeCount);
+      expect(result.snapshot).toHaveLength(feeCount);
+      if (expected === '3020.00') expect(result.snapshot).toEqual([legacy]);
+    });
+
+    it.each([
+      { label: '每月收费只生成首张', costMethod: 4, firstOnly: true, start: '2026-12-01', end: '2027-11-30', fees: ['30.00', '30.00', '30.00', '30.00'] },
+      { label: '方式3按本系统试算', costMethod: 3, firstOnly: false, start: '2026-12-01', end: '2027-11-30', fees: ['10.00', '0.00', '0.00', '0.00'] },
+      { label: '月末起租非整期尾差', costMethod: 4, firstOnly: false, start: '2026-12-31', end: '2027-04-01', fees: ['30.00', '0.67'] },
+    ])('$label', async ({ label, costMethod, firstOnly, start, end, fees }) => {
+      const result = await previewAndSave(sampleABody(await createRoom(label), 0, {
+        leaseStarttime: start, leaseEndtime: end, generateAllStageBills: !firstOnly, otherFees: [{ ...fee, costMethod, costMoney: '10.00' }],
+      }));
+      expect(result.preview.stages.map((s: { otherFeesAmount: string }) => s.otherFeesAmount)).toEqual(fees);
+      expect(result.cycles.map((b) => toMoneyStr(b.receivableAmount))).toEqual(result.preview.stages.slice(0, firstOnly ? 1 : fees.length).map((s: { stageTotalAmount: string }) => s.stageTotalAmount));
+      if (firstOnly) {
+        expect(toMoneyStr(result.cycles[0].receivableAmount)).toBe('3030.00');
+        expect(result.saved.map((s) => Boolean(s.generatedBillId))).toEqual([true, false, false, false]);
+      }
+    });
+
+    function configuration() {
+      return tenantPrisma.withTenant(companyId, async (tx) => ({
+        subjects: await tx.feeSubject.findMany({ orderBy: { id: 'asc' } }),
+        mappings: await tx.sysDictionaryItem.findMany({ where: { dictCode: 'tenants_other_cost' }, orderBy: { id: 'asc' } }),
+      }));
+    }
+
+    let registrarId: string | undefined;
+    afterAll(async () => {
+      if (registrarId) await tenantPrisma.runtime.userAccount.update({ where: { id: registrarId }, data: { status: 'DISABLED' } });
+    });
+
+    async function registrationToken() {
+      const username = `${TEST_PREFIX}-${randomUUID().slice(0, 8)}`;
+      await tenantPrisma.withTenant(companyId, async (tx) => {
+        const permission = await tx.platformPermissionCatalog.findFirstOrThrow({ where: { authCode: AUTH_CODES.CONTRACT_TREATY_CREATE } });
+        const role = await tx.positionRole.create({ data: { companyId, roleCode: username, roleName: username, dataRange: 'COMPANY',
+          permissions: { create: { companyId, permissionId: permission.id, authCode: permission.authCode } } } });
+        const phone = nextPhone();
+        const user = await tx.userAccount.create({ data: { username, realName: username, phoneEncrypted: encryptPii(phone),
+          phoneMasked: maskPhone(phone), phoneHash: hmacBlindIndex(phone), passwordHash: hashPassword(SEED_PASSWORD!) } });
+        await tx.companyMember.create({ data: { companyId, userId: user.id, positionId: role.id, departmentId: DEMO_IDS.deptAlphaPudong,
+          storeId: DEMO_IDS.storePudong, displayName: username, userNumber: username } });
+        registrarId = user.id;
+      });
+      const login = await req('POST', '/api/v1/auth/login', { body: { account: username, companyId, password: SEED_PASSWORD } });
+      expect(login.status).toBe(200);
+      return login.json.data.tokens.accessToken as string;
+    }
+
+    it('新公司初始化和存量幂等补齐复用同名专科', async () => {
+      const id = randomUUID();
+      const name = `${TEST_PREFIX}-${id.slice(0, 8)}`;
+      // 在单一事务内验证新建、复用、补齐；最后主动回滚隔离整套公司配置。
+      const rollback = new Error('回滚测试公司');
+      await expect(tenantPrisma.withTenant(id, async (tx) => {
+        await tx.company.create({ data: { id, companyCode: name, companyName: name, useStartAt: new Date(), useEndAt: new Date('2030-12-31') } });
+        await tx.$executeRaw`SELECT seed_company_defaults(${id}::uuid)`;
+        const read = () => tx.feeSubject.findMany({ where: { companyId: id, groupCode: '57', subjectName: { in: ['中介费', '预存费'] } }, orderBy: { subjectName: 'asc' } });
+        const initial = await read();
+        expect(initial).toHaveLength(2);
+        for (const s of initial) expect(s).toMatchObject({ isActive: true, level: 2, tradeDirection: 'RECEIVABLE' });
+        await tx.feeSubject.delete({ where: { id: initial[0].id } });
+        await tx.feeSubject.update({ where: { id: initial[1].id }, data: { subjectCode: `${TEST_PREFIX}-自配` } });
+        await tx.$executeRaw`SELECT seed_tenant_registration_fee_subjects(${id}::uuid)`;
+        const repaired = await read();
+        expect(repaired.map((s) => s.subjectName)).toEqual(initial.map((s) => s.subjectName));
+        expect(repaired[1].id).toBe(initial[1].id);
+        await tx.$executeRaw`SELECT seed_tenant_registration_fee_subjects(${id}::uuid)`;
+        expect(await read()).toEqual(repaired);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    });
+
+    it('合同创建权限只使用已配置专科；宽带费需维护者单独确认映射', async () => {
+      const token = await registrationToken();
+      const broadband = await tenantPrisma.withTenant(companyId, (tx) => tx.feeSubject.create({ data: {
+        companyId, groupCode: '57', level: 2, subjectCode: `${TEST_PREFIX}-${randomUUID()}`, subjectName: '宽带费', tradeDirection: 'RECEIVABLE',
+      } }));
+      const before = await configuration();
+      const room = await createRoom('宽带费');
+      for (const fields of [{}, { feeSubjectId: broadband.id }]) {
+        await rejectAll(sampleABody(room, 0, { otherFees: [{ ...fee, costName: '宽带费', ...fields }] }), /宽带费.*维护系统字典与费用科目/, token);
+      }
+      expect(await configuration()).toEqual(before);
+      const mappingUrl = '/api/v1/dictionaries/tenants_other_cost/items';
+      const mapping = { itemLabel: '宽带费', itemKey: broadband.id };
+      expect((await req('POST', mappingUrl, { token, body: mapping })).status).toBe(403);
+      const configured = await req('POST', mappingUrl, { token: adminToken, body: mapping });
+      expect(configured.status).toBe(201);
+      try {
+        await tenantPrisma.withTenant(companyId, (tx) => tx.feeSubject.update({ where: { id: broadband.id }, data: { isActive: false } }));
+        const disabled = await configuration();
+        await rejectAll(sampleABody(room, 0, { otherFees: [{ ...fee, costName: '宽带费' }] }), /宽带费.*维护系统字典与费用科目/, token);
+        expect(await configuration()).toEqual(disabled);
+        await tenantPrisma.withTenant(companyId, (tx) => tx.feeSubject.update({ where: { id: broadband.id }, data: { isActive: true } }));
+        const ready = await configuration();
+        for (const costName of ['宽带费', '中介费', '预存费', '宽带费']) {
+          const subjects = ready.subjects.filter((s) => s.isActive && s.groupCode === '57' && s.subjectName === costName);
+          expect(subjects).toHaveLength(1);
+          const result = await previewAndSave(sampleABody(await createRoom(costName), 0, { otherFees: [{ ...fee, costName }] }), '/register-tenant', token);
+          expect(result.cycles[0].items.filter((i) => i.feeSubjectId === subjects[0].id)).toHaveLength(1);
+          expect(toMoneyStr(result.cycles[0].receivableAmount)).toBe('3086.00');
+        }
+        expect(await configuration()).toEqual(ready);
+      } finally {
+        await tenantPrisma.withTenant(companyId, async (tx) => {
+          await tx.sysDictionaryItem.delete({ where: { id: configured.json.data.id } });
+          await tx.feeSubject.update({ where: { id: broadband.id }, data: { isActive: false } });
+        });
+      }
+    });
   });
 
   it('D02 登记租客全房通预览缺省提前 15 天；显式 5 天行为不变', async () => {

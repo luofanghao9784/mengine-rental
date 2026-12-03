@@ -791,11 +791,17 @@ export function coerceStoredOtherFeeRows(
   return fees;
 }
 
-function allocateFeesToStages(
-  stageRanges: Array<{ startDate: string; endDate: string; yearIndex: number }>,
+function assertPeriodsReachEnd(periods: Array<{ endDate: string }>, contractEnd: string) {
+  const lastEnd = periods.at(-1)?.endDate;
+  if (lastEnd && lastEnd < contractEnd) throw new Error(`账期未覆盖 ${addDaysIso(lastEnd, 1)} 至 ${contractEnd}`);
+}
+
+export function allocateFeesToStages(
+  stageRanges: Array<{ startDate: string; endDate: string }>,
   feeRows: OtherFeePreviewInput[] | undefined,
   contractStartIso: string,
   contractEndIso: string,
+  requireFullTerm = false,
 ): Decimal[] {
   const perStage = stageRanges.map(() => new Decimal(0));
   if (!feeRows || feeRows.length === 0 || stageRanges.length === 0) return perStage;
@@ -818,6 +824,7 @@ function allocateFeesToStages(
     } else if (costMethod > 3) {
       const cycleMonths = costMethod - 3;
       const cycles = splitPeriods(contractStartIso, contractEndIso, cycleMonths);
+      if (requireFullTerm) assertPeriodsReachEnd(cycles, contractEndIso);
       for (const cycle of cycles) {
         const cycleAmount = amount.mul(cycle.monthsEquivalent).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
         let targetIdx = stageRanges.findIndex((s) => s.startDate <= cycle.startDate && cycle.startDate <= s.endDate);
@@ -1747,9 +1754,11 @@ export function splitBillingPeriodsQft(
   startIso: string,
   endIso: string,
   paymentMethod: number,
+  requireFullTerm = false,
 ): QftBillingPeriod[] {
   // 先取锚定结果，保证期数与 monthsEquivalent 与旧口径逐项一致。
   const anchored = splitPeriods(startIso, endIso, paymentMethod);
+  if (requireFullTerm) assertPeriodsReachEnd(anchored, endIso);
   if (anchored.length === 0) return [];
 
   // 全额支付只有一期；49/50（半月付/日付）本来就是连续步进，链式与锚定相同。
@@ -1815,7 +1824,7 @@ export function computeStageDueDateQft(
  * 4. 定金、代金券只作用于第 1 期房租；赠送天数（giveDays）不改变账期、应收日与金额，
  *    仍保存在合同上，仅不再按天折算扣减房租（规格 3.5 样例 A，D01）；其他押金（otherDeposits）暂保持并入第 1 期（放置规则待采集）。
  */
-export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): TenantBillPreviewQftResult {
+export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput, requireFullTerm = false): TenantBillPreviewQftResult {
   const startParsed = parseIsoDateStrict(input.leaseStarttime);
   const endParsed = parseIsoDateStrict(input.leaseEndtime);
   if (!startParsed || !endParsed || endParsed.date < startParsed.date) {
@@ -1952,7 +1961,7 @@ export function previewTenantReceivableBillsQft(input: TenantBillPreviewInput): 
     };
   }
 
-  const periods = splitBillingPeriodsQft(input.leaseStarttime, input.leaseEndtime, input.paymentMethod);
+  const periods = splitBillingPeriodsQft(input.leaseStarttime, input.leaseEndtime, input.paymentMethod, requireFullTerm);
   const periodRents = periods.map((period) =>
     computePeriodRent({
       periodStartIso: period.startDate,

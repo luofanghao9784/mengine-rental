@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  allocateFeesToStages,
   computeStageDueDateQft,
   previewTenantReceivableBillsQft,
   splitBillingPeriodsQft,
@@ -46,6 +47,19 @@ const rc01Input = {
 };
 
 describe('全房通账单引擎（第 4 批 4.2a）', () => {
+  it('带费登记须拒绝被上限截短的数字月付，不能把末期止日直接拉至第 601 月', () => {
+    expect(() => previewTenantReceivableBillsQft({ ...rc01Input, leaseEndtime: '2076-01-31' }, true))
+      .toThrow(/2076-01-01/);
+  });
+
+  it('即使租金单完整覆盖，带费登记也不能遗漏第 601 个按月收费周期', () => {
+    const startDate = '2026-01-01';
+    const endDate = '2076-01-31';
+    expect(() => allocateFeesToStages([{ startDate, endDate }], [
+      { costName: '物管费', costMethod: 4, costMoney: '10.00' },
+    ], startDate, endDate, true)).toThrow(/2076-01-01/);
+  });
+
   it('RC-01 月付：押金单列，12 期逐期逐字段对齐，第 1 期应收日=起租日', () => {
     const res = previewTenantReceivableBillsQft(rc01Input);
 

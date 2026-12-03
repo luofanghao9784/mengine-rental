@@ -1,7 +1,7 @@
 'use client';
 
-import { isContactDisplayPlaceholder, PriceUnitSchema } from '@mengine/contracts';
-import type { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
+import { isContactDisplayPlaceholder, nonNegativeMoneySchema, PriceUnitSchema } from '@mengine/contracts';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import React, { useEffect, useMemo, useState } from 'react';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
@@ -1032,6 +1032,10 @@ export function RegisterTenantModal({
         }
       }
     }
+    if (mode === 'create') {
+      const invalidFee = feeAmounts.findIndex((amount) => !amount.success);
+      if (invalidFee >= 0) return `${otherFees[invalidFee].costName}：金额格式无效`;
+    }
     if (!isStartDateRestricted && !isEndDateRestricted) {
       for (const f of otherFees) {
         if (f.costName.trim() && Number(f.costMoney) > 0 && f.costMethod > 3) {
@@ -1064,6 +1068,14 @@ export function RegisterTenantModal({
     return null;
   };
 
+  const feeAmounts = otherFees.map((fee) => nonNegativeMoneySchema.safeParse(fee.costMoney.trim() || '0'));
+  const registrationFees = otherFees.flatMap((fee, index) => {
+    const amount = feeAmounts[index];
+    if (!amount.success || amount.data === '0.00' || fee.costMethod === 0) return [];
+    return [{ costName: fee.costName.trim(), costMethod: fee.costMethod, costMoney: amount.data, remark: fee.remark || null }];
+  });
+
+  // 只有不带有效费用的不规则分期继续使用原本地核对。
   const buildIrregularPreview = (): TenantBillPreviewResp => {
     const depBase = isDepositRestricted ? 0 : Number(normalizeMoneyInput(depositMoney, '0.00'));
     const otherDepositSum = otherDeposits
@@ -1072,55 +1084,9 @@ export function RegisterTenantModal({
     const earnestMax = applyEarnestDeduction ? Number(deductibleDeposit?.refundableAmount ?? 0) : 0;
     const couponMax = Number(normalizeMoneyInput(couponAmount, '0.00'));
 
-    const feePerStage = irregularPayList.map(() => 0);
-    const validFees = otherFees.filter((f) => f.costName.trim() && Number(f.costMoney) > 0 && f.costMethod !== 0);
-    for (const f of validFees) {
-      const amt = Number(normalizeMoneyInput(f.costMoney, '0.00'));
-      if (f.costMethod === 1) {
-        feePerStage[0] += amt;
-      } else if (f.costMethod === 2) {
-        feePerStage[feePerStage.length >= 2 ? 1 : 0] += amt;
-      } else if (f.costMethod === 3) {
-        // Annual allocation by start year
-        const startYear = Number(leaseStarttime.slice(0, 4));
-        const endYear = Number(leaseEndtime.slice(0, 4));
-        for (let yr = startYear; yr <= endYear; yr += 1) {
-          const anchor = `${yr}${leaseStarttime.slice(4)}`;
-          if (anchor > leaseEndtime) break;
-          let idx = irregularPayList.findIndex((s) => s.startDate <= anchor && anchor <= s.endDate);
-          if (idx === -1) idx = irregularPayList.findIndex((s) => s.endDate >= anchor);
-          if (idx === -1) idx = irregularPayList.length - 1;
-          feePerStage[idx] += amt;
-        }
-      } else if (f.costMethod > 3) {
-        const cycleMonths = f.costMethod - 3;
-        const startD = new Date(`${leaseStarttime}T00:00:00Z`);
-        const endD = new Date(`${leaseEndtime}T00:00:00Z`);
-        let cursor = new Date(startD.getTime());
-        let pIdx = 0;
-        while (cursor <= endD && pIdx < 600) {
-          const nextCursor = new Date(
-            Date.UTC(startD.getUTCFullYear(), startD.getUTCMonth() + (pIdx + 1) * cycleMonths, startD.getUTCDate()),
-          );
-          const candidateEnd = new Date(nextCursor.getTime() - 86_400_000);
-          const actualEnd = candidateEnd > endD ? endD : candidateEnd;
-          const days = Math.round((actualEnd.getTime() - cursor.getTime()) / 86_400_000) + 1;
-          const monthsEq = actualEnd.getTime() === candidateEnd.getTime() ? cycleMonths : days / 30;
-          const cStartIso = cursor.toISOString().slice(0, 10);
-          let targetIdx = irregularPayList.findIndex((s) => s.startDate <= cStartIso && cStartIso <= s.endDate);
-          if (targetIdx === -1) targetIdx = irregularPayList.findIndex((s) => s.endDate >= cStartIso);
-          if (targetIdx === -1) targetIdx = irregularPayList.length - 1;
-          feePerStage[targetIdx] += Number((amt * monthsEq).toFixed(2));
-          pIdx += 1;
-          cursor = nextCursor;
-        }
-      }
-    }
-
     let totalRent = 0;
     let totalDeposit = 0;
     let totalOtherDeposits = 0;
-    let totalOtherFees = 0;
     let appliedEarnest = 0;
     let appliedCoupon = 0;
     let totalAmount = 0;
@@ -1133,13 +1099,11 @@ export function RegisterTenantModal({
       const coupon = isFirst ? Math.min(afterEarnest, couponMax) : 0;
       const dep = isFirst ? depBase : 0;
       const oDep = isFirst ? otherDepositSum : 0;
-      const oFee = Number(feePerStage[idx].toFixed(2));
-      const net = Math.max(0, gross - earnest - coupon + dep + oDep + oFee);
+      const net = Math.max(0, gross - earnest - coupon + dep + oDep);
 
       totalRent += gross;
       totalDeposit += dep;
       totalOtherDeposits += oDep;
-      totalOtherFees += oFee;
       appliedEarnest += earnest;
       appliedCoupon += coupon;
       totalAmount += net;
@@ -1155,7 +1119,7 @@ export function RegisterTenantModal({
         depositAmount: (dep + oDep).toFixed(2),
         earnestDeducted: earnest.toFixed(2),
         couponDeducted: coupon.toFixed(2),
-        otherFeesAmount: oFee.toFixed(2),
+        otherFeesAmount: '0.00',
         stageTotalAmount: net.toFixed(2),
       };
     });
@@ -1166,7 +1130,7 @@ export function RegisterTenantModal({
       totalRentAmount: totalRent.toFixed(2),
       depositAmount: totalDeposit.toFixed(2),
       otherDepositsTotal: totalOtherDeposits.toFixed(2),
-      otherFeesTotal: totalOtherFees.toFixed(2),
+      otherFeesTotal: '0.00',
       earnestDeduction: appliedEarnest.toFixed(2),
       couponDeduction: appliedCoupon.toFixed(2),
       stages,
@@ -1180,6 +1144,9 @@ export function RegisterTenantModal({
       .map((s) => s.trim())
       .filter(Boolean);
     const isIrregular = useCustomIrregularPay && irregularPayList.length > 0;
+    const maskedFeeStages = registrationFees.length > 0 && billPreview?.stages.some(
+      (stage) => stage.grossRentAmount === REDACTED_MONEY,
+    );
     const irregularIncomeList = isIrregular
       ? irregularPayList.map((st, idx) => ({
           payCount: idx + 1,
@@ -1278,14 +1245,7 @@ export function RegisterTenantModal({
           costMoney: normalizeMoneyInput(d.costMoney),
           remark: d.remark || null,
         })),
-      otherFees: otherFees
-        .filter((f) => f.costName.trim() && Number(f.costMoney) > 0)
-        .map((f) => ({
-          costName: f.costName.trim(),
-          costMethod: f.costMethod,
-          costMoney: normalizeMoneyInput(f.costMoney),
-          remark: f.remark || null,
-        })),
+      otherFees: registrationFees,
       otherInfo: otherInfo.filter((o) => o.dicName.trim() && o.infoValue.trim()),
       attachmentUrls,
       tenantNote: tenantNote.trim() || null,
@@ -1295,7 +1255,7 @@ export function RegisterTenantModal({
       ...(includePreviewStages
         ? irregularIncomeList
           ? { incomeList: irregularIncomeList }
-          : billPreview?.stages
+          : billPreview?.stages && !maskedFeeStages
             ? {
                 incomeList: billPreview.stages.map((st) => ({
                   payCount: st.payCount,
@@ -1507,7 +1467,7 @@ export function RegisterTenantModal({
         method: 'POST',
         body: payload,
       });
-      if (useCustomIrregularPay && irregularPayList.length > 0) {
+      if (useCustomIrregularPay && irregularPayList.length > 0 && registrationFees.length === 0) {
         setBillPreview(buildIrregularPreview());
         setBillPreviewOpen(true);
         return;
@@ -3091,6 +3051,7 @@ export function RegisterTenantModal({
                           }}
                           className="flex-1"
                         >
+                          {mode === 'create' && <option value="0">不收取</option>}
                           {COST_METHOD_OPTIONS.map((o) => (
                             <option key={o.value} value={String(o.value)}>
                               {o.label}
@@ -3104,6 +3065,7 @@ export function RegisterTenantModal({
                         <input
                           disabled={isEditOrPerfect}
                           value={f.costMoney}
+                          aria-invalid={mode === 'create' && !feeAmounts[idx].success}
                           onChange={(e) => {
                             const next = [...otherFees];
                             next[idx] = { ...next[idx], costMoney: e.target.value };
@@ -3111,6 +3073,9 @@ export function RegisterTenantModal({
                           }}
                           className="h-[28px] w-20 rounded border border-[#dce4ec] bg-white px-2 font-mono text-[11.5px]"
                         />
+                        {mode === 'create' && !feeAmounts[idx].success && (
+                          <span className="text-[#a43e42]">{f.costName}：金额格式无效</span>
+                        )}
                         <button
                           type="button"
                           disabled={isEditOrPerfect}

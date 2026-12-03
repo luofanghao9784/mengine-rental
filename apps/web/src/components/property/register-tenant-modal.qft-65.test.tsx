@@ -4,6 +4,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IdentityTypeCodeSchema } from '@mengine/contracts';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { apiRequest } from '@/lib/api';
 import { RegisterTenantModal } from './register-tenant-modal';
 
@@ -383,6 +384,83 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
     });
     await clickButton(chooser as HTMLElement, '确认');
     expect(container.textContent).toContain('物管费');
+  });
+
+  async function fillManagementFee(value: string, method = '1') {
+    renderModal();
+    fillBasicIdentity({ idCard: '11010519491231002X' });
+    await clickButton(container, '添加租客其他付费项目');
+    const chooser = container.querySelector<HTMLElement>('[aria-label="租客付费信息设置（勾选显示）"]')!;
+    act(() => chooser.querySelector('input')!.click());
+    await clickButton(chooser, '确认');
+    const row = Array.from(container.querySelectorAll('span')).find((el) => el.textContent === '物管费')!.parentElement!;
+    await act(async () => row.querySelector<HTMLButtonElement>('[role="combobox"]')!.click());
+    const option = document.body.querySelector<HTMLElement>(`[role="option"][data-value="${method}"]`);
+    expect(option).toBeTruthy();
+    act(() => option!.click());
+    setNativeValue(row.querySelector('input')!, value);
+    return row;
+  }
+
+  function requestBody(endpoint: string) {
+    const call = vi.mocked(apiRequest).mock.calls.find(([url]) => url === `/api/v1/contracts/${endpoint}`);
+    return call?.[1]?.body;
+  }
+
+  it('#278 非法金额保留在勾选行，修正后核对与登记同收 86 元，分期仍传租金', async () => {
+    const row = await fillManagementFee('86元');
+    await clickButton(container, '核对账单');
+    expect(row.textContent).toContain('物管费：金额格式无效');
+    expect(row.querySelector('input')!.value).toBe('86元');
+    expect(vi.mocked(apiRequest).mock.calls.filter(([url]) => url.includes('/contracts/'))).toHaveLength(0);
+    await clickButton(container, '添加租客其他付费项目');
+    const chooser = container.querySelector<HTMLElement>('[aria-label="租客付费信息设置（勾选显示）"]')!;
+    expect(chooser.querySelector('input')!.checked).toBe(true);
+    await clickButton(chooser, '确认');
+    setNativeValue(row.querySelector('input')!, '86.00');
+    vi.mocked(apiRequest).mockImplementation(async (url) => url.endsWith('/preview-bills')
+      ? ok({ ...previewFixture, stages: [{ ...previewFixture.stages[0], otherFeesAmount: '86.00', stageTotalAmount: '3086.00' }] })
+      : ok({ id: 'contract-1' }));
+    await clickButton(container, '核对账单');
+    await clickButton(container, '保存租客');
+    const fees = [{ costName: '物管费', costMethod: 1, costMoney: '86.00' }];
+    expect(requestBody('preview-bills')).toMatchObject({ otherFees: fees });
+    expect(requestBody('register-tenant')).toMatchObject({ otherFees: fees, incomeList: [{ stageAmount: '3000.00' }] });
+  });
+
+  it.each([['', '1'], ['0.00', '1'], ['86.00', '0']])('#278 占位金额 %s 方式 %s 不进入请求', async (amount, method) => {
+    await fillManagementFee(amount, method);
+    await clickButton(container, '核对账单');
+    await clickButton(container, '保存租客');
+    expect(requestBody('preview-bills')).toMatchObject({ otherFees: [] });
+    expect(requestBody('register-tenant')).toMatchObject({ otherFees: [] });
+  });
+
+  it('#278 规则分期毛租金不可见时，保留费用并让保存入口重建账期', async () => {
+    await fillManagementFee('86.00');
+    vi.mocked(apiRequest).mockImplementation(async (url) => url.endsWith('/preview-bills')
+      ? ok({ ...previewFixture, stages: [{ ...previewFixture.stages[0], grossRentAmount: REDACTED_MONEY }] })
+      : ok({ id: 'contract-1' }));
+    await clickButton(container, '核对账单');
+    await clickButton(container, '保存租客');
+    const body = requestBody('register-tenant');
+    expect(body).toMatchObject({ otherFees: [{ costMoney: '86.00' }] });
+    expect(body).not.toHaveProperty('incomeList');
+  });
+
+  it('#278 带费的不规则手填表由服务端核对，保存保留原日期及租金', async () => {
+    await fillManagementFee('86.00');
+    const irregular = Array.from(container.querySelectorAll('label')).find((el) => el.textContent?.includes('不规则分期'))!;
+    act(() => irregular.querySelector('input')!.click());
+    await clickButton(container, '+ 添加期次');
+    const inputs = buttonByText(container, '+ 添加期次').closest('fieldset')!.querySelectorAll('input');
+    setNativeValue(inputs[2], '2026-12-08');
+    setNativeValue(inputs[3], '321.09');
+    const stage = { payCount: 1, startDate: inputs[0].value, endDate: inputs[1].value, dueDate: '2026-12-08', stageAmount: '321.09', freeRentDays: 0 };
+    await clickButton(container, '核对账单');
+    expect(requestBody('preview-bills')).toMatchObject({ paymentMethod: -1, irregularPayList: [stage] });
+    await clickButton(container, '保存租客');
+    expect(requestBody('register-tenant')).toMatchObject({ irregularPayList: [stage], incomeList: [stage] });
   });
 
   it('D05 其他信息：初始无字段，勾选确认后出现；再次打开可重新勾选', async () => {

@@ -53,6 +53,9 @@ import {
 } from '@mengine/domain-rules';
 import { parseHostingBillPeriodIndex } from '../property/hosting-bill-term';
 import { getRoomEarnestDeductionBasisInTx } from '../property/earnest-deposit.helper';
+import {
+  readFeeLease, readRegistrationFeeRows, registrationFeeSchedule, resolveRegistrationFees, type RegistrationStageFee,
+} from './tenant-registration-fees';
 
 /** 旧英文缴费码换算为月数；英文码复用 domain-rules 的统一映射，仅全额支付 0 为 QFT 专属语义。 */
 function paymentMethodCodeToNumber(code: string | number | null | undefined): number {
@@ -330,6 +333,7 @@ import {
   assertNonNegativeMoney,
   canAccessContractCoreField,
   deriveLeaseTermFromDates,
+  isQftTenantCreatePayload,
   isValidIsoDateStr,
   loadContractCoreFieldContext,
   normalizeTenantCreateInput,
@@ -341,6 +345,18 @@ import {
   validateAndEnrichTenantPreSignInTx,
   type ContractCoreFieldContext,
 } from './tenant-registration.helper';
+
+function registrationCreateInput(raw: Record<string, unknown>) {
+  const tenant = raw.rentType !== 'LANDLORD_PAYABLE';
+  const feeRows = tenant ? readRegistrationFeeRows(raw.otherFees) : [];
+  const feeLease = feeRows.some((row) => row.current) ? readFeeLease(raw) : null;
+  const input = normalizeTenantCreateInput(tenant ? {
+    ...raw,
+    otherFees: feeRows.flatMap((row) => row.current ? [row.current] : []),
+    ...(feeLease ? { ...deriveLeaseTermFromDates(feeLease.start, feeLease.end), rentStages: feeLease.tables[0] } : {}),
+  } : raw);
+  return { input, feeRows, feeLease };
+}
 
 interface ContractListQuery {
   rentType: 'TENANT_RECEIVABLE' | 'LANDLORD_PAYABLE';
@@ -1538,6 +1554,7 @@ export class ContractService {
     hasDepositSubject: boolean;
     otherFees?: Array<{ feeSubjectId: string; amount: string; remark?: string }>;
     validOtherFeeIds: Set<string>;
+    stageFees?: RegistrationStageFee[][];
     earnestDeduction?: string;
     couponAmount?: string;
     generateAllStageBills?: boolean;
@@ -1557,7 +1574,7 @@ export class ContractService {
       const includeDeposit = isFirst && toDecimal(params.depositAmount).greaterThan(0) && params.hasDepositSubject;
       let stageBillTotal = includeDeposit ? addMoney(toMoneyStr(netRentDec), params.depositAmount) : toMoneyStr(netRentDec);
 
-      const stageOtherFees = isFirst ? params.otherFees || [] : [];
+      const stageOtherFees = params.stageFees?.[idx] ?? (isFirst ? params.otherFees || [] : []);
       let stageOtherFeesTotal = '0.00';
       for (const f of stageOtherFees) {
         if (params.validOtherFeeIds.has(f.feeSubjectId) && toDecimal(f.amount).greaterThan(0)) {
@@ -1691,8 +1708,10 @@ export class ContractService {
       }
 
       let effectiveRawInput = rawInput;
-      const rawStart = String(rawInput.leaseStarttime ?? rawInput.contractStart ?? '').trim();
-      const rawEnd = String(rawInput.leaseEndtime ?? rawInput.contractEnd ?? '').trim();
+      const feeRows = rentType === 'TENANT_RECEIVABLE' ? readRegistrationFeeRows(rawInput.otherFees) : [];
+      const feeLease = feeRows.some((row) => row.current) ? readFeeLease(rawInput) : null;
+      const rawStart = feeLease?.start ?? String(rawInput.leaseStarttime ?? rawInput.contractStart ?? '').trim();
+      const rawEnd = feeLease?.end ?? String(rawInput.leaseEndtime ?? rawInput.contractEnd ?? '').trim();
       if (!rawStart || !rawEnd || !isValidIsoDateStr(rawStart) || !isValidIsoDateStr(rawEnd)) {
         throw new DomainHttpException(
           HttpStatus.BAD_REQUEST,
@@ -1745,6 +1764,19 @@ export class ContractService {
         earnestDeduction = await this.getRoomEarnestDeductionInTx(tx, roomId);
       }
 
+      const fees = await resolveRegistrationFees(tx, tenant.companyId, feeRows);
+      if (feeLease) {
+        if (landlordHostingEndTime && !alignLandlordFlag && rawEnd > landlordHostingEndTime &&
+            (alignLandlordFlag === false || isQftTenantCreatePayload(rawInput))) {
+          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, `租客合同到期日不能晚于房东合同到期日(${landlordHostingEndTime})`);
+        }
+        const end = alignLandlordFlag && landlordHostingEndTime ? landlordHostingEndTime : rawEnd;
+        const { preview } = registrationFeeSchedule(effectiveRawInput, feeLease, end, insideAreaSqm, earnestDeduction, fees);
+        return this.redactTenantReceivablePreviewForActor(tx, tenant, previewBusinessType, preview);
+      }
+      if (rentType === 'TENANT_RECEIVABLE') {
+        effectiveRawInput = { ...effectiveRawInput, otherFees: fees.map((f) => f.snapshot) };
+      }
       const rawOtherFees = Array.isArray(effectiveRawInput.otherFees)
         ? (effectiveRawInput.otherFees as Array<Record<string, unknown>>)
         : [];
@@ -1762,7 +1794,12 @@ export class ContractService {
         hasQftOtherFees;
 
       if (isQftPreview) {
-        const preview = previewQftTenantSchedule(effectiveRawInput, earnestDeduction, insideAreaSqm);
+        const previewInput = rentType === 'TENANT_RECEIVABLE' ? {
+          ...effectiveRawInput,
+          otherFees: fees.flatMap(({ subject, snapshot }) => 'amount' in snapshot
+            ? [{ costName: subject.subjectName, costMethod: 1, costMoney: snapshot.amount }] : []),
+        } : effectiveRawInput;
+        const preview = previewQftTenantSchedule(previewInput, earnestDeduction, insideAreaSqm);
         if (rentType !== 'TENANT_RECEIVABLE') return preview;
         return this.redactTenantReceivablePreviewForActor(tx, tenant, previewBusinessType, preview);
       }
@@ -1898,6 +1935,7 @@ export class ContractService {
       depositAmount: string;
       depositBill?: QftDepositBill | null;
       otherFees?: Array<{ feeSubjectId: string; amount: string; remark?: string }>;
+      stageFees?: RegistrationStageFee[][];
       earnestDeduction?: string;
       couponAmount?: string;
       generateAllStageBills?: boolean;
@@ -1909,11 +1947,17 @@ export class ContractService {
           ? { groupCode: '121', subjectCode: 'rent' }
           : { groupCode: '102', subjectCode: 'landlord_rent' },
     });
-    if (!rentSubj) return;
+    if (!rentSubj) {
+      if (params.stageFees) throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '缺少房租应收科目');
+      return;
+    }
 
     const depositSubj = await tx.feeSubject.findFirst({
       where: { groupCode: '121', subjectCode: 'deposit' },
     });
+    if (params.stageFees && !depositSubj && (params.depositBill || toDecimal(params.depositAmount).gt(0))) {
+      throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '缺少押金科目');
+    }
 
     const tradeDirForDeposit = params.rentType === 'TENANT_RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
     const bearingPartyForDeposit = params.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'COMPANY';
@@ -1969,7 +2013,8 @@ export class ContractService {
 
     const otherFeeIds = Array.from(new Set((params.otherFees || []).map((f) => f.feeSubjectId)));
     const otherSubjs = otherFeeIds.length > 0 ? await tx.feeSubject.findMany({ where: { id: { in: otherFeeIds } } }) : [];
-    const otherSubjMap = new Map(otherSubjs.map((s) => [s.id, s]));
+    const stageSubjects = params.stageFees?.flat().map((f) => f.subject) ?? [];
+    const otherSubjMap = new Map([...otherSubjs, ...stageSubjects].map((s) => [s.id, s]));
 
     const tradeDir = params.rentType === 'TENANT_RECEIVABLE' ? 'RECEIVABLE' : 'PAYABLE';
     const bearingParty = params.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'COMPANY';
@@ -1978,6 +2023,7 @@ export class ContractService {
       depositAmount: params.depositAmount,
       hasDepositSubject: Boolean(depositSubj),
       otherFees: params.otherFees,
+      stageFees: params.stageFees,
       validOtherFeeIds: new Set(otherSubjMap.keys()),
       earnestDeduction: params.earnestDeduction,
       couponAmount: params.couponAmount,
@@ -2081,7 +2127,7 @@ export class ContractService {
   }
 
   async registerTenantCheck(tenant: TenantContext, rawInput: Record<string, unknown>) {
-    const input = normalizeTenantCreateInput(rawInput);
+    const { input, feeRows, feeLease } = registrationCreateInput(rawInput);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const housing = await tx.housing.findFirst({
         where: { id: input.housingId, deletedAt: null },
@@ -2110,6 +2156,7 @@ export class ContractService {
         }
       }
       const { effectiveContractEnd } = await validateAndEnrichTenantPreSignInTx(tx, tenant, input);
+      if (feeLease) await resolveRegistrationFees(tx, tenant.companyId, feeRows);
       return {
         ok: true,
         canRegister: true,
@@ -2120,7 +2167,7 @@ export class ContractService {
   }
 
   async createContract(tenant: TenantContext, rawInput: Record<string, unknown>) {
-    const input = normalizeTenantCreateInput(rawInput);
+    const { input, feeRows, feeLease } = registrationCreateInput(rawInput);
     assertTenantPiiWritable(input);
     for (const row of input.cohabitants) {
       assertNoMaskedValue(row.name, '同住人姓名');
@@ -2165,6 +2212,13 @@ export class ContractService {
           }
         }
       }
+
+      const registrationFees = await resolveRegistrationFees(tx, tenant.companyId, feeRows);
+      const feeSchedule = feeLease
+        ? registrationFeeSchedule(rawInput, feeLease, preSign.effectiveContractEnd, insideAreaSqm, earnestDeduction, registrationFees)
+        : null;
+      const feeSnapshot = input.rentType === 'TENANT_RECEIVABLE' ? registrationFees.map((f) => f.snapshot)
+        : input.qftOtherFees.length > 0 ? input.qftOtherFees : input.legacyOtherFees;
 
       // Inspect AUDIT_GATE rule
       const gates = await loadContractAuditGates(tx, tenant.companyId);
@@ -2216,7 +2270,7 @@ export class ContractService {
           depositMoney: input.depositMoney,
           paymentMethodCode: input.paymentMethodCode,
           freeRentDays: input.freeRentDays,
-          otherExpensesSnapshot: (input.qftOtherFees.length > 0 ? input.qftOtherFees : input.legacyOtherFees) as Prisma.InputJsonValue,
+          otherExpensesSnapshot: feeSnapshot as Prisma.InputJsonValue,
           refundAccountSnapshot: input.refundBank
             ? ({
                 accountName: input.refundBank.transferAccounts ?? null,
@@ -2305,12 +2359,16 @@ export class ContractService {
 
       let stages: RentStagePreview[];
       let depositBill: QftDepositBill | null = null;
-      if (input.rentStages && input.rentStages.length > 0) {
+      if (feeSchedule) {
+        stages = feeSchedule.stages;
+        depositBill = feeSchedule.preview.depositBill;
+      } else if (input.rentStages && input.rentStages.length > 0) {
         stages = input.rentStages;
       } else if (input.isQftPayload) {
         const preview = previewQftTenantSchedule(
           {
             ...rawInput,
+            ...(input.rentType === 'TENANT_RECEIVABLE' ? { otherFees: [] } : {}),
             leaseStarttime: input.contractStart,
             leaseEndtime: preSign.effectiveContractEnd,
             limitYear: preSign.effectiveLimitYear,
@@ -2402,7 +2460,10 @@ export class ContractService {
         // 合同押金已在押金单；这里只放其他押金（待采集，仍并入第 1 期）。
         depositAmount: sumOtherDeposits(input.otherDeposits),
         depositBill,
-        otherFees: input.legacyOtherFees,
+        stageFees: feeSchedule?.stageFees,
+        otherFees: feeSchedule ? undefined : input.rentType === 'TENANT_RECEIVABLE'
+          ? registrationFees.flatMap(({ snapshot }) => 'amount' in snapshot ? [snapshot] : [])
+          : input.legacyOtherFees,
         earnestDeduction,
         couponAmount: input.couponAmount,
         generateAllStageBills: input.generateAllStageBills,

@@ -391,13 +391,28 @@ function assertTenantIdentityTypeCode(value: unknown, fieldLabel: string): strin
   return parsed.data;
 }
 
-export function normalizeTenantCreateInput(raw: Record<string, unknown>): NormalizedTenantInput {
-  const isQftPayload =
-    raw.leaseStarttime !== undefined ||
+export function isQftTenantCreatePayload(raw: Record<string, unknown>) {
+  return raw.leaseStarttime !== undefined ||
     raw.leasePrice !== undefined ||
     raw.name !== undefined ||
     raw.tenantNature !== undefined ||
     raw.registrationType !== undefined;
+}
+
+export function normalizeTenantOtherDeposits(value: unknown): NormalizedTenantInput['otherDeposits'] {
+  const rows = Array.isArray(value) ? value as Array<Record<string, unknown>> : [];
+  return rows.map((d) => ({
+    dicId: typeof d.dicId === 'string' ? d.dicId : null,
+    feeSubjectId: typeof d.feeSubjectId === 'string' ? d.feeSubjectId : null,
+    costName: String(d.costName ?? '其他押金'),
+    costMethod: Number(d.costMethod ?? 1),
+    costMoney: assertNonNegativeMoney(d.costMoney ?? '0', 'otherDeposits[].costMoney'),
+    remark: typeof d.remark === 'string' ? d.remark : null,
+  }));
+}
+
+export function normalizeTenantCreateInput(raw: Record<string, unknown>): NormalizedTenantInput {
+  const isQftPayload = isQftTenantCreatePayload(raw);
 
   const rentType = raw.rentType === 'LANDLORD_PAYABLE' ? 'LANDLORD_PAYABLE' : 'TENANT_RECEIVABLE';
   const businessType = raw.businessType as BizType;
@@ -484,17 +499,7 @@ export function normalizeTenantCreateInput(raw: Record<string, unknown>): Normal
     }
   }
 
-  const rawOtherDeposits = Array.isArray(raw.otherDeposits)
-    ? (raw.otherDeposits as Array<Record<string, unknown>>)
-    : [];
-  const otherDeposits: NormalizedTenantInput['otherDeposits'] = rawOtherDeposits.map((d) => ({
-    dicId: typeof d.dicId === 'string' ? d.dicId : null,
-    feeSubjectId: typeof d.feeSubjectId === 'string' ? d.feeSubjectId : null,
-    costName: String(d.costName ?? '其他押金'),
-    costMethod: Number(d.costMethod ?? 1),
-    costMoney: assertNonNegativeMoney(d.costMoney ?? '0', 'otherDeposits[].costMoney'),
-    remark: typeof d.remark === 'string' ? d.remark : null,
-  }));
+  const otherDeposits = normalizeTenantOtherDeposits(raw.otherDeposits);
 
   const rawStages = Array.isArray(raw.rentStages ?? raw.incomeList)
     ? ((raw.rentStages ?? raw.incomeList) as Array<Record<string, unknown>>)
@@ -1028,6 +1033,7 @@ export function previewQftTenantSchedule(
   raw: Record<string, unknown>,
   earnestDeduction: string,
   insideAreaSqm: string | null,
+  requireFullTerm = false,
 ) {
   const leaseStarttime = String(raw.leaseStarttime ?? raw.contractStart ?? '').trim();
   const leaseEndtime = String(raw.leaseEndtime ?? raw.contractEnd ?? '').trim();
@@ -1105,7 +1111,7 @@ export function previewQftTenantSchedule(
       irregularPayList,
     };
 
-    result = previewTenantReceivableBillsQft(previewInput);
+    result = previewTenantReceivableBillsQft(previewInput, requireFullTerm);
   } catch (err) {
     if (err instanceof DomainHttpException) throw err;
     throw new DomainHttpException(
