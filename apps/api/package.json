@@ -20,6 +20,7 @@
     "@nestjs/core": "^11.0.1",
     "@nestjs/platform-fastify": "^11.0.1",
     "@prisma/client": "^6.19.3",
+    "@unicode/unicode-17.0.0": "^1.6.17",
     "decimal.js": "^10.4.3",
     "dotenv": "^16.4.7",
     "fastify": "^5.1.0",

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
+import commonCaseFolding from '@unicode/unicode-17.0.0/Case_Folding/C/symbols';
+import fullCaseFolding from '@unicode/unicode-17.0.0/Case_Folding/F/symbols';
 import { AUTH_CODES, ERROR_CODES, normalizeCoreField3BizMatrix, workOrderTradeDateSchema, type CoreBizType } from '@mengine/contracts';
 import { Prisma, type RepairWorkOrder } from '@mengine/database';
 import {
@@ -74,6 +76,11 @@ function toShanghaiDateStr(d: Date): string {
 
 function parseShanghaiBoundary(dateStr: string, hhmm: string): Date {
   return new Date(`${dateStr}T${hhmm}:00+08:00`);
+}
+
+function foldCheckoutName(name: string): string {
+  // Unicode 默认完整折叠使用 C 和 F 映射；没有映射的码点保持原样。
+  return Array.from(name.trim(), (char) => fullCaseFolding.get(char) ?? commonCaseFolding.get(char) ?? char).join('');
 }
 
 export interface AttendanceRulePolicy {
@@ -2560,7 +2567,8 @@ export class OperationsService {
         const name = r.contract.counterpartyNameSnapshot;
         const hideName = name.trim() !== '' && !resolveTenantNameVisible(actor, tenant, r.room);
         const tenantName = hideName ? maskPersonName(name) : name;
-        const hideRefundName = hideName && r.refundAccountName?.trim().toLowerCase() === name.trim().toLowerCase();
+        const hideRefundName = hideName && r.refundAccountName != null
+          && foldCheckoutName(r.refundAccountName) === foldCheckoutName(name);
         return {
           id: r.id,
           contractId: r.contractId,
