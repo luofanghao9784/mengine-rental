@@ -1,12 +1,53 @@
 // 由 run-ui-check.sh 在测试机应用目录内通过 stdin 执行。
-import { createRuntimePrismaClient, runInTenantTx } from '@mengine/database';
+import { pathToFileURL } from 'node:url';
 
 const companyId = '11111111-1111-4111-8111-111111111111';
 const storeId = '11111111-0002-4000-8000-000000000001';
 const idOnly = { id: true };
 let cleanupTargets;
 
-async function cleanup(tx, { prefix, housingIds }) {
+class FixtureQuotaError extends Error {}
+
+// housingIds 只取自已核验的本轮房源；房间可能已删除，归还数以追加式配额流水为准。
+export async function releaseFixtureRoomQuota(tx, housingIds) {
+  if (housingIds.length === 0) return 0;
+  const quotaType = 'ROOM_COUNT';
+  const bizRefType = 'Housing';
+  const netByHousing = () => tx.tenantQuotaTransaction.groupBy({
+    by: ['bizRefId'],
+    where: { companyId, quotaType, bizRefType, bizRefId: { in: housingIds } },
+    _sum: { delta: true },
+  });
+  // 先读台账版本；从读净额到写台账期间若有其他配额写入，版本冲突会回滚整个清理事务。
+  let ledger = await tx.tenantQuotaLedger.findUnique({
+    where: { companyId_quotaType: { companyId, quotaType } },
+  });
+  let released = 0;
+  for (const { bizRefId, _sum } of await netByHousing()) {
+    if (_sum.delta >= 0) continue;
+    if (!ledger) throw new FixtureQuotaError(`找不到房源 ${bizRefId} 的房间配额台账`);
+    const delta = -_sum.delta;
+    ledger = await tx.tenantQuotaLedger.update({
+      where: { id: ledger.id, version: ledger.version },
+      data: { usedAmount: Math.max(0, ledger.usedAmount - delta), version: { increment: 1 } },
+    });
+    await tx.tenantQuotaTransaction.create({
+      data: {
+        companyId, ledgerId: ledger.id, quotaType, delta,
+        balanceAfter: ledger.totalPurchased - ledger.usedAmount - ledger.reservedAmount,
+        bizRefType, bizRefId, operatorMemberId: null, remark: `点检夹具清理释放 ${delta} 间配额`,
+      },
+    });
+    released += delta;
+  }
+  const residue = (await netByHousing()).filter(({ _sum }) => _sum.delta !== 0);
+  if (residue.length) {
+    throw new FixtureQuotaError(`房间配额流水未归零的房源 ID：${residue.map(({ bizRefId }) => bizRefId).join(', ')}`);
+  }
+  return released;
+}
+
+export async function cleanup(tx, { prefix, housingIds }) {
   const housings = await tx.housing.findMany({
     where: { companyId, OR: [{ id: { in: housingIds } }, { doorNumber: { startsWith: prefix } }, { houseCode: { startsWith: prefix } }] },
     select: { id: true, storeId: true, doorNumber: true, houseCode: true },
@@ -85,7 +126,8 @@ async function cleanup(tx, { prefix, housingIds }) {
     tx.approvalInstance.count({ where: { id: { in: approvals } } }),
   ]);
   if (remaining.some(Boolean)) throw new Error('FixtureResidue');
-  return { audits };
+  const released = await releaseFixtureRoomQuota(tx, houses);
+  return { audits, released };
 }
 
 async function main() {
@@ -94,6 +136,7 @@ async function main() {
     !state.housingIds.every((id) => /^[a-f0-9-]{36}$/.test(id))) {
     throw new Error('InvalidFixtureState');
   }
+  const { createRuntimePrismaClient, runInTenantTx } = await import('@mengine/database');
   const db = createRuntimePrismaClient();
   try {
     if (process.env.CHECK_MODE === 'preflight') {
@@ -103,7 +146,7 @@ async function main() {
     } else if (process.env.CHECK_MODE === 'clean') {
       const result = await runInTenantTx(db, companyId, (tx) => cleanup(tx, state));
       if (!result) throw new Error('FixtureGuardRejected');
-      console.log(`点检清理 PASS：房源 ${cleanupTargets.houses.length}、房间 ${cleanupTargets.rooms.length}、合同 ${cleanupTargets.contractIds.length}、账单 ${cleanupTargets.bills.length}、流水 ${cleanupTargets.flows.length}、申请 ${cleanupTargets.requests.length}、审批 ${cleanupTargets.approvals.length}；残留 0；保留追加式财务审计 ${result.audits} 条。`);
+      console.log(`点检清理 PASS：房源 ${cleanupTargets.houses.length}、房间 ${cleanupTargets.rooms.length}、合同 ${cleanupTargets.contractIds.length}、账单 ${cleanupTargets.bills.length}、流水 ${cleanupTargets.flows.length}、申请 ${cleanupTargets.requests.length}、审批 ${cleanupTargets.approvals.length}；残留 0；归还 ${result.released} 间配额，本轮房源逐笔净占用为 0；保留追加式财务审计 ${result.audits} 条。`);
     } else {
       throw new Error('InvalidCleanupMode');
     }
@@ -112,9 +155,11 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  // 不把 Prisma 的连接串、查询参数或原始异常带回执行机。
-  console.error('远端清理失败：', [error.name, error.code].filter(Boolean).join(' '));
-  if (cleanupTargets) console.error('可能残留的夹具 ID：', JSON.stringify(cleanupTargets));
-  process.exitCode = 1;
-});
+if (process.argv[1] === '-' || (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)) {
+  main().catch((error) => {
+    // 不把 Prisma 的连接串、查询参数或原始异常带回执行机。
+    console.error('远端清理失败：', error instanceof FixtureQuotaError ? error.message : [error.name, error.code].filter(Boolean).join(' '));
+    if (cleanupTargets) console.error('可能残留的夹具 ID：', JSON.stringify(cleanupTargets));
+    process.exitCode = 1;
+  });
+}
