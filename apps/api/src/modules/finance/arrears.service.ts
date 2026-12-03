@@ -14,6 +14,7 @@ import {
   resolveArrearsRepaymentStatus,
   resolveBillAmountVisible,
   resolveFieldVisible,
+  shanghaiContractToday,
   sumUnpaidArrearsDebt,
   toMoneyStr,
   type FieldRedactionActor,
@@ -24,6 +25,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
+import { carriedBillItemWhere, lastCarriedBillReceipt } from './bill-balance';
 
 const ARREARS_FIELD_PENDING = '-';
 /** 与合同列表导出一致：无电话权限时全遮蔽（非 maskPhone 二次掩码）。 */
@@ -44,7 +46,7 @@ type ArrearsBillDb = Prisma.FinanceBillGetPayload<{
     salesman: { select: { displayName: true } };
     contract: { select: { counterpartyPhoneMasked: true } };
     items: { include: { feeSubject: { select: { subjectName: true } } } };
-    flowAllocations: { include: { flow: { select: { transactionAt: true } } } };
+    flowAllocations: { select: typeof lastCarriedBillReceipt.select };
   };
 }>;
 
@@ -61,27 +63,11 @@ function coreBizType(value: string | null | undefined): CoreBizType {
   return 'WHOLE';
 }
 
-function calendarDayInShanghai(value: Date): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(value);
-}
-
 function settledAfterOverdue(bill: ArrearsBillDb): boolean {
   if (bill.billStatus !== 'SETTLED') return false;
-  if (bill.flowAllocations.length === 0) return bill.isOverdue || bill.overdueDays > 0;
-  let lastAt: Date | null = null;
-  for (const alloc of bill.flowAllocations) {
-    const at = alloc.flow.transactionAt;
-    if (!lastAt || at > lastAt) lastAt = at;
-  }
+  const lastAt = bill.flowAllocations[0]?.flow.transactionAt;
   if (!lastAt) return bill.isOverdue || bill.overdueDays > 0;
-  const tradeDay = bill.tradeDate.toISOString().slice(0, 10);
-  const lastDay = calendarDayInShanghai(lastAt);
-  return lastDay > tradeDay;
+  return shanghaiContractToday(lastAt) > bill.tradeDate;
 }
 
 async function loadArrearsRedactionActor(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<FieldRedactionActor> {
@@ -317,7 +303,12 @@ export class ArrearsService {
     salesman: { select: { displayName: true } },
     contract: { select: { counterpartyPhoneMasked: true } },
     items: { include: { feeSubject: { select: { subjectName: true } } } },
-    flowAllocations: { include: { flow: { select: { transactionAt: true } } } },
+    flowAllocations: {
+      ...lastCarriedBillReceipt,
+      // 普通账单沿用原分摊范围；结转原单与改期结清共用有效流水口径。
+      where: { OR: [lastCarriedBillReceipt.where, { bill: { items: { none: carriedBillItemWhere } } }] },
+      take: 1,
+    },
   } satisfies Prisma.FinanceBillInclude;
 
   async listArrearsRecords(tenant: TenantContext, query: ArrearsRecordsQuery) {

@@ -17,6 +17,7 @@ import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
 import { defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
+import { carriedBillItemWhere } from '../finance/bill-balance';
 import { IotGatewayRegistry } from './iot-gateway.adapter';
 
 type NotifyRole = 'BUTLER' | 'IN_SALESMAN' | 'OUT_SALESMAN';
@@ -1806,6 +1807,8 @@ export class IotService {
           roomId: { not: null },
           billStatus: { in: ['PENDING', 'OVERDUE', 'PARTIAL'] },
           isOverdue: true,
+          // 已退租客的结转原单可能因红冲恢复逾期，不能据此给该房间拉闸。
+          NOT: { contract: { contractStatus: 'SETTLED_CLOSED' }, items: { some: carriedBillItemWhere } },
         },
         select: { roomId: true, overdueDays: true, billCode: true },
       });

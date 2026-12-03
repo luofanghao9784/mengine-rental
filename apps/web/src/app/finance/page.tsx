@@ -204,6 +204,7 @@ interface BillRow {
 }
 
 interface BillDetail extends BillRow {
+  originalReceivableAmount?: string;
   store?: { storeName?: string | null } | null;
   housing?: { houseCode?: string | null; community?: { name?: string | null; areaName?: string | null } | null } | null;
   salesman?: { displayName?: string | null } | null;
@@ -217,6 +218,7 @@ interface BillDetail extends BillRow {
     remark?: string | null;
     itemTradeDate?: string;
     amount: string;
+    outstandingAmount?: string;
     realAmount: string;
     couponMoney: string;
     earnestMoney: string;
@@ -3089,10 +3091,7 @@ function FinanceContent() {
           {billDetail && (
             <div className="space-y-4 text-[12.5px]">
               {(() => {
-                const billFullyReceived =
-                  !isMoneyRedacted(billDetail.realAmount) &&
-                  !isMoneyRedacted(billDetail.receivableAmount) &&
-                  Number(billDetail.realAmount) >= Number(billDetail.receivableAmount);
+                const billHasNoDebt = !isMoneyRedacted(billDetail.debtAmount) && Number(billDetail.debtAmount) === 0;
                 return (
                   <>
               {/* 基本信息 */}
@@ -3134,7 +3133,7 @@ function FinanceContent() {
                   <div>
                     <span className="text-[#647189]">应收金额：</span>
                     <strong className="font-mono text-[#191b2e]">
-                      {signedBillMoney(billDetail.tradeDirection, billDetail.receivableAmount)}
+                      {signedBillMoney(billDetail.tradeDirection, billDetail.originalReceivableAmount ?? billDetail.receivableAmount)}
                     </strong>
                   </div>
                   <div>
@@ -3193,7 +3192,7 @@ function FinanceContent() {
                             </td>
                             <td className="font-mono font-semibold text-[#191b2e]">¥{it.amount}</td>
                             <td className="font-mono text-[#475569]">
-                              {`(实收${it.realAmount} 待收${billFullyReceived ? '0.00' : billItemOutstanding(it, billDetailItemsAlreadyNet)})`}
+                              {`(实收${it.realAmount} 待收${it.outstandingAmount ?? (billHasNoDebt ? '0.00' : billItemOutstanding(it, billDetailItemsAlreadyNet))})`}
                             </td>
                             <td className="font-mono text-[#647189]">
                               应收款日【{it.itemTradeDate || billDetail.tradeDate}】

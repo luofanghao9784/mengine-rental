@@ -123,7 +123,7 @@ export class GovernanceService {
   constructor(private readonly prisma: TenantPrismaService) {}
 
   /**
-   * 审批快照内部保留真实金额；列表与详情两个读取出口按工单金额权限投影，
+   * 退房试算基线仅供服务端校验。列表与详情按工单金额权限投影工单审批快照，
    * 避免只有审批查看权、没有财务账单查看权的员工读到精确费用。
    */
   private projectApprovalPayloadSnapshot(
@@ -131,10 +131,20 @@ export class GovernanceService {
     bizScene: string,
     payloadSnapshot: Prisma.JsonValue | null,
   ): Prisma.JsonValue | null {
-    if (bizScene !== 'REPAIR_CREDIT_POST' || workOrderMoneyVisible(tenant) || payloadSnapshot === null) {
+    if (payloadSnapshot === null || typeof payloadSnapshot !== 'object' || Array.isArray(payloadSnapshot)) {
       return payloadSnapshot;
     }
-    if (typeof payloadSnapshot !== 'object' || Array.isArray(payloadSnapshot)) return payloadSnapshot;
+    if (bizScene === 'TENANT_CHECKOUT') {
+      // 审批列表和详情只展示业务快照，内部试算基线和结转指纹不属于业务字段。
+      const snapshot = { ...payloadSnapshot };
+      delete snapshot.legacyTenantBillLineKeys;
+      delete snapshot.debtTransferHash;
+      delete snapshot.tenantV2RefundBaseline;
+      return snapshot;
+    }
+    if (bizScene !== 'REPAIR_CREDIT_POST' || workOrderMoneyVisible(tenant)) {
+      return payloadSnapshot;
+    }
     const snapshot = { ...(payloadSnapshot as Record<string, unknown>) };
     if ('collectCost' in snapshot) snapshot.collectCost = REDACTED_MONEY;
     if ('partsCost' in snapshot) snapshot.partsCost = REDACTED_MONEY;
@@ -432,6 +442,8 @@ export class GovernanceService {
           );
           if (isCurrentCheckout && nextStatus === 'APPROVED') {
             const frozen = snap.tenantV2Settlement as FinalizeCheckoutParams['frozenTenantV2Settlement'] | undefined;
+            const preview = snap.preview as { unpaidBillsTotal?: unknown } | undefined;
+            const legacyTenant = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION;
             await finalizeCheckoutInTx(tx, tenant.companyId, tenant.memberId, tenant.requestId, {
               contractId: a.bizEntityId,
               actualCheckoutDate: String(snap.actualCheckoutDate || new Date().toISOString().slice(0, 10)),
@@ -459,6 +471,12 @@ export class GovernanceService {
                 : undefined,
               checkoutRemark: snap.checkoutRemark != null ? String(snap.checkoutRemark) : undefined,
               frozenTenantV2Settlement: frozen,
+              frozenTenantV2RefundBaseline: typeof snap.tenantV2RefundBaseline === 'string' ? snap.tenantV2RefundBaseline : undefined,
+              frozenDebtTransferHash: typeof snap.debtTransferHash === 'string' ? snap.debtTransferHash : undefined,
+              frozenUnpaidBillsTotal: typeof preview?.unpaidBillsTotal === 'string' ? preview.unpaidBillsTotal : undefined,
+              ...(legacyTenant ? {
+                frozenLegacyTenantBillLineKeys: typeof snap.legacyTenantBillLineKeys === 'string' ? snap.legacyTenantBillLineKeys : null,
+              } : {}),
             });
           } else if (isCurrentCheckout && nextStatus === 'REJECTED') {
             const previousStatus = ContractStatusSchema.safeParse(snap.previousContractStatus);

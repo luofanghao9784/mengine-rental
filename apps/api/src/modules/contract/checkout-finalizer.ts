@@ -6,6 +6,7 @@ import {
   addMoney,
   calculateCheckoutPreview,
   encryptPii,
+  hmacBlindIndex,
   maskBankAccount,
   NEW_CONTRACT_LIFECYCLE_VERSION,
   redactMoney,
@@ -14,13 +15,20 @@ import {
   toDecimal,
   toMoneyStr,
   type CheckoutAdjustmentItem,
+  type CheckoutPreviewResult,
   type FieldRedactionActor,
   type FieldRedactionSelfMatch,
+  type TenantCheckoutSettlementResult,
 } from '@mengine/domain-rules';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
+import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
+import { billItemAmountsAlreadyNet, billItemSettlementAmount } from '../finance/bill-item-balance';
+import { sortBillItemsForSettlement } from '../finance/finance-settlement-order';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
+import { hashCheckoutDebtTransfers, planTenantCheckoutDebtTransfers, tenantCheckoutDebtLineTotal } from './tenant-checkout-context';
 import {
+  assertFrozenTenantV2CheckoutCurrent,
   createTenantV2CheckoutSettlementBill,
   resolveTenantV2CheckoutSettlement,
   type TenantCheckoutRuntimeParams,
@@ -57,7 +65,12 @@ export interface FinalizeCheckoutParams {
   previewBillLineKeys?: string;
   checkoutRemark?: string | null;
   /** 审批通过时优先用提交瞬间冻结的结算结果，避免缺参重算导致金额漂移 */
-  frozenTenantV2Settlement?: import('@mengine/domain-rules').TenantCheckoutSettlementResult;
+  frozenTenantV2Settlement?: TenantCheckoutSettlementResult;
+  frozenTenantV2RefundBaseline?: string;
+  frozenDebtTransferHash?: string;
+  frozenUnpaidBillsTotal?: string;
+  /** undefined 为直接退房；null 为无法核对基线的历史审批。 */
+  frozenLegacyTenantBillLineKeys?: string | null;
 }
 
 /**
@@ -85,8 +98,11 @@ export async function computeAccruedUnpaidBills(
       billTerm: true,
       sourceType: true,
       tradeDirection: true,
+      billStatus: true,
       receivableAmount: true,
+      realAmount: true,
       debtAmount: true,
+      version: true,
       tradeDate: true,
       items: {
         select: {
@@ -99,7 +115,7 @@ export async function computeAccruedUnpaidBills(
         },
       },
     },
-    orderBy: { tradeDate: 'asc' },
+    orderBy: [{ tradeDate: 'asc' }, { id: 'asc' }],
   });
 }
 
@@ -187,6 +203,104 @@ export function computeCheckoutDebtSum(unpaidBills: ReadonlyArray<CheckoutDebtBi
       : toDecimal(bill.debtAmount);
     return debt.gt(0) ? addMoney(total, debt) : total;
   }, '0.00');
+}
+
+type AccruedUnpaidBill = Awaited<ReturnType<typeof computeAccruedUnpaidBills>>[number];
+
+async function applyTenantCheckoutDebtTransfer(
+  tx: Prisma.TransactionClient,
+  transfer: { bill: AccruedUnpaidBill; amount: string },
+  audit: { companyId: string; actorMemberId: string; requestId?: string; contractId: string; settlementBillId: string | null },
+) {
+  const { bill, amount } = transfer;
+  const nextDebt = bill.debtAmount.minus(amount);
+  const fullyTransferred = nextDebt.isZero();
+  const nextStatus = fullyTransferred ? 'SETTLED' : bill.billStatus;
+  const nextReceivable = bill.receivableAmount.minus(amount);
+  const arrearsCarryItems: Array<{ id: string; before: string; after: string }> = [];
+  // 单头只留原单应继续核销的本金，明细单独记录结转额，保留历史应收、实收和抵扣。
+  const items = await tx.financeBillItem.findMany({ where: { billId: bill.id } });
+  const amountsAlreadyNet = billItemAmountsAlreadyNet({ receivableAmount: bill.receivableAmount, items });
+  let remaining = toDecimal(amount);
+  for (const item of sortBillItemsForSettlement({ tradeDirection: bill.tradeDirection, items })) {
+    if (remaining.isZero()) break;
+    if (item.tradeDirection !== bill.tradeDirection) continue;
+    const outstanding = billItemSettlementAmount(item, amountsAlreadyNet).minus(item.realAmount);
+    if (outstanding.lte(0)) continue;
+    const reduction = remaining.lt(outstanding) ? remaining : outstanding;
+    const after = addMoney(item.arrearsCarryMoney, reduction);
+    await tx.financeBillItem.update({ where: { id: item.id }, data: { arrearsCarryMoney: after } });
+    arrearsCarryItems.push({ id: item.id, before: toMoneyStr(item.arrearsCarryMoney), after });
+    remaining = remaining.minus(reduction);
+  }
+  // 没有明细的历史账单仍可全额结转，由单头和审计保留变更金额。
+  if (remaining.gt(0) && !(fullyTransferred && items.length === 0)) {
+    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '原账单剩余明细不足以结转欠款，请核对后重新办理退房');
+  }
+  await updateBillBalance(tx, bill, {
+    billStatus: nextStatus,
+    debtAmount: toMoneyStr(nextDebt),
+    receivableAmount: toMoneyStr(nextReceivable),
+    ...(fullyTransferred ? { isOverdue: false, overdueDays: 0 } : {}),
+  });
+  await appendAuditLog(tx, {
+    companyId: audit.companyId,
+    actorMemberId: audit.actorMemberId,
+    requestId: audit.requestId,
+    entityType: 'FinanceBill',
+    entityId: bill.id,
+    actionCode: 'BILL_DEBT_MERGED_INTO_CHECKOUT',
+    deltaAmount: toMoneyStr(toDecimal(amount).negated()),
+    beforeState: {
+      billStatus: bill.billStatus,
+      receivableAmount: toMoneyStr(bill.receivableAmount),
+      debtAmount: toMoneyStr(bill.debtAmount),
+      realAmount: toMoneyStr(bill.realAmount),
+    },
+    afterState: {
+      contractId: audit.contractId,
+      settlementBillId: audit.settlementBillId,
+      billStatus: nextStatus,
+      receivableAmount: toMoneyStr(nextReceivable),
+      debtAmount: toMoneyStr(nextDebt),
+      realAmount: toMoneyStr(bill.realAmount),
+      arrearsCarryItems,
+    },
+  });
+}
+
+export function legacyTenantCheckoutBillLineKeys(
+  contractId: string,
+  actualCheckoutDate: string,
+  unpaidBills: ReadonlyArray<Pick<CheckoutDebtBillInput, 'tradeDirection' | 'debtAmount'> & { id: string; version: number }>,
+  preview: CheckoutPreviewResult,
+): string {
+  // 旧版没有可回传的系统行。在同一个查询参数里传不透明基线，避免暴露受限金额。
+  const billKeys = unpaidBills
+    .filter((bill) => bill.tradeDirection === 'RECEIVABLE')
+    .map((bill) => `${bill.id}:${bill.version}:${toMoneyStr(bill.debtAmount)}`)
+    .sort();
+  return hmacBlindIndex(JSON.stringify(['legacy-tenant-checkout', contractId, actualCheckoutDate, billKeys, preview]));
+}
+
+export function assertCheckoutApprovalBaseline(submitted: string | null | undefined, current: string): void {
+  if (submitted === current) return;
+  throw new DomainHttpException(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.CONFLICT,
+    '退房试算基线已变化或缺失，请重新试算并提交退房（须先驳回原审批）',
+  );
+}
+
+export function assertLegacyTenantCheckoutBaseline(
+  submitted: string | null | undefined,
+  current: string,
+  action: 'submit' | 'approve' = 'submit',
+): void {
+  if (action === 'approve') return assertCheckoutApprovalBaseline(submitted, current);
+  // 与 v2 一样兼容没有回传基线的旧 API 调用方。
+  if (submitted === current || submitted === undefined) return;
+  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '结算账单已变化，请重新试算后再提交退房');
 }
 
 /**
@@ -361,6 +475,12 @@ export async function finalizeCheckoutInTx(
   requestId: string | undefined,
   params: FinalizeCheckoutParams,
 ) {
+  // 房间添加欠费持有同一合同锁：先串行化，再读取欠款与核对冻结金额。
+  await tx.$queryRaw`
+    SELECT id FROM contract_treaties
+    WHERE id = ${params.contractId}::uuid AND rent_type = 'TENANT_RECEIVABLE' AND deleted_at IS NULL
+    FOR NO KEY UPDATE
+  `;
   const c = await tx.contractTreaty.findFirst({ where: { id: params.contractId, deletedAt: null } });
   if (!c) {
     throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Contract not found');
@@ -376,16 +496,29 @@ export async function finalizeCheckoutInTx(
     throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
   }
 
+  const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
+  if (isTenantV2) {
+    // 退款与结转都要在财务核销的余额锁内复核；包括尚未收款的未来账单和独立押金单。
+    const bills = await tx.financeBill.findMany({
+      where: { contractId: c.id, deletedAt: null },
+      select: { id: true },
+      orderBy: { id: 'asc' },
+    });
+    for (const { id } of bills) {
+      await lockBillBalance(tx, id);
+    }
+  }
+
   const checkoutDateCutoff = new Date(`${params.actualCheckoutDate}T23:59:59Z`);
   const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, params.actualCheckoutDate);
   const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
-  const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
   const runtimeParams = params as TenantCheckoutRuntimeParams;
-  let tenantV2Settlement = params.frozenTenantV2Settlement ?? null;
+  let tenantV2Settlement = isTenantV2 ? params.frozenTenantV2Settlement ?? null : null;
   let preview: ReturnType<typeof calculateCheckoutPreview>;
   if (isTenantV2 && tenantV2Settlement) {
     const depositHeld = await computeCheckoutDeposit(tx, c);
+    await assertFrozenTenantV2CheckoutCurrent(tx, c.id, runtimeParams, depositHeld, debtSum);
     preview = {
       depositHeld,
       proratedRentAmount: tenantV2Settlement.occupiedRentAmount,
@@ -395,7 +528,7 @@ export async function finalizeCheckoutInTx(
       netRefundOrCollect: tenantV2Settlement.netRefundOrCollect,
     };
   } else if (isTenantV2) {
-    const tenantV2Resolved = await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams);
+    const tenantV2Resolved = await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum);
     preview = tenantV2Resolved.preview;
     tenantV2Settlement = tenantV2Resolved.settlement;
   } else {
@@ -407,6 +540,33 @@ export async function finalizeCheckoutInTx(
       unpaidBillDebtSum: debtSum,
       extraAdjustments: params.adjustments,
     });
+    if (c.rentType === 'TENANT_RECEIVABLE') {
+      const approving = params.frozenLegacyTenantBillLineKeys !== undefined;
+      const submitted = approving ? params.frozenLegacyTenantBillLineKeys : params.previewBillLineKeys;
+      if (submitted !== undefined) {
+        // 摘要也绑定试算的各项金额，一致时才可按已确认金额落账。
+        const current = legacyTenantCheckoutBillLineKeys(c.id, params.actualCheckoutDate, unpaidBills, preview);
+        assertLegacyTenantCheckoutBaseline(submitted, current, approving ? 'approve' : 'submit');
+      }
+    }
+  }
+
+  const debtToTransfer = tenantV2Settlement ? tenantCheckoutDebtLineTotal(tenantV2Settlement) : toDecimal(debtSum);
+  const transfers = c.rentType === 'TENANT_RECEIVABLE' ? planTenantCheckoutDebtTransfers(unpaidBills, debtToTransfer) : [];
+  if (isTenantV2 && params.frozenTenantV2Settlement) {
+    // 旧待审单只有冻结的欠款总额，新单还可核对实际结转的账单与余额。
+    const debtChanged = params.frozenDebtTransferHash !== undefined
+      ? params.frozenDebtTransferHash !== hashCheckoutDebtTransfers(transfers)
+      : debtToTransfer.gt(0) && params.frozenUnpaidBillsTotal !== debtSum;
+    if (debtChanged) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '待审批期间欠款已变化，请驳回后重新试算并提交退房');
+    }
+  }
+  // v1 仍只锁结转的账单；与批量核销采用相同的锁顺序，锁前读到的余额由写回版本复核。
+  if (!isTenantV2) {
+    for (const billId of transfers.map(({ bill }) => bill.id).sort()) {
+      await lockBillBalance(tx, billId);
+    }
   }
 
   // Cancel un-due future cycle bills whose period has not yet begun after checkout date
@@ -426,12 +586,13 @@ export async function finalizeCheckoutInTx(
 
   const netDec = toDecimal(preview.netRefundOrCollect);
   const settlement = resolveCheckoutSettlementDirection(preview.netRefundOrCollect, c.rentType);
+  let settlementBillId: string | null = null;
   if (settlement.tradeDirection) {
     const direction = settlement.tradeDirection;
     const counterpartyType = c.rentType === 'TENANT_RECEIVABLE' ? 'TENANT' : 'LANDLORD';
     const absAmt = toMoneyStr(netDec.abs());
     if (isTenantV2 && tenantV2Settlement) {
-      await createTenantV2CheckoutSettlementBill(tx, {
+      const bill = await createTenantV2CheckoutSettlementBill(tx, {
         companyId,
         actorMemberId,
         contract: c,
@@ -440,6 +601,7 @@ export async function finalizeCheckoutInTx(
         tradeDirection: direction,
         absAmt,
       });
+      settlementBillId = bill.id;
     } else {
       const subj =
         (await tx.feeSubject.findFirst({ where: { groupCode: '121', subjectCode: 'deposit' } })) ??
@@ -471,6 +633,7 @@ export async function finalizeCheckoutInTx(
             salesmanMemberId: actorMemberId,
           },
         });
+        settlementBillId = bill.id;
         await tx.financeBillItem.create({
           data: {
             companyId,
@@ -487,6 +650,15 @@ export async function finalizeCheckoutInTx(
           },
         });
       }
+    }
+  }
+
+  // 净额为零时仍完成抵销，沿用不生成零金额结算单的口径。
+  if (settlementBillId || !settlement.tradeDirection) {
+    for (const transfer of transfers) {
+      await applyTenantCheckoutDebtTransfer(tx, transfer, {
+        companyId, actorMemberId, requestId, contractId: c.id, settlementBillId,
+      });
     }
   }
 

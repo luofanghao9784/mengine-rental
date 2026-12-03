@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { billPriceAdjustment } from '../src/modules/finance/bill-item-balance';
+import {
+  billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment,
+} from '../src/modules/finance/bill-item-balance';
 
 const refund = { id: 'deposit', tradeDirection: 'PAYABLE', amount: '10.00', realAmount: '0.00' } as const;
 const debt = { id: 'debt', tradeDirection: 'RECEIVABLE', amount: '90.00', realAmount: '0.00' } as const;
@@ -65,5 +67,54 @@ describe('退房单改价', () => {
       expect(billPriceAdjustment(other, '85.00', remark)).toStrictEqual({ id: refund.id, amount: '15.00', remark });
       expect(billPriceAdjustment(other, '85.00', '')).toStrictEqual({ id: refund.id, amount: '15.00' });
     }
+  });
+});
+
+describe('原租金单结转后的明细金额', () => {
+  it.each([
+    { amount: '90.00', alreadyNet: true },
+    { amount: '100.00', alreadyNet: false },
+  ])('明细原额 $amount 扣券 10 元、结转 60 元后只剩 30 元可分摊', ({ amount, alreadyNet }) => {
+    const item = { amount, couponMoney: '10.00', realAmount: '30.00', arrearsCarryMoney: '60.00' };
+    const items = [item, { amount: '1.25' }];
+    expect(billArrearsCarryAmount(items).toFixed(2)).toBe('60.00');
+    expect(billItemAmountsAlreadyNet({ receivableAmount: '31.25', items })).toBe(alreadyNet);
+    const settlementAmount = billItemSettlementAmount(item, alreadyNet);
+    expect(settlementAmount.minus(item.realAmount).toFixed(2)).toBe('0.00');
+    expect(settlementAmount.toFixed(2)).toBe('30.00');
+  });
+
+  it('有未结转余额的原单改价时，明细原额仍保留已结转部分', () => {
+    const original = {
+      ...bill, sourceType: 'CONTRACT_CYCLE', receivableAmount: '25.00',
+      items: [{ ...debt, amount: '100.00', arrearsCarryMoney: '75.00' }],
+    };
+    expect(billPriceAdjustment(original, '15.00')).toEqual({ id: debt.id, amount: '90.00' });
+  });
+
+  const carriedRent = { ...debt, id: 'rent', amount: '100.00', arrearsCarryMoney: '70.00' };
+  const cardDeposit = { ...debt, id: 'card-deposit', amount: '20.00' };
+  const reopenedBill = {
+    ...bill, sourceType: 'CONTRACT_CYCLE', receivableAmount: '50.00', items: [carriedRent, cardDeposit],
+  };
+
+  it('测试-勿用：降价 40 元先扣完首行待收，再扣下一行，结转 70 元不动', () => {
+    expect(billPriceAdjustment(reopenedBill, '10.00')).toEqual({
+      id: carriedRent.id, amount: '70.00', additionalAdjustments: [{ id: cardDeposit.id, amount: '10.00' }],
+    });
+    expect(billPriceAdjustment({ ...reopenedBill, items: [cardDeposit, carriedRent] }, '10.00')).toEqual({
+      id: cardDeposit.id, amount: '0.00', additionalAdjustments: [{ id: carriedRent.id, amount: '80.00' }],
+    });
+  });
+
+  it('测试-勿用：降价越过已无余额首行，优惠、结转和已核销金额均不可扣减', () => {
+    const partial = {
+      ...reopenedBill, realAmount: '30.00',
+      items: [{ ...carriedRent, amount: '110.00', couponMoney: '10.00', realAmount: '30.00' }, cardDeposit],
+    };
+    expect(billPriceAdjustment(partial, '30.00')).toEqual({ id: cardDeposit.id, amount: '0.00' });
+    expect(billPriceAdjustment(partial, '29.99')).toEqual({ error: '已结转原单的降价金额不能超过待收金额' });
+    expect(billPriceAdjustment({ ...partial, receivableAmount: '49.00' }, '30.00'))
+      .toEqual({ error: '已结转原单的明细待收与账单不一致，无法改价' });
   });
 });

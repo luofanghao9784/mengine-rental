@@ -900,8 +900,18 @@ describe('审核 6110377534 修复验证（#3 CRM签约可见性 & #4 单步原�
 });
 
 describe('#219 房源页「更多 → 退房」', () => {
-  const contractId = '测试-勿用-contract-checkout';
+  const roomA = {
+    id: '测试-勿用-room-a', roomNumber: '测试-勿用 A房',
+    activeContractId: '测试-勿用-contract-checkout', counterpartyNameSnapshot: '测试-勿用 租客',
+  };
+  const roomB = {
+    id: '测试-勿用-room-b', roomNumber: '测试-勿用 B房',
+    activeContractId: '测试-勿用-contract-checkout-b', counterpartyNameSnapshot: '测试-勿用 B房租客',
+  };
+  type CheckoutEntry = 'card' | 'list' | 'quick' | 'operation';
+  const contractId = roomA.activeContractId;
   const contractPath = `/api/v1/contracts/${contractId}`;
+  const contractBPath = `/api/v1/contracts/${roomB.activeContractId}`;
   const next = '下一步：核对退款账户';
   const confirm = '确认退房平账并释放房间';
   const date = '2032-01-01';
@@ -910,6 +920,11 @@ describe('#219 房源页「更多 → 退房」', () => {
   const isCheckoutPath = (path: string) => path === checkoutPath || path.startsWith(`${checkoutPath}?`);
   const keys = 'unpaid_debt,deposit';
   const checkoutWithKeys = `${checkoutPath}?previewBillLineKeys=unpaid_debt%2Cdeposit`;
+  const legacyPreview = {
+    contractId, depositHeld: '95.00', proratedRentAmount: '0.00', unpaidBillsTotal: '90.00',
+    netRefundOrCollect: '5.00', settlementDirection: 'PAY_TO_COUNTERPARTY', previewBillLineKeys: 'b'.repeat(64),
+  };
+  const refundDraft = ['测试-勿用 A房户名', '测试-勿用 A房开户行', '测试-勿用 0000000000000000'];
   const depositLine = (amount: string) => ({
     key: 'deposit', side: 'REFUND', feeName: '押金', amount, comment: '押金',
     periodLabel: null, manuallyEdited: false, level1Code: '121', level2Code: 'deposit',
@@ -950,44 +965,80 @@ describe('#219 房源页「更多 → 退房」', () => {
   const click = async (name: string) => {
     await act(async () => buttonByText(host, name).click());
   };
-  const trialCalls = () => mockState.apiRequest.mock.calls.filter(([path]) => path === `${contractPath}/checkout-preview`);
+  const trialCalls = (target = contractPath) =>
+    mockState.apiRequest.mock.calls.filter(([path]) => path === `${target}/checkout-preview`);
   const submitCalls = () => mockState.apiRequest.mock.calls.filter(([path]) => isCheckoutPath(path));
+
+  function refundInputs() {
+    const labels = Array.from(host.querySelectorAll('label'));
+    return ['收款人户名', '开户银行', '银行卡号 (密文归档)'].map((name) => {
+      const input = labels.find((label) => label.textContent === name)?.parentElement?.querySelector('input');
+      if (!input) throw new Error(`找不到输入框：${name}`);
+      return input;
+    });
+  }
+
+  async function fillRefundDraft() {
+    await act(async () => {
+      refundInputs().forEach((input, index) => setInputValue(input, refundDraft[index]!));
+    });
+  }
+
+  async function openRoomCheckout(room: typeof roomA, entry: CheckoutEntry) {
+    const target = entry === 'list'
+      ? host.querySelector(`[data-room-id="${room.id}"]`)?.closest('tr')
+      : Array.from(host.querySelectorAll('section[aria-label="房态图"] [role="button"]')).find(
+        (card) => card.textContent?.includes(room.roomNumber),
+      );
+    if (!target) throw new Error(`找不到房间：${room.roomNumber}`);
+
+    if (entry === 'quick') {
+      await act(async () => buttonByText(target, '退').click());
+    } else {
+      const more = entry === 'card'
+        ? target.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!
+        : buttonByText(target, entry === 'operation' ? '操作' : '更多');
+      await act(async () => more.click());
+      await click('退房');
+    }
+    await advance(400);
+    await advance();
+  }
 
   async function openCheckout(
     businessType: 'WHOLE' | 'JOINT',
     trial: ReturnType<typeof vi.fn>,
     submit: ReturnType<typeof vi.fn>,
-    entry: 'card' | 'list' = 'list',
+    entry: CheckoutEntry = 'list',
   ) {
-    const room = {
-      id: '测试-勿用-room', housingId: '测试-勿用-housing', storeId: 'store-a',
+    const targets = [roomA, roomB];
+    const rooms = targets.map((room) => ({
+      ...room, housingId: '测试-勿用-housing', storeId: 'store-a',
       communityName: '测试-勿用 小区', doorNumber: '测试-勿用 门牌', houseCode: '测试-勿用 房源',
-      roomNumber: '测试-勿用 房间', businessType, leaseState: entry === 'card' ? 'LEASED' : 'EXPIRED', pricingAmount: '100.00',
-      activeContractId: contractId, version: 1, availableActions: [], _fieldPermissions: {},
-    };
+      businessType, leaseState: entry === 'list' ? 'EXPIRED' : 'LEASED', pricingAmount: '100.00',
+      version: 1, availableActions: [], _fieldPermissions: {},
+    }));
     mockState.apiRequest.mockImplementation(async (path: string, init?: { body?: unknown }) => {
-      if (path.startsWith('/api/v1/rooms/statistics?')) return { data: { totalSuites: 1, totalRooms: 1, pillCounts: {} } };
-      if (path.startsWith('/api/v1/rooms?')) return { data: [room], meta: { pagination: { total: 1 } } };
-      if (path === contractPath) return { data: { id: contractId, version: 3, counterpartyNameSnapshot: '测试-勿用 租客' } };
+      if (path.startsWith('/api/v1/rooms/statistics?')) return { data: { totalSuites: 1, totalRooms: rooms.length, pillCounts: {} } };
+      if (path.startsWith('/api/v1/rooms?')) return { data: rooms, meta: { pagination: { total: rooms.length } } };
+      const target = targets.find((room) => path === `/api/v1/contracts/${room.activeContractId}`);
+      if (target) return { data: { id: target.activeContractId, version: 3, counterpartyNameSnapshot: target.counterpartyNameSnapshot } };
       if (path === `${contractPath}/checkout-preview`) return { data: await trial(init?.body) };
+      if (path === `${contractBPath}/checkout-preview`) return { data: { ...legacyPreview, contractId: roomB.activeContractId } };
       if (isCheckoutPath(path)) return { data: await submit() };
+      if (path.startsWith(`${contractBPath}/checkout?`)) return { data: { contractStatus: 'CHECKING_OUT' } };
       return { data: [] };
     });
     const RentPage = businessType === 'WHOLE' ? ExclusiveHouseRentPage : SharedHouseRentPage;
     await act(async () => root.render(<QueryClientProvider client={queryClient}><RentPage /></QueryClientProvider>));
     await advance();
-    if (entry === 'card') {
+    if (entry !== 'list') {
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="房态图"]')!.click());
-      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
-    } else {
-      await click('更多');
     }
-    await click('退房');
-    await advance(400);
-    await advance();
+    await openRoomCheckout(roomA, entry);
   }
 
-  it('整租 v2：提交核对过的两侧行和键；409 后回到试算，按新的应退金额再次核对', async () => {
+  it('整租 v2：提交核对过的两侧行和键；409 后按新金额核对并保留 A 房账户，提交后 B 房恢复默认', async () => {
     const trial = vi.fn()
       .mockReturnValueOnce({
         contractId, depositHeld: '95.00', proratedRentAmount: '0.00', unpaidBillsTotal: '100.00',
@@ -1007,6 +1058,8 @@ describe('#219 房源页「更多 → 退房」', () => {
     await openCheckout('WHOLE', trial, submit, 'card');
     expect(host.textContent).toContain('最终净退/应收 (含调整项)应收 ¥5.00');
     await click(next);
+    expect(refundInputs().map((input) => input.value)).toEqual(['', '中国工商银行', '']);
+    await fillRefundDraft();
 
     // 账户页即使发生后台试算更新，也必须提交用户核对过的旧快照，由服务端拒绝并要求重核。
     await act(async () => { await queryClient.refetchQueries({ queryKey: ['room-checkout-preview'] }); });
@@ -1017,6 +1070,7 @@ describe('#219 房源页「更多 → 退房」', () => {
     expect(submitCalls()).toEqual([[checkoutWithKeys, expect.objectContaining({
       method: 'POST', body: expect.objectContaining({
         actualCheckoutDate: date, version: 3, adjustments: [],
+        refundAccountName: refundDraft[0], refundBankName: refundDraft[1], refundAccountNo: refundDraft[2],
         settlementRefundLines: [depositLine('95.00')], settlementDeductLines: [debtLine('100.00')],
       }),
     })]]);
@@ -1027,25 +1081,201 @@ describe('#219 房源页「更多 → 退房」', () => {
 
     await click(next);
     expect(host.textContent).toContain('最终净退/应收 (含调整项)应退 ¥5.00');
+    expect(refundInputs().map((input) => input.value)).toEqual(refundDraft);
     await click(confirm);
     expect(submitCalls()).toHaveLength(2);
     expect(submitCalls()[1]).toEqual([checkoutWithKeys, expect.objectContaining({
       method: 'POST', body: expect.objectContaining({
         adjustments: [], settlementRefundLines: [depositLine('95.00')], settlementDeductLines: [debtLine('90.00')],
+        refundAccountName: refundDraft[0], refundBankName: refundDraft[1], refundAccountNo: refundDraft[2],
       }),
     })]);
+    expect(host.textContent).toContain('已提交退房审批单');
+    expect(host.textContent).not.toContain('步骤 2/2：确认退款银行账户');
+
+    await openRoomCheckout(roomB, 'card');
+    await click(next);
+    expect(refundInputs().map((input) => input.value)).toEqual(['', '中国工商银行', '']);
+    await click(confirm);
+    expect(mockState.apiRequest).toHaveBeenCalledWith(
+      `${contractBPath}/checkout?previewBillLineKeys=${legacyPreview.previewBillLineKeys}`,
+      expect.objectContaining({
+        method: 'POST', body: expect.objectContaining({
+          refundAccountName: roomB.counterpartyNameSnapshot, refundBankName: '中国工商银行', refundAccountNo: null,
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    { entry: 'card', nextEntry: 'quick', conflict: false },
+    { entry: 'list', nextEntry: 'list', conflict: true },
+  ] as const)('#249 合租：从 $entry 取消后再由 $nextEntry 打开 B 房，不沿用 A 房账户', async ({ entry, nextEntry, conflict }) => {
+    const message = '测试-勿用 结算账单已变化，请重新试算后再提交退房';
+    const submit = vi.fn().mockRejectedValueOnce(new ApiClientError(409, 'CONFLICT', message));
+    await openCheckout('JOINT', vi.fn().mockReturnValue(legacyPreview), submit, entry);
+    await click(next);
+    await fillRefundDraft();
+    expect(refundInputs().map((input) => input.value)).toEqual(refundDraft);
+
+    if (conflict) {
+      await click(confirm);
+      await advance();
+      expect(host.textContent).toContain(message);
+    } else {
+      await click('上一步');
+    }
+    expect(host.textContent).toContain('步骤 1/2：退房清算试算');
+    await click('取消');
+    expect(host.textContent).not.toContain('步骤 1/2：退房清算试算');
+
+    await openRoomCheckout(roomB, nextEntry);
+    await click(next);
+    expect(host.textContent).toContain(`步骤 2/2：确认退款银行账户 — 测试-勿用 房源 · ${roomB.roomNumber}`);
+    expect(refundInputs().map((input) => input.value)).toEqual(['', '中国工商银行', '']);
+  });
+
+  it.each([
+    { businessType: 'WHOLE', entry: 'card', nextEntry: 'card', finishA: 'submit' },
+    { businessType: 'JOINT', entry: 'card', nextEntry: 'quick', finishA: 'cancel' },
+    { businessType: 'JOINT', entry: 'list', nextEntry: 'list', finishA: 'cancel' },
+    { businessType: 'JOINT', entry: 'operation', nextEntry: 'operation', finishA: 'cancelApplication' },
+  ] as const)('#266 $businessType $entry → $nextEntry ($finishA)：B 房按默认日期试算并提交', async ({
+    businessType, entry, nextEntry, finishA,
+  }) => {
+    const editedDate = '2032-01-15';
+    const message = '测试-勿用 结算账单已变化，请重新试算后再提交退房';
+    const submit = vi.fn().mockResolvedValue({ contractStatus: 'CHECKING_OUT' });
+    if (finishA === 'submit') {
+      submit.mockRejectedValueOnce(new ApiClientError(409, 'CONFLICT', message));
+    }
+    const trial = vi.fn().mockReturnValue({
+      ...legacyPreview,
+      ...(finishA === 'cancelApplication' && {
+        latestWechatCheckout: {
+          id: '测试-勿用-checkout-application-a',
+          requestType: 'CHECKOUT',
+          expectedDate: editedDate,
+          reason: null,
+          refundAccountName: null,
+          refundBankName: null,
+          refundBranchName: null,
+          refundAccountMasked: null,
+        },
+      }),
+    });
+    const dateInput = () => {
+      const label = Array.from(host.querySelectorAll('label')).find((el) => el.textContent === '实际退房日');
+      const input = label?.parentElement?.querySelector('input[type="date"]');
+      if (!(input instanceof HTMLInputElement)) throw new Error('找不到实际退房日');
+      return input;
+    };
+    const previewRequest = (target: string, actualCheckoutDate: string) => [
+      `${target}/checkout-preview`,
+      expect.objectContaining({ method: 'POST', body: { actualCheckoutDate, adjustments: [] } }),
+    ];
+
+    await openCheckout(businessType, trial, submit, entry);
+    expect(dateInput().value).toBe(date);
+    if (finishA === 'cancelApplication') {
+      await click('带入申请信息');
+    } else {
+      await act(async () => setInputValue(dateInput(), editedDate));
+    }
+    await advance();
+    expect(dateInput().value).toBe(editedDate);
+    expect(trialCalls()).toEqual([previewRequest(contractPath, date), previewRequest(contractPath, editedDate)]);
+    await click(next);
+    if (finishA === 'submit') {
+      await click(confirm);
+      await advance();
+      expect(host.textContent).toContain(message);
+      expect(host.textContent).toContain('步骤 1/2：退房清算试算');
+      expect(dateInput().value).toBe(editedDate);
+      expect(trialCalls()).toEqual([
+        previewRequest(contractPath, date),
+        previewRequest(contractPath, editedDate),
+        previewRequest(contractPath, editedDate),
+      ]);
+      await click(next);
+      await click(confirm);
+      expect(submitCalls().map(([, init]) => init?.body?.actualCheckoutDate)).toEqual([editedDate, editedDate]);
+      expect(host.textContent).toContain('已提交退房审批单');
+    } else {
+      await click('上一步');
+      expect(dateInput().value).toBe(editedDate);
+      await click('取消');
+      expect(submitCalls()).toEqual([]);
+    }
+    expect(host.textContent).not.toContain('退房清算试算');
+    expect(host.textContent).not.toContain('确认退款银行账户');
+
+    // 提交场景跨 UTC 日再开 B，默认日期应按打开时计算。
+    const roomBDate = finishA === 'submit' ? '2032-01-02' : date;
+    vi.setSystemTime(new Date(`${roomBDate}T12:00:00Z`));
+    await openRoomCheckout(roomB, nextEntry);
+    expect(dateInput().value).toBe(roomBDate);
+    expect(trialCalls(contractBPath)).toEqual([previewRequest(contractBPath, roomBDate)]);
+    await click(next);
+    await click(confirm);
+    expect(mockState.apiRequest).toHaveBeenCalledWith(
+      `${contractBPath}/checkout?previewBillLineKeys=${legacyPreview.previewBillLineKeys}`,
+      expect.objectContaining({ method: 'POST', body: expect.objectContaining({ actualCheckoutDate: roomBDate }) }),
+    );
+  });
+
+  it.each([
+    { businessType: 'WHOLE', entry: 'list' },
+    { businessType: 'JOINT', entry: 'quick' },
+  ] as const)('#248 $businessType 旧版退房（$entry）：409 后重试算并回传新基线', async ({ businessType, entry }) => {
+    const stale = 'a'.repeat(64);
+    const fresh = 'b'.repeat(64);
+    const message = '结算账单已变化，请重新试算后再提交退房';
+    const trial = vi.fn()
+      .mockReturnValueOnce({
+        contractId, depositHeld: '95.00', proratedRentAmount: '0.00', unpaidBillsTotal: '100.00',
+        netRefundOrCollect: '-5.00', settlementDirection: 'COLLECT_FROM_COUNTERPARTY', previewBillLineKeys: stale,
+      })
+      .mockReturnValueOnce({
+        contractId, depositHeld: '95.00', proratedRentAmount: '0.00', unpaidBillsTotal: '90.00',
+        netRefundOrCollect: '5.00', settlementDirection: 'PAY_TO_COUNTERPARTY', previewBillLineKeys: fresh,
+      });
+    const submit = vi.fn().mockRejectedValueOnce(new ApiClientError(409, 'CONFLICT', message))
+      .mockResolvedValueOnce({ contractStatus: 'SETTLED_CLOSED' });
+    await openCheckout(businessType, trial, submit, entry);
+    expect(host.textContent).toContain('最终净退/应收 (含调整项)应收 ¥5.00');
+    await click(next);
+    await click(confirm);
+    await advance();
+    expect(trialCalls()).toHaveLength(2);
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).toContain('步骤 1/2：退房清算试算');
+    expect(host.textContent).toContain('最终净退/应收 (含调整项)应退 ¥5.00');
+    await click(next);
+    await click(confirm);
+    expect(submitCalls()).toEqual([stale, fresh].map((key) => [
+      `${checkoutPath}?previewBillLineKeys=${key}`,
+      expect.objectContaining({
+        method: 'POST', withIdempotency: true, body: {
+          actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: 3, adjustments: [],
+          refundAccountName: '测试-勿用 租客', refundBankName: '中国工商银行', refundAccountNo: null,
+        },
+      }),
+    ]));
   });
 
   it.each([
     { businessType: 'JOINT', lifecycleVersion: 2 },
     { businessType: 'WHOLE', lifecycleVersion: 1 },
   ] as const)('$businessType v$lifecycleVersion：清空 50 元扣款名称后，页面和确认请求都排除该行', async ({ businessType, lifecycleVersion }) => {
+    const legacyKey = 'a'.repeat(64);
     const trial = vi.fn(({ adjustments }: { adjustments: unknown[] }) => ({
       contractId, depositHeld: '100.00', proratedRentAmount: '0.00', unpaidBillsTotal: '90.00',
       netRefundOrCollect: adjustments.length ? '-40.00' : '10.00',
       settlementDirection: adjustments.length ? 'COLLECT_FROM_COUNTERPARTY' : 'PAY_TO_COUNTERPARTY',
+      previewBillLineKeys: lifecycleVersion === 2 ? keys : legacyKey,
       ...(lifecycleVersion === 2 && {
-        lifecycleVersion, previewBillLineKeys: keys,
+        lifecycleVersion,
         settlement: {
           refundLines: [depositLine('100.00')],
           deductLines: adjustments.length ? [debtLine('90.00'), adjustmentLine] : [debtLine('90.00')],
@@ -1079,7 +1309,7 @@ describe('#219 房源页「更多 → 退房」', () => {
     expect(host.textContent).toContain('最终净退/应收 (含调整项)应退 ¥10.00');
     await click(confirm);
     expect(submitCalls()).toEqual([[
-      lifecycleVersion === 2 ? checkoutWithKeys : checkoutPath,
+      lifecycleVersion === 2 ? checkoutWithKeys : `${checkoutPath}?previewBillLineKeys=${legacyKey}`,
       expect.objectContaining({
         method: 'POST', body: {
           actualCheckoutDate: date, checkoutTypeCode: 'normal_expire', version: 3, adjustments: [],
