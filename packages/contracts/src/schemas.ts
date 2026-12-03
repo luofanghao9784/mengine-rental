@@ -427,10 +427,14 @@ const rejectMaskedMoney = (value: string | undefined, path: (string | number)[],
   }
 };
 
+export const PriceUnitSchema = z.enum(['PER_MONTH', 'PER_SQM_MONTH', 'PER_HALF_MONTH', 'PER_DAY']);
+export type PriceUnit = z.infer<typeof PriceUnitSchema>;
+
 export const RenewContractRequestSchema = z
   .object({
     newContractEnd: dateStringSchema,
     newRentPrice: decimalMoneySchema,
+    priceUnit: PriceUnitSchema.optional(),
     newDepositMoney: decimalMoneySchema.optional(),
     paymentMethodCode: z.string().max(64).optional(),
     freeRentDays: z.number().int().min(0).default(0),
@@ -742,6 +746,7 @@ export const ExchangeContractRequestSchema = z.object({
   targetRoomId: uuidSchema,
   exchangeDate: dateStringSchema,
   newRentPrice: decimalMoneySchema,
+  priceUnit: PriceUnitSchema.optional(),
   newDepositMoney: decimalMoneySchema,
   paymentMethodCode: z.string().min(1).max(64).default('monthly'),
   mode: z.enum(['RE_SIGN', 'ORIGINAL_TERMS']).default('RE_SIGN'),
@@ -2085,8 +2090,6 @@ export const EscalationTypeInputSchema = z.union([
   EscalationTypeSchema,
   z.enum(['0', '1', '2', '3']),
 ]);
-export const PriceUnitSchema = z.enum(['PER_MONTH', 'PER_SQM_MONTH', 'PER_HALF_MONTH', 'PER_DAY']);
-
 export const PayOtherFeeRowSchema = z.object({
   dicId: z.string().max(64).nullable().optional(),
   feeSubjectId: uuidSchema.nullable().optional(),

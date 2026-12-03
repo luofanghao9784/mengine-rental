@@ -1,7 +1,10 @@
+import type { PriceUnit } from '@mengine/contracts';
+
 export type RoomActionContractSlice = {
   id: string;
   contractEnd: string;
   rentPrice: string;
+  priceUnit?: PriceUnit | null;
   depositMoney: string;
 };
 
@@ -19,6 +22,7 @@ export function addOneYearToContractEnd(isoDate: string): string {
 export function buildRenewFormFromContract(contract: RoomActionContractSlice): {
   newContractEnd: string;
   newRentPrice: string;
+  priceUnit: PriceUnit;
   newDepositMoney: string;
   paymentMethodCode: string;
   freeRentDays: number;
@@ -26,6 +30,7 @@ export function buildRenewFormFromContract(contract: RoomActionContractSlice): {
   return {
     newContractEnd: addOneYearToContractEnd(contract.contractEnd),
     newRentPrice: contract.rentPrice,
+    priceUnit: contract.priceUnit ?? 'PER_MONTH',
     newDepositMoney: contract.depositMoney,
     paymentMethodCode: 'monthly',
     freeRentDays: 0,

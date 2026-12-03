@@ -7,6 +7,7 @@ import {
   PriceUnitSchema,
   uuidSchema,
   type ContractTabStatus,
+  type PriceUnit,
 } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import {
@@ -26,6 +27,7 @@ import {
   splitBillingPeriodsQft,
   computeStageDueDateQft,
   paymentMethodCodeToMonths,
+  previewTenantReceivableBills,
   previewTenantReceivableBillsQft,
   resolveBillAmountVisible,
   resolveFieldVisible,
@@ -45,6 +47,7 @@ import {
   readFeeCostMethod,
   toDecimal,
   toMoneyStr,
+  type BillStageDetail,
   type CheckoutAdjustmentItem,
   type LandlordPayableAdjustmentTerms,
   type QftDepositBill,
@@ -64,6 +67,23 @@ function paymentMethodCodeToNumber(code: string | number | null | undefined): nu
   if (/^-?\d+$/.test(raw)) return Number(raw);
   if (raw === 'one_time') return 0;
   return paymentMethodCodeToMonths(raw);
+}
+
+function assertRoomAreaForUnitPrice(priceUnit: unknown, area: TenantBillPreviewInput['insideAreaSqm']) {
+  if (priceUnit === 'PER_SQM_MONTH' && (area == null || toDecimal(area).lte(0))) {
+    throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '按平方米计价需要有效的房间套内面积');
+  }
+}
+
+function tenantRentStageForBilling(stage: BillStageDetail): RentStagePreview {
+  return {
+    payCount: stage.payCount,
+    startDate: stage.startDate,
+    endDate: stage.endDate,
+    dueDate: stage.dueDate,
+    freeRentDays: stage.freeRentDays,
+    stageAmount: toMoneyStr(toDecimal(stage.grossRent).minus(stage.freeRentDeduction)),
+  };
 }
 
 /** 登记房东：金额/递增/免租沿用 generateContractRentStages，账期与应付日改用全房通口径。 */
@@ -872,6 +892,7 @@ export class ContractService {
       contractStart: Date;
       contractEnd: Date;
       rentPrice: { toString(): string };
+      priceUnit: string;
       depositMoney: { toString(): string };
       salesmanMemberId?: string | null;
       helperMemberId?: string | null;
@@ -952,6 +973,7 @@ export class ContractService {
       contractStart: canSeeLeaseStart ? c.contractStart.toISOString().slice(0, 10) : '***',
       contractEnd: canSeeLeaseEnd ? c.contractEnd.toISOString().slice(0, 10) : '***',
       rentPrice: surface === 'list' ? redactMoney(c.rentPrice, canSeePrice) : canSeePrice ? toMoneyStr(c.rentPrice) : null,
+      ...(c.rentType === 'TENANT_RECEIVABLE' ? { priceUnit: canSeePrice ? c.priceUnit : null } : {}),
       depositMoney:
         surface === 'list' ? redactMoney(c.depositMoney, canSeeDeposit) : canSeeDeposit ? toMoneyStr(c.depositMoney) : null,
       salesmanMemberId: c.salesmanMemberId ?? null,
@@ -1473,7 +1495,6 @@ export class ContractService {
         freeRentDays: canSeeGiveDays ? c.freeRentDays : '***',
         ...paymentTiming,
         ...(isTenantContract ? {
-          priceUnit: canSeePrice ? c.priceUnit : null,
           paymentMethodCode: canSeePaymentMethod ? c.paymentMethodCode : null,
           // 修改／完善只读此处按职位字段权限裁剪的条款。
           paymentTiming: canSeePaymentMethod ? paymentTiming : null,
@@ -1707,7 +1728,18 @@ export class ContractService {
         }
       }
 
+      const isRenewalPreview = rawInput.previewPurpose === 'RENEWAL';
       let effectiveRawInput = rawInput;
+      if (isRenewalPreview) {
+        if (!PriceUnitSchema.safeParse(rawInput.priceUnit).success) {
+          throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '续约试算需提供有效的价格单位');
+        }
+        assertRoomAreaForUnitPrice(rawInput.priceUnit, insideAreaSqm);
+        effectiveRawInput = {
+          ...rawInput,
+          paymentMethod: rawInput.paymentMethod ?? paymentMethodCodeToNumber(String(rawInput.paymentMethodCode ?? 'monthly')),
+        };
+      }
       const feeRows = rentType === 'TENANT_RECEIVABLE' ? readRegistrationFeeRows(rawInput.otherFees) : [];
       let feeLease = feeRows.some((row) => row.current) ? readFeeLease(rawInput) : null;
       const rawStart = feeLease?.start ?? String(rawInput.leaseStarttime ?? rawInput.contractStart ?? '').trim();
@@ -1750,7 +1782,7 @@ export class ContractService {
           const derived = deriveLeaseTermFromDates(rawStart, aligned.alignedEndDate);
           if (feeLease) feeLease = { ...feeLease, end: aligned.alignedEndDate, term: derived };
           effectiveRawInput = {
-            ...rawInput,
+            ...effectiveRawInput,
             ...(rawInput.leaseEndtime !== undefined ? { leaseEndtime: aligned.alignedEndDate } : {}),
             ...(rawInput.contractEnd !== undefined ? { contractEnd: aligned.alignedEndDate } : {}),
             ...derived,
@@ -1780,6 +1812,7 @@ export class ContractService {
         : [];
       const hasQftOtherFees = rawOtherFees.some((f) => f.costName !== undefined && f.costMethod !== undefined);
       const isQftPreview =
+        isRenewalPreview ||
         effectiveRawInput.leaseStarttime !== undefined ||
         effectiveRawInput.leasePrice !== undefined ||
         effectiveRawInput.beforePostpone !== undefined ||
@@ -3425,6 +3458,7 @@ export class ContractService {
     input: {
       newContractEnd: string;
       newRentPrice: string;
+      priceUnit?: PriceUnit;
       newDepositMoney?: string;
       paymentMethodCode?: string;
       freeRentDays?: number;
@@ -3460,6 +3494,13 @@ export class ContractService {
       }
 
       const nextStartStr = nextStart.toISOString().slice(0, 10);
+      const priceUnit = parent.rentType === 'TENANT_RECEIVABLE'
+        ? input.priceUnit ?? PriceUnitSchema.parse(parent.priceUnit)
+        : 'PER_MONTH';
+      const room = priceUnit === 'PER_SQM_MONTH' && parent.roomId
+        ? await tx.room.findUnique({ where: { id: parent.roomId }, select: { insideAreaSqm: true } })
+        : null;
+      assertRoomAreaForUnitPrice(priceUnit, room?.insideAreaSqm);
       const paymentMethod = input.paymentMethodCode || parent.paymentMethodCode || 'monthly';
       const newDeposit = input.newDepositMoney ?? toMoneyStr(parent.depositMoney);
       const depositDiff = toDecimal(newDeposit).minus(parent.depositMoney);
@@ -3498,6 +3539,7 @@ export class ContractService {
           contractStart: nextStart,
           contractEnd: nextEnd,
           rentPrice: input.newRentPrice,
+          priceUnit,
           depositMoney: newDeposit,
           paymentMethodCode: paymentMethod,
           freeRentDays: input.freeRentDays ?? 0,
@@ -3523,8 +3565,8 @@ export class ContractService {
           leaseStarttime: nextStartStr,
           leaseEndtime: input.newContractEnd,
           leasePrice: input.newRentPrice,
-          // 续约沿用旧接口口径：newRentPrice 视为月租金。
-          priceUnit: 'PER_MONTH',
+          priceUnit,
+          insideAreaSqm: room?.insideAreaSqm,
           depositMoney: extraDepositToBill,
           paymentMethod: paymentMethodCodeToNumber(paymentMethod),
           beforePostpone:
@@ -3544,14 +3586,7 @@ export class ContractService {
                 | TenantBillPreviewInput['irregularIncreaseList']
                 | undefined),
         });
-        stages = renewalPreview.stages.map((s) => ({
-          payCount: s.payCount,
-          startDate: s.startDate,
-          endDate: s.endDate,
-          dueDate: s.dueDate,
-          freeRentDays: s.freeRentDays,
-          stageAmount: toMoneyStr(toDecimal(s.grossRent).minus(s.freeRentDeduction)),
-        }));
+        stages = renewalPreview.stages.map(tenantRentStageForBilling);
         depositBill = renewalPreview.depositBill;
       } else {
         stages = buildLandlordStagesQft({
@@ -4725,6 +4760,7 @@ export class ContractService {
       targetRoomId: string;
       exchangeDate: string;
       newRentPrice: string;
+      priceUnit?: PriceUnit;
       newDepositMoney: string;
       paymentMethodCode: string;
       mode?: 'RE_SIGN' | 'ORIGINAL_TERMS';
@@ -4762,6 +4798,8 @@ export class ContractService {
       const exDate = new Date(`${input.exchangeDate}T00:00:00Z`);
       const isOriginal = input.mode === 'ORIGINAL_TERMS';
       const effRent = isOriginal ? toMoneyStr(oldC.rentPrice) : input.newRentPrice;
+      const priceUnit = PriceUnitSchema.parse(isOriginal ? oldC.priceUnit : input.priceUnit ?? oldC.priceUnit);
+      assertRoomAreaForUnitPrice(priceUnit, targetRoom.insideAreaSqm);
       const effDeposit = isOriginal ? toMoneyStr(oldC.depositMoney) : input.newDepositMoney;
       const effMethod = isOriginal ? (oldC.paymentMethodCode || 'monthly') : input.paymentMethodCode;
 
@@ -4835,6 +4873,7 @@ export class ContractService {
           contractStart: exDate,
           contractEnd: newEnd,
           rentPrice: effRent,
+          priceUnit,
           depositMoney: effDeposit,
           paymentMethodCode: effMethod,
           salesmanMemberId: tenant.memberId,
@@ -4844,13 +4883,25 @@ export class ContractService {
       await enqueueContractSignAudit(tx, tenant, newContract);
 
       const endStr = newEnd.toISOString().slice(0, 10);
-      const stages = generateContractRentStages({
-        contractStart: input.exchangeDate,
-        contractEnd: endStr,
-        rentPrice: effRent,
-        paymentMethodCode: effMethod,
-        freeRentDays: 0,
-      });
+      // 换房账期仍锚定换房日；非月价使用同样锚定日期、能识别单价单位的试算。
+      const stages = priceUnit === 'PER_MONTH'
+        ? generateContractRentStages({
+            contractStart: input.exchangeDate,
+            contractEnd: endStr,
+            rentPrice: effRent,
+            paymentMethodCode: effMethod,
+            freeRentDays: 0,
+          })
+        : previewTenantReceivableBills({
+            leaseStarttime: input.exchangeDate,
+            leaseEndtime: endStr,
+            leasePrice: effRent,
+            priceUnit,
+            insideAreaSqm: targetRoom.insideAreaSqm,
+            paymentMethod: paymentMethodCodeToNumber(effMethod),
+            depositMoney: '0.00',
+            advanceDay: 0,
+          }).stages.map(tenantRentStageForBilling);
       for (const s of stages) {
         await tx.contractRentStage.create({
           data: {
@@ -5035,6 +5086,7 @@ export class ContractService {
           contractStart: subDate,
           contractEnd: oldC.contractEnd > subDate ? oldC.contractEnd : new Date(subDate.getTime() + 180 * 86400000),
           rentPrice: input.newRentPrice ?? toMoneyStr(oldC.rentPrice),
+          priceUnit: input.newRentPrice === undefined ? oldC.priceUnit : 'PER_MONTH',
           depositMoney: input.newDepositMoney ?? toMoneyStr(oldC.depositMoney),
           paymentMethodCode: oldC.paymentMethodCode,
           salesmanMemberId: tenant.memberId,

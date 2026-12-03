@@ -127,12 +127,18 @@ function contractFixture({
     return contract;
   });
   const tx = {
-    contractTreaty: { findFirst: vi.fn(async () => contract), update },
+    contractTreaty: {
+      findFirst: vi.fn(async () => contract),
+      findMany: vi.fn(async () => [contract]),
+      count: vi.fn(async () => 1),
+      update,
+    },
     room: { findFirst: vi.fn(async () => ({ id: contract.roomId })) },
     businessRuleConfig: { findFirst: vi.fn(async () => ({ rulePayload: companyCoreConfig })) },
     positionRole: { findFirst: vi.fn(async () => ({ corePermissions })) },
     financialAuditLog: { create: vi.fn() },
     feeSubject: {
+      findFirst: vi.fn(async () => null),
       findMany: vi.fn(async () => [{ id: legacyFeeId, subjectName: '测试-勿用 首期服务费' }]),
     },
   };
@@ -142,6 +148,32 @@ function contractFixture({
 }
 
 describe('租客合同计费条款详情与保存', () => {
+  it('续约试算：半月单价按月付收两份；每平方米单价缺少面积时不能把单价当整间租金', async () => {
+    const { service } = contractFixture();
+    const input = {
+      previewPurpose: 'RENEWAL', rentPrice: '1000.00', depositMoney: '0.00', paymentMethodCode: 'monthly',
+      contractStart: '2027-01-01', contractEnd: '2027-01-31',
+    };
+    const preview = await service.previewContractBills(tenant, { ...input, priceUnit: 'PER_HALF_MONTH' });
+    expect(preview.totalRentAmount).toBe('2000.00');
+    const quarterly = await service.previewContractBills(tenant, {
+      ...input, priceUnit: 'PER_HALF_MONTH', contractEnd: '2027-03-31', paymentMethodCode: 'quarterly',
+    });
+    expect(quarterly.stages.map((stage) => stage.stageTotalAmount)).toEqual(['6000.00']);
+    const result = service.previewContractBills(tenant, { ...input, priceUnit: 'PER_SQM_MONTH' });
+    expect(await result.catch((error) => error.status)).toBe(400);
+    expect(await service.previewContractBills(tenant, input).catch((error) => error.status)).toBe(400);
+  });
+
+  it('合同页续约与换房的列表行按原租金可见权限提供价格单位', async () => {
+    const { service } = contractFixture();
+    const filters = { rentType: 'TENANT_RECEIVABLE' as const };
+    const visible = await service.listContracts(tenant, filters);
+    expect([visible.items[0].rentPrice, visible.items[0].priceUnit]).toEqual(['1000.00', 'PER_HALF_MONTH']);
+    const hidden = await service.listContracts({ ...tenant, isSuperManager: false }, filters);
+    expect(hidden.items[0].priceUnit).toBe(null);
+  });
+
   it('详情从实际合同读取价格单位、缴费方式、递增、不规则分期和其他费用', async () => {
     const { service, id, increase, otherDeposit, otherFee } = contractFixture();
     await expect(service.getContractDetail(tenant, id)).resolves.toMatchObject({

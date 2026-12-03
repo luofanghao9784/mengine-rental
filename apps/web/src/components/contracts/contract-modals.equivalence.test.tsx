@@ -224,10 +224,13 @@ describe('合同弹窗搬家后的请求等价', () => {
   });
 
   it.each([
-    { newDeposit: '1500.00', difference: '0.00', advanceDays: 15, method: 'quarterly' },
-    { newDeposit: '1700.00', difference: '200.00', advanceDays: 0, method: 'quarterly' },
-    { newDeposit: '1200.00', difference: '0.00', advanceDays: 30, method: 'monthly' },
-  ])('续约核对账单与提交路径、请求体和幂等标记：押金 $newDeposit、提前 $advanceDays 天', async ({ newDeposit, difference, advanceDays, method }) => {
+    { newDeposit: '1500.00', difference: '0.00', advanceDays: 15, method: 'quarterly', priceUnit: 'PER_MONTH' },
+    { newDeposit: '1700.00', difference: '200.00', advanceDays: 0, method: 'quarterly', priceUnit: 'PER_MONTH' },
+    { newDeposit: '1200.00', difference: '0.00', advanceDays: 30, method: 'monthly', priceUnit: 'PER_MONTH' },
+    { newDeposit: '1500.00', difference: '0.00', advanceDays: 15, method: 'monthly', priceUnit: 'PER_HALF_MONTH' },
+  ] as const)('续约核对账单与提交路径、请求体和幂等标记：押金 $newDeposit、提前 $advanceDays 天、$priceUnit', async ({ newDeposit, difference, advanceDays, method, priceUnit }) => {
+    const rentPrice = priceUnit === 'PER_HALF_MONTH' ? '1000.00' : CONTRACT.rentPrice;
+    const previewRent = priceUnit === 'PER_HALF_MONTH' ? '2000.00' : '1500.00';
     apiRequest.mockImplementation(async (path: string, opts?: { method?: string; body?: unknown }) => {
       calls.push({
         path: String(path),
@@ -240,8 +243,8 @@ describe('合同弹窗搬家后的请求等价', () => {
           data: {
             totalStages: 1,
             billsToGenerateCount: 1,
-            totalAmount: Number(difference) > 0 ? '1700.00' : '1500.00',
-            totalRentAmount: '1500.00',
+            totalAmount: Number(difference) > 0 ? '1700.00' : previewRent,
+            totalRentAmount: previewRent,
             depositAmount: difference,
             depositBill:
               Number(difference) > 0
@@ -264,14 +267,14 @@ describe('合同弹窗搬家后的请求等价', () => {
                 dueDate: '2026-11-27',
                 freeRentDays: 0,
                 willGenerateBill: true,
-                grossRentAmount: '1500.00',
-                netRentAmount: '1500.00',
+                grossRentAmount: previewRent,
+                netRentAmount: previewRent,
                 depositAmount: '0.00',
                 earnestDeducted: '0.00',
                 couponDeducted: '0.00',
                 otherFeesAmount: '0.00',
                 otherFeeItems: [],
-                stageTotalAmount: '1500.00',
+                stageTotalAmount: previewRent,
               },
             ],
           },
@@ -297,7 +300,7 @@ describe('合同弹窗搬家后的请求等价', () => {
       root.render(
         <Harness>
           <ContractRenewModal
-            contract={{ ...CONTRACT, contractStart: '2025-11-27', housingId: 'h-a', roomId: 'room-a', businessType: 'WHOLE' }}
+            contract={{ ...CONTRACT, priceUnit, rentPrice, contractStart: '2025-11-27', housingId: 'h-a', roomId: 'room-a', businessType: 'WHOLE' }}
             onClose={() => undefined}
             onCompleted={(notice) => notices.push(notice)}
             todayIso="2025-01-01"
@@ -307,6 +310,7 @@ describe('合同弹窗搬家后的请求等价', () => {
     });
     await settle();
     await clickText(host, '继续');
+    expect(inputByLabel(host, priceUnit === 'PER_HALF_MONTH' ? '出房价格（元/半月）*' : '出房价格（元/月）*').value).toBe(rentPrice);
     expect(inputByLabel(host, '提前付租').value).toBe('15');
     await setInputValue(inputByLabel(host, '提前付租'), String(advanceDays));
     await setInputValue(inputByLabel(host, '房屋押金（元）*'), newDeposit);
@@ -322,10 +326,10 @@ describe('合同弹窗搬家后的请求等价', () => {
       path: '/api/v1/contracts/preview-bills',
       withIdempotency: false,
       body: {
-        rentType: 'TENANT_RECEIVABLE', businessType: 'WHOLE', housingId: 'h-a', roomId: 'room-a',
+        rentType: 'TENANT_RECEIVABLE', previewPurpose: 'RENEWAL', businessType: 'WHOLE', housingId: 'h-a', roomId: 'room-a',
         contractStart: '2026-11-27', contractEnd: '2027-11-26',
         leaseStarttime: '2026-11-27', leaseEndtime: '2027-11-26',
-        rentPrice: '1500.00', leasePrice: '1500.00', depositMoney: difference,
+        rentPrice, leasePrice: rentPrice, priceUnit, depositMoney: difference,
         paymentMethodCode: method, paymentMethod: method === 'quarterly' ? 3 : 1,
         beforePostpone: 'ADVANCE', advanceDay: advanceDays, fixedDay: null,
         freeRentDays: 0, applyEarnestDeduction: false,
@@ -357,7 +361,8 @@ describe('合同弹窗搬家后的请求等价', () => {
         withIdempotency: true,
         body: {
           newContractEnd: '2027-11-26',
-          newRentPrice: '1500.00',
+          newRentPrice: rentPrice,
+          priceUnit,
           newDepositMoney: newDeposit,
           paymentMethodCode: method,
           freeRentDays: 0,
@@ -401,12 +406,15 @@ describe('合同弹窗搬家后的请求等价', () => {
     }
   });
 
-  it('换房提交的路径和请求体与搬家前一致，且不带幂等标记', async () => {
+  it.each([
+    { priceUnit: 'PER_MONTH', label: '新月租', rentPrice: '1500.00' },
+    { priceUnit: 'PER_HALF_MONTH', label: '新租金（元/半月）', rentPrice: '1000.00' },
+  ] as const)('换房按 $priceUnit 回填、提交，且不带幂等标记', async ({ priceUnit, label, rentPrice }) => {
     await act(async () => {
       root.render(
         <Harness>
           <ContractExchangeModal
-            contract={CONTRACT}
+            contract={{ ...CONTRACT, priceUnit, rentPrice }}
             companyId="company-a"
             onClose={() => undefined}
             onCompleted={() => undefined}
@@ -415,6 +423,7 @@ describe('合同弹窗搬家后的请求等价', () => {
       );
     });
     await settle();
+    expect(inputByLabel(host, label).value).toBe(rentPrice);
     expect(recordedCalls().some((call) => call.path === '/api/v1/rooms?leaseState=VACANT&pageSize=50' && call.method === 'GET')).toBe(true);
 
     const combo = host.querySelector('[role="combobox"][aria-label="选择新房间"]');
@@ -440,7 +449,8 @@ describe('合同弹窗搬家后的请求等价', () => {
           targetRoomId: 'room-b',
           exchangeDate: '2026-12-01',
           mode: 'RE_SIGN',
-          newRentPrice: '1500.00',
+          newRentPrice: rentPrice,
+          priceUnit,
           newDepositMoney: '1500.00',
           paymentMethodCode: 'monthly',
           serviceFee: '0.00',
@@ -702,6 +712,7 @@ describe('合同弹窗搬家后的请求等价', () => {
           exchangeDate: '2026-12-01',
           mode: 'RE_SIGN',
           newRentPrice: '1600.00',
+          priceUnit: 'PER_MONTH',
           newDepositMoney: '1600.00',
           paymentMethodCode: 'monthly',
           serviceFee: '0.00',

@@ -36,6 +36,7 @@ import {
   formatReserveCustomerShanghaiDate,
   isContactDisplayPlaceholder,
   type DeliveryAssetsSnapshot,
+  type PriceUnit,
 } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
@@ -133,6 +134,7 @@ import {
   flattenOrgTree,
   type OrgTreeNode,
   PAYMENT_PERIOD_CODE_LABELS,
+  PRICE_UNIT_LABELS,
   resolveDecorationStateLabel,
   STAFF_ROLE_FILTER_LABELS,
 } from '@/components/property/property-labels';
@@ -802,9 +804,10 @@ export function PropertyContent() {
   });
 
   const [renewModalRoom, setRenewModalRoom] = useState<RoomRow | null>(null);
-  const [renewForm, setRenewForm] = useState({
+  const [renewForm, setRenewForm] = useState<ReturnType<typeof buildRenewFormFromContract>>({
     newContractEnd: `${new Date().getFullYear() + 1}${new Date().toISOString().slice(4, 10)}`,
     newRentPrice: '2800.00',
+    priceUnit: 'PER_MONTH',
     newDepositMoney: '2800.00',
     paymentMethodCode: 'monthly',
     freeRentDays: 0,
@@ -1185,6 +1188,7 @@ export function PropertyContent() {
           contractStatus: string;
           contractEnd: string;
           rentPrice: string;
+          priceUnit: PriceUnit | null;
           depositMoney: string;
           version: number;
           counterpartyNameSnapshot: string;
@@ -1606,6 +1610,7 @@ export function PropertyContent() {
         body: {
           newContractEnd: renewForm.newContractEnd,
           newRentPrice: normalizeMoneyInput(renewForm.newRentPrice),
+          priceUnit: renewForm.priceUnit,
           newDepositMoney: normalizeMoneyInput(renewForm.newDepositMoney),
           paymentMethodCode: renewForm.paymentMethodCode,
           freeRentDays: Number(renewForm.freeRentDays || 0),
@@ -4988,7 +4993,9 @@ export function PropertyContent() {
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
-                  <label className="text-[12px] font-medium text-[#526077]">新月租金</label>
+                  <label className="text-[12px] font-medium text-[#526077]">
+                    {renewForm.priceUnit === 'PER_MONTH' ? '新月租金' : `新租金（${PRICE_UNIT_LABELS[renewForm.priceUnit]}）`}
+                  </label>
                   <input required value={renewForm.newRentPrice} onChange={(e) => setRenewForm({ ...renewForm, newRentPrice: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
                 </div>
                 <div>

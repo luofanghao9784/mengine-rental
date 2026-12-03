@@ -2,8 +2,10 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import type { PriceUnit } from '@mengine/contracts';
 import { MwSelect } from '@/components/mw-select';
 import { PendingCollectionConfirmButton } from '@/components/property/pending-collection-confirm-button';
+import { PRICE_UNIT_LABELS } from '@/components/property/property-labels';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 
@@ -13,6 +15,7 @@ export interface ContractExchangeTarget {
   contractEnd?: string | null;
   roomId?: string | null;
   rentPrice: string | null;
+  priceUnit?: PriceUnit | null;
   depositMoney: string | null;
   version: number;
   counterpartyNameSnapshot?: string | null;
@@ -162,6 +165,7 @@ export function ContractExchangeModal({
   }, [contract, vacantRooms]);
 
   if (!contract) return null;
+  const priceUnit = contract.priceUnit ?? 'PER_MONTH';
 
   const setEnergy = (key: EnergyKey, field: keyof EnergyReading, value: string) => {
     setExchangeForm((prev) => ({
@@ -188,8 +192,6 @@ export function ContractExchangeModal({
     setModalError(null);
     onBeforeSubmit?.();
     try {
-      // 现有 /exchange 接口的请求体保持原样；新增的采集字段在字段含义与
-      // 结算口径核对前不进入请求，避免把未采集的规则写进办理流程。
       await apiRequest(`/api/v1/contracts/${contract.id}/exchange`, {
         method: 'POST',
         body: {
@@ -197,6 +199,7 @@ export function ContractExchangeModal({
           exchangeDate: exchangeForm.exchangeDate,
           mode: 'RE_SIGN',
           newRentPrice: normalizeMoneyInput(rentRaw),
+          priceUnit,
           newDepositMoney: normalizeMoneyInput(depositRaw),
           paymentMethodCode: 'monthly',
           serviceFee: normalizeMoneyInput(exchangeForm.serviceFee || '0.00'),
@@ -452,7 +455,9 @@ export function ContractExchangeModal({
           </p>
           <div className="mt-2 grid grid-cols-1 gap-2.5 md:grid-cols-3">
             <div>
-              <label className="text-[12px] font-medium text-[#526077]">新月租</label>
+              <label className="text-[12px] font-medium text-[#526077]">
+                {priceUnit === 'PER_MONTH' ? '新月租' : `新租金（${PRICE_UNIT_LABELS[priceUnit]}）`}
+              </label>
               <input
                 required
                 value={exchangeForm.newRentPrice}

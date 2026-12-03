@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { PriceUnit } from '@mengine/contracts';
 import type { ContractRowActionDecision } from '@mengine/domain-rules';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Download, Plus, Search } from 'lucide-react';
@@ -65,6 +66,7 @@ export interface TenantContractRow {
   contractStart: string;
   contractEnd: string;
   rentPrice: string | null;
+  priceUnit?: PriceUnit | null;
   depositMoney: string | null;
   salesmanName?: string | null;
   signedAt?: string | null;

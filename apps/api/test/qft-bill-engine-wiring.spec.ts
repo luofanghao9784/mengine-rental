@@ -759,6 +759,81 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     expect(dateOnly(stages[0]!.dueDate)).toBe('2026-01-01');
   });
 
+  it.each([
+    { priceUnit: 'PER_HALF_MONTH', price: '1000.00', expected: ['2000.00', '2000.00'] },
+    { priceUnit: 'PER_MONTH', price: '1000.00', expected: ['1000.00', '1000.00'] },
+    { priceUnit: 'PER_DAY', price: '100.00', expected: ['3100.00', '2800.00'] },
+    { priceUnit: 'PER_SQM_MONTH', price: '10.00', expected: ['202.50', '202.50'] },
+  ])('续约沿用 $priceUnit：预览、保存的合同分期与房租应收一致', async ({ priceUnit, price, expected }) => {
+    const room = await createRoom('续约单位');
+    if (priceUnit === 'PER_SQM_MONTH') {
+      await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, (tx) =>
+        tx.room.update({ where: { id: room.roomId }, data: { insideAreaSqm: '20.25' } }));
+    }
+    const parentId = await registerTenant(room, { priceUnit, leasePrice: price });
+    await signContract(parentId);
+    const parent = await req('GET', `/api/v1/contracts/${parentId}`, { token: adminToken });
+    expect(parent.status).toBe(200);
+    const preview = await req('POST', '/api/v1/contracts/preview-bills', {
+      token: adminToken,
+      body: {
+        ...room, previewPurpose: 'RENEWAL', leaseStarttime: '2027-01-01', leaseEndtime: '2027-02-28', paymentMethod: 1,
+        leasePrice: parent.json.data.rentPrice, priceUnit: parent.json.data.priceUnit, depositMoney: '0.00',
+        applyEarnestDeduction: false,
+      },
+    });
+    expect(preview.status).toBe(200);
+    expect(preview.json.data.stages.map((s: { stageTotalAmount: string }) => s.stageTotalAmount)).toEqual(expected);
+    const renewed = await req('POST', `/api/v1/contracts/${parentId}/renew`, {
+      token: adminToken,
+      body: {
+        newContractEnd: '2027-02-28', newRentPrice: price, paymentMethodCode: 'monthly',
+        // 旧调用不传单位也不能把沿用的半月价当作月租。
+        ...(priceUnit !== 'PER_HALF_MONTH' ? { priceUnit } : {}),
+        version: parent.json.data.version,
+      },
+    });
+    expect(renewed.status).toBe(201);
+    expect([renewed.json.data.rentPrice, renewed.json.data.priceUnit]).toEqual([price, priceUnit]);
+    expect((await loadStages(renewed.json.data.id)).map((s) => toMoneyStr(s.stageAmount))).toEqual(expected);
+    expect((await loadBills(renewed.json.data.id)).map((b) => toMoneyStr(b.receivableAmount))).toEqual(expected);
+  });
+
+  it.each([
+    { mode: 'RE_SIGN', priceUnit: 'PER_HALF_MONTH', expectedUnit: 'PER_HALF_MONTH', monthly: '2000.00' },
+    { mode: 'ORIGINAL_TERMS', priceUnit: 'PER_MONTH', expectedUnit: 'PER_HALF_MONTH', monthly: '2000.00' },
+    { mode: 'RE_SIGN', priceUnit: 'PER_MONTH', expectedUnit: 'PER_MONTH', monthly: '1000.00' },
+  ])('换房 $mode 按 $expectedUnit 出账；转租不改价时沿用该单位', async ({ mode, priceUnit, expectedUnit, monthly }) => {
+    const source = await createRoom('换房单位-原房');
+    const target = await createRoom('换房单位-新房');
+    const parentId = await registerTenant(source, { priceUnit: 'PER_HALF_MONTH', leasePrice: '1000.00' });
+    await signContract(parentId);
+    const parent = await req('GET', `/api/v1/contracts/${parentId}`, { token: adminToken });
+    expect(parent.status).toBe(200);
+    const exchanged = await req('POST', `/api/v1/contracts/${parentId}/exchange`, {
+      token: adminToken,
+      body: {
+        mode, targetRoomId: target.roomId, exchangeDate: '2026-11-01',
+        newRentPrice: mode === 'RE_SIGN' ? '1000.00' : '1500.00',
+        priceUnit,
+        paymentMethodCode: 'monthly', newDepositMoney: '3000.00', version: parent.json.data.version,
+      },
+    });
+    expect(exchanged.status).toBe(200);
+    const child = exchanged.json.data;
+    expect([child.rentPrice, child.priceUnit]).toEqual(['1000.00', expectedUnit]);
+    expect((await loadBills(child.id)).map((b) => toMoneyStr(b.receivableAmount))).toEqual([monthly, monthly]);
+    const transferred = await req('POST', `/api/v1/contracts/${child.id}/sublease`, {
+      token: adminToken,
+      body: {
+        subleaseDate: '2026-12-01', newTenantName: `${TEST_PREFIX} 承接转租`,
+        newTenantPhone: nextPhone(), version: child.version,
+      },
+    });
+    expect(transferred.status).toBe(200);
+    expect([transferred.json.data.rentPrice, transferred.json.data.priceUnit]).toEqual(['1000.00', expectedUnit]);
+  });
+
   it('续约押金补差 ≤ 0：不生成押金单，只有 12 期房租', async () => {
     const room = await createRoom('renew-nodep');
     const parentId = await registerTenant(room, {});
