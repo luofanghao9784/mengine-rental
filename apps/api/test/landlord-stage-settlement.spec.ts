@@ -8,11 +8,14 @@ import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { REDACTED_MONEY } from '@mengine/domain-rules';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as XLSX from 'xlsx';
 import { AppModule } from '../src/app.module';
 import { buildFinanceBillScopeWhere } from '../src/common/data-scope.helper';
+import { buildQftExcelBuffer } from '../src/common/excel.util';
 import type { TenantContext } from '../src/common/tenant.context';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 import { loadFinanceRedactionActor } from '../src/modules/finance/finance-bill-redaction';
+import { FinanceExcelService } from '../src/modules/finance/finance-excel.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { applyEarnestRefundAccountingInTx } from '../src/modules/property/earnest-deposit.helper';
 
@@ -129,6 +132,8 @@ function detailFixture() {
       id: randomUUID(), companyId, storeId, serialNumber: `${prefix}原流-${amount}`, transactionAt: new Date(transactionAt),
       paymentMethodCode: 'cash', finalAuditStatus: 'PENDING', isReversed: false, natureCode: 'NORMAL',
       reversedFromFlowId: null as string | null, tradeDirection: 'PAYABLE', tradeAmount: money(amount), companyServiceFee: money(0),
+      tenantServiceFee: money(0), payeeServiceFee: money(0), lateAmount: money(0), version: 3, allocations: [],
+      store: { storeName: `${prefix}门店` }, cashierStatus: 'PENDING', entrustPayoutOrders: [],
       _count: { allocations: 0 }, remark: `测试-勿用-已付${amount.toFixed(2)}元`, remarkTenantName: null, remarkTemplate: null,
     };
   }
@@ -143,23 +148,42 @@ function detailFixture() {
   const tx = {
     businessRuleConfig: { findFirst: async () => null },
     positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
-    financeBill: { findFirst: vi.fn(async (): Promise<typeof bill | null> => bill) },
+    financeBill: {
+      findFirst: vi.fn(async (): Promise<typeof bill | null> => bill),
+      findMany: vi.fn(async (_query: Prisma.FinanceBillFindManyArgs) => [bill]),
+    },
     financialAuditLog: {
+      create: vi.fn(),
       findFirst: async () => null,
       findMany: vi.fn(async ({ where }: { where: ReceiptFilter }) => logs.filter(l =>
         l.companyId === where.companyId && l.entityType === where.entityType && l.actionCode === where.actionCode &&
         (!where.OR || where.OR.some(cond => cond.afterState.equals === l.afterState.billId)) &&
         (!where.entityId || where.entityId.in.includes(l.entityId)))),
     },
-    financeFlowRecord: { findMany: async ({ where }: { where: { companyId: string; id: { in: string[] } } }) =>
-      originals.filter(f => f.companyId === where.companyId && where.id.in.includes(f.id)) },
+    financeFlowRecord: {
+      findMany: async ({ where, select }: { where: { companyId: string; id: { in: string[] } }; select?: unknown }) =>
+        select ? originals.filter(f => f.companyId === where.companyId && where.id.in.includes(f.id)) : originals,
+      count: async () => originals.length,
+      findFirst: async ({ where }: { where: { AND: [unknown, { serialNumber: string }] } }) =>
+        originals.find(f => f.serialNumber === where.AND[1].serialNumber),
+      updateMany: vi.fn(async ({ where, data }: { where: { id: string; version: number };
+        data: { remark: string; version: { increment: number } } }) => {
+        const flow = originals.find(f => f.id === where.id && f.version === where.version);
+        if (!flow) return { count: 0 };
+        flow.remark = data.remark;
+        flow.version += data.version.increment;
+        return { count: 1 };
+      }),
+    },
   };
-  const service = new FinanceService({ withTenant: (company: string, read: (t: typeof tx) => unknown) => {
+  const prisma = { withTenant: (company: string, read: (t: typeof tx) => unknown) => {
     expect(company).toBe(companyId);
     return read(tx);
-  } } as unknown as TenantPrismaService);
+  } } as unknown as TenantPrismaService;
+  const service = new FinanceService(prisma);
+  const excel = new FinanceExcelService(prisma, service);
   const tenant = { companyId, storeId, memberId: randomUUID(), positionId: randomUUID(), isSuperManager: true } as TenantContext;
-  return { bill, first, originals, payment, logs, receipt, tx, tenant, service, read: () => service.getBillDetail(tenant, bill.id) };
+  return { bill, first, originals, payment, logs, receipt, tx, tenant, service, excel, read: () => service.getBillDetail(tenant, bill.id) };
 }
 
 describe('无库账单详情的房东分期付款', () => {
@@ -265,6 +289,140 @@ describe('无库账单详情的房东分期付款', () => {
     expect(detail).toMatchObject({ receivableAmount: REDACTED_MONEY, realAmount: REDACTED_MONEY, debtAmount: REDACTED_MONEY,
       flows: [{ id: first.id, allocatedAmount: REDACTED_MONEY, tradeDirection: 'PAYABLE',
         remark: `测试-勿用-已付${REDACTED_MONEY}元` }] });
+  });
+});
+
+describe('无库房东分期原流备注读出与导回', () => {
+  const original = '测试-勿用-已付20.00元';
+  const masked = `测试-勿用-已付${REDACTED_MONEY}元`;
+
+  function setup(viewHouseDepositMoney = false) {
+    const fixture = detailFixture();
+    const { excel, tenant } = fixture;
+    Object.assign(tenant, { isSuperManager: false, dataRange: 'STORE',
+      fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney } });
+    const importCell = (serial: string, cell: string) => excel.importFlowRemarksFromExcel(tenant, {
+      fileName: `${prefix}备注.xlsx`,
+      dataBase64: buildQftExcelBuffer(['财务流水号', '备注'], [[serial, cell]]).toString('base64'),
+    });
+    return { ...fixture, importCell };
+  }
+
+  it('受限员工复制详情遮蔽备注原样导回，零更新且原文和版本不变', async () => {
+    const { first, read, importCell, tx } = setup();
+    const { flows } = await read();
+    expect(flows).toMatchObject([{ id: first.id, serialNumber: first.serialNumber, allocatedAmount: REDACTED_MONEY,
+      tradeDirection: 'PAYABLE', remark: masked }]);
+    const result = await importCell(flows[0].serialNumber, flows[0].remark!);
+    expect([result.updatedCount, first.remark, first.version]).toEqual([0, original, 3]);
+    expect(result).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
+    expect(tx.financeFlowRecord.updateMany).not.toHaveBeenCalled();
+    expect(tx.financialAuditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('受限员工修改仍含占位的备注报冲突，改成无占位的新备注只更新一次', async () => {
+    const { first, importCell } = setup();
+    const result = await importCell(first.serialNumber, `${masked}，已核对`);
+    expect(result).toMatchObject({ updatedCount: 0, errors: [{ rowNo: 2, message: '备注含脱敏金额，请由可查看该方向金额的员工修改' }] });
+    expect([first.remark, first.version]).toEqual([original, 3]);
+    const edited = '测试-勿用-已核对';
+    expect(await importCell(first.serialNumber, edited)).toMatchObject({ updatedCount: 1, errors: [] });
+    expect([first.remark, first.version]).toEqual([edited, 4]);
+  });
+
+  it('可见员工在详情读到原文，修改后导回更新一笔且版本加一', async () => {
+    const { first, read, importCell } = setup(true);
+    const detail = await read();
+    expect(detail).toMatchObject({ receivableAmount: '100.00', realAmount: '20.00', debtAmount: '80.00',
+      receivedWithoutFlow: false, flows: [{ allocatedAmount: '-20.00', remark: original }] });
+    const edited = `${detail.flows[0].remark}，已核对`;
+    expect(await importCell(detail.flows[0].serialNumber, edited)).toEqual({
+      totalRows: 1, updatedCount: 1, notFoundSerials: [], errors: [],
+    });
+    expect([first.remark, first.version]).toEqual([edited, 4]);
+  });
+
+  describe.each([
+    ['流水账', {}], ['未出纳', { natureCode: 'NORMAL', cashierStatus: 'PENDING' }],
+  ] as const)('%s', (_tab, filters) => {
+    it.each([false, true])('列表与详情的备注一致，流水金额仍可见（可见原单=%s）', async visible => {
+      const { service, tenant, bill, first, read } = setup(visible);
+      const { items, total } = await service.listFlows(tenant, filters);
+      expect(total).toBe(1);
+      expect(items).toMatchObject([{ id: first.id, tradeAmount: '20.00', itemDetails: [], remark: visible ? original : masked,
+        linkedBills: [{ billId: bill.id, billCode: bill.billCode }] }]);
+      expect(items[0].remark).toBe((await read()).flows[0].remark);
+    });
+    it.each(['summary', 'items'])('%s 导出的备注按原单权限遮蔽，实付金额不变', async viewMode => {
+      for (const visible of [false, true]) {
+        const { excel, tenant, first } = setup(visible);
+        const { buffer } = await excel.exportFlowsExcel(tenant, { ...filters, viewMode });
+        const sheet = XLSX.read(buffer, { type: 'buffer' }).Sheets['第1页'];
+        expect(XLSX.utils.sheet_to_json(sheet)).toMatchObject([{
+          财务流水号: first.serialNumber, 备注: visible ? original : masked, 实付金额: 20,
+        }]);
+      }
+    });
+  });
+
+  it('已命中的流水仍按原单遮蔽，不返回范围外的关联单号', async () => {
+    const { bill, first, service, tenant, tx } = setup();
+    tenant.dataRange = 'SELF';
+    Object.assign(first, { cashierMemberId: tenant.memberId });
+    tx.financeBill.findMany.mockImplementation(async ({ where }) => where?.AND ? [] : [bill]);
+    const { items } = await service.listFlows(tenant, {});
+    expect(items).toMatchObject([{ id: first.id, remark: masked, tradeAmount: '20.00', linkedBills: [] }]);
+    expect(tx.financeBill.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { AND: [buildFinanceBillScopeWhere(tenant), expect.objectContaining({ id: { in: [bill.id] } })] },
+    }));
+  });
+
+  it.each([false, true])('混入账头凭据的老押金分摊：仍按分摊显示和导回（可见收房价=%s）', async visible => {
+    const { bill, first, read, tenant, service, excel, logs, importCell, tx } = setup();
+    tenant.fieldMaskingConfig = { viewHouseJoePrice: visible, viewHouseDepositMoney: false };
+    const item = { id: randomUUID(), tradeDirection: 'PAYABLE', itemTradeDate: bill.tradeDate, level2Code: 'deposit',
+      amount: first.tradeAmount, realAmount: first.tradeAmount, couponMoney: 0, discountMoney: 0,
+      earnestMoney: 0, rentFreeMoney: 0, lateMoney: 0, remark: original };
+    const allocation = { bill, billItem: item, billItemId: item.id, allocatedAmount: item.amount };
+    Object.assign(first, { allocations: [allocation], _count: { allocations: 1 } });
+    Object.assign(bill, { billTerm: '押金', items: [item], flowAllocations: [{ ...allocation, flow: first }] });
+    const [receipt] = logs.splice(0);
+    const expectedRemark = visible ? original : masked;
+    const expectedAmount = visible ? '20.00' : REDACTED_MONEY;
+    const exportsBefore = new Map<string, unknown[]>();
+    for (const mixed of [false, true]) {
+      if (mixed) logs.push(receipt);
+      const { flows } = await read();
+      expect(flows).toMatchObject([{ id: first.id, billItemId: item.id, allocatedAmount: expectedAmount,
+        remark: expectedRemark }]);
+      expect((await service.listFlows(tenant, {})).items).toMatchObject([{ tradeAmount: expectedAmount, remark: expectedRemark,
+        itemDetails: [{ allocatedAmount: expectedAmount, remark: expectedRemark }] }]);
+      for (const viewMode of ['summary', 'items']) {
+        const { buffer } = await excel.exportFlowsExcel(tenant, { viewMode });
+        const rows = XLSX.utils.sheet_to_json(XLSX.read(buffer, { type: 'buffer' }).Sheets['第1页']);
+        expect(rows).toMatchObject([{ 财务流水号: first.serialNumber, 实付金额: visible ? 20 : REDACTED_MONEY }]);
+        if (mixed) expect(rows).toEqual(exportsBefore.get(viewMode));
+        else exportsBefore.set(viewMode, rows);
+      }
+      expect(await importCell(flows[0].serialNumber, flows[0].remark!)).toMatchObject({ updatedCount: 0, errors: [] });
+      expect([first.remark, first.version]).toEqual([original, 3]);
+    }
+    expect(tx.financialAuditLog.findMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['无凭据', ({ logs }) => { logs.length = 0; }],
+    ['坏单号', ({ logs }) => { logs[0].afterState.billId = `${prefix}坏单号`; }],
+    ['重复指向另一单', ({ logs }) => { logs.push({ ...logs[0], afterState: { ...logs[0].afterState, billId: randomUUID() } }); }],
+    ['毛额不符', ({ first }) => { first.companyServiceFee = new Prisma.Decimal(1); }],
+    ['跨店', ({ bill }) => { bill.storeId = DEMO_IDS.storeXuhui; }],
+    ['跨企业凭据', ({ logs }) => { logs[0].companyId = DEMO_IDS.companyBeta; }],
+    ['已冲原流', ({ first }) => { first.isReversed = true; }],
+  ] satisfies [string, (fixture: ReturnType<typeof setup>) => void][])('%s：不把首期原单加入备注权限判定', async (_kind, invalidate) => {
+    const fixture = setup();
+    invalidate(fixture);
+    const { items } = await fixture.service.listFlows(fixture.tenant, {});
+    expect(items).toMatchObject([{ id: fixture.first.id, tradeAmount: '20.00', remark: original }]);
   });
 });
 
