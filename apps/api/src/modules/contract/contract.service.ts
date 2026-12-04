@@ -16,6 +16,7 @@ import {
   addMoney,
   alignLandlordEndDate,
   matchSavedLeaseTerm,
+  resolveEditedLeaseTerm,
   automaticallySignedContract,
   buildRoomDataScopeWhere,
   calculateCheckoutPreview,
@@ -2827,14 +2828,13 @@ export class ContractService {
       const prevExtras = (existing.contractExtrasJson ?? {}) as Record<string, unknown>;
       const nextExtras: Record<string, unknown> = { ...prevExtras };
       if (resolvedStart !== originalStart || resolvedEnd !== originalEnd) {
-        const savedTerm = matchSavedLeaseTerm(prevExtras, originalStart, originalEnd);
-        if (!matchSavedLeaseTerm(savedTerm, resolvedStart, resolvedEnd)) {
-          // 日期均经核心字段校验、且原期限已不适用时，才核验本次显式选择。
-          const selection = rawInput.selectedLeaseTerm;
-          const selectedTerm = nextStartStr && nextEndStr && selection && typeof selection === 'object' && !Array.isArray(selection)
-            ? matchSavedLeaseTerm(selection as Record<string, unknown>, resolvedStart, resolvedEnd) : null;
-          Object.assign(nextExtras, selectedTerm ?? deriveLeaseTermFromDates(resolvedStart, resolvedEnd));
-        }
+        const resolved = resolveEditedLeaseTerm({
+          start: resolvedStart, end: resolvedEnd,
+          saved: matchSavedLeaseTerm(prevExtras, originalStart, originalEnd),
+          // 只有两端日期都经过核心字段校验，才接收随日期提交的选择。
+          selected: nextStartStr && nextEndStr ? rawInput.selectedLeaseTerm : undefined,
+        });
+        if (resolved.source !== 'saved') Object.assign(nextExtras, resolved.term);
       }
       if (rawInput.remark !== undefined || rawInput.tenantNote !== undefined) {
         nextExtras.remark = (rawInput.remark ?? rawInput.tenantNote ?? null) as unknown;

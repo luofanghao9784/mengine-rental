@@ -2,7 +2,7 @@
 
 import { isContactDisplayPlaceholder, nonNegativeMoneySchema, PriceUnitSchema } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
-import { deriveLeaseTermFromDates, matchSavedLeaseTerm } from '@mengine/domain-rules/tenant-lease-term';
+import { matchSavedLeaseTerm, resolveEditedLeaseTerm, type TenantLeaseTerm } from '@mengine/domain-rules/tenant-lease-term';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
@@ -380,9 +380,7 @@ export function RegisterTenantModal({
   const [leaseEndtime, setLeaseEndtime] = useState(defaultEnd);
   const [term, setTerm] = useState({ limitYear: 1, limitMonth: 0, limitDay: 0 });
   const { limitYear, limitMonth, limitDay } = term;
-  const [termSnapshot, setTermSnapshot] = useState<{
-    start: string; end: string; term: typeof term; source: 'saved' | 'selected';
-  } | null>(null);
+  const [selectedTerm, setSelectedTerm] = useState<TenantLeaseTerm | null>(null);
   const [alignLandlord, setAlignLandlord] = useState(false);
   const [leasePrice, setLeasePrice] = useState('2800.00');
   const [priceUnit, setPriceUnit] = useState<'PER_MONTH' | 'PER_SQM_MONTH' | 'PER_HALF_MONTH' | 'PER_DAY'>('PER_MONTH');
@@ -504,18 +502,18 @@ export function RegisterTenantModal({
   const isStartDateRestricted = isEditOrPerfect && !initStart;
   const isEndDateRestricted = isEditOrPerfect && !initEnd;
   const canLinkDates = !isStartDateRestricted && !isEndDateRestricted;
-  // 同一止日可以由不同期限算出；只在起止两端都回到快照时恢复它。
-  const snapshotForDates = useCallback((start: string, end: string) =>
-    termSnapshot && termSnapshot.start === start && termSnapshot.end === end ? termSnapshot.term : null,
-  [termSnapshot]);
-
-  const termForDates = useCallback((start: string, end: string) => {
+  const savedTerm = useMemo(() => matchSavedLeaseTerm(contractDetail?.contractExtrasJson, initStart, initEnd),
+    [contractDetail?.contractExtrasJson, initStart, initEnd]);
+  const termForDates = useCallback((
+    start: string, end: string, options?: { forward: { term: TenantLeaseTerm; previousEnd?: string }; selected?: TenantLeaseTerm },
+  ) => {
     if (isEditOrPerfect) {
-      return snapshotForDates(start, end) ?? matchSavedLeaseTerm(term, start, end) ?? deriveLeaseTermFromDates(start, end);
+      return resolveEditedLeaseTerm({ start, end, saved: savedTerm, selected: selectedTerm, ...options }).term;
     }
+    if (options) return options.forward.term;
     const { years, months, days } = deriveTermFromDates(start, end);
     return { limitYear: years, limitMonth: months, limitDay: days };
-  }, [isEditOrPerfect, snapshotForDates, term]);
+  }, [isEditOrPerfect, savedTerm, selectedTerm]);
 
   // 修改／完善只读取详情中已裁剪的计费条款，保存时不提交这些条款。
   const displayedPaymentCode = isEditOrPerfect ? contractDetail?.paymentMethodCode?.trim() ?? '' : String(paymentMethod);
@@ -581,7 +579,7 @@ export function RegisterTenantModal({
       setLeaseStarttime(today);
       setLeaseEndtime(calculateEndDateByTerm(today, 1, 0, 0));
       setTerm({ limitYear: 1, limitMonth: 0, limitDay: 0 });
-      setTermSnapshot(null);
+      setSelectedTerm(null);
       setAlignLandlord(false);
       setPaymentMethod(1);
       setUseCustomIrregularPay(false);
@@ -676,9 +674,8 @@ export function RegisterTenantModal({
     setTenantNote(extrasRemark);
     setLeaseStarttime(initStart);
     setLeaseEndtime(initEnd);
-    const savedTerm = matchSavedLeaseTerm(contractDetail.contractExtrasJson, initStart, initEnd);
-    setTermSnapshot(savedTerm ? { start: initStart, end: initEnd, term: savedTerm, source: 'saved' } : null);
-    setTerm(savedTerm ?? deriveLeaseTermFromDates(initStart, initEnd));
+    setSelectedTerm(null);
+    setTerm(resolveEditedLeaseTerm({ start: initStart, end: initEnd, saved: savedTerm }).term);
     setAlignLandlord(false);
     const initRent =
       contractDetail.rentPrice && !String(contractDetail.rentPrice).includes('*') ? contractDetail.rentPrice : '';
@@ -765,7 +762,7 @@ export function RegisterTenantModal({
       internalRemark: initInternalRemark,
       attachmentUrlsText: initAttachmentsText,
     });
-  }, [open, isEditOrPerfect, contractDetail, initStart, initEnd]);
+  }, [open, isEditOrPerfect, contractDetail, initStart, initEnd, savedTerm]);
 
   // Escape handling
   useEffect(() => {
@@ -853,8 +850,8 @@ export function RegisterTenantModal({
       setAlignLandlord(false);
     }
     const nextTerm = { limitYear: yrs, limitMonth: mos, limitDay: dys };
-    setTerm(nextTerm);
-    if (isEditOrPerfect) setTermSnapshot({ start: leaseStarttime, end: nextEnd, term: nextTerm, source: 'selected' });
+    if (isEditOrPerfect) setSelectedTerm(nextTerm);
+    setTerm(termForDates(leaseStarttime, nextEnd, { selected: nextTerm, forward: { term: nextTerm } }));
     setLeaseEndtime(nextEnd);
   };
 
@@ -873,8 +870,7 @@ export function RegisterTenantModal({
     }
     const nextEnd = calculateEndDateByTerm(nextStart, limitYear, limitMonth, limitDay);
     setLeaseEndtime(nextEnd);
-    const restored = snapshotForDates(nextStart, nextEnd);
-    if (restored) setTerm(restored);
+    setTerm(termForDates(nextStart, nextEnd, { forward: { term, previousEnd: leaseEndtime } }));
   };
 
   const handleEndChange = (nextEnd: string) => {
@@ -1325,12 +1321,13 @@ export function RegisterTenantModal({
       payload.leaseEndtime = leaseEndtime;
     }
     // 主动选期限且真实改期才提交；两端一起校验，消除月末只凭日期反推的歧义。
-    const selected = termSnapshot?.source === 'selected' ? termSnapshot.term : null;
-    const usingSelection = selected && selected.limitYear === limitYear && selected.limitMonth === limitMonth && selected.limitDay === limitDay;
-    if (usingSelection && canLinkDates && (payload.leaseStarttime || payload.leaseEndtime)) {
-      payload.leaseStarttime = leaseStarttime;
-      payload.leaseEndtime = leaseEndtime;
-      payload.selectedLeaseTerm = term;
+    if (selectedTerm && canLinkDates && (payload.leaseStarttime || payload.leaseEndtime)) {
+      const resolved = resolveEditedLeaseTerm({ start: leaseStarttime, end: leaseEndtime, saved: savedTerm, selected: selectedTerm });
+      if (resolved.source === 'selected') {
+        payload.leaseStarttime = leaseStarttime;
+        payload.leaseEndtime = leaseEndtime;
+        payload.selectedLeaseTerm = resolved.term;
+      }
     }
     if (
       !isPerfect &&

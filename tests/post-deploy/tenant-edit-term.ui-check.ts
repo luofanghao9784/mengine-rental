@@ -131,7 +131,7 @@ async function expectDates(expectedStart: string, expectedEnd: string, expectedT
 }
 
 it('月末三个月：修改原样保存、完善仅改备注、修改仅改起租日', async () => {
-  const room = await createVacantHousing(api, '307', { start: '2026-11-01', end, roomNumberSuffix: '房' });
+  const room = await createVacantHousing(api, '307', { start: '2026-11-01', end: '2027-02-28', roomNumberSuffix: '房' });
   const id = await register(room);
   const path = `/api/v1/contracts/${id}`;
   const getDetail = async () => apiData('独立读取本轮合同', await api.get<ContractDetail>(path));
@@ -147,7 +147,7 @@ it('月末三个月：修改原样保存、完善仅改备注、修改仅改起�
 
   const remark = `${room.label}内部备注`;
   await openEditor(room.roomId, '修改租客', start);
-  for (const step of ['原样保存', '只改备注', '只改起日'] as const) {
+  for (const step of ['原样保存', '只改备注', '起止日往返', '只改起日'] as const) {
     const title = step === '只改备注' ? '完善租客' : '修改租客';
     const changes: Record<string, string> = {};
     if (step === '只改备注') {
@@ -159,6 +159,16 @@ it('月末三个月：修改原样保存、完善仅改备注、修改仅改起�
       await browser.fill(await field(browser, form, '* 起租日期'), newStart);
       expect(await fieldValue(browser, await field(browser, form, '* 到期日期'))).toBe(end);
       changes.leaseStarttime = newStart;
+    }
+    if (step === '起止日往返') {
+      await browser.fill(await field(browser, form, '* 起租日期'), newStart);
+      await expectDates(newStart, end, term);
+      await browser.fill(await field(browser, form, '* 到期日期'), '2027-02-28');
+      await expectDates(newStart, '2027-02-28', { ...term, limitDay: 1 });
+      await browser.fill(await field(browser, form, '* 到期日期'), end);
+      await expectDates(newStart, end, term);
+      await browser.fill(await field(browser, form, '* 起租日期'), start);
+      await expectDates(start, end, term);
     }
     const cursor = network.mark();
     await clickText(browser, `${form} footer`, '保存');
@@ -178,11 +188,12 @@ it('月末三个月：修改原样保存、完善仅改备注、修改仅改起�
   expect(await bills(id, room.houseCode)).toEqual(originalBills);
 });
 
-it('手填止日登记后改选三个月，连续改起日仍保存 02-27', async () => {
+it.each(['连续改起日', '停在 11-29 保存并重开'])('手填止日登记后改选三个月，%s 仍保存 02-27', async (step) => {
   const registrationStart = '2026-11-28';
   const registrationEnd = '2027-02-26';
   const registeredTerm = { limitYear: 0, limitMonth: 2, limitDay: 30 };
-  const room = await createVacantHousing(api, '307改期', { start: '2026-11-01', end: '2027-02-28', roomNumberSuffix: '房' });
+  const name = step === '连续改起日' ? '307改期' : '307重开';
+  const room = await createVacantHousing(api, name, { start: '2026-11-01', end: '2027-02-28', roomNumberSuffix: '房' });
   const id = await register(room, registrationStart, registrationEnd);
   const path = `/api/v1/contracts/${id}`;
   const getDetail = async () => apiData('独立读取改期合同', await api.get<ContractDetail>(path));
@@ -194,20 +205,29 @@ it('手填止日登记后改选三个月，连续改起日仍保存 02-27', asyn
   await openEditor(room.roomId, '修改租客', registrationStart, registrationEnd, registeredTerm);
   await clickText(browser, form, '3月');
   await expectDates(registrationStart, end, term);
-  for (const nextStart of [newStart, start]) {
-    await browser.fill(await field(browser, form, '* 起租日期'), nextStart);
-    await expectDates(nextStart, end, term);
+  let version = registered.version;
+  async function saveStart(leaseStarttime: string, withSelection: boolean) {
+    const cursor = network.mark();
+    await clickText(browser, `${form} footer`, '保存');
+    const call = await network.next(cursor, 'tenant', step, (req) => req.method === 'PUT' && req.path === `${path}/tenant`);
+    expect(call.status).toBe(200);
+    const body = call.body as Record<string, unknown>;
+    const expected = { mode: 'UPDATE', version, leaseStarttime, ...(withSelection ? { leaseEndtime: end, selectedLeaseTerm: term } : {}) };
+    expect(Object.keys(body).sort()).toEqual(Object.keys(expected).sort());
+    for (const [key, value] of Object.entries(expected)) expect(body[key]).toEqual(value);
+    version += 1;
+    for (const detail of [await network.data<ContractDetail>(call), await getDetail()]) {
+      expect([detail.id, detail.version, detail.contractStart, detail.contractEnd]).toEqual([id, version, leaseStarttime, end]);
+      expect(detail.contractExtrasJson).toMatchObject(term);
+    }
   }
-  const cursor = network.mark();
-  await clickText(browser, `${form} footer`, '保存');
-  const call = await network.next(cursor, 'tenant', '改期保存', (req) => req.method === 'PUT' && req.path === `${path}/tenant`);
-  expect(call.status).toBe(200);
-  const body = call.body as Record<string, unknown>;
-  expect(Object.keys(body).sort()).toEqual(['leaseEndtime', 'leaseStarttime', 'mode', 'selectedLeaseTerm', 'version']);
-  expect([body.mode, body.version, body.leaseStarttime, body.leaseEndtime, body.selectedLeaseTerm])
-    .toEqual(['UPDATE', registered.version, start, end, term]);
-  for (const detail of [await network.data<ContractDetail>(call), await getDetail()]) {
-    expect([detail.id, detail.version, detail.contractStart, detail.contractEnd]).toEqual([id, registered.version + 1, start, end]);
-    expect(detail.contractExtrasJson).toMatchObject(term);
+  await browser.fill(await field(browser, form, '* 起租日期'), newStart);
+  await expectDates(newStart, end, term);
+  if (step === '停在 11-29 保存并重开') {
+    await saveStart(newStart, true);
+    await openEditor(room.roomId, '修改租客', newStart);
   }
+  await browser.fill(await field(browser, form, '* 起租日期'), start);
+  await expectDates(start, end, term);
+  await saveStart(start, step === '连续改起日');
 });
