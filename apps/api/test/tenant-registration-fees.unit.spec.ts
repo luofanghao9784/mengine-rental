@@ -28,6 +28,7 @@ describe('带费登记的月末快捷租期', () => {
   it.each([
     ['明确选择三个月', selected, selected],
     ['只提交月数', { limitMonth: '3' }, selected],
+    ['登记表单的年、天为空', { limitYear: null, limitMonth: '3', limitDay: '' }, selected],
     ['未填期限', {}, derived],
     ['显式期限与日期不符', { limitMonth: 4 }, derived],
   ] as const)('%s 时按起止日核实期限', (_label, term, expected) => {

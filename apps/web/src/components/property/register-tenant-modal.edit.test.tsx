@@ -63,8 +63,8 @@ function ok<T>(data: T) {
   };
 }
 
-function setNativeValue(input: HTMLInputElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+function setNativeValue(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set;
   act(() => {
     setter?.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -153,6 +153,130 @@ describe('修改／完善租客弹窗', () => {
   function rentInput() {
     return element<HTMLInputElement>('input', fieldGroup('出房价格'));
   }
+
+  const threeMonths = {
+    ...contractDetail,
+    contractStart: '2026-11-30', contractEnd: '2027-02-27',
+    contractExtrasJson: { limitYear: 0, limitMonth: 3, limitDay: 0 },
+  };
+  const start = () => element<HTMLInputElement>('input', fieldGroup('起租日期'));
+  const end = () => element<HTMLInputElement>('input', fieldGroup('到期日期'));
+  function termFields() {
+    const group = button('3月').parentElement!.parentElement!.parentElement!;
+    return [...group.querySelectorAll<HTMLInputElement>('input[type="number"]')];
+  }
+  function expectTerm(months: number, days: number) {
+    expect(termFields().map((el) => el.value)).toEqual(['0', String(months), String(days)]);
+  }
+  async function save(body: Record<string, unknown>) {
+    await act(async () => button('保存').click());
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(`${contractPath}/tenant`, expect.objectContaining({
+      method: 'PUT', body: { version: contractDetail.version, ...body },
+    }));
+  }
+
+  it.each(['edit', 'perfect'] as const)('%s 保留月末三个月，保存后重开仍使用详情期限', async (mode) => {
+    const change = mode === 'perfect' ? { internalRemark: '测试-勿用 月末完善' } : {};
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...threeMonths, ...change, version: 2 }));
+    renderModal(mode, threeMonths);
+    expectTerm(3, 0);
+    expect(termFields().map((el) => el.disabled)).toEqual(Array(3).fill(mode === 'perfect'));
+    if (change.internalRemark) {
+      setNativeValue(element<HTMLTextAreaElement>('textarea', fieldGroup('用于内部查看）')), change.internalRemark);
+    }
+    await save({ mode: mode === 'edit' ? 'UPDATE' : 'PERFECT', ...change });
+    expect(onClose).toHaveBeenCalledOnce();
+    renderModal(mode);
+    expectTerm(3, 0);
+  });
+
+  it.each(['直接改起日', '止日往返', '经起日联动恢复', '经房东对齐恢复'])('%s 后只提交新起日', async (path) => {
+    if (path === '经房东对齐恢复') {
+      queryClient.setQueryData(['room-sign-precheck', threeMonths.roomId], { landlordEndTime: threeMonths.contractEnd });
+    }
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...threeMonths, contractStart: '2026-11-29', version: 2 }));
+    renderModal('edit', threeMonths);
+    if (path === '止日往返') {
+      setNativeValue(end(), '2027-02-28');
+      expectTerm(3, 1);
+      setNativeValue(end(), threeMonths.contractEnd);
+      expectTerm(3, 0);
+    } else if (path === '经起日联动恢复') {
+      setNativeValue(start(), '2026-11-29');
+      expect(end().value).toBe(threeMonths.contractEnd);
+      expectTerm(3, 0);
+      setNativeValue(end(), '2027-02-26');
+      expectTerm(2, 29);
+      setNativeValue(start(), threeMonths.contractStart);
+      expect(end().value).toBe(threeMonths.contractEnd);
+      expectTerm(3, 0);
+    } else if (path === '经房东对齐恢复') {
+      setNativeValue(end(), '2027-02-26');
+      expectTerm(2, 28);
+      const checkbox = element<HTMLInputElement>('input[type="checkbox"]', fieldGroup('对齐房东到期日 (2027-02-27)'));
+      act(() => checkbox.click());
+      expect(checkbox.checked).toBe(true);
+      expect(end().value).toBe(threeMonths.contractEnd);
+      expectTerm(3, 0);
+    }
+    setNativeValue(start(), '2026-11-29');
+    expect(end().value).toBe(threeMonths.contractEnd);
+    expectTerm(3, 0);
+    await save({ mode: 'UPDATE', leaseStarttime: '2026-11-29' });
+  });
+
+  it('原三个月不匹配新日期时，普通改起日保留用于正算的一个月', async () => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...threeMonths, contractEnd: '2026-12-29', version: 2 }));
+    renderModal('edit', threeMonths);
+    expectTerm(3, 0);
+    setNativeValue(end(), '2026-12-29');
+    expectTerm(1, 0);
+    setNativeValue(start(), '2027-01-31');
+    expect(end().value).toBe('2027-02-27');
+    expectTerm(1, 0);
+    setNativeValue(start(), threeMonths.contractStart);
+    expect(end().value).toBe('2026-12-29');
+    expectTerm(1, 0);
+    await save({ mode: 'UPDATE', leaseEndtime: '2026-12-29' });
+  });
+
+  it('延期后的旧期限不作为快照', () => {
+    renderModal('edit', { ...threeMonths, contractEnd: '2027-02-28' });
+    expectTerm(3, 1);
+    setNativeValue(end(), '2027-02-27');
+    expectTerm(2, 29);
+  });
+
+  it('缺失期限时按夹到月末的整月锚点反推', () => {
+    renderModal('edit', { contractStart: '2027-01-31', contractEnd: '2027-03-01' });
+    expectTerm(1, 2);
+  });
+
+  it.each([
+    ['缺失', { contractEnd: '' }, ''],
+    ['无效日', { contractEnd: '2027-02-30' }, ''],
+    ['无权', { _fieldPermissions: { viewLeaseEndtime: false } }, '无权查看'],
+    ['掩码', { contractEnd: '***' }, '无权查看'],
+  ] as const)('原止日%s，只提交可用的起日', async (_label, detail, display) => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...threeMonths, ...detail, contractStart: '2026-11-29', version: 2 }));
+    renderModal('edit', { ...threeMonths, ...detail });
+    setNativeValue(start(), '2026-11-29');
+    expect(end().value).toBe(display);
+    expect(end().disabled).toBe(true);
+    expectTerm(0, 0);
+    expect(termFields().every((el) => el.disabled)).toBe(true);
+    await save({ mode: 'UPDATE', leaseStarttime: '2026-11-29' });
+  });
+
+  it('原起日受限，手改可见止日不联动', async () => {
+    const detail = { ...threeMonths, _coreRestrictedFields: { startDate: true } };
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...detail, contractEnd: '2027-02-28', version: 2 }));
+    renderModal('edit', detail);
+    setNativeValue(end(), '2027-02-28');
+    expect(start().value).toBe('无权查看');
+    expectTerm(0, 0);
+    await save({ mode: 'UPDATE', leaseEndtime: '2027-02-28' });
+  });
 
   function billingSelect(currentLabel: string) {
     const control = [...container.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')]

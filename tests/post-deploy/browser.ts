@@ -44,9 +44,9 @@ export async function clickText(browser: CdpBrowser, scope: string, text: string
   return label;
 }
 
-export async function field(browser: CdpBrowser, scope: string, label: string) {
+export async function field(browser: CdpBrowser, scope: string, label: string, control: 'input' | 'textarea' = 'input') {
   const { selector: marker } = await locate(browser, scope, 'label', label);
-  return `${scope} :has(> label${marker}) > input`;
+  return `${scope} :has(> label${marker}) > ${control}`;
 }
 
 export function fieldValue(browser: CdpBrowser, selector: string) {
@@ -140,12 +140,12 @@ export class NetworkLog {
       const { requestId: id, request, response } = params;
       if (method === 'Network.requestWillBeSent' && request) {
         const url = new URL(request.url);
-        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
-        if (!endpoint) return;
+        if (!/^\/api\/v1\/(?:contracts\/[^/]+\/(?:checkout-preview|checkout|exchange|tenant)|contracts\/register-tenant|finance\/bills\/room-arrears|auth\/work-context|finance\/bills)$/.test(url.pathname)) return;
+        const endpoint = url.pathname.split('/').pop() as Endpoint;
         const call = {
-          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3] ?? endpoint[4]) as Endpoint,
+          id, endpoint,
           method: request.method, path: url.pathname, query: url.searchParams,
-          body: request.postData ? JSON.parse(request.postData) as unknown : null,
+          body: endpoint !== 'register-tenant' && request.postData ? JSON.parse(request.postData) as unknown : null,
         };
         this.calls.push(call);
         this.byId.set(id, call);

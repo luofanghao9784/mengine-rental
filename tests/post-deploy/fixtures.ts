@@ -74,7 +74,7 @@ const fixturePhone = () => `138${randomInt(10_000_000, 100_000_000)}`;
 export async function createVacantHousing(
   client: ApiClient,
   name: string,
-  options: { start: string; end: string },
+  options: { start: string; end: string; roomNumberSuffix?: string },
 ) {
   const stateFile = process.env.POST_DEPLOY_STATE;
   if (!stateFile) throw new Error('请通过 scripts/post-deploy/run-ui-check.sh 创建可清理夹具');
@@ -88,6 +88,7 @@ export async function createVacantHousing(
     trustType: 'LEASED_FROM_LANDLORD',
     houseCode: label,
     doorNumber: label,
+    ...(options.roomNumberSuffix ? { rooms: [{ roomNumber: label + options.roomNumberSuffix }] } : {}),
     roomCount: 1,
     defaultPricingAmount: '100.00',
     landlordNature: 'PERSONAL',

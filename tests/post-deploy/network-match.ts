@@ -1,4 +1,5 @@
-export type Endpoint = 'checkout-preview' | 'checkout' | 'exchange' | 'bills' | 'room-arrears' | 'work-context';
+export type Endpoint = 'checkout-preview' | 'checkout' | 'exchange' | 'bills' | 'room-arrears' | 'work-context'
+  | 'register-tenant' | 'tenant';
 
 export interface Call {
   id: string;
