@@ -1,11 +1,15 @@
 import { randomInt } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { expect } from 'vitest';
+import { addMoney, subMoney } from '../../packages/domain-rules/src/money.js';
 import { ApiClient, type ApiResponse } from '../e2e/lib/api-client.js';
 import { loginRole } from '../e2e/lib/auth.js';
-import { DEMO_IDS } from '../e2e/lib/env.js';
+import type { CdpBrowser } from '../e2e/lib/cdp-browser.js';
+import { DEMO_IDS, WEB_BASE_URL } from '../e2e/lib/env.js';
 import { generateChineseIdCard, uniqueTag } from '../e2e/lib/fixtures.js';
 import { signThroughAfterAudit } from '../e2e/lib/contract-activation.js';
+import { clickText, dialog, field, openContractAction, readText, selectMwOption, type NetworkLog } from './browser.js';
+import { billQuery } from './network-match.js';
 
 export const NOV_END = '2026-11-30';
 export const NOV_MID = '2026-11-15';
@@ -113,7 +117,7 @@ export async function createVacantHousing(
 export async function createRental(
   client: ApiClient,
   name: string,
-  options: { start: string; end: string; coupon?: boolean },
+  options: { start: string; end: string; coupon?: boolean; depositMoney?: string },
 ): Promise<Rental> {
   const { label, housingId, houseCode, roomId } = await createVacantHousing(client, name, options);
   const { id: contractId, contractNo } = apiData(`${name} 登记租客合同`, await client.post<{
@@ -135,7 +139,7 @@ export async function createRental(
     limitMonth: 1,
     limitDay: 0,
     leasePrice: '100.00',
-    depositMoney: options.coupon ? '100.00' : '0.00',
+    depositMoney: options.depositMoney ?? (options.coupon ? '100.00' : '0.00'),
     paymentMethod: 1,
     beforePostpone: 'ADVANCE',
     advanceDay: 15,
@@ -184,4 +188,235 @@ export function addFixtureArrears(client: ApiClient, rental: Rental, date: strin
       costBearingParty: 'TENANT', remark: `${rental.label}追加欠费`,
     }],
   }).then((response) => apiData(`${rental.label} 追加欠费`, response));
+}
+
+export interface CheckPage {
+  api: ApiClient;
+  browser: CdpBrowser;
+  network: NetworkLog;
+}
+
+type Housing = Awaited<ReturnType<typeof createVacantHousing>>;
+type Direction = 'RECEIVABLE' | 'PAYABLE';
+interface ContractBill extends Bill {
+  contractId: string;
+  tradeDirection: Direction;
+  receivableAmount: string;
+  realAmount: string;
+  billPeriodStart: string | null;
+  tradeDate: string;
+}
+
+interface BillDetail extends ContractBill {
+  items: { id: string; level2Code: string; subjectName: string; amount: string; realAmount: string }[];
+  flows: {
+    id: string; billItemId: string; allocatedAmount: string; tradeDirection: Direction;
+    paymentMethodCode: string; isReversed: boolean;
+  }[];
+}
+
+export function shanghaiToday() {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
+}
+
+export async function contractBills(api: ApiClient, rental: Pick<Rental, 'houseCode' | 'contractId'>) {
+  const response = await api.get<ContractBill[]>('/api/v1/finance/bills', {
+    query: { keyword: rental.houseCode, pageSize: 100 },
+  });
+  const rows = apiData('按本轮房号查全部方向账单', response);
+  expect(rows.length, '夹具账单不能漏页').toBe(response.meta?.pagination?.total);
+  return rows.filter(b => b.contractId === rental.contractId);
+}
+
+export async function billDetail(api: ApiClient, id: string) {
+  return apiData('按账单 ID 复核明细及流水分摊', await api.get<BillDetail>(`/api/v1/finance/bills/${id}`));
+}
+
+export async function receiptSnapshot(api: ApiClient, rental: Rental) {
+  const bills = (await contractBills(api, rental)).filter(b => b.tradeDirection === 'RECEIVABLE');
+  return Promise.all(bills.sort((a, b) => a.id.localeCompare(b.id)).map(async b => {
+    const { flows } = await billDetail(api, b.id);
+    return { billId: b.id, flows: flows.sort((a, b) => a.id.localeCompare(b.id) || a.billItemId.localeCompare(b.billItemId)) };
+  }));
+}
+
+export async function exchangeRequest(
+  { browser, network }: CheckPage, source: Rental, target: Housing, date: string, deposit: string,
+) {
+  expect(date <= shanghaiToday(), '换房日不得晚于上海今天').toBe(true);
+  await browser.goto(`${WEB_BASE_URL}/contracts`);
+  await openContractAction(browser, source, '换房');
+  const modal = '[data-testid="tenant-room-exchange-modal"]';
+  await selectMwOption(browser, modal, { selector: 'button[aria-label="选择新房间"]' }, { value: target.roomId });
+  for (const [label, value] of [['退房时间*', date], ['新月租', '0.00'], ['新押金', deposit], ['换房服务费 (元)', '0.00']]) {
+    await browser.fill(await field(browser, modal, label), value);
+  }
+  const from = network.mark();
+  await clickText(browser, modal, '保存');
+  const call = await network.next(from, 'exchange', '普通重签', ({ method, path }) =>
+    method === 'POST' && path === `/api/v1/contracts/${source.contractId}/exchange`);
+  expect(call.body).toMatchObject({
+    mode: 'RE_SIGN', targetRoomId: target.roomId, exchangeDate: date, newRentPrice: '0.00', newDepositMoney: deposit, serviceFee: '0.00',
+  });
+  return call;
+}
+
+export interface ExchangeChild {
+  id: string;
+  roomId: string;
+  housingId: string;
+  contractNo: string;
+  contractStart: string;
+}
+
+export async function exchangedRental(api: ApiClient, source: Rental, target: Housing, date: string, child: ExchangeChild): Promise<Rental> {
+  expect(child).toMatchObject({ roomId: target.roomId, housingId: target.housingId, contractStart: date });
+  expect(child.id).not.toBe(source.contractId);
+  const identity = { ...target, label: source.label, contractId: child.id, contractNo: child.contractNo };
+  const first = (await contractBills(api, identity)).filter(b => b.sourceType === 'CONTRACT_CYCLE' && b.billPeriodStart === date);
+  expect(first).toHaveLength(1);
+  // 更多菜单用原租客标签找行；房间、合同及首单必须取本次换房返回的新身份。
+  return { ...identity, rent: first[0] };
+}
+
+export async function checkNoRefundableDeposit(api: ApiClient, rental: Rental, date: string) {
+  const trial = apiData('按合同核可退押金，不含其他应退租金', await api.get<{
+    contractId: string; depositHeld: string; settlement: { refundLines: { key: string }[] };
+  }>(`/api/v1/contracts/${rental.contractId}/checkout-preview`, { query: { actualCheckoutDate: date, checkoutNature: 'NORMAL' } }));
+  expect(trial).toMatchObject({ contractId: rental.contractId, depositHeld: '0.00' });
+  expect(trial.settlement.refundLines.filter(line => line.key === 'deposit')).toEqual([]);
+}
+
+const financeDetail = '[role="dialog"][aria-label="查看详情"]';
+
+export async function openFinanceBill(
+  { api, browser, network }: CheckPage, bill: Bill, direction: Direction, amount: string, paid: string, debt: string,
+) {
+  const { id, billCode } = bill;
+  await browser.goto(`${WEB_BASE_URL}/finance?tab=bills`);
+  await clickText(browser, 'main', '全部', 'button:not([role="combobox"])');
+  const from = network.mark();
+  await browser.fill('input[placeholder="综合查询：物业地址/门牌号/房源编号/收付款人"]', billCode);
+  const list = await network.next(from, 'bills', '按完整单号查唯一账单', billQuery(billCode, null));
+  expect(list.status).toBe(200);
+  const expected = { id, billCode, tradeDirection: direction, receivableAmount: amount, realAmount: paid, debtAmount: debt };
+  expect(await network.data(list)).toMatchObject([expected]);
+  await clickText(browser, 'table:has(input[aria-label="全选待核销账单"]) tbody tr:only-child', '查看');
+  const info = await readText(browser, `${financeDetail} section[aria-label="基本信息"]`);
+  const sign = direction === 'PAYABLE' ? '-' : '+';
+  expect(await readText(browser, financeDetail)).toContain(direction === 'PAYABLE' ? '应付账单' : '应收账单');
+  for (const text of [`账单编号：${billCode}`, `应收金额：${sign}¥${amount}`, `已收金额：${sign}¥${paid}`, `待平账金额：${sign}¥${debt}`]) {
+    expect(info).toContain(text);
+  }
+  const detail = await billDetail(api, id);
+  expect(detail).toMatchObject(expected);
+  if (detail.sourceType === 'CONTRACT_CYCLE') {
+    const deposits = detail.items.filter(i => i.level2Code === 'deposit');
+    const rows = await browser.evaluate((scope: string) => Array.from(
+      document.querySelectorAll<HTMLTableRowElement>(`${scope} section[aria-label="明细"] tbody tr`),
+      row => Array.from(row.cells).slice(0, 3).map(cell => cell.innerText.trim()),
+    ).filter(([name]) => name === '押金'), financeDetail);
+    expect(rows).toEqual(deposits.map(i => ['押金', `¥${i.amount}`, `(实收${i.realAmount} 待收${subMoney(i.amount, i.realAmount)})`]));
+  }
+  return detail;
+}
+
+export async function cashSettleOpenBill(browser: CdpBrowser, code: string, debt: string, amount: string) {
+  await clickText(browser, financeDetail, '核销平账');
+  await browser.waitForText(`核销平账 — ${code}`);
+  const form = 'form:has(input[placeholder="https://oss.example.com/receipts/001.jpg"])';
+  await browser.fill(await field(browser, form, `核销金额 (当前欠款 ¥${debt})`), amount);
+  await selectMwOption(browser, form, { selector: 'button[role="combobox"]' }, { value: 'cash' });
+  await browser.fill(`${form} input[placeholder="https://oss.example.com/receipts/001.jpg"]`, 'https://example.invalid/测试-勿用-凭证.png');
+  await clickText(browser, form, '幂等确认入账');
+  await browser.waitForText('已生成实收付资金流水并完成账单核销');
+}
+
+interface CheckoutPreview {
+  checkoutAuditRequired: boolean;
+  settlement: { refundLines: { key: string; amount: string }[]; deductLines: { key: string; amount: string }[] };
+}
+
+export async function checkCheckoutPreview(
+  { browser, network }: CheckPage, rental: Rental, date: string, held: string, debt: string, net: string,
+) {
+  await browser.goto(`${WEB_BASE_URL}/contracts`);
+  const from = network.mark();
+  await openContractAction(browser, rental, '退房');
+  await browser.fill(await field(browser, dialog, '实际退房时间（必填）'), date);
+  const preview = await network.next(from, 'checkout-preview', '正常退房按合同及日期试算', ({ method, path, query }) =>
+    method === 'GET' && path === `/api/v1/contracts/${rental.contractId}/checkout-preview` &&
+    query.get('actualCheckoutDate') === date && query.get('checkoutNature') === 'NORMAL');
+  expect(preview.status).toBe(200);
+  const trial = await network.data<CheckoutPreview>(preview);
+  const collect = net.startsWith('-');
+  expect(trial).toMatchObject({
+    contractId: rental.contractId, depositHeld: held, unpaidBillsTotal: debt, netRefundOrCollect: net,
+    settlementDirection: collect ? 'COLLECT_FROM_COUNTERPARTY' : 'PAY_TO_COUNTERPARTY',
+    settlement: {
+      refundLines: [{ key: 'deposit', amount: held }],
+      deductLines: debt === '0.00' ? [] : [{ key: 'unpaid_debt', amount: debt }],
+    },
+  });
+  const total = collect ? `${net.slice(1)}元（租客还需补交）` : `-${net}元（应退给租客${net}元）`;
+  await browser.waitForText(`退房结算合计 ⓘ：${total}`);
+  const lines = await browser.evaluate((scope: string) => Array.from(
+    document.querySelectorAll<HTMLButtonElement>(`${scope} button[aria-label^="删除结算行："]`),
+  ).filter(el => el.getClientRects().length).map(el => [
+    el.getAttribute('aria-label'), el.parentElement?.querySelector('input')?.value,
+  ]), dialog);
+  const expected = [['删除结算行：押金', held]];
+  if (debt !== '0.00') expected.push(['删除结算行：欠款', debt]);
+  expect(lines).toEqual(expected);
+  return trial;
+}
+
+async function approveCheckout({ api, browser }: CheckPage, rental: Rental, net: string) {
+  const approvals = apiData('按合同 ID 定位本次待审退房', await api.get<{
+    bizEntityId: string; approvalNo: string; payloadSnapshot: { address: string; contractNo: string; netRefundOrCollect: string };
+  }[]>('/api/v1/approvals', { query: { bizScene: 'TENANT_CHECKOUT', auditStatus: 'PENDING', pageSize: 100 } }));
+  const matches = approvals.filter(a => a.bizEntityId === rental.contractId);
+  expect(matches).toMatchObject([{ payloadSnapshot: { contractNo: rental.contractNo, netRefundOrCollect: net } }]);
+  const { approvalNo, payloadSnapshot } = matches[0];
+  await browser.goto(`${WEB_BASE_URL}/approvals?tab=business`);
+  await clickText(browser, '[data-testid="approval-type-menu"]', '租客退房审批', 'button > span');
+  await browser.fill('input[aria-label="门牌号筛选"]', payloadSnapshot.address);
+  const row = `tr:only-child:has(td[title=${JSON.stringify(payloadSnapshot.address)}])`;
+  await clickText(browser, row, '查看');
+  const modal = `[role="dialog"][aria-label="审批单详情 · ${approvalNo}"]`;
+  await clickText(browser, modal, '审批通过');
+  await browser.waitForText(`审批单 ${approvalNo} 已完成处置并实时联动关联实体状态`);
+}
+
+export async function checkoutAndPay(
+  ui: CheckPage, rental: Rental, date: string, held: string, debt: string, net: string,
+) {
+  const { api, browser, network } = ui;
+  const trial = await checkCheckoutPreview(ui, rental, date, held, debt, net);
+  const from = network.mark();
+  await clickText(browser, dialog, trial.checkoutAuditRequired ? '提交退房审批' : '确定');
+  const call = await network.next(from, 'checkout', '确认本合同退房', ({ method, path }) =>
+    method === 'POST' && path === `/api/v1/contracts/${rental.contractId}/checkout`);
+  expect(call.status).toBe(200);
+  expect(call.body).toMatchObject({
+    actualCheckoutDate: date, checkoutNature: 'NORMAL',
+    settlementRefundLines: trial.settlement.refundLines, settlementDeductLines: trial.settlement.deductLines,
+  });
+  expect(await network.data(call)).toMatchObject({
+    id: rental.contractId, contractStatus: trial.checkoutAuditRequired ? 'CHECKING_OUT' : 'SETTLED_CLOSED',
+  });
+  if (trial.checkoutAuditRequired) await approveCheckout(ui, rental, net);
+  const settlements = async () => (await contractBills(api, rental)).filter(b => b.sourceType === 'CHECKOUT_SETTLEMENT');
+  const bills = await settlements();
+  expect(bills).toMatchObject([{ billTerm: '退房结算单', tradeDirection: 'PAYABLE', tradeDate: date }]);
+  const [bill] = bills;
+  const unpaid = await openFinanceBill(ui, bill, 'PAYABLE', net, '0.00', net);
+  expect(unpaid.flows).toEqual([]);
+  await cashSettleOpenBill(browser, bill.billCode, net, net);
+  const paid = await openFinanceBill(ui, bill, 'PAYABLE', net, net, '0.00');
+  expect(new Set(paid.flows.map(f => f.id)).size).toBe(1);
+  for (const flow of paid.flows) expect(flow).toMatchObject({ tradeDirection: 'PAYABLE', paymentMethodCode: 'cash', isReversed: false });
+  expect(paid.flows.reduce((sum, flow) => addMoney(sum, flow.allocatedAmount), '0.00')).toBe(net);
+  expect((await settlements()).map(b => [b.id, b.billCode])).toEqual([[bill.id, bill.billCode]]);
+  await checkNoRefundableDeposit(api, rental, date);
 }

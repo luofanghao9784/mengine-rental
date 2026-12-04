@@ -3,7 +3,10 @@ import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import type { ApiClient } from '../e2e/lib/api-client.js';
 import { WEB_BASE_URL } from '../e2e/lib/env.js';
 import { clickText, field, fieldValue, NetworkLog, openContractAction, readText, selectMwOption, switchToPudong } from './browser.js';
-import { apiData, createRental, createVacantHousing, fixtureApi, settle } from './fixtures.js';
+import {
+  apiData, cashSettleOpenBill, checkoutAndPay, checkNoRefundableDeposit, contractBills, createRental, createVacantHousing,
+  exchangeRequest, exchangedRental, fixtureApi, openFinanceBill, receiptSnapshot, settle, shanghaiToday, shiftDay, type ExchangeChild,
+} from './fixtures.js';
 import { billQuery } from './network-match.js';
 
 const modal = '[data-testid="tenant-room-exchange-modal"]';
@@ -53,6 +56,7 @@ async function openBill(code: string) {
 }
 
 it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', async (paid) => {
+  expect(term.start <= shanghaiToday(), '原账期首日不得晚于上海今天').toBe(true);
   const name = paid ? '313-B' : '313-A';
   const source = await createRental(api, `${name}-原`, term);
   const target = await createVacantHousing(api, `${name}-新`, term);
@@ -95,7 +99,7 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
   }
 
   await browser.waitForText(`合同 ${source.contractNo} 已完成换房重签`);
-  const child = await network.data<{ id: string }>(call);
+  const child = await network.data<ExchangeChild>(call);
   const old = await openBill(source.rent.billCode);
   expect(old.info).toContain('收付状态：已作废');
   expect(old.info).toContain('应收金额：+¥100.00');
@@ -122,4 +126,29 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
     ['房租', '¥3600.00', '(实收0.00 待收3600.00)'], ['押金', '¥200.00', '(实收0.00 待收200.00)'],
     ['租客服务费', '¥50.00', '(实收0.00 待收50.00)'],
   ].sort());
+
+  const ui = { browser, network, api };
+  const b = await exchangedRental(api, source, target, term.start, child);
+  expect(b.rent.billCode).toBe(first[0].billCode);
+  await cashSettleOpenBill(browser, b.rent.billCode, '3850.00', '3850.00');
+  const collected = await openFinanceBill(ui, b.rent, 'RECEIVABLE', '3850.00', '3850.00', '0.00');
+  const deposit = collected.items.filter(item => item.level2Code === 'deposit');
+  expect(deposit).toMatchObject([{ amount: '200.00', realAmount: '200.00' }]);
+  expect(collected.flows.filter(f => f.billItemId === deposit[0].id)).toMatchObject([{
+    allocatedAmount: '200.00', tradeDirection: 'RECEIVABLE', paymentMethodCode: 'cash', isReversed: false,
+  }]);
+  const receipts = await receiptSnapshot(api, b);
+  const third = await createVacantHousing(api, '313-A-第三间', term);
+  const mid = shiftDay(term.start, 14);
+  const next = await exchangeRequest(ui, b, third, mid, '200.00');
+  expect(next.status).toBe(200);
+  const c = await exchangedRental(api, b, third, mid, await network.data<ExchangeChild>(next));
+  const cycles = (await contractBills(api, c)).filter(bill => bill.sourceType === 'CONTRACT_CYCLE');
+  expect(cycles.map(bill => bill.id)).toEqual([c.rent.id]);
+  const zero = await openFinanceBill(ui, c.rent, 'RECEIVABLE', '0.00', '0.00', '0.00');
+  expect(zero.items.map(item => item.level2Code)).toEqual(['rent']);
+  const date = shiftDay(mid, 1);
+  await checkNoRefundableDeposit(api, b, date);
+  await checkoutAndPay(ui, c, date, '200.00', '0.00', '200.00');
+  expect(await receiptSnapshot(api, b)).toEqual(receipts);
 });
