@@ -167,6 +167,11 @@ export const contractAuditSelect = {
 const contractRentSubjects = ['rent', 'overdue_rent', 'landlord_rent'];
 
 const stageSettlementAudit = { entityType: 'FinanceFlowRecord', actionCode: 'LANDLORD_STAGE_SETTLED' };
+const billDetailFlowSelect = {
+  id: true, serialNumber: true, transactionAt: true, paymentMethodCode: true, tradeDirection: true,
+  isReversed: true, finalAuditStatus: true, remark: true, remarkTenantName: true, remarkTemplate: true,
+} satisfies Prisma.FinanceFlowRecordSelect;
+type BillDetailFlow = Prisma.FinanceFlowRecordGetPayload<{ select: typeof billDetailFlowSelect }>;
 type StageReceipt = { billId: string; gross: Prisma.Decimal };
 type PaymentAmounts = {
   tradeDirection: string;
@@ -182,6 +187,10 @@ function invalidStageSettlement(): never {
 
 function isLandlordCycle(bill: { sourceType: string; tradeDirection: string; counterpartyType: string }) {
   return bill.sourceType === 'CONTRACT_CYCLE' && bill.tradeDirection === 'PAYABLE' && bill.counterpartyType === 'LANDLORD';
+}
+
+function isStagePaymentCandidate(bill: Parameters<typeof isLandlordCycle>[0] & { items: unknown[]; realAmount: Prisma.Decimal }) {
+  return !bill.items.length && isLandlordCycle(bill) && bill.realAmount.gt(0);
 }
 
 type SettlementBill = Parameters<typeof billDecreaseEvidenceInTx>[1];
@@ -224,10 +233,35 @@ function matchesStagePayment(flow: PaymentAmounts, receipt: StageReceipt) {
     receipt.gross.eq(flow.tradeAmount.plus(flow.companyServiceFee));
 }
 
+// 红冲、结清或作废后，已核验的同店原单仍决定备注权限；这里不授权展示原单号。
+export async function stageRemarkBillsByFlow(
+  tx: Prisma.TransactionClient, companyId: string,
+  flows: (PaymentAmounts & { id: string; storeId: string; allocations: unknown[] })[],
+) {
+  const remarkBills = new Map<string, FinanceBillRedactionShape>();
+  const candidates = flows.filter(f => !f.allocations.length && f.tradeDirection === 'PAYABLE' && f.natureCode === 'NORMAL');
+  const receipts = await stageReceiptsByFlow(tx, companyId, candidates.map(f => f.id));
+  const billIds = Array.from(receipts.values()).flatMap(r => r ? [r.billId] : []);
+  if (!billIds.length) return remarkBills;
+  const bills = await tx.financeBill.findMany({
+    where: { companyId, id: { in: billIds } },
+    select: { id: true, storeId: true, sourceType: true, tradeDirection: true, billTerm: true,
+      salesmanMemberId: true, butlerMemberId: true, housing: flowRemarkBillSelect.housing, items: flowRemarkBillSelect.items },
+  });
+  const billById = new Map(bills.map(bill => [bill.id, bill]));
+  for (const flow of candidates) {
+    const receipt = receipts.get(flow.id);
+    if (!receipt || !matchesStagePayment(flow, receipt)) continue;
+    const bill = billById.get(receipt.billId);
+    if (bill && bill.storeId === flow.storeId) remarkBills.set(flow.id, bill);
+  }
+  return remarkBills;
+}
+
 async function activeStagePayments(
   tx: Prisma.TransactionClient, companyId: string, bills: { id: string; storeId: string }[], strict: boolean,
 ) {
-  const valid = new Map<string, StageReceipt & { version: number }>();
+  const valid = new Map<string, StageReceipt & BillDetailFlow & { version: number }>();
   if (!bills.length) return valid;
   const candidates = await tx.financialAuditLog.findMany({
     where: { companyId, ...stageSettlementAudit, OR: bills.map(b => ({ afterState: { path: ['billId'], equals: b.id } })) },
@@ -239,8 +273,8 @@ async function activeStagePayments(
   const [receipts, flows] = await Promise.all([
     stageReceiptsByFlow(tx, companyId, ids),
     tx.financeFlowRecord.findMany({ where: { companyId, id: { in: ids } }, select: {
-      id: true, version: true, storeId: true, tradeAmount: true, companyServiceFee: true, isReversed: true,
-      reversedFromFlowId: true, tradeDirection: true, natureCode: true, _count: { select: { allocations: true } },
+      ...billDetailFlowSelect, version: true, storeId: true, tradeAmount: true, companyServiceFee: true,
+      reversedFromFlowId: true, natureCode: true, _count: { select: { allocations: true } },
     } }),
   ]);
   if (strict && flows.length !== ids.length) invalidStageSettlement();
@@ -249,7 +283,7 @@ async function activeStagePayments(
     if (flow.isReversed || flow.natureCode === 'REVERSAL') continue;
     const receipt = receipts.get(flow.id);
     if (receipt && stores.get(receipt.billId) === flow.storeId && !flow._count.allocations && matchesStagePayment(flow, receipt)) {
-      valid.set(flow.id, { ...receipt, version: flow.version });
+      valid.set(flow.id, { ...receipt, ...flow });
     } else if (strict) invalidStageSettlement();
   }
   return valid;
@@ -410,12 +444,14 @@ export class FinanceService {
     tenant: TenantContext,
     flow: {
       tradeDirection: string;
-      allocations: { bill: Prisma.FinanceBillGetPayload<{ select: typeof flowRemarkBillSelect }> }[];
+      allocations: { bill: FinanceBillRedactionShape }[];
     },
+    stageBill: FinanceBillRedactionShape | undefined,
   ): boolean {
     // 一笔流水只有一份备注。从任一关联账单复制时，都要能安全地按流水号导回。
     return this.resolveFinanceFlowAmountVisible(actor, flow) &&
-      flow.allocations.every(({ bill }) => resolveFinanceBillAmountVisible(actor, tenant, bill));
+      flow.allocations.every(({ bill }) => resolveFinanceBillAmountVisible(actor, tenant, bill)) &&
+      (!stageBill || resolveFinanceBillAmountVisible(actor, tenant, stageBill));
   }
 
   private buildFinanceBillListWhere(
@@ -875,8 +911,7 @@ export class FinanceService {
         tx.financeBill.count({ where }),
       ]);
 
-      const payments = await activeStagePayments(tx, tenant.companyId,
-        items.filter(b => !b.items.length && isLandlordCycle(b) && b.realAmount.gt(0)), false);
+      const payments = await activeStagePayments(tx, tenant.companyId, items.filter(isStagePaymentCandidate), false);
       const paidIds = new Set(Array.from(payments.values(), p => p.billId));
       return {
         items: items.map((b) => this.serializeBillWithRedaction(b, actor, tenant, paidIds.has(b.id))),
@@ -923,9 +958,11 @@ export class FinanceService {
       }
       const actor = await loadFinanceRedactionActor(tx, tenant);
       const amountVisible = options.redactAmounts === false || resolveFinanceBillAmountVisible(actor, tenant, bill);
+      const stagePayments = await activeStagePayments(tx, tenant.companyId, isStagePaymentCandidate(bill) ? [bill] : [], false);
       const serializedBill = this.serializeBill(bill, {
         includeCounterpartyPhone: true,
         includeReceivedWithoutFlow: true,
+        hasStagePayment: stagePayments.size > 0,
       });
       serializedBill.counterpartyName = redactFinanceBillName(actor, tenant, bill);
       if (!amountVisible) delete serializedBill.receivedWithoutFlow;
@@ -1006,32 +1043,41 @@ export class FinanceService {
           costBearingParty: 'TENANT',
         });
       }
+      const serializeDetailFlow = (
+        flow: BillDetailFlow & { allocations: { bill: FinanceBillNameShape & FinanceBillRedactionShape }[] },
+        billItemId: string | null, signedAmount: string, stageBill?: FinanceBillRedactionShape,
+      ) => {
+        const remark = projectFlowRemark(flow, canViewFlowRemarkName(actor, tenant, flow.allocations.map(({ bill }) => bill)));
+        const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, flow, stageBill);
+        return {
+          id: flow.id,
+          billItemId,
+          serialNumber: flow.serialNumber,
+          tradeDirection: flow.tradeDirection,
+          paymentMethodCode: flow.paymentMethodCode,
+          allocatedAmount: redactBillAmount(signedAmount, amountVisible),
+          finalAuditStatus: flow.finalAuditStatus,
+          isReversed: flow.isReversed,
+          transactionAt: flow.transactionAt.toISOString(),
+          remark: remark && !remarkAmountVisible ? redactSettlementCommentNumbers(remark) : remark || null,
+        };
+      };
       return {
         ...redactBillAmounts(serializedBill, amountVisible),
         ...(hasCarriedDebt ? {
           originalReceivableAmount: redactBillAmount(addMoney(bill.receivableAmount, carriedAmount), amountVisible),
         } : {}),
         items: detailItems,
-        flows: bill.flowAllocations.map((al) => {
-          const nameVisible = canViewFlowRemarkName(actor, tenant, al.flow.allocations.map(({ bill }) => bill));
-          const remark = projectFlowRemark(al.flow, nameVisible);
-          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, al.flow);
-          return {
-            id: al.flow.id,
-            billItemId: al.billItemId,
-            serialNumber: al.flow.serialNumber,
-            tradeDirection: al.flow.tradeDirection,
-            paymentMethodCode: al.flow.paymentMethodCode,
-            allocatedAmount: redactBillAmount(
-              signedAllocationForBillItem(bill.tradeDirection, al.billItem.tradeDirection, al.allocatedAmount),
-              amountVisible,
-            ),
-            finalAuditStatus: al.flow.finalAuditStatus,
-            isReversed: al.flow.isReversed,
-            transactionAt: al.flow.transactionAt.toISOString(),
-            remark: remark && !remarkAmountVisible ? redactSettlementCommentNumbers(remark) : remark || null,
-          };
-        }),
+        flows: [
+          ...bill.flowAllocations.map(al => serializeDetailFlow(
+            al.flow, al.billItemId,
+            signedAllocationForBillItem(bill.tradeDirection, al.billItem.tradeDirection, al.allocatedAmount),
+          )),
+          // 零分摊原流没有关联姓名明细，备注数字仍须同时允许查看原单和流水金额。
+          ...Array.from(stagePayments.values(), flow => serializeDetailFlow(
+            { ...flow, allocations: [] }, null, toMoneyStr(flow.gross.negated()), bill,
+          )),
+        ],
         collectionRecords: bill.collectionRecords.map((record) => this.serializeCollectionRecord(record)),
       };
     });
@@ -2242,23 +2288,23 @@ export class FinanceService {
         tx.financeFlowRecord.findMany({ ...query, include: this.flowSerializeInclude }),
         matchedTotal ?? tx.financeFlowRecord.count({ where: query.where }),
       ]);
-      const receipts = await stageReceiptsByFlow(tx, tenant.companyId, items
-        .filter(f => !f.allocations.length && f.tradeDirection === 'PAYABLE' && f.natureCode === 'NORMAL')
-        .map(f => f.id));
-      const billIds = Array.from(receipts.values()).flatMap(r => r ? [r.billId] : []);
-      const stageBills = billIds.length ? await tx.financeBill.findMany({
-        where: { AND: [buildFinanceBillScopeWhere(tenant), { companyId: tenant.companyId, id: { in: billIds },
-          sourceType: 'CONTRACT_CYCLE', counterpartyType: 'LANDLORD', tradeDirection: 'PAYABLE', items: { none: {} } }] },
+      const remarkBills = await stageRemarkBillsByFlow(tx, tenant.companyId, items);
+      const billIds = Array.from(remarkBills.values(), bill => bill.id);
+      const visibleBills = billIds.length ? await tx.financeBill.findMany({
+        where: { AND: [buildFinanceBillScopeWhere(tenant), {
+          companyId: tenant.companyId, id: { in: billIds }, sourceType: 'CONTRACT_CYCLE', counterpartyType: 'LANDLORD',
+          tradeDirection: 'PAYABLE', items: { none: {} }, billStatus: { not: 'CANCELLED' }, isInvalid: false,
+        }] },
         select: { id: true, billCode: true, storeId: true },
       }) : [];
-      const billById = new Map(stageBills.map(b => [b.id, b]));
+      const billById = new Map(visibleBills.map(b => [b.id, b]));
       return {
         items: items.map((f) => {
           const base = this.serializeFlow(f, tenant, actor);
-          const receipt = receipts.get(f.id);
-          const bill = receipt && matchesStagePayment(f, receipt) ? billById.get(receipt.billId) : undefined;
+          const remarkBill = remarkBills.get(f.id);
+          const bill = remarkBill && billById.get(remarkBill.id);
           const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
-          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, f);
+          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, f, remarkBill);
           return {
             ...base,
             linkedBills: bill && bill.storeId === f.storeId ? [{ billId: bill.id, billCode: bill.billCode }] : base.linkedBills,
