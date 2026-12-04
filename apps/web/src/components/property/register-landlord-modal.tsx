@@ -327,6 +327,7 @@ export function RegisterLandlordModal({
 
   // Basic housing fields
   const [storeId, setStoreId] = useState('');
+  const defaultStoreApplyingRef = useRef(false);
   const [groupId, setGroupId] = useState('');
   const [communityId, setCommunityId] = useState('');
   const [newCommunityOpen, setNewCommunityOpen] = useState(false);
@@ -615,6 +616,7 @@ export function RegisterLandlordModal({
       setBusinessType(defaultBusinessType);
       setTrustType('LEASED_FROM_LANDLORD');
       const initStore = defaultStoreId;
+      defaultStoreApplyingRef.current = Boolean(initStore);
       setStoreId(initStore);
       setGroupId('');
       setCommunityId(communities?.[0]?.id || '');
@@ -697,7 +699,10 @@ export function RegisterLandlordModal({
     if (continueCentralizedProject) {
       setBusinessType('CENTRALIZED');
     }
-    return () => { houseCodeRevision.current += 1; };
+    return () => {
+      defaultStoreApplyingRef.current = false;
+      houseCodeRevision.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, defaultBusinessType, continueCentralizedProject]);
 
@@ -749,17 +754,20 @@ export function RegisterLandlordModal({
     }
   }, [open, mode, defaultSets]);
 
-  // Ensure initial store & community once loaded
+  // 初始化安排写入默认门店后，当前渲染仍可能读到空门店；等门店生效再允许补齐。
   useEffect(() => {
     if (!open || mode !== 'create') return;
-    if (!storeId && defaultStoreId) {
+    if (storeId) {
+      defaultStoreApplyingRef.current = false;
+    } else if (defaultStoreId && !defaultStoreApplyingRef.current) {
+      defaultStoreApplyingRef.current = true;
       setStoreId(defaultStoreId);
-      void fetchNextHouseCode(defaultStoreId, businessType);
+      if (!continueCentralizedProject) void fetchNextHouseCode(defaultStoreId, businessType);
     }
     if (!communityId && communities && communities.length > 0) {
       setCommunityId(communities[0].id);
     }
-  }, [open, mode, defaultStoreId, communities, storeId, communityId, businessType, fetchNextHouseCode]);
+  }, [open, mode, continueCentralizedProject, defaultStoreId, communities, storeId, communityId, businessType, fetchNextHouseCode]);
 
   // Populate edit/perfect/继续登记 from landlordDetail
   useEffect(() => {
@@ -776,6 +784,7 @@ export function RegisterLandlordModal({
     const initTotalFloors = landlordDetail.totalFloors !== null ? String(landlordDetail.totalFloors) : '';
     setGroupId(initGroupId);
     setCommunityId(initCommId);
+    if (continueCentralizedProject) houseCodeRevision.current += 1;
     setHouseCode(landlordDetail.houseCode);
     setBuilding(initBld);
     setUnitName(initUnit);

@@ -10,7 +10,7 @@ import {
   LANDLORD_REPAIR_PLAN_AMOUNT_CONFIG,
   LANDLORD_REPAIR_PLAN_LABELS,
 } from './property-labels';
-import { RegisterLandlordModal } from './register-landlord-modal';
+import { RegisterLandlordModal, type RegisterLandlordModalProps } from './register-landlord-modal';
 
 const authState = vi.hoisted(() => ({
   profile: null as { storeId?: string; workContext?: { currentWorkStoreId?: string } } | null,
@@ -20,6 +20,7 @@ const workStoresState = vi.hoisted(() => ({
 }));
 const listQueryData = vi.hoisted(() => ({
   communities: undefined as Array<{ id: string; communityName: string }> | undefined,
+  landlordDetail: undefined as Record<string, unknown> | undefined,
 }));
 
 vi.mock('@tanstack/react-query', () => ({
@@ -27,6 +28,9 @@ vi.mock('@tanstack/react-query', () => ({
   useQuery: (options: { queryKey?: unknown[] }) => {
     if (options.queryKey?.[0] === 'communities') {
       return { data: listQueryData.communities, isError: false, error: null, refetch: async () => undefined };
+    }
+    if (options.queryKey?.[0] === 'housing-landlord-detail') {
+      return { data: listQueryData.landlordDetail, isError: false, error: null, refetch: async () => undefined };
     }
     return { data: undefined, isError: false, error: null, refetch: async () => undefined };
   },
@@ -109,19 +113,36 @@ function callsTo(pathFragment: string) {
   return vi.mocked(apiRequest).mock.calls.filter((call) => String(call[0]).includes(pathFragment));
 }
 
+const nextHouseCodes = new Map([
+  ['WHOLE', 'MH-9001'],
+  ['JOINT', 'HZ-9002'],
+  ['CENTRALIZED', 'JZ-9003'],
+]);
+
+function nextCodeTargets() {
+  return callsTo('/next-code?').map(([path]) =>
+    Object.fromEntries(new URL(String(path), 'http://localhost').searchParams));
+}
+
+function pendingNextCode() {
+  const pending = Promise.withResolvers<ReturnType<typeof ok<{ nextHouseCode: string }>>>();
+  vi.mocked(apiRequest).mockImplementationOnce(() => pending.promise);
+  return pending;
+}
+
 describe('登记房东 D06/D07 余项', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  function renderModal(defaultBusinessType: 'WHOLE' | 'JOINT' | 'CENTRALIZED' = 'WHOLE') {
-    act(() => {
+  async function renderModal(props: Partial<RegisterLandlordModalProps> = {}) {
+    await act(async () => {
       root.render(
         <RegisterLandlordModal
           open
           mode="create"
-          defaultBusinessType={defaultBusinessType}
           onClose={() => undefined}
           onSuccess={() => undefined}
+          {...props}
         />,
       );
     });
@@ -136,7 +157,18 @@ describe('登记房东 D06/D07 余项', () => {
     if (!door.value) setNativeValue(door, '测试-勿用 1001');
   }
 
-  beforeEach(async () => {
+  async function expectCentralizedRegistration(houseCode: string) {
+    await fillRequiredCreateFields();
+    await clickButton(container, '保存并下一步');
+    await clickButton(container, '下一步：分配房间');
+    await clickButton(container, '核对账单后保存');
+    expect(callsTo('/expend-bill-preview').at(-1)?.[1]?.body).toMatchObject({ houseCode });
+    await clickButton(container, '确认登记并生成账单');
+    expect(vi.mocked(apiRequest)).toHaveBeenCalledWith('/api/v1/housings/register',
+      expect.objectContaining({ body: expect.objectContaining({ houseCode }) }));
+  }
+
+  beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     Object.defineProperties(HTMLDialogElement.prototype, {
       showModal: { configurable: true, value: vi.fn() },
@@ -148,9 +180,13 @@ describe('登记房东 D06/D07 余项', () => {
     };
     workStoresState.data = [{ id: 'store-a', storeName: '测试-勿用 门店A' }];
     listQueryData.communities = [{ id: 'community-a', communityName: '测试-勿用 小区A' }];
+    listQueryData.landlordDetail = undefined;
     vi.mocked(apiRequest).mockReset();
     vi.mocked(apiRequest).mockImplementation(async (path: string) => {
-      if (String(path).includes('next-code')) return ok({ nextHouseCode: 'MH-9001' });
+      if (String(path).includes('/next-code?')) {
+        const businessType = new URL(path, 'http://localhost').searchParams.get('businessType');
+        return ok({ nextHouseCode: nextHouseCodes.get(businessType ?? '') });
+      }
       if (String(path).includes('check-overlap')) {
         return ok({ hasOverlap: false, conflicts: [] });
       }
@@ -162,8 +198,6 @@ describe('登记房东 D06/D07 余项', () => {
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
-    renderModal('WHOLE');
-    await act(async () => undefined);
   });
 
   afterEach(() => {
@@ -172,7 +206,136 @@ describe('登记房东 D06/D07 余项', () => {
     vi.unstubAllGlobals();
   });
 
+  it('从关闭首次打开集中登记，只按集中取号并用于核对账单和最终登记', async () => {
+    await renderModal({ open: false });
+    expect(nextCodeTargets()).toEqual([]);
+    await renderModal({ defaultBusinessType: 'CENTRALIZED' });
+    expect(nextCodeTargets()).toEqual([{ storeId: 'store-a', businessType: 'CENTRALIZED' }]);
+    expect(inputByLabel(container, '房源编号').value).toBe('JZ-9003');
+    await expectCentralizedRegistration('JZ-9003');
+  });
+
+  it('从关闭首次打开集中登记，保存并结束提交集中编号', async () => {
+    await renderModal({ open: false });
+    await renderModal({ defaultBusinessType: 'CENTRALIZED' });
+    await fillRequiredCreateFields();
+    await clickButton(container, '保存并结束');
+    expect(vi.mocked(apiRequest)).toHaveBeenCalledWith('/api/v1/housings/register-project',
+      expect.objectContaining({ body: expect.objectContaining({ houseCode: 'JZ-9003' }) }));
+  });
+
+  it('从关闭首次打开合租登记，只按合租取号并用于核对账单和自持登记', async () => {
+    await renderModal({ open: false });
+    expect(nextCodeTargets()).toEqual([]);
+    await renderModal({ defaultBusinessType: 'JOINT' });
+    expect(nextCodeTargets()).toEqual([{ storeId: 'store-a', businessType: 'JOINT' }]);
+    expect(inputByLabel(container, '房源编号').value).toBe('HZ-9002');
+    await fillRequiredCreateFields();
+    await clickButton(container, '核对账单后下一步');
+    expect(callsTo('/expend-bill-preview').at(-1)?.[1]?.body).toMatchObject({ houseCode: 'HZ-9002' });
+    await clickButton(container, '下一步：分配房间');
+    expect(vi.mocked(apiRequest).mock.calls.some(([path]) => path === '/api/v1/housings/register')).toBe(false);
+    await clickButton(container, '上一步');
+
+    const selfOwned = Array.from(container.querySelectorAll('label'))
+      .find((label) => label.textContent?.includes('自持物业'))?.querySelector('input[type="radio"]');
+    if (!(selfOwned instanceof HTMLInputElement)) throw new Error('未找到自持物业');
+    act(() => selfOwned.click());
+    await clickButton(container, '确认保存自持房源');
+    expect(vi.mocked(apiRequest)).toHaveBeenCalledWith('/api/v1/housings/register',
+      expect.objectContaining({ body: expect.objectContaining({ houseCode: 'HZ-9002' }) }));
+  });
+
+  it('从关闭首次打开整租登记，只按整租取号一次', async () => {
+    await renderModal({ open: false });
+    await renderModal();
+    expect(nextCodeTargets()).toEqual([{ storeId: 'store-a', businessType: 'WHOLE' }]);
+    expect(inputByLabel(container, '房源编号').value).toBe('MH-9001');
+  });
+
+  it('关闭整租后重开集中登记，旧取号不影响集中编号及提交', async () => {
+    await renderModal({ open: false });
+    const oldCode = pendingNextCode();
+    await renderModal();
+    await renderModal({ open: false });
+    vi.mocked(apiRequest).mockClear();
+    await renderModal({ defaultBusinessType: 'CENTRALIZED' });
+    expect(nextCodeTargets()).toEqual([{ storeId: 'store-a', businessType: 'CENTRALIZED' }]);
+    await act(async () => oldCode.resolve(ok({ nextHouseCode: 'MH-9001' })));
+    expect(inputByLabel(container, '房源编号').value).toBe('JZ-9003');
+    await expectCentralizedRegistration('JZ-9003');
+  });
+
+  it('工作门店晚到时，按本次打开的集中类型只取号一次', async () => {
+    authState.profile = null;
+    workStoresState.data = [];
+    await renderModal({ open: false });
+    await renderModal({ defaultBusinessType: 'CENTRALIZED' });
+    expect(nextCodeTargets()).toEqual([]);
+    workStoresState.data = [{ id: 'store-a', storeName: '测试-勿用 门店A' }];
+    await renderModal({ defaultBusinessType: 'CENTRALIZED' });
+    expect(nextCodeTargets()).toEqual([{ storeId: 'store-a', businessType: 'CENTRALIZED' }]);
+    expect(inputByLabel(container, '房源编号').value).toBe('JZ-9003');
+  });
+
+  it('切换已选门店和业务类型后，只回填新取号', async () => {
+    workStoresState.data.push({ id: 'store-b', storeName: '测试-勿用 门店B' });
+    await renderModal();
+    vi.mocked(apiRequest).mockClear();
+    const storeCode = pendingNextCode();
+    await chooseSelectOption(container, '所属店面', 'store-b');
+    await clickButton(container, '合租');
+    expect(nextCodeTargets()).toEqual([
+      { storeId: 'store-b', businessType: 'WHOLE' },
+      { storeId: 'store-b', businessType: 'JOINT' },
+    ]);
+    await act(async () => storeCode.resolve(ok({ nextHouseCode: 'MH-9004' })));
+    expect(inputByLabel(container, '房源编号').value).toBe('HZ-9002');
+  });
+
+  it.each(['edit', 'perfect'] as const)('%s 模式只回显详情编号并禁用输入', async (mode) => {
+    listQueryData.landlordDetail = {
+      businessType: 'WHOLE', trustType: 'SELF_OWNED', storeId: 'store-a', communityId: 'community-a', houseCode: 'MH-9005',
+      hasElevator: true,
+    };
+    await renderModal({ mode, housingId: 'housing-1' });
+    expect(nextCodeTargets()).toEqual([]);
+    const code = inputByLabel(container, '房源编号');
+    expect(code.disabled).toBe(true);
+    expect(code.value).toBe('MH-9005');
+  });
+
+  it('集中项目继续登记时不自动取号，详情编号也不受此前发出的取号影响', async () => {
+    await renderModal({ open: false });
+    const props = { defaultBusinessType: 'CENTRALIZED', continueCentralizedProject: true, housingId: 'housing-1' } as const;
+    await renderModal(props);
+    expect(nextCodeTargets()).toEqual([]);
+    await clickButton(container, '上一步');
+    const request = pendingNextCode();
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="自动生成编号"]')!.click());
+    listQueryData.landlordDetail = {
+      businessType: 'CENTRALIZED', trustType: 'SELF_OWNED', storeId: 'store-a', communityId: 'community-a', houseCode: 'JZ-9006',
+      hasElevator: true,
+      incompleteCentralizedProject: true,
+    };
+    await renderModal(props);
+    await act(async () => request.resolve(ok({ nextHouseCode: 'JZ-9003' })));
+    await clickButton(container, '上一步');
+    expect(inputByLabel(container, '房源编号').value).toBe('JZ-9006');
+  });
+
+  it('当前取号失败且未手填时回填对应类型的备用编号', async () => {
+    await renderModal({ defaultBusinessType: 'CENTRALIZED' });
+    const code = inputByLabel(container, '房源编号');
+    setNativeValue(code, '测试-勿用-原编号');
+    const request = pendingNextCode();
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="自动生成编号"]')!.click());
+    await act(async () => request.reject(new Error('测试-勿用-取号失败')));
+    expect(code.value).toMatch(/^JZ-\d{4}$/);
+  });
+
   it.each(['成功', '失败'])('自动编号请求晚到（%s）时，核对和最终登记仍使用后输入的编号', async outcome => {
+    await renderModal();
     const manualCode = '测试-勿用-手填编号';
     const pending = Promise.withResolvers<ReturnType<typeof ok<{ nextHouseCode: string }>>>();
     vi.mocked(apiRequest).mockImplementationOnce(() => pending.promise);
@@ -194,6 +357,7 @@ describe('登记房东 D06/D07 余项', () => {
   });
 
   it('整租主按钮为「核对账单后保存」，合租为「核对账单后下一步」', async () => {
+    await renderModal();
     expect(container.textContent).toContain('核对账单后保存');
     expect(container.textContent).not.toContain('核对账单后下一步');
 
@@ -205,6 +369,7 @@ describe('登记房东 D06/D07 余项', () => {
   });
 
   it('同址重叠只弹「系统提示」原文且仅「关闭」，不进预览、不继续保存', async () => {
+    await renderModal();
     vi.mocked(apiRequest).mockImplementation(async (path: string) => {
       if (String(path).includes('next-code')) return ok({ nextHouseCode: 'MH-9001' });
       if (String(path).includes('check-overlap')) {
@@ -234,6 +399,7 @@ describe('登记房东 D06/D07 余项', () => {
   });
 
   it('维修方案五种选项的单位和金额框禁用状态按规格联动', async () => {
+    await renderModal();
     const cases: Array<{ type: string; label: string; unit: string; disabled: boolean }> = [
       { type: '1', label: '房东自行承担维修', unit: '元', disabled: true },
       { type: '2', label: '合同结束延长时间', unit: '天', disabled: false },
@@ -256,6 +422,7 @@ describe('登记房东 D06/D07 余项', () => {
   });
 
   it('禁用选项不提交金额，启用选项按对应口径提交', async () => {
+    await renderModal();
     await fillRequiredCreateFields();
 
     await chooseSelectOption(container, '维修方案', '1');
@@ -290,6 +457,7 @@ describe('登记房东 D06/D07 余项', () => {
   });
 
   it('房屋类型只有毛坯房/简装房/改装房/精装房，装修状态选项不受影响', async () => {
+    await renderModal();
     expect(HOUSING_TYPE_OPTIONS.map((option) => option.label)).toEqual(['毛坯房', '简装房', '改装房', '精装房']);
     expect(DECORATION_STATE_OPTIONS.map((option) => option.label)).toEqual(['精装', '简装', '毛坯', '新装待配置']);
 
@@ -304,6 +472,7 @@ describe('登记房东 D06/D07 余项', () => {
   });
 
   it('产权信息弹窗标题与已采字段存在，可添加多组产权人', async () => {
+    await renderModal();
     await clickButton(container, '添加产权信息');
     const modal = container.querySelector('[role="dialog"][aria-modal="true"]');
     expect(modal?.textContent).toContain('产权信息');
