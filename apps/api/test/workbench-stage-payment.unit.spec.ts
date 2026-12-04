@@ -16,12 +16,19 @@ const at = new Date('2032-01-01T12:00:00Z');
 // 按实际 where 匹配，包括费用分摊、可见原单关系和工作店交集。
 function matches(row: unknown, where: unknown): boolean {
   if (where === null || typeof where !== 'object') return row === where;
+  if ('path' in where && Array.isArray(where.path)) {
+    const field = where.path.reduce((obj, key) => obj?.[key], row);
+    const { path: _path, ...condition } = where;
+    return matches(field, condition);
+  }
   return Object.entries(where).every(([key, value]) => {
     if (key === 'AND') return [value].flat().every(w => matches(row, w));
     if (key === 'OR') return value.some((w: unknown) => matches(row, w));
     if (key === 'NOT') return ![value].flat().some(w => matches(row, w));
     if (key === 'in') return value.includes(row);
     if (key === 'equals') return row === value;
+    if (key === 'array_contains') return Array.isArray(row) && value.every((id: string) => row.includes(id));
+    if (key === 'gte') return row instanceof Date && row >= value;
     if (key === 'not') return !matches(row, value);
     if (key === 'gt') return row instanceof Prisma.Decimal ? row.gt(value) : typeof row === 'string' && row > value;
     if (key === 'some') return Array.isArray(row) && row.some(r => matches(r, value));
@@ -43,13 +50,17 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
       context: { workScopeMode: 'STORE', currentWorkStoreId: storeId, currentWorkCityId: cityId },
       stores: [storeId, otherStore].map(id => ({ id, cityId, cityName: `${prefix}市`, storeName: `${prefix}店` })) },
   };
+  const housingId = randomUUID();
   const bill = {
     id: randomUUID(), companyId, storeId, billTerm: '第1期', billStatus: 'PARTIAL', isInvalid: false, deletedAt: null,
     sourceType: 'CONTRACT_CYCLE', tradeDirection: 'PAYABLE', counterpartyType: 'LANDLORD', items: [], tradeDate: at,
     realAmount: money('20.00'), receivableAmount: money('100.00'), debtAmount: money('80.00'),
-    salesmanMemberId: randomUUID(), housing: { storeId, groupId: tenant.groupId, deletedAt: null, businessType: 'WHOLE' },
+    housingId, roomId: null, room: null,
+    salesmanMemberId: String(randomUUID()), housing: { id: housingId, companyId, storeId: String(storeId), groupId: tenant.groupId,
+      deletedAt: null, businessType: 'WHOLE' },
   };
-  const unrelated = { ...bill, id: randomUUID(), housing: { ...bill.housing, groupId: randomUUID() } };
+  const otherHousingId = randomUUID();
+  const unrelated = { ...bill, id: randomUUID(), housingId: otherHousingId, housing: { ...bill.housing, id: otherHousingId, groupId: randomUUID() } };
   let sequence = 0;
   function flow(amount: string) {
     return { id: `11111111-1111-4111-8111-${String(++sequence).padStart(12, '0')}`, companyId, storeId,
@@ -63,11 +74,39 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
       actorMemberId: b === unrelated ? tenant.memberId : bill.salesmanMemberId };
   }
   const flows: ReturnType<typeof flow>[] = [], logs: ReturnType<typeof voucher>[] = [];
+  const settlements: { companyId: string; entityType: string; entityId: string; actionCode: string;
+    afterState: { flowId: string }; deltaAmount: Prisma.Decimal; createdAt: Date }[] = [];
+  const transfers: { id: string; companyId: string; aggregateType: string; aggregateId: string; eventType: string;
+    payload: { housingIds: string[]; roomIds: string[]; newStoreId: string; newGroupId: string | null }; createdAt: Date }[] = [];
+  const transferLogs: { id: string; companyId: string; entityType: string; entityId: string; actionCode: string; createdAt: Date;
+    afterState: { transferType: number; beforeStoreId: string; afterStoreId: string; afterGroupId: string | null;
+      transferredHousingCount: number; transferredRoomCount: number } }[] = [];
+  const transactionPairs: { eventId: string; auditId: string }[] = [];
   function pay(amount = '20.00', b = bill) {
     const f = flow(amount);
+    f.storeId = b.storeId;
     flows.push(f);
     logs.push(voucher(f, b));
+    settlements.push({ companyId, entityType: 'FinanceBill', entityId: b.id, actionCode: 'BILL_SETTLED',
+      afterState: { flowId: f.id }, deltaAmount: f.tradeAmount, createdAt: at });
     return f;
+  }
+  function transfer(b = bill, toStore = otherStore) {
+    const beforeStoreId = b.storeId;
+    if (b.billStatus !== 'SETTLED') b.storeId = toStore;
+    b.housing.storeId = toStore;
+    b.housing.groupId = null;
+    const time = at.getTime() + (transfers.length + 1) * 1000;
+    transfers.push({ id: randomUUID(), companyId, aggregateType: 'StoreFront', aggregateId: toStore, eventType: 'housing.store_transferred',
+      payload: { housingIds: [b.housingId], roomIds: [], newStoreId: toStore, newGroupId: null }, createdAt: new Date(time) });
+    transferLogs.push({ id: randomUUID(), companyId, entityType: 'StoreFront', entityId: toStore, actionCode: 'HOUSING_TRANSFER_STORE',
+      createdAt: new Date(time - 1), afterState: { transferType: 1, beforeStoreId, afterStoreId: toStore,
+        afterGroupId: null, transferredHousingCount: 1, transferredRoomCount: 0 } });
+    transactionPairs.push({ eventId: transfers.at(-1)!.id, auditId: transferLogs.at(-1)!.id });
+  }
+  function view(store: string | null) {
+    tenant.workContextOptions!.context = { workScopeMode: store ? 'STORE' : 'COMPANY',
+      currentWorkStoreId: store, currentWorkCityId: store ? cityId : null };
   }
   function reverse(f: ReturnType<typeof flow>) {
     f.isReversed = true;
@@ -82,7 +121,9 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
     userViewPreference: { findFirst: async () => null }, businessRuleConfig: { findFirst: async () => null },
     positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
     financeBill: { findMany: async ({ where }: Prisma.FinanceBillFindManyArgs) => [bill, unrelated].filter(b => matches(b, where)) },
-    financialAuditLog: { findMany: async ({ where }: Prisma.FinancialAuditLogFindManyArgs) => logs.filter(l => matches(l, where)) },
+    financialAuditLog: { findMany: async ({ where }: Prisma.FinancialAuditLogFindManyArgs) =>
+      [...logs, ...settlements, ...transferLogs].filter(l => matches(l, where)) },
+    domainOutboxEvent: { findMany: async ({ where }: Prisma.DomainOutboxEventFindManyArgs) => transfers.filter(e => matches(e, where)) },
     financeFlowRecord: {
       findMany: async ({ where, take, cursor, skip = 0 }: Prisma.FinanceFlowRecordFindManyArgs) => {
         const ordered = rows(where).sort((a, b) => a.id.localeCompare(b.id));
@@ -96,6 +137,8 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
       }),
     },
     $queryRaw: vi.fn(async (query: Prisma.Sql) => {
+      if (query.text.includes('a.xmin = e.xmin')) return transactionPairs.filter(pair =>
+        query.values.includes(companyId) && query.values.includes(pair.eventId));
       expect(query.text).toContain('ORDER BY f.transaction_at DESC, f.id ASC LIMIT');
       const selected = flows.filter(f => query.values.includes(f.companyId) && query.values.includes(f.storeId) &&
         f.tradeDirection === 'PAYABLE' && f.natureCode === 'NORMAL' && !f.isReversed && !f.reversedFromFlowId &&
@@ -118,10 +161,100 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
       profitStats: { totalIncome: income, totalExpense: expense, netProfit: net },
     });
   }
-  return { check, tenant, otherStore, bill, unrelated, flow, flows, pay, reverse, logs, voucher, tx, withTenant };
+  return { check, tenant, otherStore, bill, unrelated, flow, flows, pay, reverse, logs, voucher, tx, withTenant,
+    transfer, transfers, transferLogs, transactionPairs, view };
 }
 
 describe('无库：工作台的有效原付款', () => {
+  it('部分付 20 后转店：原店与公司保留一笔，转入店不增加', async () => {
+    const f = fixture('COMPANY');
+    const first = f.pay();
+    await f.check('20.00', 1);
+    f.transfer();
+    await f.check('20.00', 1);
+    f.view(f.otherStore);
+    await f.check('0.00', 0);
+    f.view(null);
+    await f.check('20.00', 1);
+    f.reverse(first);
+    await f.check('0.00', 0);
+  });
+  it('转店后再付 80 结清：原店 20，新店 80，公司 100 共两笔', async () => {
+    const f = fixture('COMPANY');
+    const firstStore = f.bill.storeId;
+    f.pay();
+    f.transfer();
+    f.pay('80.00');
+    Object.assign(f.bill, { billStatus: 'SETTLED', realAmount: money('100'), debtAmount: money('0') });
+    f.view(f.otherStore);
+    await f.check('80.00', 1);
+    f.view(f.tenant.storeId);
+    await f.check('20.00', 1);
+    f.view(null);
+    await f.check('100.00', 2);
+    // 房源再转回甲店时，已结清的单留在乙店，两笔历史付款的归属仍然不变。
+    f.transfer(f.bill, firstStore);
+    await f.check('100.00', 2);
+    f.view(f.otherStore);
+    await f.check('80.00', 1);
+    f.view(f.tenant.storeId);
+    await f.check('20.00', 1);
+  });
+  it('先付款后经中间店再次转移，每一跳都须有本房源的转出、转入依据', async () => {
+    const f = fixture('COMPANY');
+    f.pay();
+    f.transfer();
+    f.transfer(f.bill, randomUUID());
+    await f.check('20.00', 1);
+    f.transferLogs[1].afterState.beforeStoreId = randomUUID();
+    await f.check('0.00', 0);
+  });
+  it('同一目标店同组同规模批次，转出店有歧义时须能核准同事务的转店审计', async () => {
+    const f = fixture('COMPANY');
+    f.pay();
+    f.unrelated.storeId = randomUUID();
+    f.transfer(f.unrelated);
+    f.transfer();
+    f.transferLogs[1].createdAt = f.transferLogs[0].createdAt;
+    await f.check('20.00', 1);
+    f.transactionPairs.length = 0;
+    await f.check('0.00', 0);
+  });
+  it.each(['转的是另一套房', '凭据指向另一个已转店的单', '转店早于付款', '另一企业的转店记录',
+    '仅有换组记录', '转出店不同', '无转出审计'] as const)(
+    '%s：账单和房源当前都在新店，仍排除错误关联', async reason => {
+      const f = fixture('COMPANY');
+      f.pay();
+      f.transfer();
+      if (reason === '转的是另一套房') f.transfers[0].payload.housingIds = [f.unrelated.housingId];
+      if (reason === '凭据指向另一个已转店的单') {
+        f.transfer(f.unrelated);
+        f.logs[0].afterState.billId = f.unrelated.id;
+      }
+      if (reason === '转店早于付款') f.transfers[0].createdAt = new Date(at.getTime() - 1000);
+      if (reason === '另一企业的转店记录') f.transfers[0].companyId = randomUUID();
+      if (reason === '仅有换组记录') Object.assign(f.transferLogs[0].afterState, { transferType: 2, beforeStoreId: f.otherStore });
+      if (reason === '转出店不同') f.transferLogs[0].afterState.beforeStoreId = randomUUID();
+      if (reason === '无转出审计') f.transferLogs.length = 0;
+      for (const store of [f.tenant.storeId, f.otherStore, null]) {
+        f.view(store);
+        await f.check('0.00', 0);
+      }
+    });
+  it('原店 GROUP：核实转店也须本人或允许组相关，不能靠审级或可选新店授权', async () => {
+    const f = fixture();
+    const first = f.pay();
+    f.transfer();
+    first.auditorMemberId = f.tenant.memberId;
+    f.bill.housing.groupId = randomUUID();
+    await f.check('0.00', 0);
+    first.auditorMemberId = null;
+    f.tenant.primaryVisibleStoreIds = [f.tenant.storeId];
+    f.bill.salesmanMemberId = f.tenant.memberId;
+    await f.check('20.00', 1);
+    f.tenant.fieldMaskingConfig.viewHouseJoePrice = false;
+    await f.check(REDACTED_MONEY, 1);
+  });
   it.each(['GROUP', 'STORE', 'COMPANY'] as const)('%s：付20再冲、另单付20和80只冲后笔', async range => {
     const f = fixture(range);
     await f.check('0.00', 0);

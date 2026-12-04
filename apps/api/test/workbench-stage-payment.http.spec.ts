@@ -25,6 +25,8 @@ describe('工作台房东分期增量 HTTP', () => {
   let app: NestFastifyApplication, db: TenantPrismaService, admin: string;
   const adminSessions: string[] = [];
   const users: string[] = [], positions: string[] = [], houses: string[] = [];
+  const transferStoreId = randomUUID();
+  let movedHousingId: string | undefined;
   const sites = [
     { companyId, storeId, housingId: '', contracts: [] as string[], keys: [] as string[] },
     { companyId, storeId: ids.storeXuhui, housingId: ids.housingAlphaXuhui, contracts: [] as string[], keys: [] as string[] },
@@ -104,7 +106,7 @@ describe('工作台房东分期增量 HTTP', () => {
     const rows = await request<(Bill & { contractId: string; billTerm: string })[]>(admin, 'GET', `${finance}/bills?keyword=${encodeURIComponent(name)}`);
     const matches = rows.filter(b => b.contractId === house.landlordContractId && b.billTerm === '第1期');
     expect(matches).toHaveLength(1);
-    return matches[0];
+    return { ...matches[0], housingId: house.id };
   }
   const head = async (bill: Bill, paid: string, debt: string) => {
     const detail = await request<Bill>(admin, 'GET', `${finance}/bills/${bill.id}`);
@@ -209,6 +211,51 @@ describe('工作台房东分期增量 HTTP', () => {
     await check(admin, companyBase, '20.00', 1);
     await check(scoped, scopeBase, '20.00', 1);
   });
+  it('真实部分付款后转店：原店、全公司各保留 20.00 和一笔，转入店及错误关联不增加', async () => {
+    await db.withTenant(companyId, tx => tx.storeFront.create({ data: {
+      id: transferStoreId, companyId, cityId: ids.cityShanghai, storeCode: `${prefix}乙`, storeName: `${prefix}转入店`,
+      houseCodePrefix: '测试-勿用-乙',
+    } }));
+    const company = () => request(admin, 'PUT', '/api/v1/auth/work-context', { mode: 'COMPANY' });
+    await company();
+    const companyBase = await cards(admin);
+    await select(admin, transferStoreId);
+    const targetBase = await cards(admin);
+    await select(admin, storeId);
+    const originalBase = await cards(admin);
+    const bill = await register('转店', ids.groupPudongA);
+    movedHousingId = bill.housingId;
+    await head(bill, '0.00', '100.00');
+    const first = await pay(bill, '20.00');
+    await head(bill, '20.00', '80.00');
+    await check(admin, originalBase, '20.00', 1);
+    expect(await request(admin, 'POST', '/api/v1/housings/transfer-store', {
+      transferType: 1, businessType: 'WHOLE', beforeStoreId: storeId, afterStoreId: transferStoreId, housingIds: [bill.housingId],
+    })).toMatchObject({ transferredHousingCount: 1 });
+    await db.withTenant(companyId, async tx => {
+      expect(await tx.financeBill.findUniqueOrThrow({ where: { id: bill.id } })).toMatchObject({ storeId: transferStoreId, billStatus: 'PARTIAL' });
+      expect(await tx.financeFlowRecord.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({ storeId, isReversed: false });
+    });
+    async function checkViews() {
+      await select(admin, storeId);
+      await check(admin, originalBase, '20.00', 1);
+      await select(admin, transferStoreId);
+      await check(admin, targetBase, '0.00', 0);
+      await company();
+      await check(admin, companyBase, '20.00', 1);
+    }
+    await checkViews();
+    // 同店同额的另一笔流错指确实迁走的原单，但原单的核销记录只指向 first。
+    const key = randomUUID();
+    sites[0].keys.push(key);
+    await db.withTenant(companyId, async tx => {
+      const wrong = await tx.financeFlowRecord.create({ data: { companyId, storeId, idempotencyKey: key,
+        serialNumber: `${prefix}错指`, tradeDirection: 'PAYABLE', paymentMethodCode: 'cash', tradeAmount: '20.00', transactionAt: date } });
+      await tx.financialAuditLog.create({ data: { companyId, entityType: 'FinanceFlowRecord', entityId: wrong.id,
+        actionCode: 'LANDLORD_STAGE_SETTLED', deltaAmount: '20.00', afterState: { billId: bill.id, tradeDirection: 'PAYABLE' } } });
+    });
+    await checkViews();
+  });
   afterAll(async () => {
     try {
       if (!db) return;
@@ -222,8 +269,16 @@ describe('工作台房东分期增量 HTTP', () => {
         await tx.financeFlowRecord.deleteMany({ where: { ...scope, id: { in: children.map(f => f.id) } } });
         await tx.financeFlowRecord.deleteMany({ where: { ...scope, id: { in: originals.map(f => f.id) } } });
         if (site === sites[0]) {
+          if (movedHousingId) {
+            // 公共清理只接收浦东的本轮房源；仅归位这一套夹具，再按 ID 清两店的合同和账单。
+            await tx.housing.updateMany({ where: { companyId, storeId: transferStoreId, id: movedHousingId,
+              houseCode: { startsWith: prefix }, doorNumber: { startsWith: prefix } }, data: { storeId } });
+            await tx.domainOutboxEvent.deleteMany({ where: { companyId, aggregateType: 'StoreFront', aggregateId: transferStoreId,
+              eventType: 'housing.store_transferred', payload: { path: ['housingIds'], equals: [movedHousingId] } } });
+          }
           const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
           expect(await cleanup(tx, { prefix, housingIds: houses })).toBeTruthy();
+          await tx.storeFront.deleteMany({ where: { companyId, id: transferStoreId, storeCode: `${prefix}乙` } });
         } else {
           await tx.financeBill.deleteMany({ where: { ...scope, contractId: { in: site.contracts }, billCode: { startsWith: prefix } } });
           await tx.contractTreaty.deleteMany({ where: { ...scope, id: { in: site.contracts }, contractNo: { startsWith: prefix } } });

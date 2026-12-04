@@ -30,7 +30,7 @@ import {
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
 import { FinanceService } from '../finance/finance.service';
-import { stageCandidateWindows, stageFlowBatchSize, stageReceiptsByFlow, visibleStageFlowIds } from '../finance/landlord-stage-receipt';
+import { stageCandidateWindows, stageFlowBatchSize, stageReceiptsByFlow, visibleWorkbenchStageFlowIds } from '../finance/landlord-stage-receipt';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -180,7 +180,7 @@ export class WorkbenchService {
         ...(cursor && { cursor: { id: cursor }, skip: 1 }),
       });
       const receipts = await stageReceiptsByFlow(tx, companyId, batch.map(f => f.id));
-      const verified = await visibleStageFlowIds(tx, tenant, [...receipts.keys()]);
+      const verified = await visibleWorkbenchStageFlowIds(tx, tenant, receipts);
       // 无证旧流保留原范围；有证（含坏证）不能靠审级命中绕过原单查权。
       addPayments(batch.filter(f => !receipts.has(f.id) || verified.has(f.id)));
       if (batch.length < stageFlowBatchSize) break;
@@ -194,7 +194,8 @@ export class WorkbenchService {
           where: { AND: [scope, { companyId, id: { in: candidateFlowIds } }] }, select: { id: true },
         });
         const inOldScope = new Set(previous.map(f => f.id));
-        const verified = await visibleStageFlowIds(tx, tenant, candidateFlowIds.filter(id => !inOldScope.has(id)));
+        const receipts = await stageReceiptsByFlow(tx, companyId, candidateFlowIds.filter(id => !inOldScope.has(id)));
+        const verified = await visibleWorkbenchStageFlowIds(tx, tenant, receipts);
         if (verified.size) addPayments(await tx.financeFlowRecord.findMany({
           where: { companyId, id: { in: [...verified] } }, select,
         }));

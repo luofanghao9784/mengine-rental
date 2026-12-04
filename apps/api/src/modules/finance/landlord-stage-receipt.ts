@@ -136,6 +136,126 @@ export async function visibleStageFlowIds(
   return ids;
 }
 
+type AssetPayment = { flowId: string; fromStore: string; bill: { id: string; storeId: string };
+  paidAt: Date; assetId: string; key: string };
+
+// 审计记转出店，出箱记资产 ID。只有同批次可能对应的审计对转出店没有分歧，才能用来证明这一跳。
+async function transferredWorkbenchPayments(tx: Tx, companyId: string, payments: AssetPayment[]) {
+  const events = await tx.domainOutboxEvent.findMany({
+    where: { companyId, aggregateType: 'StoreFront', eventType: 'housing.store_transferred',
+      OR: payments.map(p => ({ createdAt: { gte: p.paidAt }, payload: { path: [p.key], array_contains: [p.assetId] } })) },
+    select: { id: true, aggregateId: true, createdAt: true, payload: true }, orderBy: { createdAt: 'asc' },
+  });
+  if (!events.length) return [];
+  const logs = await tx.financialAuditLog.findMany({
+    where: { companyId, entityType: 'StoreFront', entityId: { in: [...new Set(events.map(e => e.aggregateId))] },
+      actionCode: 'HOUSING_TRANSFER_STORE', createdAt: { gte: new Date(Math.min(...payments.map(p => +p.paidAt))) } },
+    select: { id: true, entityId: true, afterState: true, createdAt: true },
+  });
+
+  const steps = events.flatMap(event => {
+    const data = event.payload;
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.newStoreId !== event.aggregateId ||
+        !Array.isArray(data.housingIds) || !Array.isArray(data.roomIds)) return [];
+    const housingCount = data.housingIds.length, roomCount = data.roomIds.length;
+    const audits = logs.flatMap(log => {
+      const state = log.afterState;
+      if (log.entityId !== event.aggregateId || log.createdAt > event.createdAt || !state || typeof state !== 'object' ||
+          Array.isArray(state) || state.afterStoreId !== data.newStoreId || state.afterGroupId !== data.newGroupId ||
+          state.transferredHousingCount !== housingCount || state.transferredRoomCount !== roomCount) return [];
+      return [{ id: log.id, at: log.createdAt, from: state.transferType === 1 ? state.beforeStoreId : null }];
+    });
+    return [{ event, data, audits }];
+  });
+  // 多个来源都符合时，只接受仍可由 PostgreSQL 证明同事务写入的一对，不能按最接近的时间猜配。
+  const ambiguous = steps.filter(step => new Set(step.audits.map(a => a.from)).size > 1);
+  const pairs = ambiguous.length ? await tx.$queryRaw<{ eventId: string; auditId: string }[]>(Prisma.sql`
+    SELECT e.id AS "eventId", min(a.id::text) AS "auditId" FROM domain_outbox_events e
+    JOIN financial_audit_logs a ON a.company_id = e.company_id AND a.entity_id = e.aggregate_id AND a.xmin = e.xmin
+    WHERE e.company_id = ${companyId}::uuid AND e.xmin::text::bigint > 2
+      AND e.id IN (${Prisma.join(ambiguous.map(s => Prisma.sql`${s.event.id}::uuid`))})
+      AND a.entity_type = 'StoreFront' AND a.action_code = 'HOUSING_TRANSFER_STORE'
+    GROUP BY e.id HAVING count(*) = 1`) : [];
+  const paired = new Map(pairs.map(row => [row.eventId, row.auditId]));
+  return payments.filter(p => {
+    let store = p.fromStore;
+    let since = p.paidAt;
+    for (const { event, data, audits } of steps) {
+      const assets = data[p.key];
+      if (event.createdAt < since || !Array.isArray(assets) || !assets.includes(p.assetId)) continue;
+      if (event.aggregateId !== store) {
+        const auditId = paired.get(event.id);
+        const candidates = audits.filter(a => a.at >= since && (!auditId || a.id === auditId));
+        if (!candidates.length || !candidates.every(a => a.from === store)) return false;
+        store = event.aggregateId;
+        if (store === p.bill.storeId) return true;
+      }
+      since = event.createdAt;
+    }
+    return false;
+  });
+}
+
+// 只供工作台使用：候选流水已按原工作店筛过。转店不改流水，不能用迁入店重新选流水。
+export async function visibleWorkbenchStageFlowIds(tx: Tx, tenant: TenantContext, receipts: Map<string, StageReceipt | null>) {
+  const { companyId } = tenant;
+  const billIds = receiptBillIds(receipts);
+  if (!billIds.length) return new Set<string>();
+  const billWhere = { ...stageBillWhere, companyId, id: { in: billIds }, realAmount: { gt: 0 } };
+  const [flows, localBills] = await Promise.all([
+    readPayments(tx, companyId, [...receipts.keys()]),
+    tx.financeBill.findMany({ where: { AND: [buildFinanceBillScopeWhere(tenant), billWhere] }, select: { id: true, storeId: true } }),
+  ]);
+  const ids = new Set(verifiedPayments(flows, receipts, localBills, false).keys());
+  const missing = flows.flatMap(flow => {
+    const receipt = receipts.get(flow.id);
+    if (ids.has(flow.id) || flow.isReversed || flow._count.allocations || !receipt || !matchesStagePayment(flow, receipt)) return [];
+    return [{ flow, receipt }];
+  });
+  if (!missing.length) return ids;
+
+  const assetSelect = { id: true, companyId: true, storeId: true } as const;
+  const bills = await tx.financeBill.findMany({
+    where: { ...billWhere, OR: missing.map(({ flow, receipt }) => ({ id: receipt.billId, storeId: { not: flow.storeId } })) },
+    select: { id: true, storeId: true, billStatus: true, housing: { select: assetSelect }, room: { select: assetSelect } },
+  });
+  if (!bills.length) return ids;
+  const byId = new Map(bills.map(b => [b.id, b]));
+  const settlements = await tx.financialAuditLog.findMany({
+    where: { companyId, entityType: 'FinanceBill', actionCode: 'BILL_SETTLED', entityId: { in: [...byId.keys()] },
+      OR: missing.map(({ flow }) => ({ afterState: { path: ['flowId'], equals: flow.id } })) },
+    select: { entityId: true, afterState: true, deltaAmount: true, createdAt: true },
+  });
+  // 单笔核销从原单取 storeId 创建流水，并在原单反记 flowId。双向核对，不把错指已迁原单的凭据算进来。
+  const byFlow = new Map(missing.map(pair => [pair.flow.id, pair]));
+  const payments = settlements.flatMap(log => {
+    const state = log.afterState;
+    if (!state || typeof state !== 'object' || Array.isArray(state) || typeof state.flowId !== 'string') return [];
+    const pair = byFlow.get(state.flowId);
+    const bill = byId.get(log.entityId);
+    if (!bill || !pair || pair.receipt.billId !== bill.id || pair.flow.storeId === bill.storeId ||
+        !log.deltaAmount?.eq(pair.receipt.gross)) return [];
+    const asset = bill.housing ?? bill.room;
+    // 结清后原单不再随房源迁移；仍须核对该资产在付款后确实到过原单所在店。
+    if (!asset || asset.companyId !== companyId || (asset.storeId !== bill.storeId && bill.billStatus !== 'SETTLED')) return [];
+    return [{ flowId: pair.flow.id, fromStore: pair.flow.storeId, bill, paidAt: log.createdAt,
+      assetId: asset.id, key: bill.housing ? 'housingIds' : 'roomIds' }];
+  });
+  if (!payments.length) return ids;
+  const moved = await transferredWorkbenchPayments(tx, companyId, payments);
+  if (!moved.length) return ids;
+
+  // 只对已核实迁走的单在其现店查原单关系。保留当前员工、组和 SELF_RELATED，不要求员工可切入新店。
+  const billScope = buildFinanceBillScopeWhere({ ...tenant, workContextOptions: undefined,
+    primaryVisibleStoreIds: [...new Set(moved.map(p => p.bill.storeId))] });
+  const visibleBills = await tx.financeBill.findMany({
+    where: { AND: [billScope, { companyId, id: { in: moved.map(p => p.bill.id) } }] }, select: { id: true },
+  });
+  const visible = new Set(visibleBills.map(b => b.id));
+  for (const p of moved) if (visible.has(p.bill.id)) ids.add(p.flowId);
+  return ids;
+}
+
 type Boundary = { id: string; at: string };
 function after({ at, id }: Boundary): Prisma.FinanceFlowRecordWhereInput {
   return { OR: [{ transactionAt: { lt: at } }, { transactionAt: at, id: { gt: id } }] };
