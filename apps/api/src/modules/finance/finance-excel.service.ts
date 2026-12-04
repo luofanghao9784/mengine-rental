@@ -7,7 +7,9 @@ import {
   buildFinanceFlowScopeWhere,
   buildPrimaryRoomOperationalScopeWhere,
 } from '../../common/data-scope.helper';
-import { buildQftExcelBuffer, normalizeExcelDateString, parseUploadedExcelRows } from '../../common/excel.util';
+import {
+  buildQftExcelBuffer, type ExcelCell, normalizeExcelDateString, parseUploadedExcelRows, textWithHiddenComment,
+} from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
@@ -236,49 +238,49 @@ function normalizeMoneyCell(raw: string | undefined): string | null {
 
 type ExcelRows = ReturnType<typeof parseUploadedExcelRows>['rows'];
 const flowDetailAllocationOrder: Prisma.FinanceFlowAllocationOrderByWithRelationInput[] = [{ createdAt: 'asc' }, { id: 'asc' }];
+const flowAllocationNote = { header: '财务流水号', author: 'mengine-rental:flow-allocation' };
+const flowDetailOnlyHeaders = QFT_FLOWS_ITEMS_HEADERS.filter((h) => !QFT_FLOWS_SUMMARY_HEADERS.includes(h));
 
-/** 普通流水没有备注时，「备注」来自明细备注；「收支原因」则还可能来自科目名。 */
-function editedBillItemRemarkRows(rows: ExcelRows, allocations: {
-  billItem: { remark: string | null; level2Code: string; feeSubject?: { subjectName: string } | null };
-}[]): ExcelRows {
-  const originalCells = new Map<string, Map<string, number>>();
-  const itemRemarks = new Set<string>();
-  let matchesExport = rows.length === allocations.length;
-  for (const [index, { billItem }] of allocations.entries()) {
-    const subject = billItem.feeSubject?.subjectName || '';
-    const detail = subject || billItem.level2Code || '综合款项';
-    const remark = billItem.remark || '';
-    if (remark) itemRemarks.add(remark);
-    const reason = (remark || subject).trim();
-    // 只用稳定行序确认整笔原样导回；删行、重排后的表格不能靠行序决定写入。
-    if (matchesExport) {
-      const { values } = rows[index];
-      matchesExport = values['流水明细'] === detail && values['收支原因'] === reason && values['备注'] === remark;
+function detailRemarkCell(display: string | null, remarkTenantName: string | null, itemRemark?: string | null): string {
+  return display || (remarkTenantName === null ? itemRemark ?? '' : '');
+}
+
+function detailRemarkEdits(
+  rows: ExcelRows, allocations: { id: string; billItem: { remark: string | null } }[],
+  display: string, remarkTenantName: string | null,
+): { editedRows: ExcelRows } | { unassignedRow: number } {
+  const remaining = new Map(allocations.map(({ id, billItem }) =>
+    [id, detailRemarkCell(display, remarkTenantName, billItem.remark)] as const));
+  const edits = new Set<ExcelRows[number]>();
+  const unmarked: ExcelRows = [];
+  for (const row of rows) {
+    if (row.comment === undefined) {
+      unmarked.push(row);
+      continue;
     }
-    const key = JSON.stringify([detail, reason]);
-    const counts = originalCells.get(key) ?? new Map<string, number>();
-    counts.set(remark, (counts.get(remark) ?? 0) + 1);
-    originalCells.set(key, counts);
+    const original = remaining.get(row.comment);
+    if (original === undefined) return { unassignedRow: row.rowNo }; // 外笔或重复标识
+    if (row.values['备注'] !== original) edits.add(row);
+    remaining.delete(row.comment);
   }
-  if (matchesExport) return [];
-  let hasDefiniteEdit = false;
-  const possibleEdits = rows.filter(({ values }) => {
-    const cell = values['备注'];
-    const reason = values['收支原因'];
-    const counts = originalCells.get(JSON.stringify([values['流水明细'], reason]));
-    if (!counts || counts.size === 1) {
-      const changed = counts ? !counts.has(cell) : cell !== '' && !(cell.trim() === reason && itemRemarks.has(cell));
-      if (changed) hasDefiniteEdit = true;
-      return changed;
+
+  if (unmarked.length) {
+    const originals = new Set(remaining.values());
+    if (!allocations.length) originals.add(display); // 无分摊时导出一行占位
+    if (!originals.size) return { unassignedRow: unmarked[0].rowNo };
+    const target = rows[0].values['备注'];
+    const fullUniform = rows.length === allocations.length && rows.every(({ values }) => values['备注'] === target);
+    for (const row of unmarked) {
+      const cell = row.values['备注'];
+      if (originals.has(cell)) {
+        if (originals.size === 1) continue;
+        // 原值不同，但整笔齐全且填成同一值：必有编辑，且无需猜是哪一行。
+        if (!fullUniform) return { unassignedRow: row.rowNo };
+      }
+      edits.add(row);
     }
-    // 同一科目、原因有多种原备注：次数只能证明至少有一行改过，不能证明哪行没改。
-    const remaining = counts.get(cell) ?? 0;
-    if (remaining > 0) counts.set(cell, remaining - 1);
-    else hasDefiniteEdit = true;
-    return true;
-  });
-  const distinct = new Set(possibleEdits.map(({ values }) => values['备注']));
-  return hasDefiniteEdit || distinct.size > 1 ? possibleEdits : [];
+  }
+  return { editedRows: rows.filter((row) => edits.has(row)) };
 }
 
 /** 表格没有导出版本；同组既有上次写入值、又可能有上次的回显时，不能据此撤销导入。 */
@@ -573,7 +575,7 @@ export class FinanceExcelService {
         status === 'APPROVED' ? (name ? `${passWord}(${name})` : passWord) : waitWord;
 
       if (viewMode === 'items') {
-        const rows: Array<Array<string | number>> = [];
+        const rows: ExcelCell[][] = [];
         for (const f of flows) {
           const isRecv = f.tradeDirection === 'RECEIVABLE';
           const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, f);
@@ -599,7 +601,7 @@ export class FinanceExcelService {
               : f.tradeAmount;
             const settledAmount = flowMoneyCell(allocatedOrTradeAmount, amountVisible);
             rows.push([
-              f.serialNumber,
+              alloc ? textWithHiddenComment(f.serialNumber, alloc.id, flowAllocationNote.author) : f.serialNumber,
               f.store.city?.cityName || '',
               f.store.storeName,
               '',
@@ -629,7 +631,7 @@ export class FinanceExcelService {
               PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
               f.wallet?.walletName || '',
               f.outTradeNo || '',
-              remark || (f.remarkTenantName === null ? item?.remark || '' : ''),
+              detailRemarkCell(remark, f.remarkTenantName, item?.remark),
               fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
               fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
               cashierText,
@@ -947,7 +949,7 @@ export class FinanceExcelService {
     input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
   ) {
     this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
-    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注', '流水明细']);
+    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注'], flowAllocationNote);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -958,7 +960,7 @@ export class FinanceExcelService {
 
     const missingSerials = new Set<string>();
     const errors: Array<{ rowNo: number; message: string }> = [];
-    const isItemsReport = headers.includes('流水明细');
+    const isItemsReport = headers.some((h) => flowDetailOnlyHeaders.includes(h)) || rows.some((row) => row.comment !== undefined);
     let totalRows = 0;
     let updatedCount = 0;
     const rowsBySerial = new Map<string, ExcelRows>();
@@ -979,12 +981,10 @@ export class FinanceExcelService {
           select: {
             id: true, version: true, remark: true, remarkTenantName: true, remarkTemplate: true,
             allocations: {
-              orderBy: isItemsReport ? flowDetailAllocationOrder : undefined,
               select: {
+                id: isItemsReport,
                 bill: { select: financeBillNameSelect },
-                billItem: isItemsReport && {
-                  select: { remark: true, level2Code: true, feeSubject: { select: { subjectName: true } } },
-                },
+                billItem: isItemsReport && { select: { remark: true } },
               },
             },
           },
@@ -995,9 +995,14 @@ export class FinanceExcelService {
         }
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
         const display = projectFlowRemark(existing, nameVisible) ?? '';
-        const editedRows = isItemsReport && !existing.remark && existing.remarkTenantName === null
-          ? editedBillItemRemarkRows(group, existing.allocations)
-          : group.filter(({ values }) => values['备注'] !== display);
+        const changes = isItemsReport
+          ? detailRemarkEdits(group, existing.allocations, display, existing.remarkTenantName)
+          : { editedRows: group.filter(({ values }) => values['备注'] !== display) };
+        if ('unassignedRow' in changes) {
+          errors.push({ rowNo: changes.unassignedRow, message: `财务流水号「${serial}」无法确认明细行对应的分摊，本笔未导入；请重新导出流水明细` });
+          continue;
+        }
+        const { editedRows } = changes;
         const [first] = editedRows;
         if (!first) continue;
         const cell = first.values['备注'];
