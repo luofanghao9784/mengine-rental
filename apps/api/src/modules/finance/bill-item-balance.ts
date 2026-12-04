@@ -1,4 +1,4 @@
-import type { TradeDirection } from '@mengine/database';
+import type { FinanceBill, FinanceBillItem, Prisma, TradeDirection } from '@mengine/database';
 import { NEW_CONTRACT_LIFECYCLE_VERSION, toDecimal, toMoneyStr, type DecimalInput } from '@mengine/domain-rules';
 
 type BillItemAmounts = {
@@ -47,9 +47,97 @@ export function isTenantV2CheckoutBill(bill: BillSource) {
 type PriceAdjustableBill = BillSource & {
   receivableAmount: DecimalInput;
   realAmount: DecimalInput;
+  debtAmount: DecimalInput;
   tradeDirection: TradeDirection;
   items: (BillItemAmounts & { id: string; realAmount: DecimalInput; tradeDirection: TradeDirection })[];
 };
+type DecreaseEvidence = {
+  amountsAlreadyNet?: boolean;
+  headOnlyStage?: boolean;
+  earnestUsed?: DecimalInput;
+};
+type StoredBill = FinanceBill & BillSource & { items: FinanceBillItem[] };
+
+function jsonRecord(value: Prisma.JsonValue) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+function recordedMoney(value: Prisma.JsonValue | undefined) {
+  return typeof value === 'string' && /^\d+(?:\.\d{1,2})?$/.test(value) ? toDecimal(value) : null;
+}
+
+// 从建账凭据重放单行租金的改价、批券；不能用当前账头选择抵扣口径。
+async function manualItemBasis(tx: Prisma.TransactionClient, bill: StoredBill): Promise<boolean | undefined> {
+  const { companyId, id } = bill;
+  const created = await tx.domainOutboxEvent.findMany({
+    where: { companyId, aggregateType: 'FinanceBill', aggregateId: id, eventType: 'bill.created' },
+    select: { payload: true, createdAt: true }, take: 2,
+  });
+  if (created.length !== 1) return undefined;
+  const payload = jsonRecord(created[0].payload);
+  const initial = recordedMoney(payload.receivableAmount);
+  if (!initial || payload.billCode !== bill.billCode) return undefined;
+  const grants = await tx.approvalInstance.findMany({
+    where: { companyId, bizEntityType: 'FinanceBill', bizEntityId: id, bizScene: 'COUPON_GRANT', auditStatus: 'APPROVED' },
+    select: { payloadSnapshot: true, decidedAt: true },
+  });
+  if (!grants.length) return false; // 手工建账行额未扣除初始抵扣。
+  const [rent] = bill.items;
+  if (bill.items.length !== 1 || !['rent', 'overdue_rent'].includes(rent.level2Code) ||
+      bill.tradeDirection !== 'RECEIVABLE' || !bill.roomId || !bill.contractId ||
+      ![bill.realAmount, rent.realAmount, rent.earnestMoney, rent.discountMoney, rent.rentFreeMoney].every(v => v.isZero())) return undefined;
+  if (await tx.financeFlowAllocation.count({ where: { companyId, billId: id } })) return undefined;
+
+  const changes = await tx.financialAuditLog.findMany({
+    where: { companyId, entityType: 'FinanceBill', entityId: id, actionCode: 'BILL_AMOUNT_MODIFIED' },
+    select: { beforeState: true, afterState: true, deltaAmount: true, createdAt: true },
+  });
+  const events = [
+    ...grants.map(grant => ({ at: grant.decidedAt?.getTime() ?? 0, grant })),
+    ...changes.map(change => ({ at: change.createdAt.getTime(), change })),
+  ].sort((a, b) => a.at - b.at);
+  let previous = created[0].createdAt.getTime();
+  let balance = initial;
+  let coupons = toDecimal(0);
+  for (const event of events) {
+    if (event.at <= previous) return undefined; // 时间不能确立顺序，不猜。
+    previous = event.at;
+    if ('grant' in event) {
+      const snap = jsonRecord(event.grant.payloadSnapshot);
+      const face = recordedMoney(snap.amount);
+      if (snap.billId !== id || snap.roomId !== bill.roomId || snap.contractId !== bill.contractId ||
+          !['CASH', 'FIRST_MONTH'].includes(String(snap.couponType)) || !face?.gt(0) || !balance.gt(0)) return undefined;
+      const applied = face.lt(balance) ? face : balance;
+      balance = balance.minus(applied);
+      coupons = coupons.plus(applied);
+    } else {
+      const { beforeState, afterState, deltaAmount } = event.change;
+      const before = recordedMoney(jsonRecord(beforeState).receivableAmount);
+      const after = recordedMoney(jsonRecord(afterState).receivableAmount);
+      if (!before?.eq(balance) || !after || !deltaAmount || !after.minus(before).eq(deltaAmount)) return undefined;
+      balance = after;
+    }
+  }
+  return coupons.eq(rent.couponMoney) && balance.eq(rent.amount) ? true : undefined;
+}
+
+export async function billDecreaseEvidenceInTx(tx: Prisma.TransactionClient, bill: StoredBill): Promise<DecreaseEvidence> {
+  const empty = bill.items.length === 0;
+  if (!empty && !bill.items.some(item => !billItemNetAmount(item).eq(item.amount))) return {};
+  if (bill.contractId && bill.sourceType === 'CONTRACT_CYCLE') {
+    const headOnly = empty && bill.tradeDirection === 'PAYABLE' && bill.counterpartyType === 'LANDLORD' &&
+      bill.contract?.rentType === 'LANDLORD_PAYABLE';
+    const match = (headOnly ? /^第([1-9]\d*)期$/ : /^([1-9]\d*)\/[1-9]\d*期$/).exec(bill.billTerm ?? '');
+    if (!match || (empty && !headOnly)) return {};
+    const stage = await tx.contractRentStage.findFirst({
+      where: { companyId: bill.companyId, contractId: bill.contractId, generatedBillId: bill.id },
+      select: { payCount: true },
+    });
+    if (String(stage?.payCount) === match[1]) return { headOnlyStage: headOnly, amountsAlreadyNet: true };
+  }
+  if (!empty && bill.sourceType === 'MANUAL_ENTRY') return { amountsAlreadyNet: await manualItemBasis(tx, bill) };
+  return {};
+}
 type BillItemPriceUpdate = { id: string; amount: string; remark?: string };
 type BillPriceAdjustment = (BillItemPriceUpdate & { additionalAdjustments?: BillItemPriceUpdate[] }) | { error: string } | null;
 
@@ -90,18 +178,60 @@ function carriedBillPriceAdjustment(bill: PriceAdjustableBill, delta: ReturnType
   };
 }
 
-/** items 按开单顺序传入；退房单首行可能是反向押金，只有同向行才能承接单头差额。 */
-export function billPriceAdjustment(bill: PriceAdjustableBill, nextAmount: DecimalInput, remark?: string): BillPriceAdjustment {
-  const checkout = isTenantV2CheckoutBill(bill);
-  const target = checkout ? bill.items.find((item) => item.tradeDirection === bill.tradeDirection) : bill.items[0];
-  if (!target) return checkout ? { error: '退房结算单没有同向明细，无法改价' } : null;
+function itemsBalance(
+  bill: PriceAdjustableBill, items: PriceAdjustableBill['items'], alreadyNet: boolean, head: DecimalInput, debt: DecimalInput,
+) {
+  let settlement = toDecimal(0);
+  let real = toDecimal(0);
+  for (const item of items) {
+    const amount = billItemSettlementAmount(item, alreadyNet);
+    const paid = toDecimal(item.realAmount);
+    if (item.tradeDirection !== bill.tradeDirection || paid.lt(0) || amount.lt(paid)) return false;
+    settlement = settlement.plus(amount);
+    real = real.plus(paid);
+  }
+  return settlement.eq(toDecimal(head)) && real.eq(toDecimal(bill.realAmount)) && settlement.minus(real).eq(toDecimal(debt));
+}
 
+function ordinaryDecrease(bill: PriceAdjustableBill, next: ReturnType<typeof toDecimal>, evidence: DecreaseEvidence, remark?: string): BillPriceAdjustment {
+  const original = toDecimal(bill.receivableAmount);
+  const real = toDecimal(bill.realAmount);
+  const mismatch = { error: '账单明细与原账不一致，无法降价' };
+  const [first, ...rest] = bill.items;
+  if (!first && !evidence.headOnlyStage) return { error: '无法核实无明细分期账单，不能降价' };
+  if (real.lt(0) || original.lt(real) || !original.minus(real).eq(toDecimal(bill.debtAmount))) return mismatch;
+  if (evidence.amountsAlreadyNet === undefined && bill.items.some(item => !billItemNetAmount(item).eq(toDecimal(item.amount)))) {
+    return { error: '无法核实明细抵扣口径，不能降价' };
+  }
+  const net = evidence.amountsAlreadyNet ?? true;
+  if (first && !itemsBalance(bill, bill.items, net, original, bill.debtAmount)) return mismatch;
+  if (next.lt(0) || next.lt(real)) return { error: '调整后金额不能为负数或低于已核销金额' };
+  if (bill.sourceType === 'DEPOSIT_EARNEST' && bill.tradeDirection === 'RECEIVABLE') {
+    if (evidence.earnestUsed === undefined) return { error: '无法核实定金已抵租金额，不能降价' };
+    if (next.lt(toDecimal(evidence.earnestUsed))) return { error: '调整后定金不能低于已抵租金额' };
+  }
+  if (!first) return null;
+  const reduction = original.minus(next);
+  if (reduction.gt(billItemSettlementAmount(first, net).minus(toDecimal(first.realAmount)))) {
+    return { error: '降幅超过首行可扣待收，请先按费用项分别核对、调整' };
+  }
+  const amount = toMoneyStr(toDecimal(first.amount).minus(reduction));
+  if (!itemsBalance(bill, [{ ...first, amount }, ...rest], net, next, next.minus(real))) return mismatch;
+  return { id: first.id, amount, ...(remark ? { remark } : {}) };
+}
+
+/** items 按开单顺序传入；退房单首行可能是反向押金，只有同向行才能承接单头差额。 */
+export function billPriceAdjustment(bill: PriceAdjustableBill, nextAmount: DecimalInput, remark?: string, evidence: DecreaseEvidence = {}): BillPriceAdjustment {
+  const checkout = isTenantV2CheckoutBill(bill);
   const current = toDecimal(bill.receivableAmount);
   const next = toDecimal(nextAmount);
   const delta = next.minus(current);
   if (!checkout && billArrearsCarryAmount(bill.items).gt(0)) {
     return carriedBillPriceAdjustment(bill, delta, remark);
   }
+  if (bill.sourceType !== 'CHECKOUT_SETTLEMENT' && delta.lt(0)) return ordinaryDecrease(bill, next, evidence, remark);
+  const target = checkout ? bill.items.find((item) => item.tradeDirection === bill.tradeDirection) : bill.items[0];
+  if (!target) return checkout ? { error: '退房结算单没有同向明细，无法改价' } : null;
   const carry = toDecimal(target.arrearsCarryMoney ?? 0);
   const adjusted = toDecimal(target.amount).minus(carry).plus(delta);
   if (checkout) {

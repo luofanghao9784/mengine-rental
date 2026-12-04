@@ -1,8 +1,11 @@
 // 由 run-ui-check.sh 在测试机应用目录内通过 stdin 执行。
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { readlink, symlink, unlink } from 'node:fs/promises';
 
 const companyId = '11111111-1111-4111-8111-111111111111';
 const storeId = '11111111-0002-4000-8000-000000000001';
+const windowLock = `/opt/mengine-rental/shared/.ui-check-${companyId}.lock`;
 const idOnly = { id: true };
 let cleanupTargets;
 
@@ -104,6 +107,8 @@ export async function cleanup(tx, { prefix, housingIds }) {
   }
   const audits = await tx.financialAuditLog.count({ where: { companyId, entityId: { in: [...entities, ...approvals] } } });
 
+  const modifiedAlerts = { companyId, entityType: 'FinanceBill', alertType: 'BILL_AMOUNT_MODIFIED', entityId: { in: bills } };
+  await tx.auditTodoAlert.deleteMany({ where: modifiedAlerts });
   await tx.domainOutboxEvent.deleteMany({ where: { companyId, aggregateId: { in: [...entities, ...approvals] } } });
   await tx.approvalInstance.deleteMany({ where: { companyId, id: { in: approvals } } });
   await tx.checkoutSubleaseRequest.deleteMany({ where: { companyId, id: { in: requests } } });
@@ -117,6 +122,7 @@ export async function cleanup(tx, { prefix, housingIds }) {
   await tx.housing.deleteMany({ where: { companyId, id: { in: houses } } });
 
   const remaining = await Promise.all([
+    tx.auditTodoAlert.count({ where: modifiedAlerts }),
     tx.housing.count({ where: { id: { in: houses } } }),
     tx.room.count({ where: { id: { in: rooms } } }),
     tx.contractTreaty.count({ where: { id: { in: contractIds } } }),
@@ -130,6 +136,43 @@ export async function cleanup(tx, { prefix, housingIds }) {
   return { audits, released };
 }
 
+const policyScope = { companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'FINANCE_POLICY' };
+const temporaryKey = prefix => `${prefix}320-price-window`;
+async function policySnapshot(tx, allowTemporary = false) {
+  const rows = await tx.businessRuleConfig.findMany({ where: policyScope, orderBy: { updatedAt: 'desc' } });
+  if (!allowTemporary && rows.some(r => /^测试-勿用-[a-f0-9]{16}-320-price-window$/.test(r.ruleKey))) {
+    throw new Error('PreviousWindowNotRestored');
+  }
+  const merged = Object.assign({}, ...rows.reverse().map(r => r.rulePayload));
+  return {
+    blocked: Boolean(merged.noUpdateMoney ?? merged.forbidModifyReceivable ?? false),
+    fingerprint: createHash('sha256').update(JSON.stringify(rows.sort((a, b) => a.id.localeCompare(b.id)))).digest('hex'),
+  };
+}
+
+function checkOriginal(snapshot, state) {
+  if (snapshot.blocked !== state.blocked || snapshot.fingerprint !== state.fingerprint) throw new Error('OriginalPolicyChanged');
+}
+
+export async function priceWindow(run, mode, state) {
+  if (mode === 'policy-snapshot') return run(tx => policySnapshot(tx));
+  if (typeof state.blocked !== 'boolean' || !/^[a-f0-9]{64}$/.test(state.fingerprint) ||
+      !/^[a-f0-9-]{36}$/.test(state.policyId) || state.ruleKey !== temporaryKey(state.prefix)) throw new Error('InvalidPolicyState');
+  const identity = { ...policyScope, id: state.policyId, ruleKey: state.ruleKey };
+  if (mode === 'policy-open') {
+    await run(async tx => {
+      checkOriginal(await policySnapshot(tx), state);
+      if (!(Date.now() < state.until)) throw new Error('PriceWindowExpired');
+      if (state.blocked) await tx.businessRuleConfig.create({ data: { ...identity, rulePayload: { noUpdateMoney: false } } });
+      if ((await policySnapshot(tx, true)).blocked) throw new Error('PolicyNotOpen');
+    });
+  } else if (mode === 'policy-restore') {
+    // 即使复核发现外部改动，也先提交本轮临时行的撤销，不回滚恢复操作。
+    if (state.blocked) await run(tx => tx.businessRuleConfig.deleteMany({ where: identity }));
+    checkOriginal(await run(tx => policySnapshot(tx)), state);
+  } else throw new Error('InvalidPolicyMode');
+}
+
 async function main() {
   const state = JSON.parse(Buffer.from(process.env.CHECK_STATE ?? '', 'base64').toString('utf8'));
   if (!/^测试-勿用-[a-f0-9]{16}-$/.test(state.prefix) || !Array.isArray(state.housingIds) ||
@@ -139,10 +182,25 @@ async function main() {
   const { createRuntimePrismaClient, runInTenantTx } = await import('@mengine/database');
   const db = createRuntimePrismaClient();
   try {
+    if (process.env.CHECK_MODE === 'release') {
+      // 预检的 SSH 回包可能丢失。只释放已由本轮成功取得的独占锁。
+      const owner = await readlink(windowLock).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (owner === state.prefix) await unlink(windowLock);
+      return;
+    }
     if (process.env.CHECK_MODE === 'preflight') {
       const store = await runInTenantTx(db, companyId, (tx) => tx.storeFront.findFirst({ where: { id: storeId, companyId } }));
       if (!store) throw new Error('MissingFixtureStore');
+      await runInTenantTx(db, companyId, (tx) => policySnapshot(tx));
+      // 原子创建的远端锁覆盖所有执行机，从普通套件开始持有，直到恢复、清夹具结束。
+      await symlink(state.prefix, windowLock);
       console.log('测试机清理预检 PASS');
+      return;
+    }
+    if (await readlink(windowLock) !== state.prefix) throw new Error('ExclusiveWindowLost');
+    if (process.env.CHECK_MODE?.startsWith('policy-')) {
+      const snapshot = await priceWindow(work => runInTenantTx(db, companyId, work), process.env.CHECK_MODE, state);
+      if (snapshot) process.stdout.write(JSON.stringify(snapshot));
     } else if (process.env.CHECK_MODE === 'clean') {
       const result = await runInTenantTx(db, companyId, (tx) => cleanup(tx, state));
       if (!result) throw new Error('FixtureGuardRejected');

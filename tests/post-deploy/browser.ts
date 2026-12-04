@@ -140,10 +140,12 @@ export class NetworkLog {
       const { requestId: id, request, response } = params;
       if (method === 'Network.requestWillBeSent' && request) {
         const url = new URL(request.url);
-        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
+        const match = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
+        const update = request.method === 'PATCH' && /^\/api\/v1\/finance\/bills\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(url.pathname);
+        const endpoint = update ? 'bill-update' : match?.slice(1).find(Boolean) as Endpoint | undefined;
         if (!endpoint) return;
         const call = {
-          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3] ?? endpoint[4]) as Endpoint,
+          id, endpoint,
           method: request.method, path: url.pathname, query: url.searchParams,
           body: request.postData ? JSON.parse(request.postData) as unknown : null,
         };
@@ -198,9 +200,13 @@ export class NetworkLog {
     return waitFor(`${step} Network ${endpoint}`, () => findFinishedCall(this.calls, from, endpoint, matches));
   }
 
-  async data<T>(call: Call): Promise<T> {
+  async envelope<T>(call: Call): Promise<{ data: T; error?: { code: string; message: string } }> {
     const result = await this.browser.send<{ body: string; base64Encoded: boolean }>('Network.getResponseBody', { requestId: call.id });
     const text = result.base64Encoded ? Buffer.from(result.body, 'base64').toString('utf8') : result.body;
-    return (JSON.parse(text) as { data: T }).data;
+    return JSON.parse(text);
+  }
+
+  async data<T>(call: Call): Promise<T> {
+    return (await this.envelope<T>(call)).data;
   }
 }

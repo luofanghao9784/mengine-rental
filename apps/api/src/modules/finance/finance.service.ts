@@ -46,7 +46,8 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt, lockBillBalance, overdueBillWhere, resolveRoomArrearsDates, updateBillBalance } from './bill-balance';
-import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
+import { billArrearsCarryAmount, billDecreaseEvidenceInTx, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
+import { getEarnestUsedAmountInTx } from '../property/earnest-deposit.helper';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { summarizeFinanceFlows } from './finance-flow-summary';
@@ -2225,7 +2226,12 @@ export class FinanceService {
       const unpaidStatus = clearsOverdueStatus ? 'PENDING' : bill.billStatus;
       const nextStatus = debtAfterEdit.isZero() ? 'SETTLED' : realDec.greaterThan(0) ? 'PARTIAL' : unpaidStatus;
 
-      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec, input.remark) : null;
+      const decrease = !hasCarry && bill.sourceType !== 'CHECKOUT_SETTLEMENT' && nextRecvDec.lt(bill.receivableAmount);
+      const evidence = decrease ? await billDecreaseEvidenceInTx(tx, bill) : undefined;
+      if (evidence && bill.roomId && bill.sourceType === 'DEPOSIT_EARNEST' && bill.tradeDirection === 'RECEIVABLE') {
+        evidence.earnestUsed = await getEarnestUsedAmountInTx(tx, bill.roomId, bill.id);
+      }
+      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec, input.remark, evidence) : null;
       if (adjustment && 'error' in adjustment) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, adjustment.error);
       }

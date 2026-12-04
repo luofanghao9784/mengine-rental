@@ -1,0 +1,100 @@
+import { randomInt } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
+import { WEB_BASE_URL } from '../e2e/lib/env.js';
+import { generateChineseIdCard } from '../e2e/lib/fixtures.js';
+import { signThroughAfterAudit } from '../e2e/lib/contract-activation.js';
+import { clickText, field, NetworkLog, readText, switchToPudong } from './browser.js';
+import { apiData, createVacantHousing, fixtureApi } from './fixtures.js';
+import { billQuery } from './network-match.js';
+
+const detail = '[role="dialog"][aria-label="查看详情"]';
+type Bill = { id: string; billCode: string; billTerm: string; version: number; contractId: string };
+
+async function createBills() {
+  const api = await fixtureApi();
+  const dates = { start: '2026-11-01', end: '2026-12-31' };
+  const { label, roomId, housingId, houseCode } = await createVacantHousing(api, '320', dates);
+  const contract = apiData('登记两期租客', await api.post<{ id: string }>('/api/v1/contracts/register-tenant', {
+    housingId, roomId, businessType: 'WHOLE', contractType: 'PAPER_ARCHIVE', registrationType: 'NEW_SIGN', tenantNature: 'PERSONAL',
+    name: `${label}租客`, phone: `138${randomInt(10_000_000, 100_000_000)}`, identityType: 'ID_CARD',
+    idCard: generateChineseIdCard(randomInt(18, 65), 'M'), leaseStarttime: dates.start, leaseEndtime: dates.end,
+    limitYear: 0, limitMonth: 2, limitDay: 0, leasePrice: '3000.00', depositMoney: '0.00', paymentMethod: 1,
+    beforePostpone: 'ADVANCE', advanceDay: 15, generateAllStageBills: true,
+    otherDeposits: [{ costName: `${label}其他押金`, costMethod: 1, costMoney: '80.00' }],
+    otherFees: [{ costName: '物管费', costMethod: 1, costMoney: '20.00' }],
+  }));
+  await signThroughAfterAudit(api, contract.id, { signMode: 'PAPER_UPLOAD', paperFileUrls: ['https://example.invalid/测试-勿用-320.pdf'] })
+    .catch(() => { throw new Error(`点检合同 ${contract.id} 未生效`); });
+  const bills = apiData('查本约周期账单', await api.get<Bill[]>('/api/v1/finance/bills', {
+    query: { keyword: houseCode, sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE' },
+  })).filter(b => b.contractId === contract.id).sort((a, b) => a.billTerm.localeCompare(b.billTerm));
+  expect(bills.map(b => b.billTerm)).toEqual(['1/2期', '2/2期']);
+  return bills;
+}
+
+async function openAndCheck(browser: CdpBrowser, network: NetworkLog, bill: Bill, expected: [string, string][], total: string) {
+  await browser.goto(`${WEB_BASE_URL}/finance?tab=bills`);
+  await clickText(browser, 'main', '全部');
+  const from = network.mark();
+  await browser.fill('input[placeholder="综合查询：物业地址/门牌号/房源编号/收付款人"]', bill.billCode);
+  const list = await network.next(from, 'bills', '按完整单号查唯一行', billQuery(bill.billCode, null));
+  expect(list.status).toBe(200);
+  expect((await network.data<Bill[]>(list)).map(b => [b.billCode, b.id])).toEqual([[bill.billCode, bill.id]]);
+  await clickText(browser, 'table:has(input[aria-label="全选待核销账单"]) tbody tr:only-child', '查看');
+  const info = await readText(browser, `${detail} section[aria-label="基本信息"]`);
+  expect(info).toContain(`账单编号：${bill.billCode}`);
+  const rows = await browser.evaluate(sel => Array.from(document.querySelectorAll<HTMLTableRowElement>(
+    `${sel} section[aria-label="明细"] tbody tr`), row => Array.from(row.cells).slice(0, 3).map(td => td.innerText.trim())), detail);
+  expect(rows.sort()).toEqual(expected.map(([name, amount]) => [name, `¥${amount}`, `(实收0.00 待收${amount})`]).sort());
+  const sums = [0, 0, 0];
+  for (const [, amount, balances] of rows) {
+    const [, paid, debt] = /^\(实收(\d+\.\d{2}) 待收(\d+\.\d{2})\)$/.exec(balances)!;
+    [amount.slice(1), paid, debt].forEach((v, i) => { sums[i] += Number(v.replace('.', '')); });
+  }
+  expect(sums).toEqual([Number(total.replace('.', '')), 0, Number(total.replace('.', ''))]);
+  for (const [i, label] of ['应收金额', '已收金额', '待平账金额'].entries()) {
+    expect(info).toContain(`${label}：+¥${(sums[i] / 100).toFixed(2)}`);
+  }
+}
+
+async function edit(browser: CdpBrowser, network: NetworkLog, bill: Bill, next: number) {
+  await clickText(browser, detail, '编辑账单');
+  const form = 'form:has(h3)';
+  await browser.waitForText(`修改未结账单 — ${bill.billCode}`);
+  await browser.fill(await field(browser, form, '调整后应收/付金额 (元)'), String(next));
+  const from = network.mark();
+  await clickText(browser, form, '保存账单修改');
+  const call = await network.next(from, 'bill-update', '改价', ({ method, path }) => method === 'PATCH' && path === `/api/v1/finance/bills/${bill.id}`);
+  expect(call.body).toMatchObject({ receivableAmount: next.toFixed(2), version: bill.version });
+  return call;
+}
+
+it('编辑账单：混单大降幅整笔拒绝，次期小降幅保存，刷新重开后逐行对账', async () => {
+  const state = process.env.POST_DEPLOY_STATE;
+  if (!state || !process.env.BILL_PRICE_WINDOW_OPEN) throw new Error('需要 runner 已核实的独占改价窗口');
+  const browser = await CdpBrowser.launch();
+  let network: NetworkLog | undefined;
+  try {
+    await browser.loginWebUi().catch(() => { throw new Error('改价点检登录失败'); });
+    network = await NetworkLog.attach(browser);
+    await switchToPudong(browser, network);
+    const [mixed, rent] = await createBills();
+    const items: [string, string][] = [['房租', '3000.00'], ['押金', '80.00'], ['租客物管费', '20.00']];
+    await openAndCheck(browser, network, mixed, items, '3100.00');
+    const refused = await edit(browser, network, mixed, 10);
+    expect(refused.status).toBe(409);
+    expect(await network.envelope(refused)).toMatchObject({ error: { code: 'STATE_TRANSITION_INVALID', message: '降幅超过首行可扣待收，请先按费用项分别核对、调整' } });
+    await openAndCheck(browser, network, mixed, items, '3100.00');
+    await openAndCheck(browser, network, rent, [['房租', '3000.00']], '3000.00');
+    const saved = await edit(browser, network, rent, 2990);
+    expect(saved.status).toBe(200);
+    expect(await network.data(saved)).toMatchObject({ id: rent.id, version: rent.version + 1 });
+    await openAndCheck(browser, network, rent, [['房租', '2990.00']], '2990.00');
+    writeFileSync(`${state}.verified`, '320\n', { flag: 'wx' });
+  } finally {
+    network?.close();
+    await browser.close();
+  }
+});

@@ -10,6 +10,7 @@ const bill = {
   contract: { rentType: 'TENANT_RECEIVABLE', lifecycleVersion: 2 },
   tradeDirection: 'RECEIVABLE' as const,
   receivableAmount: '80.00',
+  debtAmount: '80.00',
   realAmount: '0.00',
   items: [refund, debt],
 };
@@ -42,11 +43,14 @@ describe('退房单改价', () => {
     }, '75.00')).toEqual({ error: '改价后的账单或同向明细金额不能低于已核销金额' });
   });
 
-  it('非退房账单及旧版合同仍按原首行改价、负数归零', () => {
+  it('混向账单涨价仍按原首行；仅旧版退房降价保留负数归零', () => {
     for (const other of [{ ...bill, sourceType: 'MANUAL_ENTRY' }, { ...bill, contract: { ...bill.contract, lifecycleVersion: 1 } }]) {
       expect(billPriceAdjustment(other, '85.00')).toEqual({ id: refund.id, amount: '15.00' });
-      expect(billPriceAdjustment(other, '60.00')).toEqual({ id: refund.id, amount: '0.00' });
     }
+    expect(billPriceAdjustment({ ...bill, contract: { ...bill.contract, lifecycleVersion: 1 } }, '60.00'))
+      .toEqual({ id: refund.id, amount: '0.00' });
+    expect(billPriceAdjustment({ ...bill, sourceType: 'MANUAL_ENTRY' }, '60.00'))
+      .toEqual({ error: '账单明细与原账不一致，无法降价' });
   });
 
   it('新版租客退房的应收和应付明细改价都不写入修改备注', () => {
@@ -67,6 +71,76 @@ describe('退房单改价', () => {
       expect(billPriceAdjustment(other, '85.00', remark)).toStrictEqual({ id: refund.id, amount: '15.00', remark });
       expect(billPriceAdjustment(other, '85.00', '')).toStrictEqual({ id: refund.id, amount: '15.00' });
     }
+  });
+});
+
+describe('测试-勿用：普通账单降价', () => {
+  const excess = { error: '降幅超过首行可扣待收，请先按费用项分别核对、调整' };
+  const inconsistent = { error: '账单明细与原账不一致，无法降价' };
+  const unknown = { error: '无法核实明细抵扣口径，不能降价' };
+  const floor = { error: '调整后金额不能为负数或低于已核销金额' };
+  const second = { ...debt, id: '测试-勿用-A', amount: '80.00', remark: '测试-勿用-物管费', createdAt: new Date(0) };
+  const first = { ...second, id: '测试-勿用-Z', amount: '100.00' };
+  const mixed = { ...bill, sourceType: 'MANUAL_ENTRY', receivableAmount: '180', debtAmount: '180', items: [first, second] };
+  it('已净合同旧账 30→29：券不能再扣一次', () => {
+    const old = { ...mixed, sourceType: 'CONTRACT_CYCLE', receivableAmount: '30', debtAmount: '30',
+      items: [{ ...first, amount: '20', couponMoney: '10' }, { ...second, amount: '20' }] };
+    expect(billPriceAdjustment(old, '29', undefined, { amountsAlreadyNet: true })).toEqual(inconsistent);
+  });
+  it.each([['300', '0', '0'], ['1000', '200', '300']])('定金原额 %s 实收 %s 改至 %s', (amount, realAmount, next) => {
+    const deposit = { ...mixed, sourceType: 'DEPOSIT_EARNEST', receivableAmount: amount, realAmount,
+      debtAmount: String(Number(amount) - Number(realAmount)), items: [{ ...first, amount, realAmount }] };
+    expect(billPriceAdjustment(deposit, next, undefined, { earnestUsed: '300' })).toEqual(next === '0'
+      ? { error: '调整后定金不能低于已抵租金额' } : { id: first.id, amount: '300.00' });
+  });
+  it.each(['RECEIVABLE', 'PAYABLE'] as const)('%s：三档降幅、涨价和尾分', (tradeDirection) => {
+    const items = [3000, 80, 20].map((amount, i) => ({ ...debt, id: `测试-勿用-${i}`, amount, tradeDirection }));
+    const input = { ...mixed, tradeDirection, receivableAmount: '3100', debtAmount: '3100', items };
+    expect(billPriceAdjustment(input, 10)).toEqual(excess);
+    for (const [next, amount] of [[100, '0.00'], [110, '10.00'], [3110, '3010.00']] as const) {
+      expect(billPriceAdjustment(input, next)).toStrictEqual({ id: items[0].id, amount });
+    }
+    expect(billPriceAdjustment({ ...input, receivableAmount: '.33', debtAmount: '.33',
+      items: items.map((item, i) => ({ ...item, amount: ['0.10', '0.20', '0.03'][i] })) }, '.21')).toEqual(excess);
+  });
+  it('同刻保留传入顺序；首行收满后也不能把说明写到次行', () => {
+    const remark = '测试-勿用-核对';
+    expect(billPriceAdjustment(mixed, 170, remark)).toStrictEqual({ id: first.id, amount: '90.00', remark });
+    expect(billPriceAdjustment({ ...mixed, realAmount: '100', debtAmount: '80',
+      items: [{ ...first, realAmount: '100' }, second] }, 170, remark)).toEqual(excess);
+    expect(second).toMatchObject({ amount: '80.00', remark: '测试-勿用-物管费' });
+  });
+  it.each([true, false])('首行券后已收满，已净口径=%s', (amountsAlreadyNet) => {
+    const input = { ...mixed, receivableAmount: '110', realAmount: '90', debtAmount: '20', items: [
+      { ...first, amount: amountsAlreadyNet ? '90' : '100', realAmount: '90', couponMoney: '10' },
+      { ...second, amount: '20' },
+    ] };
+    expect(billPriceAdjustment(input, 95, undefined, { amountsAlreadyNet })).toEqual(excess);
+  });
+  it('不按头部差距选择抵扣口径；无抵扣可直接对账', () => {
+    const items = [first, second].map((item) => ({ ...item, amount: '20' }));
+    for (const head of [30, 40]) {
+      expect(billPriceAdjustment({ ...mixed, receivableAmount: head, debtAmount: head,
+        items: [{ ...items[0], couponMoney: '10' }, items[1]] }, head - 1)).toEqual(unknown);
+    }
+    expect(billPriceAdjustment({ ...mixed, receivableAmount: '40', debtAmount: '40', items }, 39))
+      .toStrictEqual({ id: first.id, amount: '19.00' });
+  });
+  it('行额、方向、已收或实存待收不一致不能改；目标不能侵占实收', () => {
+    const single = { ...mixed, receivableAmount: '100', realAmount: '20', debtAmount: '80', items: [{ ...first, realAmount: '20' }] };
+    for (const broken of [
+      { ...single, debtAmount: '30' }, { ...single, realAmount: '10', debtAmount: '90' },
+      { ...single, items: [{ ...first, tradeDirection: 'PAYABLE' as const }] },
+      { ...single, realAmount: '-1', debtAmount: '101', items: [{ ...first, realAmount: '-1' }] },
+    ]) expect(billPriceAdjustment(broken, 90)).toEqual(inconsistent);
+    expect(billPriceAdjustment({ ...mixed, receivableAmount: '10', debtAmount: '10', items: [first] }, 9)).toEqual(inconsistent);
+    for (const next of ['19.99', '-0.01']) expect(billPriceAdjustment(single, next)).toEqual(floor);
+  });
+  it('定金已抵租额与实收各守底线，不能相加', () => {
+    const deposit = { ...mixed, sourceType: 'DEPOSIT_EARNEST', receivableAmount: '1000', debtAmount: '800',
+      realAmount: '200', items: [{ ...first, amount: '1000', realAmount: '200' }] };
+    expect(billPriceAdjustment(deposit, 299, undefined, { earnestUsed: '300' })).toEqual({ error: '调整后定金不能低于已抵租金额' });
+    expect(billPriceAdjustment(deposit, 300, undefined, { earnestUsed: '300' })).toEqual({ id: first.id, amount: '300.00' });
   });
 });
 
