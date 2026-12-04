@@ -1,11 +1,12 @@
 import { HttpStatus } from '@nestjs/common';
 import { AUTH_CODES, ERROR_CODES } from '@mengine/contracts';
-import type { ContractTreaty, Prisma } from '@mengine/database';
+import type { ContractRentStage, ContractTreaty, Prisma } from '@mengine/database';
 import { toDecimal, toMoneyStr, type RentStagePreview } from '@mengine/domain-rules';
 import { buildFinanceBillScopeWhere } from '../../common/data-scope.helper';
 import { DomainHttpException } from '../../common/http-envelope';
 import type { TenantContext } from '../../common/tenant.context';
 import { lastCarriedBillReceipt, updateBillBalance } from '../finance/bill-balance';
+import { billItemAmountsAlreadyNet, billItemSettlementAmount } from '../finance/bill-item-balance';
 import { loadFinanceRedactionActor, resolveFinanceBillAmountVisible } from '../finance/finance-bill-redaction';
 import { assertContractAllowsFinance, getFinancePolicyInTx } from '../finance/finance.service';
 
@@ -16,31 +17,99 @@ const billInclude = {
   invoiceRecords: { where: { invoiceStatus: { in: ['APPLIED', 'ISSUING', 'ISSUED'] } }, select: { id: true }, take: 1 },
 } satisfies Prisma.FinanceBillInclude;
 type CycleBill = Prisma.FinanceBillGetPayload<{ include: typeof billInclude }>;
+type BillStage = Pick<ContractRentStage, 'startDate' | 'stageAmount' | 'freeRentDays'>;
 const utcDay = (date: Date) => date.toISOString().slice(0, 10);
 
-function inspectBill(bill: CycleBill, stageStarts: string[]) {
+function inspectBill(bill: CycleBill, stages: BillStage[]) {
   const rent = bill.items.filter((i) => (i.level1Code === '121' && i.level2Code === 'rent') ||
     (i.feeSubject.groupCode === '121' && i.feeSubject.subjectCode === 'rent'));
   const total = bill.items.reduce((sum, i) => sum.plus(i.amount), toDecimal(0));
   const complete = bill.items.length > 0 && total.eq(bill.receivableAmount) && bill.items.every((i) =>
     i.tradeDirection === 'RECEIVABLE' && i.feeSubject.groupCode === i.level1Code && i.feeSubject.subjectCode === i.level2Code);
-  const nonRent = complete && !rent.length && !stageStarts.length;
-  const dates = new Set(stageStarts);
+  const nonRent = complete && !rent.length && !stages.length;
+  const dates = new Set(stages.map(s => utcDay(s.startDate)));
   if (bill.billPeriodStart) dates.add(utcDay(bill.billPeriodStart));
   const periodItems = nonRent ? bill.items : rent;
   for (const i of periodItems) if (i.periodStart) dates.add(utcDay(i.periodStart));
   // 应收日只用于已证实的独立非房租单，绝不用来推断旧租账期。
   if (nonRent && !dates.size) dates.add(utcDay(bill.tradeDate));
-  return { bill, rent, dates: [...dates].sort(), nonRent, complete: complete && (nonRent || rent.length > 0) };
+  return { bill, rent, stages, dates: [...dates].sort(), nonRent, complete: complete && (nonRent || rent.length > 0) };
+}
+
+function unadjustedReceivable(bill: CycleBill) {
+  return !bill.isFrozen && !bill.isInvalid && !bill.isBadDebt && !bill.isOverdue && bill.overdueDays === 0 &&
+    bill.lateFeeAmount.isZero() && !bill.invoiceRecords.length &&
+    bill.items.every((i) => [i.couponMoney, i.earnestMoney, i.arrearsCarryMoney, i.discountMoney,
+      i.rentFreeMoney, i.unfinanceMoney, i.lateMoney, i.reductionLateMoney].every((n) => n.isZero()));
 }
 
 function untouchedReceivable(bill: CycleBill) {
   return bill.billStatus === 'PENDING' && bill.realAmount.isZero() && bill.debtAmount.eq(bill.receivableAmount) &&
-    !bill.isFrozen && !bill.isInvalid && !bill.isBadDebt && !bill.isOverdue && bill.overdueDays === 0 &&
-    bill.lateFeeAmount.isZero() && bill.serviceFeeAmount.isZero() &&
-    !bill.flowAllocations.length && !bill.invoiceRecords.length &&
-    bill.items.every((i) => [i.realAmount, i.couponMoney, i.earnestMoney, i.arrearsCarryMoney, i.discountMoney,
-      i.rentFreeMoney, i.unfinanceMoney, i.lateMoney, i.reductionLateMoney].every((n) => n.isZero()));
+    unadjustedReceivable(bill) && bill.serviceFeeAmount.isZero() && !bill.flowAllocations.length &&
+    bill.items.every(i => i.realAmount.isZero());
+}
+
+async function canRetainZeroRentBill(tx: Prisma.TransactionClient, inspected: ReturnType<typeof inspectBill>, exchangeDay: string) {
+  const { bill, rent, dates, stages, complete } = inspected;
+  if (!complete || !rent.length || rent.length === bill.items.length || dates.length !== 1 || dates[0] !== exchangeDay ||
+      stages.length !== 1 || !stages[0].stageAmount.isZero() || stages[0].freeRentDays !== 0 ||
+      rent.some(i => !i.amount.isZero() || !i.realAmount.isZero()) ||
+      !unadjustedReceivable(bill)) return false;
+
+  const net = billItemAmountsAlreadyNet(bill);
+  const nonRentIds = new Set<string>();
+  let received = toDecimal(0);
+  let nonRentDebt = toDecimal(0);
+  for (const item of bill.items) {
+    const amount = billItemSettlementAmount(item, net);
+    if (item.billId !== bill.id || item.companyId !== bill.companyId || item.realAmount.lt(0) || amount.lt(item.realAmount)) return false;
+    received = received.plus(item.realAmount);
+    if (item.level2Code !== 'rent' || item.level1Code !== '121') {
+      nonRentIds.add(item.id);
+      nonRentDebt = nonRentDebt.plus(amount.minus(item.realAmount));
+    }
+  }
+  if (!received.eq(bill.realAmount) || !nonRentDebt.eq(bill.debtAmount) || !received.plus(nonRentDebt).eq(bill.receivableAmount)) return false;
+  if (bill.billStatus === 'SETTLED' && (!received.gt(0) || !nonRentDebt.isZero())) return false;
+
+  // 改回原价也不是未动账，不能仅凭当前三数为整单豁免验源与欠款检查。
+  const otherChange = await tx.financialAuditLog.findFirst({
+    where: { companyId: bill.companyId, entityType: 'FinanceBill', entityId: bill.id,
+      actionCode: { in: ['BILL_AMOUNT_MODIFIED', 'BILL_RECEIVED_WITHOUT_FLOW', 'BILL_DEBT_MERGED_INTO_CHECKOUT'] } },
+    select: { id: true },
+  });
+  return !otherChange && receiptsMatchNonRentItems(tx, bill, nonRentIds);
+}
+
+async function receiptsMatchNonRentItems(tx: Prisma.TransactionClient, bill: CycleBill, nonRentIds: ReadonlySet<string>) {
+  // 两个外键分别指向单头和明细；任一侧关联本单的分摊都要核实，包括已冲原流。
+  const allocations = await tx.financeFlowAllocation.findMany({
+    where: { OR: [{ billId: bill.id }, { billItemId: { in: bill.items.map(i => i.id) } }] },
+    select: { companyId: true, billId: true, billItemId: true, flowId: true, allocatedAmount: true, flow: {
+      select: { companyId: true, natureCode: true, isReversed: true, tradeDirection: true, tradeAmount: true,
+        companyServiceFee: true, reversedFromFlowId: true, couponApplied: true, earnestApplied: true,
+        _count: { select: { allocations: true } } },
+    } },
+  });
+  const byItem = new Map<string, Prisma.Decimal>();
+  const byFlow = new Map<string, { flow: typeof allocations[number]['flow']; count: number; amount: Prisma.Decimal }>();
+  for (const { companyId, billId, billItemId, flowId, allocatedAmount, flow } of allocations) {
+    if (companyId !== bill.companyId || billId !== bill.id || !nonRentIds.has(billItemId) || !allocatedAmount.gt(0) ||
+        flow.companyId !== companyId || flow.tradeDirection !== 'RECEIVABLE' || flow.natureCode !== 'NORMAL' || flow.isReversed ||
+        flow.reversedFromFlowId !== null || !flow.couponApplied.isZero() || !flow.earnestApplied.isZero()) return false;
+    byItem.set(billItemId, (byItem.get(billItemId) ?? toDecimal(0)).plus(allocatedAmount));
+    const total = byFlow.get(flowId) ?? { flow, count: 0, amount: toDecimal(0) };
+    total.count++;
+    total.amount = total.amount.plus(allocatedAmount);
+    byFlow.set(flowId, total);
+  }
+  let fees = toDecimal(0);
+  for (const { flow, count, amount } of byFlow.values()) {
+    if (count !== flow._count.allocations || flow.tradeAmount.lt(0) || flow.companyServiceFee.lt(0) ||
+        !amount.eq(flow.tradeAmount.plus(flow.companyServiceFee))) return false;
+    fees = fees.plus(flow.companyServiceFee);
+  }
+  return fees.eq(bill.serviceFeeAmount) && bill.items.every(i => i.realAmount.eq(byItem.get(i.id) ?? 0));
 }
 
 function overlapsNewRent(start: string, end: string, stages: RentStagePreview[]) {
@@ -94,7 +163,7 @@ async function applyChange(tx: Prisma.TransactionClient, { bill, removeRent, rec
 }
 
 export async function reconcileExchangeCycleBills(
-  tx: Prisma.TransactionClient, tenant: TenantContext, contract: ContractTreaty, exchangeDay: string, newStages: RentStagePreview[],
+  tx: Prisma.TransactionClient, tenant: TenantContext, contract: ContractTreaty, exchangeDay: string, newStages: RentStagePreview[], ordinary: boolean,
 ) {
   // 实际行锁也能与新票据插入的外键锁互斥（仅查账单 version 看不到开票）。
   // 先锁单头，再读关联数据；包括已收单，否则无法识别后期预收冲突。
@@ -103,27 +172,30 @@ export async function reconcileExchangeCycleBills(
      WHERE contract_id = ${contract.id}::uuid AND deleted_at IS NULL AND bill_status <> 'CANCELLED'
        AND source_type = 'CONTRACT_CYCLE' AND trade_direction = 'RECEIVABLE' AND counterparty_type = 'TENANT'
      ORDER BY id FOR UPDATE`;
-  if (!locked.length) return [];
+  const changedBills: Awaited<ReturnType<typeof applyChange>>[] = [];
+  const retainedMixedBillIds = new Set<string>();
+  if (!locked.length) return { changedBills, retainedMixedBillIds };
   const bills = await tx.financeBill.findMany({
     where: { id: { in: locked.map((b) => b.id) } }, include: billInclude, orderBy: { id: 'asc' },
   });
   const stages = await tx.contractRentStage.findMany({
-    where: { contractId: contract.id }, select: { generatedBillId: true, startDate: true },
+    where: { contractId: contract.id }, select: { generatedBillId: true, startDate: true, stageAmount: true, freeRentDays: true },
   });
-  const startsByBill = new Map<string, string[]>();
+  const stagesByBill = new Map<string, BillStage[]>();
   for (const s of stages) {
     if (s.generatedBillId) {
-      const starts = startsByBill.get(s.generatedBillId) ?? [];
-      starts.push(utcDay(s.startDate));
-      startsByBill.set(s.generatedBillId, starts);
+      const linked = stagesByBill.get(s.generatedBillId) ?? [];
+      linked.push(s);
+      stagesByBill.set(s.generatedBillId, linked);
     }
   }
-  const inspected = bills.map((bill) => inspectBill(bill, startsByBill.get(bill.id) ?? []));
+  const inspected = bills.map((bill) => inspectBill(bill, stagesByBill.get(bill.id) ?? []));
   const atPeriodStart = utcDay(contract.contractStart) === exchangeDay || stages.some((s) => utcDay(s.startDate) === exchangeDay) ||
     inspected.some((b) => b.rent.length && b.dates.includes(exchangeDay));
 
   const changes: Change[] = [];
-  for (const { bill, rent, dates, nonRent, complete } of inspected) {
+  for (const candidate of inspected) {
+    const { bill, rent, dates, nonRent, complete } = candidate;
     const start = dates.at(0);
     const lastStart = dates.at(-1);
     if (lastStart && lastStart < exchangeDay) continue;
@@ -142,12 +214,22 @@ export async function reconcileExchangeCycleBills(
       }
       // 没有可核对的账期，或者单据已经动过：绝不猜起日、代冲红或丢弃票据。
       await assertBillInScope(tx, tenant, bill.id);
+      if (ordinary && bill.billStatus === 'SETTLED' && await canRetainZeroRentBill(tx, candidate, exchangeDay)) {
+        retainedMixedBillIds.add(bill.id);
+        continue;
+      }
       throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, `换房涉及原账，请财务复核账单 ${bill.billCode}`);
     }
 
     const mixed = !future && rent.length < bill.items.length;
     if (mixed) {
-      if (rent.every((i) => i.amount.isZero())) continue;
+      if (rent.every((i) => i.amount.isZero())) {
+        if (ordinary) {
+          await assertBillInScope(tx, tenant, bill.id);
+          if (await canRetainZeroRentBill(tx, candidate, exchangeDay)) retainedMixedBillIds.add(bill.id);
+        }
+        continue;
+      }
       await assertCanRemoveRent(tx, tenant, contract, bill);
       const remaining = rent.reduce((sum, i) => sum.minus(i.amount), bill.receivableAmount);
       changes.push({ bill, removeRent: rent.map((i) => i.id), receivable: toMoneyStr(remaining), debt: toMoneyStr(remaining) });
@@ -157,7 +239,9 @@ export async function reconcileExchangeCycleBills(
         debt: future ? toMoneyStr(bill.debtAmount) : '0.00' });
     }
   }
-  const audited = [];
-  for (const change of changes) audited.push(await applyChange(tx, change));
-  return audited;
+  for (const change of changes) {
+    changedBills.push(await applyChange(tx, change));
+    if (change.removeRent.length) retainedMixedBillIds.add(change.bill.id);
+  }
+  return { changedBills, retainedMixedBillIds };
 }

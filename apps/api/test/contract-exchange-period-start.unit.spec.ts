@@ -22,7 +22,7 @@ const storeBOperator = {
 function line(code: string, amount: number, periodStart: Date | null) {
   return {
     id: `测试-勿用-${code}`, level1Code: '121', level2Code: code, tradeDirection: 'RECEIVABLE', periodStart,
-    currentRefundContractId: null as string | null,
+    companyId: '测试-勿用-企业', billId: '测试-勿用-账单', currentRefundContractId: null as string | null,
     feeSubject: { groupCode: '121', subjectCode: code, subjectName: code },
     amount: money(amount), realAmount: money(0), couponMoney: money(0), earnestMoney: money(0), discountMoney: money(0),
     rentFreeMoney: money(0), lateMoney: money(0), reductionLateMoney: money(0), arrearsCarryMoney: money(0), unfinanceMoney: money(0),
@@ -41,7 +41,32 @@ function oldBill(items = [line('rent', 3000, same)], billPeriodStart: Date | nul
   };
 }
 type Bill = ReturnType<typeof oldBill>;
-type Stage = { generatedBillId: string | null; startDate: Date };
+type Stage = { generatedBillId: string | null; startDate: Date; stageAmount?: Prisma.Decimal };
+
+function receipt(bill: Bill, itemId: string, amount: number) {
+  const id = `测试-勿用-收款-${amount}`;
+  return {
+    id: `测试-勿用-分摊-${amount}`, flowId: id, companyId: bill.companyId, billId: bill.id, billItemId: itemId,
+    allocatedAmount: money(amount),
+    flow: { id, companyId: bill.companyId, tradeDirection: 'RECEIVABLE', natureCode: 'NORMAL', isReversed: false,
+      reversedFromFlowId: null as string | null, couponApplied: money(0), earnestApplied: money(0),
+      tradeAmount: money(amount), companyServiceFee: money(0), _count: { allocations: 1 } },
+  };
+}
+
+function zeroRentBill(paid: boolean) {
+  const bill = oldBill([line('rent', 0, same), line('deposit', 80, null)], same);
+  const stage = { generatedBillId: bill.id, startDate: same, stageAmount: money(0), freeRentDays: 0 };
+  const other = bill.items[1];
+  const payments = paid ? [receipt(bill, other.id, 30), receipt(bill, other.id, 50)] : [];
+  if (paid) {
+    bill.billStatus = 'SETTLED';
+    bill.realAmount = other.realAmount = money(80);
+    bill.debtAmount = money(0);
+    bill.flowAllocations.push(...payments);
+  }
+  return { bill, stage, payments };
+}
 
 function settledMainDeposit(amount: number, hasReceipt: boolean) {
   const bill = { ...oldBill([line('deposit', amount, same)], same), id: '测试-勿用-押金单', billTerm: '押金' };
@@ -126,6 +151,9 @@ function fixture(bills: Bill[], stages: Stage[] = [], { actor, staleId }: { acto
         return { count: items.length };
       }),
     },
+    financeFlowAllocation: { findMany: vi.fn(({ where }: { where: { OR: [{ billId: string }, { billItemId: { in: string[] } }] } }) =>
+      bills.flatMap(b => b.flowAllocations).filter(a => 'billId' in a && (a.billId === where.OR[0].billId ||
+        ('billItemId' in a && where.OR[1].billItemId.in.includes(String(a.billItemId)))))) },
     lockPasswordAuth: { updateMany: vi.fn() }, contractRentStage: { findMany: vi.fn().mockResolvedValue(stages), create: vi.fn() },
     financialAuditLog: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     approvalInstance: { findFirst: vi.fn() },
@@ -153,9 +181,9 @@ describe('换房作废原账单的财务数据范围', () => {
     { period: '严格未来', start: later, cancelledDebt: '3000.00' },
   ];
 
-  async function expectScopeRejection(bills: Bill[], blocked: Bill) {
+  async function expectScopeRejection(bills: Bill[], blocked: Bill, stages: Stage[] = []) {
     const before = bills.map(balances);
-    const { run, tx, generateBills } = fixture(bills, [], { actor: storeBOperator });
+    const { run, tx, generateBills } = fixture(bills, stages, { actor: storeBOperator });
     await expect(run()).rejects.toMatchObject({
       status: 404, errorCode: 'NOT_FOUND', message: expect.not.stringContaining(blocked.billCode),
     });
@@ -174,6 +202,12 @@ describe('换房作废原账单的财务数据范围', () => {
   it.each(periods)('$period：B 店能办合同和目标房，不能作废 A 店的纯租原单', async ({ start }) => {
     const bill = { ...oldBill([line('rent', 3000, start)], start), storeId: storeA };
     await expectScopeRejection([bill], bill);
+  });
+
+  it.each([false, true])('同日零租混单在 A 店，80 已核销 %s：不向 B 店经办泄露原单号', async paid => {
+    const { bill, stage } = zeroRentBill(paid);
+    bill.storeId = storeA;
+    await expectScopeRejection([bill], bill, [stage]);
   });
 
   it('第一张在 B 店、第二张在 A 店：整批拒办，第一张也不写', async () => {
@@ -330,6 +364,84 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
     tenant.isSuperManager = false;
     await run(exchangeDate, '3600.00', 'ORIGINAL_TERMS');
     expect(balances(bill)).toEqual(before);
+  });
+
+  it.each([false, true])('普通重签同日零租混单，80 已核销 %s：保留原单，只转主押且无需改价权', async paid => {
+    const { bill, stage } = zeroRentBill(paid);
+    const main = settledMainDeposit(3000, true);
+    const { run, parent, tx } = fixture([bill, main], [stage], { actor: storeBOperator });
+    parent.depositMoney = money(3000);
+    const before = JSON.stringify(bill);
+    await run();
+    expect(JSON.stringify(bill)).toBe(before);
+    expect(main.items[0].currentRefundContractId).toBe('测试-勿用-新约');
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financialAuditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      actionCode: 'CONTRACT_ROOM_EXCHANGED',
+      beforeState: expect.objectContaining({ bills: [] }),
+      afterState: expect.objectContaining({ bills: [], exchangeDeposit: expect.objectContaining({
+        openedAmount: '0.00', sources: [expect.objectContaining({ billId: main.id, amount: '3000.00' })],
+      }) }),
+    }) });
+  });
+
+  it.each(['原分期非零', '免租分期', '缺关联分期', '分期起日冲突', '定金全抵', '房租已收另欠杂费', '账头实收不符',
+    '待收不符', '冻结', '有票', '无原收分摊', '第二笔错行', '第二笔错方向', '跨企业流水', '分摊挂错单头',
+    '流水金额不符', '流水含抵扣', '流水关联冲正原流', '原收冲后再收齐', '改价后恢复'] as const)('同日混单%s：不豁免、不写账', async reason => {
+    const { bill, stage, payments } = zeroRentBill(true);
+    const [rent, other] = bill.items;
+    const stages = [stage];
+    switch (reason) {
+      case '原分期非零': stage.stageAmount = money(3000); break;
+      case '免租分期': stage.freeRentDays = 30; break;
+      case '缺关联分期': stages.pop(); break;
+      case '分期起日冲突': stage.startDate = earlier; break;
+      case '定金全抵': stage.stageAmount = rent.earnestMoney = money(3000); break;
+      case '房租已收另欠杂费':
+        stage.stageAmount = rent.amount = rent.realAmount = bill.realAmount = money(3000);
+        other.realAmount = money(0);
+        bill.billStatus = 'PARTIAL';
+        bill.debtAmount = money(80);
+        bill.receivableAmount = money(3080);
+        bill.flowAllocations = [receipt(bill, rent.id, 3000)];
+        break;
+      case '账头实收不符': bill.realAmount = money(79); break;
+      case '待收不符': bill.debtAmount = money(1); break;
+      case '冻结': bill.isFrozen = true; break;
+      case '有票': bill.invoiceRecords.push({ id: '测试-勿用-有效发票' }); break;
+      case '无原收分摊': bill.flowAllocations = []; break;
+      case '第二笔错行': payments[1].billItemId = rent.id; break;
+      case '第二笔错方向': payments[1].flow.tradeDirection = 'PAYABLE'; break;
+      case '跨企业流水': payments[1].flow.companyId = '测试-勿用-其他企业'; break;
+      case '分摊挂错单头': {
+        const stray = receipt(bill, other.id, 5);
+        stray.billId = '测试-勿用-别单';
+        bill.flowAllocations.push(stray);
+        break;
+      }
+      case '流水金额不符': payments[1].flow.tradeAmount = money(49); break;
+      case '流水含抵扣': payments[1].flow.earnestApplied = money(50); break;
+      case '流水关联冲正原流': payments[1].flow.reversedFromFlowId = '测试-勿用-原流'; break;
+      case '原收冲后再收齐': {
+        const reversed = receipt(bill, other.id, 80);
+        reversed.flow.isReversed = true;
+        bill.flowAllocations.push(reversed);
+        break;
+      }
+    }
+    const main = settledMainDeposit(3000, true);
+    const { run, parent, tx, generateBills } = fixture([bill, main], stages);
+    parent.depositMoney = money(3000);
+    if (reason === '改价后恢复') tx.financialAuditLog.findFirst.mockResolvedValue({ entityId: bill.id });
+    const before = JSON.stringify([bill, main]);
+    await expect(run()).rejects.toMatchObject({ status: 409, message: `换房涉及原账，请财务复核账单 ${bill.billCode}` });
+    expect(JSON.stringify([bill, main])).toBe(before);
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+    expect(tx.room.updateMany).not.toHaveBeenCalled();
+    expect(tx.room.update).not.toHaveBeenCalled();
+    expect(generateBills).not.toHaveBeenCalled();
+    expect(tx.financialAuditLog.create).not.toHaveBeenCalled();
   });
 
   it.each(['日期矛盾', '起日不明', '缺明细', '科目矛盾', '应收不符', '明细已收', '部分已收', '全部已收', '有效分摊',
