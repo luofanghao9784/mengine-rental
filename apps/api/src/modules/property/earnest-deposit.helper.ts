@@ -3,6 +3,7 @@ import { ERROR_CODES } from '@mengine/contracts';
 import { toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import type { FinanceBill, Prisma } from '@mengine/database';
 import { DomainHttpException } from '../../common/http-envelope';
+import { UUID_REGEX } from '../../common/zod-validation.pipe';
 import { updateBillBalance } from '../finance/bill-balance';
 
 const DEDUCTIBLE_EARNEST_BILL_STATUSES = new Set(['PENDING', 'PARTIAL', 'SETTLED']);
@@ -55,7 +56,7 @@ export async function resolveCurrentEarnestReceivableInTx(
 
 /**
  * 签约抵扣会在合同里记下被抵扣的定金应收身份，并从首期租金账单的 earnestMoney 得出实际已用额。
- * 退款、登记驳回都只认这一份关联，不再按金额或创建时间猜是哪一笔定金。
+ * 明确标记优先；只有缺少有效账单 ID 的历史合同才按原单建账时间回退。
  */
 export async function getEarnestUsedAmountInTx(
   tx: Prisma.TransactionClient,
@@ -75,14 +76,13 @@ export async function getEarnestUsedAmountInTx(
   const contractIds = contracts
     .filter((contract) => {
       const extras = contract.contractExtrasJson;
-      const marked =
-        extras !== null &&
-        typeof extras === 'object' &&
-        !Array.isArray(extras) &&
-        (extras as Record<string, unknown>).earnestDeductionBillId === earnestBillId;
-      // 兼容本次改动前已经抵扣、合同里没有新标记的数据：当前定金之后创建的合同
-      // 只可能属于本次预订，仍按账单既有的 earnestMoney 计入已用额。
-      return marked || (Boolean(earnestBill) && contract.createdAt >= earnestBill!.createdAt);
+      if (extras !== null && typeof extras === 'object' && !Array.isArray(extras)) {
+        const id = extras.earnestDeductionBillId;
+        if (typeof id === 'string' && UUID_REGEX.test(id.trim())) {
+          return id.trim().toLowerCase() === earnestBillId.toLowerCase();
+        }
+      }
+      return earnestBill !== null && contract.createdAt >= earnestBill.createdAt;
     })
     .map((contract) => contract.id);
   if (contractIds.length === 0) return toDecimal(0);

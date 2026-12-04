@@ -174,7 +174,7 @@ for (const scenario of ['默认禁止', '新键放行', '有遗留', '打开前�
 }
 
 // 跑真实 shell 入口，只替换跨机 Prisma 通道及浏览器进程；所有模式均在本地临时目录内记账。
-for (const scenario of ['成功', '点检失败', '跳过', '清理失败', '恢复失败', '未授权', '锁已占用']) {
+for (const scenario of ['成功', '点检失败', '跳过', '只完成320', '只完成347', '清理失败', '恢复失败', '未授权', '锁已占用']) {
   test(`改价窗口：${scenario}`, () => {
     const dir = mkdtempSync(join(tmpdir(), 'price-window-'));
     try {
@@ -204,7 +204,8 @@ for (const scenario of ['成功', '点检失败', '跳过', '清理失败', '恢
           echo "$POST_DEPLOY_STATE" > "$HOME/manifest-path"
           test -e "$HOME/temporary" || exit 3
           [[ "$SCENARIO" != 点检失败 ]] || exit 4
-          if [[ "$SCENARIO" != 跳过 ]]; then touch "$POST_DEPLOY_STATE.verified"; fi
+          if [[ "$SCENARIO" != 跳过 && "$SCENARIO" != 只完成347 ]]; then touch "$POST_DEPLOY_STATE.verified"; fi
+          if [[ "$SCENARIO" != 跳过 && "$SCENARIO" != 只完成320 ]]; then touch "$POST_DEPLOY_STATE.347-verified"; fi
         else echo baseline >> "$HOME/calls"; fi
       `, { mode: 0o700 });
       const result = spawnSync('bash', ['scripts/post-deploy/run-ui-check.sh'], {

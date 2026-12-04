@@ -75,7 +75,7 @@ finish() {
   if [[ "$preflight_ok" = 1 ]]; then remote_cleanup clean || clean_status=1; fi
   remote_cleanup release || clean_status=1
   if [[ "$clean_status" = 0 ]]; then
-    rm -f -- "$POST_DEPLOY_STATE" "$POST_DEPLOY_STATE.verified" "$state_dir/policy.json" "$state_dir/policy.tmp"
+    rm -f -- "$POST_DEPLOY_STATE" "$POST_DEPLOY_STATE.verified" "$POST_DEPLOY_STATE.347-verified" "$state_dir/policy.json" "$state_dir/policy.tmp"
     rmdir -- "$state_dir"
   else
     echo "夹具清理或策略恢复核验失败；保留本轮清单：$state_dir" >&2
@@ -108,5 +108,7 @@ mv "$state_dir/policy.tmp" "$state_dir/policy.json"
 remote_cleanup policy-open "$state_dir/policy.json"
 remaining=$(( (until_ms - $(date +%s%3N)) / 1000 ))
 (( remaining > 0 )) || exit 1
-BILL_PRICE_WINDOW_OPEN=1 timeout --foreground "$remaining" pnpm exec vitest run --config tests/post-deploy/ui-check.config.ts "$check"
+BILL_PRICE_WINDOW_OPEN=1 POST_DEPLOY_SHA="$sha" POST_DEPLOY_WINDOW_UNTIL="$until_ms" \
+  timeout --foreground "$remaining" pnpm exec vitest run --config tests/post-deploy/ui-check.config.ts "$check"
 [[ -f "$POST_DEPLOY_STATE.verified" ]] || { echo '未完成两次真实改价与刷新核账。' >&2; exit 1; }
+[[ -f "$POST_DEPLOY_STATE.347-verified" ]] || { echo '未完成同房定金甲乙改价与刷新核账。' >&2; exit 1; }

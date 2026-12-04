@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import { WEB_BASE_URL } from '../e2e/lib/env.js';
@@ -10,7 +11,7 @@ import { apiData, createVacantHousing, fixtureApi } from './fixtures.js';
 import { billQuery } from './network-match.js';
 
 const detail = '[role="dialog"][aria-label="查看详情"]';
-type Bill = { id: string; billCode: string; billTerm: string; version: number; contractId: string };
+type Bill = { id: string; billCode: string; billTerm: string; version: number; contractId: string | null };
 
 async function createBills() {
   const api = await fixtureApi();
@@ -93,6 +94,69 @@ it('编辑账单：混单大降幅整笔拒绝，次期小降幅保存，刷新�
     expect(await network.data(saved)).toMatchObject({ id: rent.id, version: rent.version + 1 });
     await openAndCheck(browser, network, rent, [['房租', '2990.00']], '2990.00');
     writeFileSync(`${state}.verified`, '320\n', { flag: 'wx' });
+  } finally {
+    network?.close();
+    await browser.close();
+  }
+});
+
+it('合同已明确抵乙 300.00：甲降至 299.99 成功，乙同降因已抵租拒绝', async () => {
+  const state = process.env.POST_DEPLOY_STATE;
+  const sha = process.env.POST_DEPLOY_SHA;
+  const until = Number(process.env.POST_DEPLOY_WINDOW_UNTIL);
+  const testUrl = 'http://mengine-test.tail368a7a.ts.net:8080';
+  if (!state || process.env.BILL_PRICE_WINDOW_OPEN !== '1' || !sha || !/^[0-9a-f]{40}$/.test(sha) ||
+      !(Date.now() < until) || WEB_BASE_URL !== testUrl || process.env.E2E_API_BASE_URL !== testUrl) {
+    throw new Error('需要 runner 已核实的 mengine-test 独占改价窗口');
+  }
+  const api = await fixtureApi();
+  const dates = { start: '2026-12-01', end: '2026-12-31' };
+  const { label, housingId, roomId } = await createVacantHousing(api, '347', dates);
+  const { billId: bId } = apiData('登记未收定金乙', await api.post<{ billId: string }>(`/api/v1/rooms/${roomId}/register-deposit`, {
+    counterpartyName: `${label}乙`, counterpartyPhone: `138${randomInt(10_000_000, 100_000_000)}`,
+    depositAmount: '1000.00', expectedMoveInDate: dates.start, remark: `${label}乙定金`,
+  }));
+  const { id: contractId } = apiData('登记单期租约抵乙', await api.post<{ id: string }>('/api/v1/contracts/register-tenant', {
+    housingId, roomId, businessType: 'WHOLE', contractType: 'PAPER_ARCHIVE', registrationType: 'NEW_SIGN', tenantNature: 'PERSONAL',
+    name: `${label}租客`, phone: `138${randomInt(10_000_000, 100_000_000)}`, identityType: 'ID_CARD',
+    idCard: generateChineseIdCard(randomInt(18, 65), 'M'), leaseStarttime: dates.start, leaseEndtime: dates.end,
+    limitYear: 0, limitMonth: 1, limitDay: 0, leasePrice: '300.00', depositMoney: '0.00', paymentMethod: 1,
+    beforePostpone: 'ADVANCE', advanceDay: 15, applyEarnestDeduction: true,
+  }));
+  const manifest = JSON.parse(readFileSync(state, 'utf8'));
+  const payload = Buffer.from(JSON.stringify({ ...manifest, sha, until, housingId, roomId, bId, contractId })).toString('base64');
+  const result = execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', 'mengine-test',
+    `cd /opt/mengine-rental/current/apps/api && set -a && . /opt/mengine-rental/shared/.env && set +a && CHECK_STATE=${payload} node --input-type=module -`,
+  ], { encoding: 'utf8', input: readFileSync(new URL('./earnest-history.fixture.mjs', import.meta.url)) });
+  const { aId, rentId, rentItemId } = JSON.parse(result) as { aId: string; rentId: string; rentItemId: string };
+  const getBill = async (id: string) => apiData('按 ID 读账单', await api.get<Bill & {
+    items: { id: string; level2Code: string; earnestMoney: string }[];
+  }>(`/api/v1/finance/bills/${id}`));
+  const a = await getBill(aId);
+  const b = await getBill(bId);
+  const browser = await CdpBrowser.launch();
+  let network: NetworkLog | undefined;
+  try {
+    await browser.loginWebUi().catch(() => { throw new Error('定金改价点检登录失败'); });
+    network = await NetworkLog.attach(browser);
+    await switchToPudong(browser, network);
+    await openAndCheck(browser, network, a, [['定金', '1000.00']], '1000.00');
+    const saved = await edit(browser, network, a, 299.99);
+    expect(saved.status).toBe(200);
+    expect(await network.data(saved)).toMatchObject({ id: aId, version: a.version + 1 });
+    await openAndCheck(browser, network, a, [['定金', '299.99']], '299.99');
+    await openAndCheck(browser, network, b, [['定金', '1000.00']], '1000.00');
+    const refused = await edit(browser, network, b, 299.99);
+    expect(refused.status).toBe(409);
+    expect(await network.envelope(refused)).toMatchObject({
+      error: { code: 'STATE_TRANSITION_INVALID', message: '调整后定金不能低于已抵租金额' },
+    });
+    await openAndCheck(browser, network, b, [['定金', '1000.00']], '1000.00');
+    expect((await getBill(bId)).version).toBe(b.version);
+    expect(await getBill(rentId)).toMatchObject({
+      contractId, items: [{ id: rentItemId, level2Code: 'rent', earnestMoney: '300.00' }],
+    });
+    writeFileSync(`${state}.347-verified`, '347\n', { flag: 'wx' });
   } finally {
     network?.close();
     await browser.close();

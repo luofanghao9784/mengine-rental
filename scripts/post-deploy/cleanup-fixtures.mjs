@@ -127,6 +127,7 @@ export async function cleanup(tx, { prefix, housingIds }) {
     tx.room.count({ where: { id: { in: rooms } } }),
     tx.contractTreaty.count({ where: { id: { in: contractIds } } }),
     tx.financeBill.count({ where: { id: { in: bills } } }),
+    tx.financeBillItem.count({ where: { companyId, billId: { in: bills } } }),
     tx.financeFlowRecord.count({ where: { id: { in: flows } } }),
     tx.checkoutSubleaseRequest.count({ where: { id: { in: requests } } }),
     tx.approvalInstance.count({ where: { id: { in: approvals } } }),

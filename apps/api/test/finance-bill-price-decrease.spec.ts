@@ -31,7 +31,7 @@ type Row = {
   id: string; level2Code: string; amount: string; realAmount: string; couponMoney: string; earnestMoney: string;
   discountMoney: string; rentFreeMoney: string; remark: string | null;
 };
-type Detail = { id: string; version: number; billStatus: string; items: Row[]; receivableAmount: string; realAmount: string; debtAmount: string };
+type Detail = { id: string; contractId: string | null; version: number; billStatus: string; items: Row[]; receivableAmount: string; realAmount: string; debtAmount: string };
 async function request(method: 'POST' | 'PATCH' | 'GET' | 'PUT', url: string, body?: object) {
   return app.inject({
     method, url, headers: { authorization: `Bearer ${token ?? ''}`, 'idempotency-key': randomUUID(), 'content-type': 'application/json' },
@@ -251,6 +251,28 @@ it('单独破坏头待收，不能通过降价把欠额调高', async () => {
   const old = await detail(bill.id);
   amounts(old, '100.00', '20.00', '30.00');
   await refuse(old, '90.00', mismatch);
+});
+
+it('同房合同明确抵乙 300：甲降到 299.99 成功，乙同降整笔拒绝', async () => {
+  const r = await room();
+  const { billId: bId } = await data<{ billId: string }>('POST', `/api/v1/rooms/${r.roomId}/register-deposit`, 200, {
+    counterpartyName: `${prefix}乙`, counterpartyPhone: '13800000347', depositAmount: '1000.00', expectedMoveInDate: start,
+  });
+  const rent = await tenant(r, '300.00', { applyEarnestDeduction: true }, false);
+  expect(rent.items).toEqual([expect.objectContaining({ level2Code: 'rent', earnestMoney: '300.00' })]);
+  const { createHistoryBill } = await import(path.resolve(__dirname, '../../../tests/post-deploy/earnest-history.fixture.mjs'));
+  const { aId } = await inTx<{ aId: string }>(tx => createHistoryBill(tx, { prefix, housingIds, ...r, bId, contractId: rent.contractId }));
+  const a = await detail(aId);
+  const b = await detail(bId);
+  for (const original of [a, b]) {
+    amounts(original, '1000.00', '0.00', '1000.00');
+    expect(rowBalances(original, true)).toEqual([[100000, 0, 100000]]);
+  }
+  const bEffects = await effects(bId);
+  await accept(a, '299.99', '299.99');
+  await refuse(b, '299.99', '调整后定金不能低于已抵租金额');
+  expect(await effects(bId)).toEqual(bEffects);
+  expect((await detail(rent.id)).items).toEqual(rent.items);
 });
 it('部分收款的混单 180→90 不能侵占首行已收；普通单行可降至实收', async () => {
   const mixed = await collect(await manual('100.00', '0.00', true), '90.00');
