@@ -117,7 +117,7 @@ export async function createVacantHousing(
 export async function createRental(
   client: ApiClient,
   name: string,
-  options: { start: string; end: string; coupon?: boolean; depositMoney?: string },
+  options: { start: string; end: string; coupon?: boolean; depositMoney?: string; limitMonth?: number },
 ): Promise<Rental> {
   const { label, housingId, houseCode, roomId } = await createVacantHousing(client, name, options);
   const { id: contractId, contractNo } = apiData(`${name} 登记租客合同`, await client.post<{
@@ -136,7 +136,7 @@ export async function createRental(
     leaseStarttime: options.start,
     leaseEndtime: options.end,
     limitYear: 0,
-    limitMonth: 1,
+    limitMonth: options.limitMonth ?? 1,
     limitDay: 0,
     leasePrice: '100.00',
     depositMoney: options.depositMoney ?? (options.coupon ? '100.00' : '0.00'),
@@ -242,13 +242,15 @@ export async function receiptSnapshot(api: ApiClient, rental: Rental) {
 
 export async function exchangeRequest(
   { browser, network }: CheckPage, source: Rental, target: Housing, date: string, deposit: string,
+  { tomorrow = false, newRentPrice = '0.00' }: { tomorrow?: boolean; newRentPrice?: string } = {},
 ) {
-  expect(date <= shanghaiToday(), '换房日不得晚于上海今天').toBe(true);
+  if (tomorrow) expect(date, '起租前退房样本的换房日').toBe(shiftDay(shanghaiToday(), 1));
+  else expect(date <= shanghaiToday(), '换房日不得晚于上海今天').toBe(true);
   await browser.goto(`${WEB_BASE_URL}/contracts`);
   await openContractAction(browser, source, '换房');
   const modal = '[data-testid="tenant-room-exchange-modal"]';
   await selectMwOption(browser, modal, { selector: 'button[aria-label="选择新房间"]' }, { value: target.roomId });
-  for (const [label, value] of [['退房时间*', date], ['新月租', '0.00'], ['新押金', deposit], ['换房服务费 (元)', '0.00']]) {
+  for (const [label, value] of [['退房时间*', date], ['新月租', newRentPrice], ['新押金', deposit], ['换房服务费 (元)', '0.00']]) {
     await browser.fill(await field(browser, modal, label), value);
   }
   const from = network.mark();
@@ -256,7 +258,7 @@ export async function exchangeRequest(
   const call = await network.next(from, 'exchange', '普通重签', ({ method, path }) =>
     method === 'POST' && path === `/api/v1/contracts/${source.contractId}/exchange`);
   expect(call.body).toMatchObject({
-    mode: 'RE_SIGN', targetRoomId: target.roomId, exchangeDate: date, newRentPrice: '0.00', newDepositMoney: deposit, serviceFee: '0.00',
+    mode: 'RE_SIGN', targetRoomId: target.roomId, exchangeDate: date, newRentPrice, newDepositMoney: deposit, serviceFee: '0.00',
   });
   return call;
 }
@@ -339,14 +341,16 @@ interface CheckoutPreview {
 
 export async function checkCheckoutPreview(
   { browser, network }: CheckPage, rental: Rental, date: string, held: string, debt: string, net: string,
+  nature: 'NORMAL' | 'NO_DEAL' = 'NORMAL',
 ) {
   await browser.goto(`${WEB_BASE_URL}/contracts`);
   const from = network.mark();
   await openContractAction(browser, rental, '退房');
   await browser.fill(await field(browser, dialog, '实际退房时间（必填）'), date);
-  const preview = await network.next(from, 'checkout-preview', '正常退房按合同及日期试算', ({ method, path, query }) =>
+  if (nature === 'NO_DEAL') await clickText(browser, dialog, '没有签成');
+  const preview = await network.next(from, 'checkout-preview', '按合同、日期及退房性质试算', ({ method, path, query }) =>
     method === 'GET' && path === `/api/v1/contracts/${rental.contractId}/checkout-preview` &&
-    query.get('actualCheckoutDate') === date && query.get('checkoutNature') === 'NORMAL');
+    query.get('actualCheckoutDate') === date && query.get('checkoutNature') === nature);
   expect(preview.status).toBe(200);
   const trial = await network.data<CheckoutPreview>(preview);
   const collect = net.startsWith('-');
@@ -390,16 +394,18 @@ async function approveCheckout({ api, browser }: CheckPage, rental: Rental, net:
 
 export async function checkoutAndPay(
   ui: CheckPage, rental: Rental, date: string, held: string, debt: string, net: string,
+  { nature = 'NORMAL', directOnly = false }: { nature?: 'NORMAL' | 'NO_DEAL'; directOnly?: boolean } = {},
 ) {
   const { api, browser, network } = ui;
-  const trial = await checkCheckoutPreview(ui, rental, date, held, debt, net);
+  const trial = await checkCheckoutPreview(ui, rental, date, held, debt, net, nature);
+  if (directOnly) expect(trial.checkoutAuditRequired, '本场景要求直接确认退房').toBe(false);
   const from = network.mark();
   await clickText(browser, dialog, trial.checkoutAuditRequired ? '提交退房审批' : '确定');
   const call = await network.next(from, 'checkout', '确认本合同退房', ({ method, path }) =>
     method === 'POST' && path === `/api/v1/contracts/${rental.contractId}/checkout`);
   expect(call.status).toBe(200);
   expect(call.body).toMatchObject({
-    actualCheckoutDate: date, checkoutNature: 'NORMAL',
+    actualCheckoutDate: date, checkoutNature: nature,
     settlementRefundLines: trial.settlement.refundLines, settlementDeductLines: trial.settlement.deductLines,
   });
   expect(await network.data(call)).toMatchObject({
