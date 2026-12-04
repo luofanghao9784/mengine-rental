@@ -327,12 +327,14 @@ export function RegisterLandlordModal({
 
   // Basic housing fields
   const [storeId, setStoreId] = useState('');
+  const defaultStoreApplyingRef = useRef(false);
   const [groupId, setGroupId] = useState('');
   const [communityId, setCommunityId] = useState('');
   const [newCommunityOpen, setNewCommunityOpen] = useState(false);
   const [newCommunityName, setNewCommunityName] = useState('');
   const [newCommunityAddr, setNewCommunityAddr] = useState('');
   const [houseCode, setHouseCode] = useState('');
+  const houseCodeRevision = useRef(0);
   const [building, setBuilding] = useState('');
   const [unitName, setUnitName] = useState('');
   const [doorNumber, setDoorNumber] = useState('');
@@ -580,16 +582,18 @@ export function RegisterLandlordModal({
   const storeGroups = useMemo(() => groups.filter((g) => g.storeId === storeId), [groups, storeId]);
 
   const fetchNextHouseCode = React.useCallback(async (targetStoreId: string, biz: 'WHOLE' | 'JOINT' | 'CENTRALIZED') => {
+    const revision = ++houseCodeRevision.current;
+    let nextCode: string | undefined;
     try {
       const params = new URLSearchParams({ businessType: biz });
       if (targetStoreId) params.set('storeId', targetStoreId);
       const res = await apiRequest<{ nextHouseCode: string }>(`/api/v1/housings/next-code?${params.toString()}`);
-      if (res.data?.nextHouseCode) {
-        setHouseCode(res.data.nextHouseCode);
-      }
+      nextCode = res.data?.nextHouseCode;
     } catch {
-      setHouseCode(`${biz === 'CENTRALIZED' ? 'JZ' : biz === 'JOINT' ? 'HZ' : 'MH'}-${Date.now().toString().slice(-4)}`);
+      nextCode = `${biz === 'CENTRALIZED' ? 'JZ' : biz === 'JOINT' ? 'HZ' : 'MH'}-${Date.now().toString().slice(-4)}`;
     }
+    // 只接受最近一次取号；取号期间手填过编号或已离开本次登记，就不再回填。
+    if (nextCode && revision === houseCodeRevision.current) setHouseCode(nextCode);
   }, [apiRequest]);
 
   // Initialize defaults when opening in create mode.
@@ -612,6 +616,7 @@ export function RegisterLandlordModal({
       setBusinessType(defaultBusinessType);
       setTrustType('LEASED_FROM_LANDLORD');
       const initStore = defaultStoreId;
+      defaultStoreApplyingRef.current = Boolean(initStore);
       setStoreId(initStore);
       setGroupId('');
       setCommunityId(communities?.[0]?.id || '');
@@ -694,6 +699,10 @@ export function RegisterLandlordModal({
     if (continueCentralizedProject) {
       setBusinessType('CENTRALIZED');
     }
+    return () => {
+      defaultStoreApplyingRef.current = false;
+      houseCodeRevision.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, defaultBusinessType, continueCentralizedProject]);
 
@@ -745,17 +754,20 @@ export function RegisterLandlordModal({
     }
   }, [open, mode, defaultSets]);
 
-  // Ensure initial store & community once loaded
+  // 初始化安排写入默认门店后，当前渲染仍可能读到空门店；等门店生效再允许补齐。
   useEffect(() => {
     if (!open || mode !== 'create') return;
-    if (!storeId && defaultStoreId) {
+    if (storeId) {
+      defaultStoreApplyingRef.current = false;
+    } else if (defaultStoreId && !defaultStoreApplyingRef.current) {
+      defaultStoreApplyingRef.current = true;
       setStoreId(defaultStoreId);
-      void fetchNextHouseCode(defaultStoreId, businessType);
+      if (!continueCentralizedProject) void fetchNextHouseCode(defaultStoreId, businessType);
     }
     if (!communityId && communities && communities.length > 0) {
       setCommunityId(communities[0].id);
     }
-  }, [open, mode, defaultStoreId, communities, storeId, communityId, businessType, fetchNextHouseCode]);
+  }, [open, mode, continueCentralizedProject, defaultStoreId, communities, storeId, communityId, businessType, fetchNextHouseCode]);
 
   // Populate edit/perfect/继续登记 from landlordDetail
   useEffect(() => {
@@ -772,6 +784,7 @@ export function RegisterLandlordModal({
     const initTotalFloors = landlordDetail.totalFloors !== null ? String(landlordDetail.totalFloors) : '';
     setGroupId(initGroupId);
     setCommunityId(initCommId);
+    if (continueCentralizedProject) houseCodeRevision.current += 1;
     setHouseCode(landlordDetail.houseCode);
     setBuilding(initBld);
     setUnitName(initUnit);
@@ -2873,7 +2886,10 @@ export function RegisterLandlordModal({
                       <input
                         value={houseCode}
                         disabled={isEditOrPerfect}
-                        onChange={(e) => setHouseCode(e.target.value)}
+                        onChange={(e) => {
+                          houseCodeRevision.current += 1;
+                          setHouseCode(e.target.value);
+                        }}
                         className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono text-[12px] disabled:bg-[#f8fafc]"
                       />
                       {mode === 'create' && (
