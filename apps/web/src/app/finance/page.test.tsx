@@ -1066,6 +1066,29 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     expect(buttonsByText(flowSection, '修改备注')).toHaveLength(1);
   });
 
+  it.each(['-20.00', REDACTED_MONEY])('查看无明细房东首期：仅展示未冲现金支出（%s）', async allocatedAmount => {
+    const hidden = allocatedAmount === REDACTED_MONEY;
+    billCatalog = [fixtureBill({
+      sourceType: 'CONTRACT_CYCLE', billTerm: '第1期', tradeDirection: 'PAYABLE', billStatus: 'PARTIAL',
+      receivableAmount: hidden ? REDACTED_MONEY : '100.00', realAmount: hidden ? REDACTED_MONEY : '20.00',
+      debtAmount: hidden ? REDACTED_MONEY : '80.00',
+    })];
+    const flow = {
+      id: '测试-勿用-原流', billItemId: null, tradeDirection: 'PAYABLE', serialNumber: '测试-勿用-现金',
+      paymentMethodCode: 'cash', allocatedAmount, transactionAt: '2032-01-01T12:00:00.000Z',
+      finalAuditStatus: 'PENDING', isReversed: false, remark: null,
+    };
+    detailOverrides = { items: [], flows: [
+      flow, { ...flow, id: '测试-勿用-已冲', isReversed: true, allocatedAmount: '-80.00' },
+    ] };
+    await mount('bills');
+    await click(buttonsByText(host, '查看')[0]!);
+    const summary = host.querySelector('[role="dialog"] section[aria-label="流水汇总"]')!;
+    expect(buttonsByText(summary, '修改备注')).toHaveLength(1);
+    expect(summary.textContent).toContain(`已支出 ${allocatedAmount}元 现金收讫【2032-01-01】`);
+    expect(summary.textContent).not.toContain('-80.00元');
+  });
+
   it('已收但无流水：详情已收金额与应收一致、流水汇总暂无流水，列表实收付金额显示 0', async () => {
     billCatalog = [
       fixtureBill({

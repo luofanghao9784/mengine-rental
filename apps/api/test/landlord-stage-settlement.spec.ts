@@ -3,17 +3,21 @@ import { randomInt, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
+import { REDACTED_MONEY } from '@mengine/domain-rules';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../src/app.module';
+import { buildFinanceBillScopeWhere } from '../src/common/data-scope.helper';
 import type { TenantContext } from '../src/common/tenant.context';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import { loadFinanceRedactionActor } from '../src/modules/finance/finance-bill-redaction';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { applyEarnestRefundAccountingInTx } from '../src/modules/property/earnest-deposit.helper';
 
-const companyId = DEMO_IDS.companyAlpha;
-const storeId = DEMO_IDS.storePudong;
+const companyId: string = DEMO_IDS.companyAlpha;
+const storeId: string = DEMO_IDS.storePudong;
 const prefix = `测试-勿用-${randomUUID().replaceAll('-', '').slice(0, 16)}-`;
 const voucher = { companyId, entityType: 'FinanceFlowRecord', actionCode: 'LANDLORD_STAGE_SETTLED' };
 const bills = '/api/v1/finance/bills';
@@ -110,11 +114,172 @@ describe('无库核销回归', () => {
   });
 });
 
+function detailFixture() {
+  const money = (n: number) => new Prisma.Decimal(n);
+  const billId: string = randomUUID();
+  const bill = {
+    id: billId, companyId, storeId, billCode: `${prefix}首期`, tradeDate: new Date(transactionAt),
+    sourceType: 'CONTRACT_CYCLE', tradeDirection: 'PAYABLE', counterpartyType: 'LANDLORD',
+    counterpartyName: `${prefix}房东`, billTerm: '第1期', billStatus: 'PARTIAL', items: [], flowAllocations: [],
+    collectionRecords: [], receivableAmount: money(100), realAmount: money(20), debtAmount: money(80),
+    lateFeeAmount: money(0), serviceFeeAmount: money(0),
+  };
+  function payment(amount: number) {
+    return {
+      id: randomUUID(), companyId, storeId, serialNumber: `${prefix}原流-${amount}`, transactionAt: new Date(transactionAt),
+      paymentMethodCode: 'cash', finalAuditStatus: 'PENDING', isReversed: false, natureCode: 'NORMAL',
+      reversedFromFlowId: null as string | null, tradeDirection: 'PAYABLE', tradeAmount: money(amount), companyServiceFee: money(0),
+      _count: { allocations: 0 }, remark: `测试-勿用-已付${amount.toFixed(2)}元`, remarkTenantName: null, remarkTemplate: null,
+    };
+  }
+  function receipt(flow: ReturnType<typeof payment>) {
+    return { ...voucher, entityId: flow.id, deltaAmount: flow.tradeAmount, afterState: { billId: bill.id, tradeDirection: 'PAYABLE' } };
+  }
+  const first = payment(20);
+  const originals = [first];
+  const logs = [receipt(first)];
+  type ReceiptFilter = { companyId: string; entityType: string; actionCode: string;
+    OR?: { afterState: { equals: string } }[]; entityId?: { in: string[] } };
+  const tx = {
+    businessRuleConfig: { findFirst: async () => null },
+    positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
+    financeBill: { findFirst: vi.fn(async (): Promise<typeof bill | null> => bill) },
+    financialAuditLog: {
+      findFirst: async () => null,
+      findMany: vi.fn(async ({ where }: { where: ReceiptFilter }) => logs.filter(l =>
+        l.companyId === where.companyId && l.entityType === where.entityType && l.actionCode === where.actionCode &&
+        (!where.OR || where.OR.some(cond => cond.afterState.equals === l.afterState.billId)) &&
+        (!where.entityId || where.entityId.in.includes(l.entityId)))),
+    },
+    financeFlowRecord: { findMany: async ({ where }: { where: { companyId: string; id: { in: string[] } } }) =>
+      originals.filter(f => f.companyId === where.companyId && where.id.in.includes(f.id)) },
+  };
+  const service = new FinanceService({ withTenant: (company: string, read: (t: typeof tx) => unknown) => {
+    expect(company).toBe(companyId);
+    return read(tx);
+  } } as unknown as TenantPrismaService);
+  const tenant = { companyId, storeId, memberId: randomUUID(), positionId: randomUUID(), isSuperManager: true } as TenantContext;
+  return { bill, first, originals, payment, logs, receipt, tx, tenant, service, read: () => service.getBillDetail(tenant, bill.id) };
+}
+
+describe('无库账单详情的房东分期付款', () => {
+  it('从 20 到 100，逐笔冲回时仅剩未冲原流', async () => {
+    const { bill, first, originals, payment, receipt, logs, read } = detailFixture();
+    const expected = (flow: typeof first) => ({
+      id: flow.id, billItemId: null, serialNumber: flow.serialNumber, transactionAt: flow.transactionAt.toISOString(), paymentMethodCode: 'cash',
+      allocatedAmount: flow.tradeAmount.negated().toFixed(2), tradeDirection: 'PAYABLE', remark: flow.remark,
+      isReversed: false, finalAuditStatus: flow.finalAuditStatus,
+    });
+    expect(await read()).toMatchObject({ receivableAmount: '100.00', realAmount: '20.00', debtAmount: '80.00',
+      receivedWithoutFlow: false, items: [], flows: [expected(first)] });
+    const last = payment(80);
+    last.transactionAt = new Date('2032-01-02T12:00:00Z');
+    originals.push(last);
+    logs.push(receipt(last));
+    bill.realAmount = bill.receivableAmount;
+    bill.debtAmount = new Prisma.Decimal(0);
+    bill.billStatus = 'SETTLED';
+    const paid = await read();
+    expect(paid).toMatchObject({ realAmount: '100.00', debtAmount: '0.00', receivedWithoutFlow: false });
+    expect(paid.flows).toHaveLength(2);
+    expect(paid.flows).toEqual(expect.arrayContaining([expected(first), expected(last)]));
+    last.isReversed = true;
+    bill.billStatus = 'PARTIAL';
+    bill.realAmount = first.tradeAmount;
+    bill.debtAmount = last.tradeAmount;
+    const reversal = { ...last, id: randomUUID(), isReversed: false, natureCode: 'REVERSAL', reversedFromFlowId: last.id };
+    originals.push(reversal);
+    logs.push(receipt(reversal));
+    expect((await read()).flows).toEqual([expected(first)]);
+    first.isReversed = true;
+    bill.realAmount = new Prisma.Decimal(0);
+    bill.debtAmount = bill.receivableAmount;
+    bill.billStatus = 'PENDING';
+    expect(await read()).toMatchObject({ debtAmount: '100.00', receivedWithoutFlow: false, flows: [] });
+  });
+
+  it.each([
+    ['坏账单ID', ({ logs }) => { logs[0].afterState.billId = `${prefix}坏ID`; }],
+    ['错方向', ({ logs }) => { logs[0].afterState.tradeDirection = 'RECEIVABLE'; }],
+    ['零额', ({ logs }) => { logs[0].deltaAmount = new Prisma.Decimal(0); }],
+    ['负额', ({ logs }) => { logs[0].deltaAmount = logs[0].deltaAmount.negated(); }],
+    ['毛额不等', ({ first }) => { first.companyServiceFee = new Prisma.Decimal(80); }],
+    ['重复凭据', ({ logs }) => { logs.push({ ...logs[0] }); }],
+    ['同流指向另一单', ({ logs }) => {
+      logs.push({ ...logs[0], afterState: { ...logs[0].afterState, billId: randomUUID() } });
+    }],
+    ['原流缺失', ({ originals }) => { originals.pop(); }],
+    ['原流跨店', ({ first }) => { first.storeId = DEMO_IDS.storeXuhui; }],
+    ['跨企业凭据', ({ logs }) => { logs[0].companyId = DEMO_IDS.companyBeta; }],
+    ['跨企业流水', ({ first }) => { first.companyId = DEMO_IDS.companyBeta; }],
+    ['原流有分摊', ({ first }) => { first._count.allocations = 1; }],
+  ] satisfies [string, (fixture: ReturnType<typeof detailFixture>) => void][])('%s：不补入汇总', async (_kind, invalidate) => {
+    const fixture = detailFixture();
+    invalidate(fixture);
+    expect(await fixture.read()).toMatchObject({ receivedWithoutFlow: true, flows: [] });
+  });
+
+  it('同店他人的范围外单仍为 404，不读取付款凭据', async () => {
+    const { bill, tx, tenant, read } = detailFixture();
+    Object.assign(tenant, { isSuperManager: false, dataRange: 'SELF' });
+    tx.financeBill.findFirst.mockResolvedValue(null);
+    await expect(read()).rejects.toMatchObject({ status: 404 });
+    expect(tx.financeBill.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { AND: [buildFinanceBillScopeWhere(tenant), { id: bill.id }] },
+    }));
+    expect(tx.financialAuditLog.findMany).not.toHaveBeenCalled();
+  });
+
+  it('老单同一原流的两行分摊保留原字段和符号，混入账头凭据也不重复', async () => {
+    const { bill, first, logs, receipt, read } = detailFixture();
+    first.tradeAmount = bill.receivableAmount;
+    first._count.allocations = 2;
+    const items = [20, 80].map(amount => ({
+      id: randomUUID(), itemTradeDate: bill.tradeDate, amount: new Prisma.Decimal(amount), tradeDirection: 'PAYABLE',
+      realAmount: new Prisma.Decimal(amount), couponMoney: 0, earnestMoney: 0, discountMoney: 0, rentFreeMoney: 0, lateMoney: 0,
+    }));
+    const flow = { ...first, allocations: items.map(() => ({ bill })) };
+    Object.assign(bill, {
+      items, realAmount: bill.receivableAmount, debtAmount: new Prisma.Decimal(0), billStatus: 'SETTLED',
+      flowAllocations: items.map(item => ({ flow, billItem: item, billItemId: item.id, allocatedAmount: item.amount })),
+    });
+    const rows = items.map(item => ({
+      id: first.id, serialNumber: first.serialNumber, transactionAt, paymentMethodCode: 'cash', tradeDirection: 'PAYABLE',
+      remark: first.remark, finalAuditStatus: first.finalAuditStatus, isReversed: false,
+      billItemId: item.id, allocatedAmount: item.amount.toFixed(2),
+    }));
+    logs.length = 0;
+    expect((await read()).flows).toEqual(rows);
+    logs.push(receipt(first));
+    expect((await read()).flows).toEqual(rows);
+  });
+
+  it('可见流水金额、不可见首期原单金额：账头、付款金额及备注数字均遮蔽', async () => {
+    const { first, tenant, service, tx, read } = detailFixture();
+    Object.assign(tenant, { isSuperManager: false, dataRange: 'STORE',
+      fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: false } });
+    const actor = await loadFinanceRedactionActor(tx as unknown as Prisma.TransactionClient, tenant);
+    expect(service.resolveFinanceFlowAmountVisible(actor, first)).toBe(true);
+    const detail = await read();
+    expect(detail).not.toHaveProperty('receivedWithoutFlow');
+    expect(detail).toMatchObject({ receivableAmount: REDACTED_MONEY, realAmount: REDACTED_MONEY, debtAmount: REDACTED_MONEY,
+      flows: [{ id: first.id, allocatedAmount: REDACTED_MONEY, tradeDirection: 'PAYABLE',
+        remark: `测试-勿用-已付${REDACTED_MONEY}元` }] });
+  });
+});
+
 type Bill = { id: string; billCode: string; version: number; billStatus: string; billTerm: string;
   receivableAmount: string; realAmount: string; debtAmount: string; contractId: string;
+  flows: { id: string; billItemId: string | null; allocatedAmount: string }[];
   items: { id: string; level2Code: string; realAmount: string; subjectName: string }[] };
 type Flow = { id: string; version: number; tradeAmount: string; serialNumber: string; isReversed: boolean;
+  finalAuditStatus: string; remark: string | null;
   linkedBills: { billId: string; billCode: string }[] };
+
+function detailRow(f: Flow, allocatedAmount: string, billItemId: string | null = null) {
+  return { id: f.id, serialNumber: f.serialNumber, transactionAt, paymentMethodCode: 'cash',
+    tradeDirection: 'PAYABLE', finalAuditStatus: f.finalAuditStatus, remark: f.remark, isReversed: false, allocatedAmount, billItemId };
+}
 
 describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
   let app: NestFastifyApplication;
@@ -227,6 +392,7 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
     await checkVoucher(b, f.id, amount);
     const rev = await reverse(f);
     await head(b, '0.00', '100.00', 'PENDING');
+    expect((await detail(b.id)).flows).toEqual([]);
     expect((await effects(b, f.id)).events.map(e => e.payload)).toEqual([{ reversalFlowId: rev.id, affectedBillIds: [b.id] }]);
     // 模拟随后不生成流水的账头实付，已冲原流的历史凭据不能让列表显示有流。
     await inTx(tx => tx.financeBill.update({ where: { id: b.id }, data: { realAmount: amount, debtAmount: debt, billStatus: 'PARTIAL' } }));
@@ -269,6 +435,8 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
     const f = await pay(b, '20.00');
     await head(b, '20.00', '80.00', 'PARTIAL');
     await list(b, '20.00');
+    const firstRow = detailRow(f, '-20.00');
+    expect(await detail(b.id)).toMatchObject({ receivedWithoutFlow: false, flows: [firstRow] });
     const first = (await effects(b, f.id)).original;
     const { generatedFlowIds } = await batch([b]);
     expect(generatedFlowIds).toHaveLength(1);
@@ -277,11 +445,15 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
     const [last] = await unposted(generatedFlowIds);
     expect(last.linkedBills.map(l => l.billCode)).toEqual([b.billCode]);
     expect(last.tradeAmount).toBe('80.00');
+    const paid = await detail(b.id);
+    expect(paid.flows).toHaveLength(2);
+    expect(paid.flows).toEqual(expect.arrayContaining([firstRow, detailRow(last, '-80.00')]));
     await checkVoucher(b, f.id, '20.00');
     await checkVoucher(b, last.id, '80.00');
     const key = randomUUID();
     const rev = await reverse(last, key);
     await head(b, '20.00', '80.00', 'PARTIAL');
+    expect((await detail(b.id)).flows).toEqual([firstRow]);
     await list(b, '20.00');
     const after = await effects(b, last.id);
     expect(after).toMatchObject({ todos: 1, audits: 1, original: { isReversed: true },
@@ -295,6 +467,8 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
     const { stage, find } = await register();
     const b = kind === '凭据与分摊并存' ? await find('押金') : stage;
     const f = await pay(b, '20.00');
+    const allocationRows = [detailRow(f, '20.00', b.items[0]?.id)];
+    if (kind === '凭据与分摊并存') expect((await detail(b.id)).flows).toEqual(allocationRows);
     await inTx(async tx => {
       if (kind.endsWith('一分')) {
         await tx.financeBill.update({ where: { id: b.id }, data: { debtAmount: '79.99', ...(kind === '已付多一分' && { realAmount: '20.01' }) } });
@@ -303,6 +477,7 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
       }
     });
     const before = await effects(b, f.id);
+    if (kind === '凭据与分摊并存') expect((await detail(b.id)).flows).toEqual(allocationRows);
     await reverse(f, randomUUID(), 409);
     expect(await effects(b, f.id)).toEqual(before);
   });

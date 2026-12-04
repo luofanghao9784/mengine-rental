@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
@@ -23,12 +24,54 @@ let file: string;
 let journal: Journal;
 let browser: CdpBrowser;
 let network: NetworkLog;
-let single: Bill, mixed: Bill, target: Bill, other: Bill, old: Bill;
+let api: ApiClient;
+let mixed: Bill, target: Bill, other: Bill, old: Bill;
 
 function save() { writeFileSync(file, JSON.stringify(journal), { mode: 0o600 }); }
-async function prepare(api: ApiClient, name: string, remake = false) {
-  // createVacantHousing 会给结束日加一年；只建一个完整月，避免按房源查询时跨页。
-  const house = await createVacantHousing(api, name, { start: '2031-01-01', end: '2030-01-31' });
+async function registerSingleInUi() {
+  const label = `${journal.prefix}352-首期`;
+  const form = 'dialog[open]';
+  await browser.goto(`${WEB_BASE_URL}/renting/exclusive-house`);
+  await clickText(browser, '[data-qft-rent-business-type="WHOLE"]', '登记房东');
+  // 表单默认当前工作门店，先等自动编号回填，再写本轮前缀。
+  await browser.waitForSelector(`${form} div:has(> button[title="自动生成编号"]) > input[value]:not([value=""])`);
+  await selectMwOption(browser, form, { selector: 'button[aria-label="所属小区"]' }, { value: DEMO_IDS.communityAlpha1 });
+  await browser.fill(`${form} input[placeholder="如 1001室"]`, label);
+  await browser.fill(`${form} input[placeholder="请输入真实姓名"]`, `${label}房东`);
+  await browser.fill(`${form} input[placeholder="请输入手机号"]`, `138${randomInt(10_000_000, 100_000_000)}`);
+  for (const [name, value] of [
+    ['* 托管开始日期', '2031-01-01'], ['* 托管结束日期', '2031-01-31'],
+    ['* 收房价格', '100.00'], ['房东押金 (元)', '0.00'], ['* 房源编号', label],
+  ]) {
+    // 收房价格与编号的输入框还包有单位或按钮，按可见字段名定位各自的输入框。
+    await browser.evaluate((scope, name) => {
+      const title = Array.from(document.querySelectorAll<HTMLElement>(`${scope} :is(label, span)`))
+        .find(el => el.innerText.trim() === name);
+      const input = title?.closest('div:has(input)')?.querySelector('input');
+      if (!input) throw new Error(`未找到登记字段：${name}`);
+      document.querySelector('[data-stage-field]')?.removeAttribute('data-stage-field');
+      input.setAttribute('data-stage-field', '');
+    }, form, name);
+    await browser.fill(`${form} input[data-stage-field]`, value);
+  }
+  await clickText(browser, form, '月');
+  await clickText(browser, form, '核对账单后保存');
+  await clickText(browser, form, '确认登记并生成账单');
+  await browser.waitForText(`已成功登记房东房源「${label} · ${label}」`);
+  const rooms = apiData('查本轮界面登记的整租房间', await api.get<{ houseCode: string; housingId: string; doorNumber: string }[]>('/api/v1/rooms', {
+    query: { storeId: DEMO_IDS.storePudong, businessType: 'WHOLE', keyword: label },
+  }));
+  expect(rooms).toMatchObject([{ houseCode: label, doorNumber: label }]);
+  const { housingId } = rooms[0];
+  const stateFile = process.env.POST_DEPLOY_STATE!;
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  expect(state.prefix).toBe(journal.prefix);
+  state.housingIds.push(housingId);
+  writeFileSync(stateFile, JSON.stringify(state));
+  return { label, housingId, houseCode: label };
+}
+
+async function prepare(house: { label: string; housingId: string; houseCode: string }, remake = false) {
   const landlord = `/api/v1/housings/${house.housingId}/landlord`;
   type Landlord = { id: string; storeId: string; houseCode: string; version: number; landlordContract: { id: string } };
   const loadLandlord = async () => apiData('按本轮房源读取房东合同', await api.get<Landlord>(`${landlord}-detail`));
@@ -77,13 +120,14 @@ beforeAll(async () => {
   if (lockOwner !== prefix) throw new Error('本轮未持有 runner 的独占锁');
   file = `${stateFile}.346.json`;
   journal = { prefix, bills: [], submissions: [] };
-  const api = await fixtureApi();
+  api = await fixtureApi();
   const me = apiData('核实全公司财务权限账号', await api.get<{ companyId: string; isSuperManager: boolean; dataRange: string }>('/api/v1/auth/me'));
   expect([me.companyId, me.isSuperManager, me.dataRange]).toEqual([DEMO_IDS.companyAlpha, true, 'COMPANY']);
-  single = await prepare(api, '346-单付');
-  mixed = await prepare(api, '346-余款');
-  target = await prepare(api, '346-重算', true);
-  other = await prepare(api, '346-对照');
+  // createVacantHousing 会给结束日加一年；只建一个完整月，避免按房源查询时跨页。
+  const house = (name: string) => createVacantHousing(api, name, { start: '2031-01-01', end: '2030-01-31' });
+  mixed = await prepare(await house('346-余款'));
+  target = await prepare(await house('346-重算'), true);
+  other = await prepare(await house('346-对照'));
   browser = await CdpBrowser.launch();
   await browser.loginWebUi().catch(() => { throw new Error('房东分期点检登录失败'); });
   network = await NetworkLog.attach(browser);
@@ -339,8 +383,19 @@ async function reverse(b: Bill, amount: string, ids: string[]) {
   expect(text).not.toContain('红冲该笔流水');
 }
 
-it('单付 20 后按关联单号冲回，刷新恢复全额待付', async () => {
+it('界面登记后单付 20，原单只显示这笔支出；按关联单号冲回后恢复全额待付', async () => {
+  const single = await prepare(await registerSingleInUi());
   const ids = await payTwenty(single);
+  const paid = apiData('按原单复核界面付款返回的流水 ID', await api.get<{
+    id: string; flows: { id: string; transactionAt: string }[];
+  }>(`${finance}/bills/${single.id}`));
+  expect(paid).toMatchObject({ id: single.id, receivedWithoutFlow: false, items: [],
+    flows: [{ id: ids[0], billItemId: null, allocatedAmount: '-20.00', paymentMethodCode: 'cash', tradeDirection: 'PAYABLE', isReversed: false }] });
+  const rows = await browser.evaluate(scope => Array.from(
+    document.querySelectorAll(`${scope} section[aria-label="流水汇总"] > div > div`),
+    row => Array.from(row.firstElementChild!.children, cell => cell.textContent?.trim()),
+  ), detail);
+  expect(rows).toEqual([['已支出', '-20.00元', '现金收讫', `【${paid.flows[0].transactionAt.slice(0, 10)}】`]]);
   await reverse(single, '20.00', ids);
   await openBill(single, '0.00', '100.00', '待平账');
 });
