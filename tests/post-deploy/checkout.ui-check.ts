@@ -336,9 +336,12 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   await browser.fill(await contractDate(), NOV_MID);
   call = await preview(from, a, '#234.5 A 改到 11-15', NOV_MID);
   const early = await network.data<Preview>(call);
+  // 实收押金 100.00 + 剩余房租 90.00 × 15/30；11-25 的欠费不计入。
+  const expectedEarlyRefund = '145.00';
   expect(early.settlement.deductLines.map(({ key }) => key), '#234.5 新试算已无欠款系统行').not.toContain('unpaid_debt');
-  await browser.waitForText(`应退给租客${early.netRefundOrCollect}元`);
-  const earlyTotal = `退房结算合计 ⓘ：-${early.netRefundOrCollect}元（应退给租客${early.netRefundOrCollect}元）`;
+  expect(early.netRefundOrCollect, '#234.5 A 新试算净额（正数应退）').toBe(expectedEarlyRefund);
+  await browser.waitForText(`应退给租客${expectedEarlyRefund}元`);
+  const earlyTotal = `退房结算合计 ⓘ：-${expectedEarlyRefund}元（应退给租客${expectedEarlyRefund}元）`;
   expect(await readText(browser, dialog), '#234.5 A 页面金额和方向').toContain(earlyTotal);
   expect(early.settlementDirection, '#234.5 A 新试算应付方向').toBe('PAY_TO_COUNTERPARTY');
   expect(await visibleLines(), '#234.5 A 页面丢弃过期欠款行').not.toEqual(expect.arrayContaining([expect.objectContaining({ name: '欠款' })]));
@@ -356,7 +359,7 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   const lines = (items: Line[]) => items.map(({ key, amount }) => ({ key, amount }));
   expect(lines(earlyBody.settlementDeductLines), '#234.5 A POST 扣项，无过期手改').toEqual(lines(early.settlement.deductLines));
   expect(lines(earlyBody.settlementRefundLines), '#234.5 A POST 退项').toEqual(lines(early.settlement.refundLines));
-  expect(netRefund(earlyBody), '#234.5 A POST 净额与页面一致（正数应退）').toBe(early.netRefundOrCollect);
+  expect(netRefund(earlyBody), '#234.5 A POST 净额（正数应退）').toBe(expectedEarlyRefund);
 });
 
 it('#269 / #276 添加欠费：上海发生日、应收科目及退房计入边界', async () => {
