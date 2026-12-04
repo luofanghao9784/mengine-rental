@@ -2829,7 +2829,11 @@ export class ContractService {
       if (resolvedStart !== originalStart || resolvedEnd !== originalEnd) {
         const savedTerm = matchSavedLeaseTerm(prevExtras, originalStart, originalEnd);
         if (!matchSavedLeaseTerm(savedTerm, resolvedStart, resolvedEnd)) {
-          Object.assign(nextExtras, deriveLeaseTermFromDates(resolvedStart, resolvedEnd));
+          // 日期均经核心字段校验、且原期限已不适用时，才核验本次显式选择。
+          const selection = rawInput.selectedLeaseTerm;
+          const selectedTerm = nextStartStr && nextEndStr && selection && typeof selection === 'object' && !Array.isArray(selection)
+            ? matchSavedLeaseTerm(selection as Record<string, unknown>, resolvedStart, resolvedEnd) : null;
+          Object.assign(nextExtras, selectedTerm ?? deriveLeaseTermFromDates(resolvedStart, resolvedEnd));
         }
       }
       if (rawInput.remark !== undefined || rawInput.tenantNote !== undefined) {

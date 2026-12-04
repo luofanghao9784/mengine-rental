@@ -43,7 +43,7 @@ interface ContractDetail {
   contractStatus: string;
 }
 
-async function register(room: Awaited<ReturnType<typeof createVacantHousing>>) {
+async function register(room: Awaited<ReturnType<typeof createVacantHousing>>, registrationStart = start, manualEnd?: string) {
   await openRoomPage(browser);
   await browser.fill('input[aria-label="综合查询"]', room.houseCode);
   await browser.waitForText(room.label);
@@ -60,17 +60,20 @@ async function register(room: Awaited<ReturnType<typeof createVacantHousing>>) {
   await clickText(browser, '[role="listbox"]', '纸质合同');
   await browser.fill(`${form} input[placeholder="请输入真实姓名"]`, `${room.label}租客`);
   await browser.fill(`${form} input[placeholder="11位手机号"]`, `138${randomInt(10_000_000, 100_000_000)}`);
-  await browser.fill(`${form} input[placeholder="请输入证件号（身份证自动解析年龄）"]`, generateChineseIdCard(30, 'F', new Date(start)));
-  await browser.fill(await field(browser, form, '* 起租日期'), start);
-  await clickText(browser, form, '3月');
-  expect(await fieldValue(browser, await field(browser, form, '* 到期日期'))).toBe(end);
+  await browser.fill(`${form} input[placeholder="请输入证件号（身份证自动解析年龄）"]`, generateChineseIdCard(30, 'F', new Date(registrationStart)));
+  await browser.fill(await field(browser, form, '* 起租日期'), registrationStart);
+  if (manualEnd) await browser.fill(await field(browser, form, '* 到期日期'), manualEnd);
+  else await clickText(browser, form, '3月');
+  expect(await fieldValue(browser, await field(browser, form, '* 到期日期'))).toBe(manualEnd ?? end);
   await clickText(browser, form, '押一付三');
   await clickText(browser, form, '核对账单');
   const checked = await readText(browser, preview);
-  expect(checked).toContain(`${start} ~ ${end}`);
-  expect(checked).toContain('租金总额：¥300.00');
+  expect(checked).toContain(`${registrationStart} ~ ${manualEnd ?? end}`);
   expect(checked).toContain('押金：¥100.00');
-  expect(checked).toContain('应收合计：¥400.00');
+  if (!manualEnd) {
+    expect(checked).toContain('租金总额：¥300.00');
+    expect(checked).toContain('应收合计：¥400.00');
+  }
   const cursor = network.mark();
   await clickText(browser, preview, '保存租客');
   const call = await network.next(cursor, 'register-tenant', '登记本轮租客', ({ method }) => method === 'POST');
@@ -105,21 +108,26 @@ async function bills(contractId: string, houseCode: string) {
     .sort((a, b) => a.id.localeCompare(b.id));
 }
 
-async function openEditor(roomId: string, title: string, expectedStart: string) {
+async function openEditor(roomId: string, title: string, expectedStart: string, expectedEnd = end, expectedTerm = term) {
   // 整页重载，保证此次回显来自重新读取的合同。
   await browser.goto(`${WEB_BASE_URL}/renting/exclusive-house?openQftRoomId=${roomId}`);
   await clickText(browser, 'body', '编辑租客');
   await clickText(browser, 'body', title);
   await browser.waitForSelector(`${form} footer button.mw-btn-primary:not(:disabled)`);
   expect(await readText(browser, `${form} h2`)).toBe(title);
+  await expectDates(expectedStart, expectedEnd, expectedTerm, title === '完善租客');
+}
+
+async function expectDates(expectedStart: string, expectedEnd: string, expectedTerm: typeof term, disabled = false) {
   expect(await fieldValue(browser, await field(browser, form, '* 起租日期'))).toBe(expectedStart);
-  expect(await fieldValue(browser, await field(browser, form, '* 到期日期'))).toBe(end);
+  expect(await fieldValue(browser, await field(browser, form, '* 到期日期'))).toBe(expectedEnd);
   const fields = await browser.evaluate((scope: string) => {
     const label = Array.from(document.querySelectorAll(`${scope} span`)).find((el) => el.textContent === '合同租期（年 / 月 / 天）');
     return Array.from(label?.parentElement?.parentElement?.querySelectorAll<HTMLInputElement>('input[type="number"]') ?? [],
       (input) => ({ value: input.value, disabled: input.disabled }));
   }, form);
-  expect(fields).toEqual(['0', '3', '0'].map((value) => ({ value, disabled: title === '完善租客' })));
+  expect(fields).toEqual([expectedTerm.limitYear, expectedTerm.limitMonth, expectedTerm.limitDay]
+    .map((part) => ({ value: String(part), disabled })));
 }
 
 it('月末三个月：修改原样保存、完善仅改备注、修改仅改起租日', async () => {
@@ -168,4 +176,38 @@ it('月末三个月：修改原样保存、完善仅改备注、修改仅改起�
     await openEditor(room.roomId, step === '原样保存' ? '完善租客' : '修改租客', expectedStart);
   }
   expect(await bills(id, room.houseCode)).toEqual(originalBills);
+});
+
+it('手填止日登记后改选三个月，连续改起日仍保存 02-27', async () => {
+  const registrationStart = '2026-11-28';
+  const registrationEnd = '2027-02-26';
+  const registeredTerm = { limitYear: 0, limitMonth: 2, limitDay: 30 };
+  const room = await createVacantHousing(api, '307改期', { start: '2026-11-01', end: '2027-02-28', roomNumberSuffix: '房' });
+  const id = await register(room, registrationStart, registrationEnd);
+  const path = `/api/v1/contracts/${id}`;
+  const getDetail = async () => apiData('独立读取改期合同', await api.get<ContractDetail>(path));
+  const registered = await getDetail();
+  expect([registered.id, registered.roomId, registered.contractStart, registered.contractEnd])
+    .toEqual([id, room.roomId, registrationStart, registrationEnd]);
+  expect(registered.contractExtrasJson).toMatchObject(registeredTerm);
+
+  await openEditor(room.roomId, '修改租客', registrationStart, registrationEnd, registeredTerm);
+  await clickText(browser, form, '3月');
+  await expectDates(registrationStart, end, term);
+  for (const nextStart of [newStart, start]) {
+    await browser.fill(await field(browser, form, '* 起租日期'), nextStart);
+    await expectDates(nextStart, end, term);
+  }
+  const cursor = network.mark();
+  await clickText(browser, `${form} footer`, '保存');
+  const call = await network.next(cursor, 'tenant', '改期保存', (req) => req.method === 'PUT' && req.path === `${path}/tenant`);
+  expect(call.status).toBe(200);
+  const body = call.body as Record<string, unknown>;
+  expect(Object.keys(body).sort()).toEqual(['leaseEndtime', 'leaseStarttime', 'mode', 'selectedLeaseTerm', 'version']);
+  expect([body.mode, body.version, body.leaseStarttime, body.leaseEndtime, body.selectedLeaseTerm])
+    .toEqual(['UPDATE', registered.version, start, end, term]);
+  for (const detail of [await network.data<ContractDetail>(call), await getDetail()]) {
+    expect([detail.id, detail.version, detail.contractStart, detail.contractEnd]).toEqual([id, registered.version + 1, start, end]);
+    expect(detail.contractExtrasJson).toMatchObject(term);
+  }
 });

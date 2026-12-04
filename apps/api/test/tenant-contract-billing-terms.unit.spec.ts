@@ -54,6 +54,7 @@ function contractFixture({
   escalationType = 3,
   companyCoreConfig = buildDefaultCompanyCoreFieldConfig(),
   corePermissions = buildDefaultPositionCorePermissions(false),
+  lease,
 }: {
   businessType?: CoreBizType;
   creatorMemberId?: string;
@@ -63,6 +64,7 @@ function contractFixture({
   escalationType?: number;
   companyCoreConfig?: CoreField3BizMatrix;
   corePermissions?: CoreField3BizMatrix;
+  lease?: { start: string; end: string; term: { limitYear: number; limitMonth: number; limitDay: number } };
 } = {}) {
   Object.assign(companyCoreConfig.WHOLE.tenantFields, {
     paymentMethod: true,
@@ -97,8 +99,8 @@ function contractFixture({
     signStatus: 'SIGNED',
     housing: { deletedAt: null },
     counterpartyNameSnapshot: '测试-勿用 半月计价租客',
-    contractStart: new Date('2026-12-01'),
-    contractEnd: new Date('2027-11-30'),
+    contractStart: new Date(lease?.start ?? '2026-12-01'),
+    contractEnd: new Date(lease?.end ?? '2027-11-30'),
     rentPrice: '1000.00',
     priceUnit,
     depositMoney: '1500.00',
@@ -106,6 +108,7 @@ function contractFixture({
     escalationType,
     escalationConfig: escalationType === 3 ? { irregularIncreaseList: [increase] } : null,
     contractExtrasJson: {
+      ...lease?.term,
       ...(renewal ? { giveDays, freeRentDays } : {}),
       ...(escalationType === 0 ? { annualEscalationPct: 5 } : {}),
       ...(escalationType === 1 || escalationType === 2 ? { escalationValues: [0, 7.5] } : {}),
@@ -121,14 +124,15 @@ function contractFixture({
     financeBills: [],
     version: 1,
   };
-  const update = vi.fn(async ({ data }: { data: { rentPrice?: string; priceUnit?: string } }) => {
-    const { rentPrice = contract.rentPrice, priceUnit = contract.priceUnit } = data;
-    contract = { ...contract, rentPrice, priceUnit, version: contract.version + 1 };
+  const update = vi.fn(async ({ data }: { data: Partial<Pick<typeof contract,
+    'rentPrice' | 'priceUnit' | 'contractStart' | 'contractEnd' | 'contractExtrasJson'>> }) => {
+    contract = { ...contract, ...data, version: contract.version + 1 };
     return contract;
   });
   const tx = {
     contractTreaty: {
-      findFirst: vi.fn(async () => contract),
+      findFirst: vi.fn(async ({ where }: { where: { rentType?: string } }) =>
+        where.rentType === 'LANDLORD_PAYABLE' ? null : contract),
       findMany: vi.fn(async () => [contract]),
       count: vi.fn(async () => 1),
       update,
@@ -148,6 +152,33 @@ function contractFixture({
 }
 
 describe('租客合同计费条款详情与保存', () => {
+  const selected = { limitYear: 0, limitMonth: 3, limitDay: 0 };
+  const original = { limitYear: 0, limitMonth: 2, limitDay: 30 };
+  const derived = { limitYear: 0, limitMonth: 2, limitDay: 29 };
+  const lease = { start: '2026-11-28', end: '2027-02-26', term: original };
+  const newDates = { leaseStarttime: '2026-11-30', leaseEndtime: '2027-02-27' };
+  it.each([
+    { label: '改期并明确选三个月', body: { ...newDates, selectedLeaseTerm: selected }, expected: selected },
+    { label: '只传日期', body: newDates, expected: derived },
+    { label: '散传期限和整包 extras', body: { ...newDates, ...selected, contractExtrasJson: selected }, expected: derived },
+    { label: '所选期限不符', body: { ...newDates, selectedLeaseTerm: original }, expected: derived },
+    { label: '实际未改日期', body: { leaseStarttime: lease.start, leaseEndtime: lease.end, selectedLeaseTerm: selected },
+      expected: original },
+    { label: '新旧日期均匹配库中期限', body: { ...newDates, leaseStarttime: '2026-11-29', selectedLeaseTerm: selected },
+      expected: original },
+  ])('月末合同：$label', async ({ body, expected }) => {
+    const { service, id } = contractFixture({ lease });
+    const expectedDetail = { version: 2, contractStart: body.leaseStarttime, contractEnd: body.leaseEndtime, contractExtrasJson: expected };
+    await expect(service.updateTenantContract(tenant, id, { version: 1, mode: 'UPDATE', ...body })).resolves.toMatchObject(expectedDetail);
+    await expect(service.getContractDetail(tenant, id)).resolves.toMatchObject(expectedDetail);
+  });
+
+  it('只提交一端日期时，不能借所选期限改写三格', async () => {
+    const { service, id } = contractFixture({ lease: { start: newDates.leaseStarttime, end: '2027-02-28', term: original } });
+    await expect(service.updateTenantContract(tenant, id, { leaseEndtime: newDates.leaseEndtime, selectedLeaseTerm: selected }))
+      .resolves.toMatchObject({ contractEnd: newDates.leaseEndtime, contractExtrasJson: derived });
+  });
+
   it('续约试算：半月单价按月付收两份；每平方米单价缺少面积时不能把单价当整间租金', async () => {
     const { service } = contractFixture();
     const input = {

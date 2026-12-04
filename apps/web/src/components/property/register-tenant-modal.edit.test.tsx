@@ -165,8 +165,8 @@ describe('修改／完善租客弹窗', () => {
     const group = button('3月').parentElement!.parentElement!.parentElement!;
     return [...group.querySelectorAll<HTMLInputElement>('input[type="number"]')];
   }
-  function expectTerm(months: number, days: number) {
-    expect(termFields().map((el) => el.value)).toEqual(['0', String(months), String(days)]);
+  function expectTerm(months: number, days: number, years = 0) {
+    expect(termFields().map((el) => el.value)).toEqual([String(years), String(months), String(days)]);
   }
   async function save(body: Record<string, unknown>) {
     await act(async () => button('保存').click());
@@ -245,6 +245,111 @@ describe('修改／完善租客弹窗', () => {
     expectTerm(3, 1);
     setNativeValue(end(), '2027-02-27');
     expectTerm(2, 29);
+  });
+
+  it.each(['3月', '输入月和天', '手填止日'])('%s 后连续改起日，保存三个月的止日 02-27', async (choice) => {
+    const registered = {
+      contractStart: '2026-11-28', contractEnd: '2027-02-26',
+      contractExtrasJson: { limitYear: 0, limitMonth: 2, limitDay: 30 },
+    };
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', registered);
+    expect(start().value).toBe(registered.contractStart);
+    expect(end().value).toBe(registered.contractEnd);
+    expectTerm(2, 30);
+    if (choice === '3月') {
+      act(() => button('3月').click());
+    } else if (choice === '输入月和天') {
+      setNativeValue(termFields()[1], '3');
+      setNativeValue(termFields()[2], '0');
+    } else {
+      setNativeValue(end(), '2027-02-27');
+    }
+    expect(end().value).toBe('2027-02-27');
+    expectTerm(3, 0);
+    for (const nextStart of ['2026-11-29', '2026-11-30']) {
+      setNativeValue(start(), nextStart);
+      expect(end().value).toBe('2027-02-27');
+      expectTerm(3, 0);
+    }
+    await save({ mode: 'UPDATE', leaseStarttime: '2026-11-30', leaseEndtime: '2027-02-27',
+      ...(choice === '手填止日' ? {} : { selectedLeaseTerm: threeMonths.contractExtrasJson }) });
+  });
+
+  it.each([
+    { choice: '6月', from: '2026-08-28', to: '2027-02-26', oldYears: 0, oldMonths: 5, oldDays: 30,
+      years: 0, months: 6, selectedEnd: '2027-02-27', collision: '2026-08-29', commonEnd: '2027-02-27', last: '2026-08-30', lastEnd: '2027-02-27' },
+    { choice: '1年', from: '2026-03-30', to: '2027-03-28', oldYears: 0, oldMonths: 11, oldDays: 29,
+      years: 1, months: 0, selectedEnd: '2027-03-29', collision: '2026-03-29', commonEnd: '2027-03-28', last: '2026-03-31', lastEnd: '2027-03-30' },
+    { choice: '2年', from: '2025-03-30', to: '2027-03-28', oldYears: 1, oldMonths: 11, oldDays: 29,
+      years: 2, months: 0, selectedEnd: '2027-03-29', collision: '2025-03-29', commonEnd: '2027-03-28', last: '2025-03-31', lastEnd: '2027-03-30' },
+    { choice: '输入年', from: '2026-03-30', to: '2027-03-28', oldYears: 0, oldMonths: 11, oldDays: 29,
+      years: 1, months: 0, selectedEnd: '2027-03-29', collision: '2026-03-29', commonEnd: '2027-03-28', last: '2026-03-31', lastEnd: '2027-03-30' },
+  ])('$choice 后遇到同止日的旧期限，下一次改起日仍按新三格计算', async (c) => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', {
+      contractStart: c.from, contractEnd: c.to,
+      contractExtrasJson: { limitYear: c.oldYears, limitMonth: c.oldMonths, limitDay: c.oldDays },
+    });
+    expectTerm(c.oldMonths, c.oldDays, c.oldYears);
+    if (c.choice === '输入年') {
+      setNativeValue(termFields()[1], '0');
+      setNativeValue(termFields()[2], '0');
+      setNativeValue(termFields()[0], '1');
+    } else {
+      act(() => button(c.choice).click());
+    }
+    expect(end().value).toBe(c.selectedEnd);
+    expectTerm(c.months, 0, c.years);
+    setNativeValue(start(), c.collision);
+    expect(end().value).toBe(c.commonEnd);
+    expectTerm(c.months, 0, c.years);
+    setNativeValue(start(), c.last);
+    expect(end().value).toBe(c.lastEnd);
+    expectTerm(c.months, 0, c.years);
+    await save({ mode: 'UPDATE', leaseStarttime: c.last, leaseEndtime: c.lastEnd,
+      selectedLeaseTerm: { limitYear: c.years, limitMonth: c.months, limitDay: 0 } });
+  });
+
+  it.each(['手填止日', '房东对齐'])('改选期限后%s回到原日期，恢复刚选的三个月', async (path) => {
+    queryClient.setQueryData(['room-sign-precheck', threeMonths.roomId], { landlordEndTime: threeMonths.contractEnd });
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', { ...threeMonths, contractExtrasJson: { limitYear: 0, limitMonth: 2, limitDay: 29 } });
+    expectTerm(2, 29);
+    act(() => button('3月').click());
+    expectTerm(3, 0);
+    setNativeValue(end(), '2027-02-26');
+    expectTerm(2, 28);
+    if (path === '手填止日') {
+      setNativeValue(end(), threeMonths.contractEnd);
+    } else {
+      const align = element<HTMLInputElement>('input[type="checkbox"]', fieldGroup('对齐房东到期日 (2027-02-27)'));
+      act(() => align.click());
+    }
+    expect(end().value).toBe(threeMonths.contractEnd);
+    expectTerm(3, 0);
+    setNativeValue(start(), '2026-11-29');
+    expect(end().value).toBe(threeMonths.contractEnd);
+    expectTerm(3, 0);
+    await save({ mode: 'UPDATE', leaseStarttime: '2026-11-29', leaseEndtime: threeMonths.contractEnd,
+      selectedLeaseTerm: threeMonths.contractExtrasJson });
+  });
+
+  it('只选同止日期限不提交；另手填其他止日时只提交新止日', async () => {
+    vi.mocked(apiRequest).mockResolvedValue(ok({ id: contractId, version: 2 }));
+    const original = { ...threeMonths, contractExtrasJson: { limitYear: 0, limitMonth: 2, limitDay: 29 } };
+    renderModal('edit', original);
+    act(() => button('3月').click());
+    expectTerm(3, 0);
+    expect(end().value).toBe(threeMonths.contractEnd);
+    await save({ mode: 'UPDATE' });
+
+    vi.mocked(apiRequest).mockClear();
+    renderModal('edit', original);
+    act(() => button('3月').click());
+    setNativeValue(end(), '2026-12-29');
+    expectTerm(1, 0);
+    await save({ mode: 'UPDATE', leaseEndtime: '2026-12-29' });
   });
 
   it('缺失期限时按夹到月末的整月锚点反推', () => {

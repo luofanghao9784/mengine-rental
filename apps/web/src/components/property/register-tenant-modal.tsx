@@ -378,7 +378,11 @@ export function RegisterTenantModal({
   // Lease terms & pricing
   const [leaseStarttime, setLeaseStarttime] = useState(today);
   const [leaseEndtime, setLeaseEndtime] = useState(defaultEnd);
-  const [{ limitYear, limitMonth, limitDay }, setTerm] = useState({ limitYear: 1, limitMonth: 0, limitDay: 0 });
+  const [term, setTerm] = useState({ limitYear: 1, limitMonth: 0, limitDay: 0 });
+  const { limitYear, limitMonth, limitDay } = term;
+  const [termSnapshot, setTermSnapshot] = useState<{
+    start: string; end: string; term: typeof term; source: 'saved' | 'selected';
+  } | null>(null);
   const [alignLandlord, setAlignLandlord] = useState(false);
   const [leasePrice, setLeasePrice] = useState('2800.00');
   const [priceUnit, setPriceUnit] = useState<'PER_MONTH' | 'PER_SQM_MONTH' | 'PER_HALF_MONTH' | 'PER_DAY'>('PER_MONTH');
@@ -500,15 +504,18 @@ export function RegisterTenantModal({
   const isStartDateRestricted = isEditOrPerfect && !initStart;
   const isEndDateRestricted = isEditOrPerfect && !initEnd;
   const canLinkDates = !isStartDateRestricted && !isEndDateRestricted;
-  const savedTerm = useMemo(() => isEditOrPerfect && initStart && initEnd
-    ? matchSavedLeaseTerm(contractDetail?.contractExtrasJson, initStart, initEnd) : null,
-  [isEditOrPerfect, contractDetail, initStart, initEnd]);
+  // 同一止日可以由不同期限算出；只在起止两端都回到快照时恢复它。
+  const snapshotForDates = useCallback((start: string, end: string) =>
+    termSnapshot && termSnapshot.start === start && termSnapshot.end === end ? termSnapshot.term : null,
+  [termSnapshot]);
 
   const termForDates = useCallback((start: string, end: string) => {
-    if (isEditOrPerfect) return matchSavedLeaseTerm(savedTerm, start, end) ?? deriveLeaseTermFromDates(start, end);
+    if (isEditOrPerfect) {
+      return snapshotForDates(start, end) ?? matchSavedLeaseTerm(term, start, end) ?? deriveLeaseTermFromDates(start, end);
+    }
     const { years, months, days } = deriveTermFromDates(start, end);
     return { limitYear: years, limitMonth: months, limitDay: days };
-  }, [isEditOrPerfect, savedTerm]);
+  }, [isEditOrPerfect, snapshotForDates, term]);
 
   // 修改／完善只读取详情中已裁剪的计费条款，保存时不提交这些条款。
   const displayedPaymentCode = isEditOrPerfect ? contractDetail?.paymentMethodCode?.trim() ?? '' : String(paymentMethod);
@@ -574,6 +581,7 @@ export function RegisterTenantModal({
       setLeaseStarttime(today);
       setLeaseEndtime(calculateEndDateByTerm(today, 1, 0, 0));
       setTerm({ limitYear: 1, limitMonth: 0, limitDay: 0 });
+      setTermSnapshot(null);
       setAlignLandlord(false);
       setPaymentMethod(1);
       setUseCustomIrregularPay(false);
@@ -668,6 +676,8 @@ export function RegisterTenantModal({
     setTenantNote(extrasRemark);
     setLeaseStarttime(initStart);
     setLeaseEndtime(initEnd);
+    const savedTerm = matchSavedLeaseTerm(contractDetail.contractExtrasJson, initStart, initEnd);
+    setTermSnapshot(savedTerm ? { start: initStart, end: initEnd, term: savedTerm, source: 'saved' } : null);
     setTerm(savedTerm ?? deriveLeaseTermFromDates(initStart, initEnd));
     setAlignLandlord(false);
     const initRent =
@@ -755,7 +765,7 @@ export function RegisterTenantModal({
       internalRemark: initInternalRemark,
       attachmentUrlsText: initAttachmentsText,
     });
-  }, [open, isEditOrPerfect, contractDetail, initStart, initEnd, savedTerm]);
+  }, [open, isEditOrPerfect, contractDetail, initStart, initEnd]);
 
   // Escape handling
   useEffect(() => {
@@ -842,7 +852,9 @@ export function RegisterTenantModal({
     if (alignLandlord && precheck?.landlordEndTime && nextEnd !== precheck.landlordEndTime) {
       setAlignLandlord(false);
     }
-    setTerm({ limitYear: yrs, limitMonth: mos, limitDay: dys });
+    const nextTerm = { limitYear: yrs, limitMonth: mos, limitDay: dys };
+    setTerm(nextTerm);
+    if (isEditOrPerfect) setTermSnapshot({ start: leaseStarttime, end: nextEnd, term: nextTerm, source: 'selected' });
     setLeaseEndtime(nextEnd);
   };
 
@@ -861,7 +873,7 @@ export function RegisterTenantModal({
     }
     const nextEnd = calculateEndDateByTerm(nextStart, limitYear, limitMonth, limitDay);
     setLeaseEndtime(nextEnd);
-    const restored = matchSavedLeaseTerm(savedTerm, nextStart, nextEnd);
+    const restored = snapshotForDates(nextStart, nextEnd);
     if (restored) setTerm(restored);
   };
 
@@ -1311,6 +1323,14 @@ export function RegisterTenantModal({
       leaseEndtime !== (snap?.leaseEndtime ?? '')
     ) {
       payload.leaseEndtime = leaseEndtime;
+    }
+    // 主动选期限且真实改期才提交；两端一起校验，消除月末只凭日期反推的歧义。
+    const selected = termSnapshot?.source === 'selected' ? termSnapshot.term : null;
+    const usingSelection = selected && selected.limitYear === limitYear && selected.limitMonth === limitMonth && selected.limitDay === limitDay;
+    if (usingSelection && canLinkDates && (payload.leaseStarttime || payload.leaseEndtime)) {
+      payload.leaseStarttime = leaseStarttime;
+      payload.leaseEndtime = leaseEndtime;
+      payload.selectedLeaseTerm = term;
     }
     if (
       !isPerfect &&
