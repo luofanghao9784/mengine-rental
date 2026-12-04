@@ -7,7 +7,9 @@ import {
   buildFinanceFlowScopeWhere,
   buildPrimaryRoomOperationalScopeWhere,
 } from '../../common/data-scope.helper';
-import { buildQftExcelBuffer, normalizeExcelDateString, parseUploadedExcelRows } from '../../common/excel.util';
+import {
+  buildQftExcelBuffer, type ExcelCell, normalizeExcelDateString, parseUploadedExcelRows, textWithHiddenComment,
+} from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
@@ -232,6 +234,71 @@ function normalizeMoneyCell(raw: string | undefined): string | null {
   const num = Number(s);
   if (!Number.isFinite(num) || num <= 0) return null;
   return num.toFixed(2);
+}
+
+type ExcelRows = ReturnType<typeof parseUploadedExcelRows>['rows'];
+const flowDetailAllocationOrder: Prisma.FinanceFlowAllocationOrderByWithRelationInput[] = [{ createdAt: 'asc' }, { id: 'asc' }];
+const flowAllocationNote = { header: '财务流水号', author: 'mengine-rental:flow-allocation' };
+const flowDetailOnlyHeaders = QFT_FLOWS_ITEMS_HEADERS.filter((h) => !QFT_FLOWS_SUMMARY_HEADERS.includes(h));
+
+function detailRemarkCell(display: string | null, remarkTenantName: string | null, itemRemark?: string | null): string {
+  return display || (remarkTenantName === null ? itemRemark ?? '' : '');
+}
+
+function detailRemarkEdits(
+  rows: ExcelRows, allocations: { id: string; billItem: { remark: string | null } }[],
+  display: string, remarkTenantName: string | null,
+): { editedRows: ExcelRows } | { unassignedRow: number } {
+  const remaining = new Map(allocations.map(({ id, billItem }) =>
+    [id, detailRemarkCell(display, remarkTenantName, billItem.remark)] as const));
+  const edits = new Set<ExcelRows[number]>();
+  const unmarked: ExcelRows = [];
+  for (const row of rows) {
+    if (row.comment === undefined) {
+      unmarked.push(row);
+      continue;
+    }
+    const original = remaining.get(row.comment);
+    if (original === undefined) return { unassignedRow: row.rowNo }; // 外笔或重复标识
+    if (row.values['备注'] !== original) edits.add(row);
+    remaining.delete(row.comment);
+  }
+
+  if (unmarked.length) {
+    const originals = new Set(remaining.values());
+    if (!allocations.length) originals.add(display); // 无分摊时导出一行占位
+    if (!originals.size) return { unassignedRow: unmarked[0].rowNo };
+    const target = rows[0].values['备注'];
+    const fullUniform = rows.length === allocations.length && rows.every(({ values }) => values['备注'] === target);
+    for (const row of unmarked) {
+      const cell = row.values['备注'];
+      if (originals.has(cell)) {
+        if (originals.size === 1) continue;
+        // 原值不同，但整笔齐全且填成同一值：必有编辑，且无需猜是哪一行。
+        if (!fullUniform) return { unassignedRow: row.rowNo };
+      }
+      edits.add(row);
+    }
+  }
+  return { editedRows: rows.filter((row) => edits.has(row)) };
+}
+
+/** 表格没有导出版本；同组既有上次写入值、又可能有上次的回显时，不能据此撤销导入。 */
+async function couldUndoRemarkImport(
+  tx: Prisma.TransactionClient, companyId: string,
+  flow: { id: string; remark: string | null; remarkTenantName: string | null },
+  nameVisible: boolean, cell: string, couldBeItemRemark: boolean,
+): Promise<boolean> {
+  const previous = await tx.financialAuditLog.findFirst({
+    where: { companyId, entityType: 'FinanceFlowRecord', entityId: flow.id, actionCode: 'FLOW_REMARK_IMPORTED' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { beforeState: true, afterState: true },
+  });
+  if (!previous || (previous.afterState as { remark: string } | null)?.remark !== flow.remark) return false;
+  // 历史审计没有姓名模板，不能拿受限员工上传的展示文字与历史原文比较。
+  if (flow.remarkTenantName !== null && !nameVisible) return true;
+  const before = (previous.beforeState as { remark: string | null } | null)?.remark;
+  return cell === (before ?? '') || (!before && couldBeItemRemark);
 }
 
 @Injectable()
@@ -489,6 +556,7 @@ export class FinanceExcelService {
           finalAuditor: true,
           entrustPayoutOrders: true,
           allocations: {
+            orderBy: viewMode === 'items' ? flowDetailAllocationOrder : undefined,
             include: {
               bill: {
                 include: {
@@ -507,7 +575,7 @@ export class FinanceExcelService {
         status === 'APPROVED' ? (name ? `${passWord}(${name})` : passWord) : waitWord;
 
       if (viewMode === 'items') {
-        const rows: Array<Array<string | number>> = [];
+        const rows: ExcelCell[][] = [];
         for (const f of flows) {
           const isRecv = f.tradeDirection === 'RECEIVABLE';
           const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, f);
@@ -533,7 +601,7 @@ export class FinanceExcelService {
               : f.tradeAmount;
             const settledAmount = flowMoneyCell(allocatedOrTradeAmount, amountVisible);
             rows.push([
-              f.serialNumber,
+              alloc ? textWithHiddenComment(f.serialNumber, alloc.id, flowAllocationNote.author) : f.serialNumber,
               f.store.city?.cityName || '',
               f.store.storeName,
               '',
@@ -563,7 +631,7 @@ export class FinanceExcelService {
               PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
               f.wallet?.walletName || '',
               f.outTradeNo || '',
-              remark || (f.remarkTenantName === null ? item?.remark || '' : ''),
+              detailRemarkCell(remark, f.remarkTenantName, item?.remark),
               fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
               fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
               cashierText,
@@ -881,7 +949,7 @@ export class FinanceExcelService {
     input: { fileName: string; dataBase64: string; expectedWorkContext?: WorkContextDto },
   ) {
     this.assertExpectedWorkContext(tenant, input.expectedWorkContext);
-    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注']);
+    const { headers, rows } = parseUploadedExcelRows(input.dataBase64, 5000, ['备注'], flowAllocationNote);
     if (!headers.includes('财务流水号') || !headers.includes('备注')) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -890,26 +958,31 @@ export class FinanceExcelService {
       );
     }
 
-    const notFoundSerials: string[] = [];
+    const missingSerials = new Set<string>();
     const errors: Array<{ rowNo: number; message: string }> = [];
-    const isItemsReport = headers.includes('流水明细');
+    const isItemsReport = headers.some((h) => flowDetailOnlyHeaders.includes(h)) || rows.some((row) => row.comment !== undefined);
     let totalRows = 0;
     let updatedCount = 0;
+    const rowsBySerial = new Map<string, ExcelRows>();
+    for (const row of rows) {
+      const serial = row.values['财务流水号'];
+      if (!serial || serial.startsWith('示例：')) continue;
+      const group = rowsBySerial.get(serial) ?? [];
+      group.push(row);
+      rowsBySerial.set(serial, group);
+      totalRows += 1;
+    }
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      for (const { rowNo, values } of rows) {
-        const serial = (values['财务流水号'] || '').trim();
-        const cell = values['备注'] || '';
-        if (!serial || serial.startsWith('示例：')) continue;
-        totalRows += 1;
-
+      for (const [serial, group] of rowsBySerial) {
         const existing = await tx.financeFlowRecord.findFirst({
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
           select: {
             id: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
             allocations: {
               select: {
+                id: isItemsReport,
                 bill: { select: flowRemarkBillSelect },
                 billItem: isItemsReport && { select: { remark: true } },
               },
@@ -917,25 +990,45 @@ export class FinanceExcelService {
           },
         });
         if (!existing) {
-          notFoundSerials.push(serial);
-          continue;
-        }
-        // 普通流水未填备注时，明细报表把该账单明细的备注同时显示在「收支原因」和「备注」。
-        if (isItemsReport && !existing.remark && existing.remarkTenantName === null && cell.trim() === values['收支原因'] &&
-            existing.allocations.some(({ billItem }) => billItem.remark === cell)) {
+          missingSerials.add(serial);
           continue;
         }
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
+        const display = projectFlowRemark(existing, nameVisible) ?? '';
+        const changes = isItemsReport
+          ? detailRemarkEdits(group, existing.allocations, display, existing.remarkTenantName)
+          : { editedRows: group.filter(({ values }) => values['备注'] !== display) };
+        if ('unassignedRow' in changes) {
+          errors.push({ rowNo: changes.unassignedRow, message: `财务流水号「${serial}」无法确认明细行对应的分摊，本笔未导入；请重新导出流水明细` });
+          continue;
+        }
+        const { editedRows } = changes;
+        const [first] = editedRows;
+        if (!first) continue;
+        const cell = first.values['备注'];
+        const conflict = editedRows.find(({ values }) => values['备注'] !== cell);
+        if (conflict) {
+          errors.push({ rowNo: conflict.rowNo, message: `财务流水号「${serial}」与第 ${first.rowNo} 行修改后的备注不一致，本笔未导入` });
+          continue;
+        }
         let edit;
         try {
           const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, existing);
           edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;
-          errors.push({ rowNo, message: err.message });
+          for (const { rowNo } of editedRows) errors.push({ rowNo, message: err.message });
           continue;
         }
         if (!edit) continue;
+        if (group.some(({ values }) => values['备注'] === display)) {
+          const couldBeItemRemark = isItemsReport && existing.remarkTenantName === null &&
+            existing.allocations.some(({ billItem }) => billItem.remark === cell);
+          if (await couldUndoRemarkImport(tx, tenant.companyId, existing, nameVisible, cell, couldBeItemRemark)) {
+            errors.push({ rowNo: first.rowNo, message: `财务流水号「${serial}」同时包含已导入的备注和可能的旧值，本笔未导入；如需修改，请将该流水各行备注填为同一值` });
+            continue;
+          }
+        }
         const written = await tx.financeFlowRecord.updateMany({
           where: { id: existing.id, version: existing.version },
           data: { ...edit, version: { increment: 1 } },
@@ -958,8 +1051,8 @@ export class FinanceExcelService {
     return {
       totalRows,
       updatedCount,
-      notFoundSerials,
-      errors,
+      notFoundSerials: rows.map(({ values }) => values['财务流水号']).filter((serial) => missingSerials.has(serial)),
+      errors: errors.sort((a, b) => a.rowNo - b.rowNo),
     };
   }
 

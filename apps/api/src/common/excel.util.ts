@@ -8,23 +8,30 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 export const EXCEL_MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
+export type ExcelCell = string | number | XLSX.CellObject;
+
+export function textWithHiddenComment(value: string, text: string, author: string): XLSX.CellObject {
+  const comments: XLSX.Comments = [{ a: author, t: text }];
+  comments.hidden = true;
+  return { t: 's', v: value, c: comments };
+}
+
 /**
  * Build a .xlsx workbook matching QFT's default sheet naming ('第1页') and explicit column widths.
  */
 export function buildQftExcelBuffer(
   headers: string[],
-  rows: Array<Array<string | number>>,
+  rows: ExcelCell[][],
   sheetName = '第1页',
 ): Buffer {
-  const sheetData: Array<Array<string | number>> = [headers, ...rows];
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
+  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
 
   ws['!cols'] = headers.map((header, colIdx) => {
     let maxLen = header.length * 2;
     for (let r = 0; r < Math.min(rows.length, 100); r += 1) {
       const val = rows[r]?.[colIdx];
       if (val !== undefined && val !== null) {
-        const s = String(val);
+        const s = String(typeof val === 'object' ? val.v : val);
         const approxWidth = /[\u4e00-\u9fa5]/.test(s) ? s.length * 2 : s.length;
         if (approxWidth > maxLen) maxLen = approxWidth;
       }
@@ -38,6 +45,8 @@ export function buildQftExcelBuffer(
   return Buffer.isBuffer(out) ? out : Buffer.from(out);
 }
 
+type UploadedExcelRow = { rowNo: number; values: Record<string, string>; comment?: string };
+
 /**
  * Decode Base64 uploaded Excel/CSV content and convert the first sheet into trimmed row records.
  */
@@ -45,7 +54,8 @@ export function parseUploadedExcelRows(
   dataBase64: string,
   maxRows = 5000,
   untrimmedHeaders: readonly string[] = [],
-): { headers: string[]; rows: Array<{ rowNo: number; values: Record<string, string> }> } {
+  readComment?: { header: string; author: string },
+): { headers: string[]; rows: UploadedExcelRow[] } {
   const cleaned = dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
   const buffer = Buffer.from(cleaned, 'base64');
   if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
@@ -88,7 +98,9 @@ export function parseUploadedExcelRows(
     throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '首行表头不能为空');
   }
 
-  const rows: Array<{ rowNo: number; values: Record<string, string> }> = [];
+  const commentCol = readComment ? headers.lastIndexOf(readComment.header) : -1;
+  const start = commentCol >= 0 ? XLSX.utils.decode_range(ws['!ref']!).s : { r: 0, c: 0 };
+  const rows: UploadedExcelRow[] = [];
   for (let i = 1; i < matrix.length; i += 1) {
     const rawRow = matrix[i] || [];
     const values: Record<string, string> = {};
@@ -101,7 +113,13 @@ export function parseUploadedExcelRows(
       values[h] = untrimmedHeaders.includes(h) ? cellStr : cellStr.trim();
     }
     if (!hasContent) continue;
-    rows.push({ rowNo: i + 1, values });
+    const row: UploadedExcelRow = { rowNo: start.r + i + 1, values };
+    if (commentCol >= 0) {
+      const cell: XLSX.CellObject | undefined = ws[XLSX.utils.encode_cell({ r: start.r + i, c: start.c + commentCol })];
+      const note = cell?.c?.find(({ a }) => a === readComment?.author);
+      if (note) row.comment = note.t;
+    }
+    rows.push(row);
     if (rows.length > maxRows) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
