@@ -252,7 +252,7 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) =>
       tx.financeBill.findMany({
         where: { contractId, deletedAt: null },
-        include: { items: true },
+        include: { items: true, invoiceRecords: { orderBy: { id: 'asc' } } },
         orderBy: [{ billPeriodStart: 'asc' }, { createdAt: 'asc' }],
       }),
     );
@@ -783,10 +783,14 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     expect(parent.status).toBe(200);
     return {
       id, source, target,
-      submit: (token = adminToken, body: Record<string, unknown> = {}) => req('POST', `/api/v1/contracts/${id}/exchange`, {
-        token, body: { targetRoomId: target.roomId, exchangeDate: '2026-11-01', newRentPrice: '3600.00',
-          paymentMethodCode: 'monthly', newDepositMoney: '3000.00', version: parent.json.data.version, ...body },
-      }),
+      submit: async (token = adminToken, body: Record<string, unknown> = {}) => {
+        const startedAt = Date.now();
+        const response = await req('POST', `/api/v1/contracts/${id}/exchange`, {
+          token, body: { targetRoomId: target.roomId, exchangeDate: '2026-11-01', newRentPrice: '3600.00',
+            paymentMethodCode: 'monthly', newDepositMoney: '3000.00', version: parent.json.data.version, ...body },
+        });
+        return { ...response, startedAt, finishedAt: Date.now() };
+      },
     };
   }
 
@@ -805,15 +809,29 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     }));
   }
 
-  async function transferredBill(original: Awaited<ReturnType<typeof loadBills>>[number], receiver: string) {
+  type LoadedBill = Awaited<ReturnType<typeof loadBills>>[number];
+  async function transferredBill(
+    original: LoadedBill,
+    actual: LoadedBill,
+    exchange: Awaited<ReturnType<ExchangeFixture['submit']>>,
+  ) {
     const source = original.items.find(i => i.level2Code === 'deposit')!;
     expect(source.currentRefundContractId).toBeNull();
-    const log = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financialAuditLog.findFirstOrThrow({
-      where: { entityId: receiver, actionCode: 'CONTRACT_ROOM_EXCHANGED' },
+    const receiver: string = exchange.json.data.id;
+    await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financialAuditLog.findFirstOrThrow({
+      where: { entityId: receiver, actionCode: 'CONTRACT_ROOM_EXCHANGED' }, select: { id: true },
     }));
-    return { ...original, items: original.items.map(i => i.id === source.id
-      ? { ...i, currentRefundContractId: receiver, updatedAt: log.createdAt } : i) };
+    // 审计在转权之后另行写入；用同进程请求的起止时间核实押金行本身的更新时间。
+    const updatedAt = actual.items.find(i => i.id === source.id)!.updatedAt;
+    expect(updatedAt.getTime()).toBeGreaterThan(source.updatedAt.getTime());
+    expect(updatedAt.getTime()).toBeGreaterThanOrEqual(exchange.startedAt);
+    expect(updatedAt.getTime()).toBeLessThanOrEqual(exchange.finishedAt);
+    return {
+      ...original,
+      items: original.items.map(i => i.id === source.id ? { ...i, currentRefundContractId: receiver, updatedAt } : i),
+    };
   }
+
   async function exchangeSnapshot({ source, target }: ExchangeFixture) {
     const roomId = { in: [source.roomId, target.roomId] };
     return tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => ({
@@ -1148,7 +1166,8 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
       expect((await receipts(mixed.id)).map(a => [a.billItemId, toMoneyStr(a.allocatedAmount)])).toEqual([[other.id, '80.00']]);
       expect(toMoneyStr((await periodBill(f.id, '2026-11-01')).debtAmount)).toBe('0.00');
       expect((await previewDeposit(childId)).depositHeld).toBe('3000.00');
-      expect((await loadBills(f.id)).find(b => b.id === main.id)).toEqual(await transferredBill(paid, childId));
+      const mainAfter = (await loadBills(f.id)).find(b => b.id === main.id)!;
+      expect(mainAfter).toEqual(await transferredBill(paid, mainAfter, exchange));
       expect(await receipts(main.id)).toEqual(allocations);
     });
   });
@@ -1261,8 +1280,9 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
     expect((await loadStages(f.id)).slice(1).map((s) => s.generatedBillId)).toEqual([null, null]);
     const res = await f.submit();
     expect(res.status).toBe(200);
-    const transferred = await transferredBill(deposit, res.json.data.id);
-    expect(await loadBills(f.id)).toEqual(before.map(b => b.id === deposit.id ? transferred : b));
+    const after = await loadBills(f.id);
+    const transferred = await transferredBill(deposit, after.find(b => b.id === deposit.id)!, res);
+    expect(after).toEqual(before.map(b => b.id === deposit.id ? transferred : b));
     expect(await receipts(deposit.id)).toEqual(paid);
     expect((await loadBills(res.json.data.id)).map((b) => toMoneyStr(b.receivableAmount))).toEqual(['3600.00', '3600.00']);
   });
@@ -1301,7 +1321,8 @@ describe('第4批 4.2b：全房通账单引擎接入登记租客、登记房东�
         transactionAt: '2026-11-01T08:00:00Z', evidencePictureUrls: [], version: cancelled.version } });
     expect(denied.status).toBe(409);
     expect(denied.json.error).toMatchObject({ code: 'STATE_TRANSITION_INVALID', message: 'Cannot settle bill in status CANCELLED' });
-    expect((await loadBills(f.id)).find((b) => b.id === deposit.id)).toEqual(await transferredBill(deposit, childId));
+    const depositAfter = (await loadBills(f.id)).find(b => b.id === deposit.id)!;
+    expect(depositAfter).toEqual(await transferredBill(deposit, depositAfter, exchanged));
     expect(await receipts(deposit.id)).toEqual(paid);
     const bothContracts = [...await loadBills(f.id), ...await loadBills(childId)];
     const rents = bothContracts.filter((b) => b.billStatus !== 'CANCELLED')
