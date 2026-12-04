@@ -54,6 +54,7 @@ import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   financeBillNameSearchScope,
   financeBillNameSelect,
+  flowRemarkBillSelect,
   canViewFlowRemarkName,
   loadFinanceRedactionActor,
   projectFlowRemark,
@@ -289,6 +290,19 @@ export class FinanceService {
       return resolveFieldVisible(actor, { party: 'LANDLORD', businessType: 'WHOLE', field: 'rent' });
     }
     return resolveFieldVisible(actor, { party: 'TENANT', businessType: 'WHOLE', field: 'rent' });
+  }
+
+  resolveFlowRemarkAmountVisible(
+    actor: FieldRedactionActor,
+    tenant: TenantContext,
+    flow: {
+      tradeDirection: string;
+      allocations: { bill: Prisma.FinanceBillGetPayload<{ select: typeof flowRemarkBillSelect }> }[];
+    },
+  ): boolean {
+    // 一笔流水只有一份备注。从任一关联账单复制时，都要能安全地按流水号导回。
+    return this.resolveFinanceFlowAmountVisible(actor, flow) &&
+      flow.allocations.every(({ bill }) => resolveFinanceBillAmountVisible(actor, tenant, bill));
   }
 
   private buildFinanceBillListWhere(
@@ -800,7 +814,7 @@ export class FinanceService {
           contract: { select: { counterpartyPhoneMasked: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: {
-            flow: { include: { allocations: { select: { bill: { select: financeBillNameSelect } } } } },
+            flow: { include: { allocations: { select: { bill: { select: flowRemarkBillSelect } } } } },
             billItem: { select: { tradeDirection: true } },
           } },
           collectionRecords: {
@@ -906,6 +920,7 @@ export class FinanceService {
         flows: bill.flowAllocations.map((al) => {
           const nameVisible = canViewFlowRemarkName(actor, tenant, al.flow.allocations.map(({ bill }) => bill));
           const remark = projectFlowRemark(al.flow, nameVisible);
+          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, al.flow);
           return {
             id: al.flow.id,
             billItemId: al.billItemId,
@@ -919,7 +934,7 @@ export class FinanceService {
             finalAuditStatus: al.flow.finalAuditStatus,
             isReversed: al.flow.isReversed,
             transactionAt: al.flow.transactionAt.toISOString(),
-            remark: remark && !amountVisible ? redactSettlementCommentNumbers(remark) : remark || null,
+            remark: remark && !remarkAmountVisible ? redactSettlementCommentNumbers(remark) : remark || null,
           };
         }),
         collectionRecords: bill.collectionRecords.map((record) => this.serializeCollectionRecord(record)),
@@ -1054,16 +1069,13 @@ export class FinanceService {
       include: {
         bill: {
           select: {
-            id: true,
+            ...flowRemarkBillSelect,
             billCode: true,
             houseCodeSnapshot: true,
-            sourceType: true,
             contractId: true,
             roomId: true,
-            ...financeBillNameSelect,
             propertyAddressSnapshot: true,
             tradeDate: true,
-            tradeDirection: true,
           },
         },
         billItem: {
@@ -1099,7 +1111,7 @@ export class FinanceService {
     if (tenant.isSuperManager || flow.remarkTenantName === null) return flow.remark;
     const allocations = await tx.financeFlowAllocation.findMany({
       where: { flowId: flow.id },
-      select: { bill: this.flowSerializeInclude.allocations.include.bill },
+      select: { bill: { select: financeBillNameSelect } },
     });
     const actor = await loadFinanceRedactionActor(tx, tenant);
     return projectFlowRemark(flow, canViewFlowRemarkName(actor, tenant, allocations.map(({ bill }) => bill)));
@@ -2128,13 +2140,14 @@ export class FinanceService {
         items: items.map((f) => {
           const base = this.serializeFlow(f, tenant, actor);
           const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
+          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, f);
           return {
             ...base,
-            remark: !amountVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
-            itemDetails: amountVisible ? base.itemDetails : base.itemDetails.map((item) => ({
+            remark: !remarkAmountVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
+            itemDetails: base.itemDetails.map((item) => ({
               ...item,
-              allocatedAmount: redactMoney(item.allocatedAmount, false)!,
-              remark: item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
+              allocatedAmount: amountVisible ? item.allocatedAmount : redactMoney(item.allocatedAmount, false)!,
+              remark: !remarkAmountVisible && item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
             })),
             tradeAmount: redactMoney(base.tradeAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
             companyServiceFee: redactMoney(base.companyServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,

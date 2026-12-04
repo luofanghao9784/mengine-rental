@@ -38,6 +38,18 @@ export const financeBillNameSelect = {
 
 export type FinanceBillNameShape = Prisma.FinanceBillGetPayload<{ select: typeof financeBillNameSelect }>;
 
+/** 读出和导回流水备注时，对每张关联账单使用相同的姓名和金额权限输入。 */
+export const flowRemarkBillSelect = {
+  ...financeBillNameSelect,
+  id: true,
+  tradeDirection: true,
+  sourceType: true,
+  billTerm: true,
+  salesmanMemberId: true,
+  butlerMemberId: true,
+  items: { select: { level2Code: true, remark: true, feeSubject: { select: { subjectName: true } } } },
+} satisfies Prisma.FinanceBillSelect;
+
 type RoomTenantNameTarget = Prisma.RoomGetPayload<{ select: typeof roomTenantNameSelect }>;
 
 function resolveRoomTenantNameVisible(
@@ -265,15 +277,19 @@ export function importedFlowRemark(
 ): Pick<FlowRemark, 'remark' | 'remarkTemplate'> | null {
   const name = flow.remarkTenantName;
   const display = projectFlowRemark(flow, nameVisible) ?? '';
-  // 原报表和页面上的金额遮蔽展示均可原样导回，二者都不应覆盖存储的备注。
-  if (cell === display || (!amountVisible && cell === redactSettlementCommentNumbers(display))) return null;
+  if (cell === display) return null;
+  // 只在比对时统一占位的宽度；备注正文（含全角文字和空格）仍须逐字相同。
+  const amountCell = cell.replaceAll('＊＊＊', REDACTED_MONEY);
+  if (!amountVisible && amountCell === redactSettlementCommentNumbers(display).replaceAll('＊＊＊', REDACTED_MONEY)) {
+    return null;
+  }
   if (name) {
     const masked = maskPersonName(name);
     if ((!nameVisible || name !== masked) && cell.includes(masked)) {
       throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注含脱敏姓名，请在页面上修改或请有权限的同事处理');
     }
   }
-  if (!amountVisible && cell.includes(REDACTED_MONEY)) {
+  if (!amountVisible && amountCell.includes(REDACTED_MONEY)) {
     throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注含脱敏金额，请由可查看该方向金额的员工修改');
   }
   const source = flow.remarkTemplate;

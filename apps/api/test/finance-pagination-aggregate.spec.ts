@@ -863,6 +863,70 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
     }
   });
 
+  async function importRemarkCell(serialNumber: string, token: string, cell: string) {
+    const buffer = buildQftExcelBuffer(['财务流水号', '备注'], [[serialNumber, cell]]);
+    const result = await req('POST', '/api/v1/finance/flows/import-remarks', {
+      token, body: { fileName: '测试-勿用-流水备注.xlsx', dataBase64: buffer.toString('base64') },
+    });
+    expect(result.status).toBe(200);
+    return result.json.data;
+  }
+
+  it('租客交押金现金收入：从账单详情导回受限备注保留原文和版本，有押金权者可修改', async () => {
+    const entry = await req('POST', '/api/v1/finance/ledger-entries', {
+      token: adminToken, body: {
+        businessType: 'WHOLE', counterpartyType: 'TENANT', counterpartyName: '测试-勿用 租客',
+        propertyAddress: '测试-勿用 地址', storeId: storePudong, tradeDate: '2035-06-15',
+        settled: true, generateFlow: true, paymentMethodCode: 'cash', imageUrls: [],
+        rows: [{ direction: 'RECEIVABLE', feeSubjectId: feeSubjectRecvId, detailItem: '租客交押金',
+          receivableAmount: '80.50', realAmount: '80.50' }],
+      },
+    });
+    expect(entry.status).toBe(201);
+    expect(entry.json.data.billIds).toHaveLength(1);
+    expect(entry.json.data.flowIds).toHaveLength(1);
+    const [billId] = entry.json.data.billIds;
+    const [flowId] = entry.json.data.flowIds;
+    createdBillIds.push(billId);
+    createdFlowIds.push(flowId);
+    const stored = () => prisma.withTenant(DEMO_IDS.companyAlpha, (tx) => tx.financeFlowRecord.findUniqueOrThrow({
+      where: { id: flowId }, select: { serialNumber: true, version: true, remark: true },
+    }));
+    const initial = await stored();
+    const original = '测试-勿用 实收８０．５０元';
+    const skipped = { totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] };
+    expect(await importRemarkCell(initial.serialNumber, adminToken, original)).toEqual({ ...skipped, updatedCount: 1 });
+    const unchanged = { ...initial, remark: original, version: initial.version + 1 };
+    expect(await stored()).toEqual(unchanged);
+
+    async function detailRemark(token: string): Promise<string> {
+      const detail = await req('GET', `/api/v1/finance/bills/${billId}`, { token });
+      expect(detail.status).toBe(200);
+      expect(detail.json.data.flows).toHaveLength(1);
+      expect(detail.json.data.flows[0].id).toBe(flowId);
+      return detail.json.data.flows[0].remark;
+    }
+    const displayed = await detailRemark(r3PartialToken);
+    expect(displayed).toBe(`测试-勿用 实收${REDACTED_MONEY}元`);
+    const list = await req('GET', `/api/v1/finance/flows?keyword=${initial.serialNumber}`, { token: r3PartialToken });
+    expect(list.status).toBe(200);
+    expect(list.json.data).toHaveLength(1);
+    const [row] = list.json.data;
+    expect(row).toMatchObject({ serialNumber: initial.serialNumber, tradeAmount: '80.50' });
+    expect(await importRemarkCell(row.serialNumber, r3PartialToken, displayed)).toEqual(skipped);
+    expect(await stored()).toEqual(unchanged);
+    expect(await importRemarkCell(row.serialNumber, r3PartialToken, `${displayed} 已核对`)).toEqual({
+      ...skipped, errors: [{ rowNo: 2, message: '备注含脱敏金额，请由可查看该方向金额的员工修改' }],
+    });
+    expect(await stored()).toEqual(unchanged);
+
+    const visible = await detailRemark(r3FlowPartialToken);
+    expect(visible).toBe(original);
+    const edited = `${visible} 已核对`;
+    expect(await importRemarkCell(row.serialNumber, r3FlowPartialToken, edited)).toEqual({ ...skipped, updatedCount: 1 });
+    expect(await stored()).toEqual({ ...unchanged, remark: edited, version: unchanged.version + 1 });
+  });
+
   it.each([
     ['未出纳', 'RECEIVABLE'],
     ['流水账', 'PAYABLE'],
@@ -891,14 +955,7 @@ describe('第3批 PR28 财务账单与流水账分页及汇总', () => {
       expect(result.json.data[0].serialNumber).toBe(serialNumber);
       return result.json.data[0] as { remark: string; version: number };
     }
-    async function importCell(token: string, cell: string) {
-      const buffer = buildQftExcelBuffer(['财务流水号', '备注'], [[serialNumber, cell]]);
-      const result = await req('POST', '/api/v1/finance/flows/import-remarks', {
-        token, body: { fileName: '测试-勿用-流水备注.xlsx', dataBase64: buffer.toString('base64') },
-      });
-      expect(result.status).toBe(200);
-      return result.json.data;
-    }
+    const importCell = (token: string, cell: string) => importRemarkCell(serialNumber, token, cell);
     const restricted = direction === 'PAYABLE' ? r3FlowPartialToken : r6Token;
     const { remark: displayed } = await readRemark(restricted);
     expect(displayed).toBe(`测试-勿用 ${REDACTED_MONEY}.【预存电费】-${REDACTED_MONEY}`);

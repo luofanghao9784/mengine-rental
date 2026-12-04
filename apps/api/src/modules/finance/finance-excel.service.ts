@@ -19,7 +19,7 @@ import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
   financeBillNameSearchScope,
-  financeBillNameSelect,
+  flowRemarkBillSelect,
   canViewFlowRemarkName,
   importedFlowRemark,
   loadFinanceRedactionActor,
@@ -910,7 +910,7 @@ export class FinanceExcelService {
             id: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
             allocations: {
               select: {
-                bill: { select: financeBillNameSelect },
+                bill: { select: flowRemarkBillSelect },
                 billItem: isItemsReport && { select: { remark: true } },
               },
             },
@@ -928,7 +928,7 @@ export class FinanceExcelService {
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
         let edit;
         try {
-          const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, existing);
+          const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, existing);
           edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;
