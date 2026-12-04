@@ -17,7 +17,6 @@ import {
   NEW_CONTRACT_LIFECYCLE_VERSION,
   REDACTED_MONEY,
   redactAggregate,
-  redactMoney,
   redactSettlementCommentNumbers,
   resolveFieldVisible,
   subMoney,
