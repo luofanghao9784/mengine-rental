@@ -1565,9 +1565,11 @@ model ContractTreaty {
 
   rentStages               ContractRentStage[]
   financeBills             FinanceBill[]
+  refundableBillItems      FinanceBillItem[]
   checkoutSubleaseRequests CheckoutSubleaseRequest[]
 
   @@unique([companyId, contractNo])
+  @@unique([companyId, id])
   @@index([companyId, rentType, contractStatus])
   @@index([companyId, roomId, contractEnd])
   @@index([companyId, counterpartyPhoneHash])
@@ -1772,6 +1774,8 @@ model FinanceBillItem {
   id                 String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId          String           @map("company_id") @db.Uuid
   billId             String           @map("bill_id") @db.Uuid
+  /// 主押金承接后的当前可退合同。NULL 表示未登记承接，原账单关联保留。
+  currentRefundContractId String?     @map("current_refund_contract_id") @db.Uuid
   billItemCode       String           @map("bill_item_code") @db.VarChar(64)
   feeSubjectId       String           @map("fee_subject_id") @db.Uuid
   level1Code         String           @map("level1_code") @db.VarChar(32)
@@ -1798,11 +1802,13 @@ model FinanceBillItem {
 
   company         Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
   bill            FinanceBill             @relation(fields: [billId], references: [id], onDelete: Cascade)
+  currentRefundContract ContractTreaty?   @relation(fields: [companyId, currentRefundContractId], references: [companyId, id], onDelete: Restrict, onUpdate: Restrict)
   feeSubject      FeeSubject              @relation(fields: [feeSubjectId], references: [id])
   flowAllocations FinanceFlowAllocation[]
 
   @@unique([companyId, billItemCode])
   @@index([companyId, billId])
+  @@index([companyId, currentRefundContractId])
   @@map("finance_bill_items")
 }
 
