@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { addPlanIntervalMonths } from '../../packages/domain-rules/src/income-plan.js';
 import { subMoney } from '../../packages/domain-rules/src/money.js';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import { WEB_BASE_URL } from '../e2e/lib/env.js';
@@ -34,14 +35,19 @@ async function prepare(name: string, deposit = '3000.00', paid = deposit) {
   const start = `${end.slice(0, 7)}-01`;
   const exchangeDate = shiftDay(start, 9);
   const checkoutDate = shiftDay(exchangeDate, 1);
-  const source = await createRental(ui.api, `${name}-原`, { start, end, depositMoney: deposit });
-  const target = await createVacantHousing(ui.api, `${name}-新`, { start, end });
+  const rooms = await prepareRooms(name, { start, end }, deposit, paid);
+  return { ...rooms, exchangeDate, checkoutDate };
+}
+
+async function prepareRooms(name: string, term: { start: string; end: string; limitMonth?: number }, deposit: string, paid = deposit) {
+  const source = await createRental(ui.api, `${name}-原`, { ...term, depositMoney: deposit });
+  const target = await createVacantHousing(ui.api, `${name}-新`, term);
   const independent = (await contractBills(ui.api, source)).filter(b => b.billTerm === '押金');
   expect(independent).toHaveLength(1);
   const [bill] = independent;
   expect(bill).toMatchObject({ sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE', debtAmount: deposit });
-  await settle(ui.api, bill, paid, start);
-  await settle(ui.api, source.rent, '100.00', start);
+  await settle(ui.api, bill, paid, term.start);
+  await settle(ui.api, source.rent, '100.00', term.start);
   const detail = await openFinanceBill(ui, bill, 'RECEIVABLE', deposit, paid, subMoney(deposit, paid));
   expect(detail.items).toMatchObject([{ level2Code: 'deposit', amount: deposit, realAmount: paid }]);
   expect(detail.flows).toMatchObject([{
@@ -50,7 +56,7 @@ async function prepare(name: string, deposit = '3000.00', paid = deposit) {
   expect(await billDetail(ui.api, source.rent.id)).toMatchObject({
     contractId: source.contractId, receivableAmount: '100.00', realAmount: '100.00', debtAmount: '0.00',
   });
-  return { source, target, exchangeDate, checkoutDate, depositBill: detail };
+  return { source, target, depositBill: detail };
 }
 
 async function exchange(pair: Awaited<ReturnType<typeof prepare>>, deposit: string) {
@@ -100,6 +106,34 @@ it.each([
   const after = await billDetail(ui.api, b.rent.id);
   expect(after.debtAmount).toBe('0.00');
   expect(after.flows).toEqual(before.flows);
+});
+
+it('升押换房、起租前退房（新约带正租金）：直接确认后原单只付 3000.00', async () => {
+  const today = shanghaiToday();
+  const tomorrow = shiftDay(today, 1);
+  const start = `${today.slice(0, 7)}-01`;
+  // 原约覆盖本月和下月，哪怕明天是下月一号，新约首期也有完整一个月。
+  const end = shiftDay(addPlanIntervalMonths(start, 2), -1);
+  const { source, target, depositBill } = await prepareRooms('406-正租金', { start, end, limitMonth: 2 }, '3000.00');
+  const call = await exchangeRequest(ui, source, target, tomorrow, '3500.00', { tomorrow: true, newRentPrice: '3600.00' });
+  expect(call.status).toBe(200);
+  const child = await network.data<ExchangeChild>(call);
+  expect(child).toMatchObject({ displayStatus: '将搬入' });
+  const b = await exchangedRental(ui.api, source, target, tomorrow, child);
+  const first = await openFinanceBill(ui, b.rent, 'RECEIVABLE', '4100.00', '0.00', '4100.00');
+  expect(first.items.map(i => [i.level2Code, i.amount, i.realAmount]).sort()).toEqual([
+    ['deposit', '500.00', '0.00'], ['rent', '3600.00', '0.00'],
+  ]);
+  expect(first.flows).toEqual([]);
+
+  await checkoutAndPay(ui, b, today, '3000.00', '0.00', '3000.00', { nature: 'NO_DEAL', directOnly: true });
+  expect(await billDetail(ui.api, first.id)).toMatchObject({ billStatus: 'CANCELLED', realAmount: '0.00', flows: [] });
+  const flows = await ui.api.get('/api/v1/finance/flows', { query: { keyword: b.houseCode } });
+  expect(apiData('按新房号核对全部收支流水', flows)).toMatchObject([{
+    sourceType: 'CHECKOUT_SETTLEMENT', tradeDirection: 'PAYABLE', tradeAmount: '3000.00', isReversed: false,
+  }]);
+  expect(flows.meta?.pagination?.total).toBe(1);
+  expect((await billDetail(ui.api, depositBill.id)).flows).toEqual(depositBill.flows);
 });
 
 // 只取本轮房号下的合同，包含已关合同，不能用“当前有效合同数”代替无新约。

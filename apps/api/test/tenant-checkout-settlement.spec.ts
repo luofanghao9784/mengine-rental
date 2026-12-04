@@ -1093,7 +1093,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     return res;
   }
 
-  async function carriedCheckout(newDeposit: string, received: string, exchangeDate = CHECKOUT_DATE) {
+  async function carriedCheckout(newDeposit: string, received: string, exchangeDate = CHECKOUT_DATE, newRentPrice = '0.00') {
     const source = await vacantExchangeRoom();
     const target = await vacantExchangeRoom();
     const result = await req('POST', '/api/v1/contracts/register-tenant', { token: adminToken, body: {
@@ -1116,7 +1116,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     }
     const parentView = await req('GET', `/api/v1/contracts/${parent}`, { token: adminToken });
     const exchange = await req('POST', `/api/v1/contracts/${parent}/exchange`, { token: adminToken,
-      body: { targetRoomId: target.roomId, mode: 'RE_SIGN', exchangeDate, newRentPrice: '0.00',
+      body: { targetRoomId: target.roomId, mode: 'RE_SIGN', exchangeDate, newRentPrice,
         newDepositMoney: newDeposit, paymentMethodCode: 'monthly', version: previewOf(parentView).version } });
     expect(exchange.status, JSON.stringify(exchange.json.error)).toBe(200);
     const child = previewOf(exchange);
@@ -1205,6 +1205,65 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       .toEqual(['PAYABLE', '3000.00', '0.00', '3000.00']);
     return { f, bill };
   }
+
+  it.each(['单笔', '批量'])('未来正租金与升押补差同单未收：直接确认后%s付清原结算单', async mode => {
+    await setTenantCheckoutGate(false);
+    try {
+      const f = await carriedCheckout('3500.00', '0.00', FUTURE_EXCHANGE_DATE, '3600.00');
+      const first = await reloadCheckoutBill(f.topUp!.id);
+      expect(first).toMatchObject({ contractId: f.id, sourceType: 'CONTRACT_CYCLE', billStatus: 'PENDING', version: 1,
+        billPeriodStart: new Date(FUTURE_EXCHANGE_DATE) });
+      expect([first.receivableAmount, first.realAmount, first.debtAmount].map(toMoneyStr)).toEqual(['4100.00', '0.00', '4100.00']);
+      expect(first.items.map(i => [i.level2Code, toMoneyStr(i.amount), toMoneyStr(i.realAmount)]).sort()).toEqual([
+        ['deposit', '500.00', '0.00'], ['rent', '3600.00', '0.00'],
+      ]);
+      const topUp = first.items.find(i => i.level2Code === 'deposit')!;
+      const originalReceipts = () => tenantPrisma.withTenant(companyId, tx => tx.financeFlowAllocation.findMany({
+        where: { billId: f.deposit.id }, include: { flow: true },
+      }));
+      const receipts = await originalReceipts();
+      expect(receipts.map(r => [r.flow.tradeDirection, r.flow.isReversed, toMoneyStr(r.allocatedAmount)]))
+        .toEqual([['RECEIVABLE', false, '3000.00']]);
+
+      const trial = await f.trial();
+      expect(trial).toMatchObject({ depositHeld: '3000.00', unpaidBillsTotal: '0.00', netRefundOrCollect: '3000.00',
+        settlement: { refundLines: [{ key: 'deposit', amount: '3000.00' }], deductLines: [] } });
+      const confirmed = await f.submit(trial);
+      expect(confirmed.status, JSON.stringify(confirmed.json.error)).toBe(200);
+      expect(previewOf(confirmed)).toMatchObject({ id: f.id, contractStatus: 'SETTLED_CLOSED' });
+      const cancelled = await reloadCheckoutBill(first.id);
+      expect(cancelled).toMatchObject({ billStatus: 'CANCELLED', version: 2 });
+      const bills = await settlementBills(f.id);
+      expect(bills).toHaveLength(1);
+      const [bill] = bills;
+      expect([bill.tradeDirection, ...[bill.receivableAmount, bill.realAmount, bill.debtAmount].map(toMoneyStr)])
+        .toEqual(['PAYABLE', '3000.00', '0.00', '3000.00']);
+      expect((await checkoutLog(f.id)).afterState).toMatchObject({ exchangeConfirmation: {
+        billId: bill.id, amount: '3000.00', transfers: [],
+        topUps: [{ itemId: topUp.id, carried: '0.00', remaining: '0.00', cancellation: {
+          billId: first.id, billCode: first.billCode, itemId: topUp.id, from: 'PENDING', to: 'CANCELLED', version: 2,
+        } }],
+      } });
+
+      if (mode === '单笔') {
+        const paid = await cash(bill, '3000.00');
+        expect(paid.status, JSON.stringify(paid.json.error)).toBe(200);
+      } else {
+        await batchPay(bill.id, randomUUID());
+      }
+      const final = await settlementBills(f.id);
+      expect(final.map(b => [b.id, b.billStatus, ...[b.receivableAmount, b.realAmount, b.debtAmount].map(toMoneyStr)]))
+        .toEqual([[bill.id, 'SETTLED', '3000.00', '3000.00', '0.00']]);
+      const allocations = await tenantPrisma.withTenant(companyId, tx => tx.financeFlowAllocation.findMany({
+        where: { OR: [{ bill: { contractId: f.id } }, { billItemId: { in: first.items.map(i => i.id) } }] },
+        include: { flow: true, billItem: true },
+      }));
+      expect(allocations.map(a => [a.billId, a.billItem.level2Code, a.flow.tradeDirection, a.flow.isReversed,
+        toMoneyStr(a.flow.tradeAmount), toMoneyStr(a.allocatedAmount)]))
+        .toEqual([[bill.id, 'deposit', 'PAYABLE', false, '3000.00', '3000.00']]);
+      expect(await originalReceipts()).toEqual(receipts);
+    } finally { await restoreTenantCheckoutGate(); }
+  });
 
   it.each(['直接确认后单笔付清', '审批通过后批量付清', '同单先付400再批量付2600', '旧格式原单付清'])(
     '未来补差未收：%s', async mode => {
