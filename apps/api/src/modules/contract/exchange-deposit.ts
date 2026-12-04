@@ -18,10 +18,16 @@ const exchangeSchema = z.object({
   version: z.literal(1), sources: z.array(sourceSchema), openedItemId: z.string().nullable(),
   openedAmount: z.string(), contractIds: z.array(z.string()), roomIds: z.array(z.string()),
 });
-type Exchange = z.infer<typeof exchangeSchema>;
+type Exchange = z.infer<typeof exchangeSchema> & { reSignedHere: boolean };
 const confirmationSchema = z.object({
-  billId: z.string().nullable(), direction: z.enum(['PAYABLE', 'RECEIVABLE', 'NONE']), amount: z.string(),
+  billId: z.string().nullable(), direction: z.enum(['PAYABLE', 'RECEIVABLE', 'NONE']), amount: z.string().regex(/^\d+\.\d{2}$/),
   consumedSources: z.array(sourceSchema),
+  topUps: z.array(z.object({
+    itemId: z.string(), carried: z.string(), remaining: z.string(),
+    cancellation: z.object({ billId: z.string(), billCode: z.string(), itemId: z.string(),
+      from: z.literal('PENDING'), to: z.literal('CANCELLED'), version: z.number().int().min(2) }).nullable().optional(),
+  })),
+  transfers: z.array(z.object({ billId: z.string(), carry: z.string(), remaining: z.string() })),
 });
 type Tx = Prisma.TransactionClient;
 const exchangeAction = { entityType: 'ContractTreaty', actionCode: 'CONTRACT_ROOM_EXCHANGED' };
@@ -38,14 +44,14 @@ function isDeposit(item: Pick<FinanceBillItem, 'level1Code' | 'level2Code'>) {
   return item.level1Code === depositCodes.level1Code && item.level2Code === depositCodes.level2Code;
 }
 
-async function readExchange(tx: Tx, c: ContractTreaty) {
+async function readExchange(tx: Tx, c: ContractTreaty): Promise<Exchange | null> {
   if (c.contractNature !== 'ROOM_EXCHANGE' || c.rentType !== 'TENANT_RECEIVABLE') return null;
   const log = await tx.financialAuditLog.findFirst({ where: { companyId: c.companyId, ...exchangeAction, entityId: c.id } });
   const after = record(log?.afterState ?? null);
   if (after.mode === 'ORIGINAL_TERMS') return null;
   const parsed = exchangeSchema.safeParse(after.exchangeDeposit);
   if (!parsed.success) exchangeReview();
-  return parsed.data;
+  return { ...parsed.data, reSignedHere: after.mode === 'RE_SIGN' && after.newContractId === c.id };
 }
 
 export async function assertNoActiveExchange(tx: Tx, c: ContractTreaty) {
@@ -85,8 +91,9 @@ const sourceInclude = { items: true, flowAllocations: { include: { flow: { selec
 } } }, orderBy: { id: 'asc' } } } as const;
 type Bill = Prisma.FinanceBillGetPayload<{ include: typeof sourceInclude }>;
 
-function sourceReceipt(companyId: string, bill: Bill, item: FinanceBillItem): Source {
-  if (bill.deletedAt || bill.isInvalid || bill.billStatus === 'CANCELLED' || bill.sourceType !== 'CONTRACT_CYCLE' ||
+function sourceReceipt(companyId: string, bill: Bill, item: FinanceBillItem, cancelledTopUpId?: string): Source {
+  if (bill.companyId !== companyId || bill.deletedAt || bill.isInvalid ||
+    (bill.billStatus === 'CANCELLED' && item.id !== cancelledTopUpId) || bill.sourceType !== 'CONTRACT_CYCLE' ||
     !bill.contractId || bill.counterpartyType !== 'TENANT' || bill.tradeDirection !== 'RECEIVABLE' ||
     item.companyId !== companyId || item.billId !== bill.id || item.tradeDirection !== 'RECEIVABLE' || !item.amount.gt(0)) exchangeReview();
   const net = billItemAmountsAlreadyNet(bill);
@@ -111,7 +118,8 @@ async function sourceBills(tx: Tx, c: ContractTreaty, prior: Exchange | null) {
   ] }, include: sourceInclude, orderBy: { id: 'asc' } });
 }
 
-async function verifySources(tx: Tx, c: ContractTreaty, prior: Exchange | null, bills: Bill[], requireFull: boolean) {
+async function verifySources(tx: Tx, c: ContractTreaty, prior: Exchange | null, bills: Bill[], requireFull: boolean,
+  cancelledTopUpId?: string) {
   const sources: Source[] = [];
   for (const bill of bills) {
     if (bill.sourceType === 'CHECKOUT_SETTLEMENT') continue;
@@ -128,7 +136,7 @@ async function verifySources(tx: Tx, c: ContractTreaty, prior: Exchange | null, 
           })) exchangeReview();
         } else if (bill.billTerm !== '押金' || bill.items.length !== 1 || sources.length) exchangeReview();
       }
-      const source = sourceReceipt(c.companyId, bill, item);
+      const source = sourceReceipt(c.companyId, bill, item, cancelledTopUpId);
       if ((requireFull || inherited) && !item.realAmount.eq(item.amount)) exchangeReview();
       if (inherited && (inherited.amount !== source.amount || inherited.billId !== bill.id ||
         inherited.contractId !== bill.contractId || JSON.stringify(inherited.receipts) !== JSON.stringify(source.receipts))) exchangeReview();
@@ -215,7 +223,7 @@ export async function assertExchangeItemsMutable(tx: Tx, companyId: string, item
   if (log) exchangeReview();
 }
 
-type ConfirmationBill = Pick<Bill, 'id' | 'companyId' | 'contractId' | 'sourceType' | 'tradeDirection' | 'receivableAmount' | 'debtAmount' | 'realAmount'>;
+type ConfirmationBill = Pick<Bill, 'id' | 'companyId' | 'contractId' | 'sourceType' | 'tradeDirection' | 'tradeDate' | 'receivableAmount' | 'debtAmount' | 'realAmount'>;
 export async function exchangeConfirmation(tx: Tx, bill: ConfirmationBill) {
   if (bill.sourceType !== 'CHECKOUT_SETTLEMENT' || !bill.contractId) return null;
   const log = await tx.financialAuditLog.findFirst({ where: {
@@ -228,17 +236,70 @@ export async function exchangeConfirmation(tx: Tx, bill: ConfirmationBill) {
   return parsed.data;
 }
 
+async function confirmedCancelledTopUp(tx: Tx, c: ContractTreaty, exchange: Exchange, settlement: ConfirmationBill,
+  confirmation: z.infer<typeof confirmationSchema>, bills: Bill[]) {
+  const { openedItemId } = exchange;
+  if (confirmation.topUps.length !== Number(openedItemId !== null)) exchangeReview();
+  if (openedItemId === null) return;
+  const [topUp] = confirmation.topUps;
+  const bill = bills.find(b => b.items.some(i => i.id === openedItemId));
+  if (topUp.itemId !== openedItemId || !bill) exchangeReview();
+  if (bill.billStatus !== 'CANCELLED') {
+    if (topUp.cancellation) exchangeReview();
+    return;
+  }
+
+  const item = bill.items.find(i => i.id === openedItemId)!;
+  const consumed = confirmation.consumedSources.filter(s => s.itemId === item.id);
+  // 账期起日和应收日都是数据库 DATE；与退房同日即已到期。首期回链与主押金原流由 verifySources 核对。
+  if (!exchange.reSignedHere || !exchange.contractIds.includes(c.id) || settlement.tradeDirection !== 'PAYABLE' ||
+      c.contractStatus !== 'SETTLED_CLOSED' || bill.contractId !== c.id ||
+      !c.checkoutAt || c.checkoutAt.getTime() !== settlement.tradeDate.getTime() || c.checkoutAt >= c.contractStart ||
+      (bill.billPeriodStart ?? bill.tradeDate) <= c.checkoutAt) exchangeReview();
+
+  if (consumed.length !== 1 || consumed[0].receipts.length || exchange.openedAmount !== toMoneyStr(item.amount) ||
+      topUp.carried !== '0.00' || !item.arrearsCarryMoney.isZero() || !item.realAmount.isZero() ||
+      !bill.realAmount.isZero() || bill.flowAllocations.length || confirmation.transfers.some(t => t.billId === bill.id)) exchangeReview();
+  // 分摊的单头和明细是两个外键；还须排除明细指向补差、单头却挂在别单的分摊。
+  if (await tx.financeFlowAllocation.findFirst({ where: { companyId: c.companyId, billItemId: item.id },
+    select: { id: true } })) exchangeReview();
+
+  const fact = topUp.cancellation;
+  if (fact !== undefined) {
+    if (!fact || fact.billId !== bill.id || fact.billCode !== bill.billCode || fact.itemId !== item.id ||
+        fact.version !== bill.version || topUp.remaining !== '0.00') exchangeReview();
+  } else {
+    // 旧单开出时是待收 v1；本次取消只能解释一次版本递增。另有账单操作、终止、再换房或转租均转复核。
+    if (bill.version !== 2 || topUp.remaining !== exchange.openedAmount) exchangeReview();
+    const otherAction = await tx.financialAuditLog.findFirst({ where: { companyId: c.companyId, OR: [
+      { entityType: 'FinanceBill', entityId: bill.id },
+      { entityType: 'ContractTreaty', entityId: c.id, actionCode: 'CONTRACT_TERMINATED' },
+      { ...exchangeAction, beforeState: { path: ['oldContractId'], equals: c.id } },
+    ] }, select: { id: true } });
+    if (otherAction || await tx.domainOutboxEvent.findFirst({ where: {
+      companyId: c.companyId, aggregateType: 'ContractTreaty', eventType: 'contract.subleased',
+      payload: { path: ['oldContractId'], equals: c.id },
+    }, select: { id: true } })) exchangeReview();
+  }
+  return item.id;
+}
+
 export async function verifyConfirmedPayment(tx: Tx, bill: ConfirmationBill) {
   const confirmation = await exchangeConfirmation(tx, bill);
   if (!confirmation) return;
   const c = await tx.contractTreaty.findUniqueOrThrow({ where: { id: bill.contractId! } });
   const exchange = await readExchange(tx, c);
-  if (!exchange || confirmation.direction !== bill.tradeDirection || !bill.receivableAmount.eq(confirmation.amount)) exchangeReview();
+  if (!exchange || c.companyId !== bill.companyId || confirmation.direction !== bill.tradeDirection ||
+      !bill.receivableAmount.eq(confirmation.amount)) exchangeReview();
   await assertRefundEvidence(tx, bill.companyId, exchange, bill.id);
-  const sources = await verifySources(tx, c, exchange, await sourceBills(tx, c, exchange), false);
-  for (const consumed of confirmation.consumedSources) {
-    const source = sources.find(s => s.itemId === consumed.itemId);
-    if (!source || source.amount !== consumed.amount || source.billId !== consumed.billId ||
+  const bills = await sourceBills(tx, c, exchange);
+  const cancelledTopUpId = await confirmedCancelledTopUp(tx, c, exchange, bill, confirmation, bills);
+  const sources = await verifySources(tx, c, exchange, bills, false, cancelledTopUpId);
+  if (sources.length !== confirmation.consumedSources.length) exchangeReview();
+  for (const source of sources) {
+    const consumed = confirmation.consumedSources.find(s => s.itemId === source.itemId);
+    if (!consumed || source.contractId !== consumed.contractId || source.amount !== consumed.amount || source.billId !== consumed.billId ||
+        (source.contractId !== c.id && JSON.stringify(consumed.receipts) !== JSON.stringify(source.receipts)) ||
         consumed.receipts.some(r => !source.receipts.some(a => a.id === r.id && a.flowId === r.flowId && a.amount === r.amount))) exchangeReview();
   }
   const allocations = await tx.financeFlowAllocation.findMany({

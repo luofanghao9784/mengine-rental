@@ -205,7 +205,7 @@ interface RoomRow {
   activeContractDeposit?: string | null;
   activePaymentMethod?: string | null;
   activeContractNature?: string | null;
-  activeGiveDays?: number;
+  activeGiveDays?: number | '***';
   totalRentDays?: number;
   earnestAmount?: string | null;
   earnestBillId?: string | null;
