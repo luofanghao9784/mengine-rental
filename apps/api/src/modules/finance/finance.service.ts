@@ -17,7 +17,6 @@ import {
   NEW_CONTRACT_LIFECYCLE_VERSION,
   REDACTED_MONEY,
   redactAggregate,
-  redactMoney,
   redactSettlementCommentNumbers,
   resolveFieldVisible,
   subMoney,
@@ -26,7 +25,6 @@ import {
   toRateStr,
   type FieldRedactionActor,
   type FlowAuditStageName,
-  type FlowStageStatus,
   type QftFinanceBalanceSummary,
 } from '@mengine/domain-rules';
 import {
@@ -114,6 +112,30 @@ const flowListMatchSelect = {
 
 type FinanceFlowListMatch = Prisma.FinanceFlowRecordGetPayload<{ select: typeof flowListMatchSelect }>;
 const flowListOrder = [{ transactionAt: 'desc' }, { id: 'asc' }] satisfies Prisma.FinanceFlowRecordOrderByWithRelationInput[];
+
+type FlowAuditInput = { stage: FlowAuditStageName; decision: 'APPROVED' | 'REJECTED'; comment?: string | null; version: number };
+const auditFlowSelect = {
+  id: true, version: true, auditStatus: true, reviewStatus: true, cashierStatus: true, finalAuditStatus: true,
+  isReversed: true, natureCode: true, allocations: { select: { billId: true } },
+} satisfies Prisma.FinanceFlowRecordSelect;
+type AuditFlow = Prisma.FinanceFlowRecordGetPayload<{ select: typeof auditFlowSelect }>;
+
+async function scopedAuditFlows(tx: Prisma.TransactionClient, tenant: TenantContext, ids: string[], stage: FlowAuditStageName) {
+  const rows = await tx.financeFlowRecord.findMany({
+    where: { AND: [buildFinanceFlowScopeWhere(tenant), { companyId: tenant.companyId, id: { in: ids } }] }, select: auditFlowSelect,
+  });
+  const byId = new Map(rows.map(f => [f.id, f]));
+  if (stage !== 'FINAL_AUDIT' && needsStageFlowScope(tenant) && byId.size < ids.length) {
+    const verified = await visibleStageFlowIds(tx, tenant, ids.filter(id => !byId.has(id)));
+    if (verified.size) {
+      const payments = await tx.financeFlowRecord.findMany({
+        where: { companyId: tenant.companyId, id: { in: [...verified] } }, select: auditFlowSelect,
+      });
+      for (const f of payments) byId.set(f.id, f);
+    }
+  }
+  return byId;
+}
 
 function needsStageFlowScope(tenant: TenantContext) {
   return !isUnrestrictedScope(tenant) && (tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP' ||
@@ -2196,33 +2218,33 @@ export class FinanceService {
     let advancedCount = 0;
     const errors: Array<{ flowId: string; message: string }> = [];
 
-    for (const flowId of input.flowIds) {
-      try {
-        const flowRow = await this.prisma.withTenant(tenant.companyId, async (tx) => {
-          const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
-          return tx.financeFlowRecord.findFirst({
-            where: { AND: [flowScopeWhere, { id: flowId }] },
-            select: { version: true, auditStatus: true, reviewStatus: true, cashierStatus: true, isReversed: true, natureCode: true },
-          });
-        });
-        if (!flowRow || flowRow.isReversed || flowRow.natureCode === 'REVERSAL') continue;
-
-        const mayAdvance =
-          (input.targetStage === 'AUDIT' && flowRow.auditStatus === 'PENDING') ||
-          (input.targetStage === 'REVIEW' && flowRow.reviewStatus === 'PENDING') ||
-          (input.targetStage === 'CASHIER' && flowRow.cashierStatus === 'PENDING');
-
-        if (!mayAdvance) continue;
-
-        await this.transitionFlowAuditStage(tenant, flowId, {
-          stage: input.targetStage,
-          decision: input.decision,
-          version: flowRow.version,
-        });
-        advancedCount += 1;
-      } catch (err) {
-        errors.push({ flowId, message: err instanceof Error ? err.message : 'Unknown error' });
-      }
+    // PostgreSQL 返回小写 UUID；用同一格式查权、去重，错误仍带回请求中的 ID。
+    const requestedIds = new Map(input.flowIds.map(id => [id.toLowerCase(), id]));
+    const ids = [...requestedIds.keys()];
+    const statusKey = { AUDIT: 'auditStatus', REVIEW: 'reviewStatus', CASHIER: 'cashierStatus' } as const;
+    // 写事务按小批核证；资格与版本来自同一快照，不把可见 ID 带入下一事务。
+    const batchSize = 20;
+    for (let start = 0; start < ids.length; start += batchSize) {
+      const batch = ids.slice(start, start + batchSize);
+      advancedCount += await this.prisma.withTenant(tenant.companyId, async tx => {
+        const flows = await scopedAuditFlows(tx, tenant, batch, input.targetStage);
+        let count = 0;
+        for (const flowId of batch) {
+          const flow = flows.get(flowId);
+          if (!flow || flow.isReversed || flow.natureCode === 'REVERSAL' || flow[statusKey[input.targetStage]] !== 'PENDING') continue;
+          await tx.$executeRaw`SAVEPOINT audit_item`;
+          try {
+            await this.advanceFlowAudit(tx, tenant, flow, { stage: input.targetStage, decision: input.decision, version: flow.version });
+            count++;
+          } catch (err) {
+            // 审计 INSERT 也可能失败，必须先撤销本项 UPDATE 并恢复事务可用状态。
+            await tx.$executeRaw`ROLLBACK TO SAVEPOINT audit_item`;
+            errors.push({ flowId: requestedIds.get(flowId)!, message: err instanceof Error ? err.message : 'Unknown error' });
+          }
+          await tx.$executeRaw`RELEASE SAVEPOINT audit_item`;
+        }
+        return count;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     }
 
     return { advancedCount, errors };
@@ -2282,26 +2304,34 @@ export class FinanceService {
           const base = this.serializeFlow(f, tenant, actor);
           const remarkBill = remarkBills.get(f.id);
           const bill = remarkBill && billById.get(remarkBill.id);
-          const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
-          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, f, remarkBill);
           return {
-            ...base,
+            ...this.redactFlowAmounts(base, actor, tenant, f, remarkBill),
             linkedBills: bill && bill.storeId === f.storeId ? [{ billId: bill.id, billCode: bill.billCode }] : base.linkedBills,
-            remark: !remarkAmountVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
-            itemDetails: base.itemDetails.map((item) => ({
-              ...item,
-              allocatedAmount: amountVisible ? item.allocatedAmount : redactMoney(item.allocatedAmount, false)!,
-              remark: !remarkAmountVisible && item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
-            })),
-            tradeAmount: redactMoney(base.tradeAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
-            companyServiceFee: redactMoney(base.companyServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
-            tenantServiceFee: redactMoney(base.tenantServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
-            payeeServiceFee: redactMoney(base.payeeServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
           };
         }),
         total,
       };
     }, filters.keyword || needsStageFlowScope(tenant) ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
+  }
+
+  private redactFlowAmounts(
+    base: ReturnType<FinanceService['serializeFlow']>, actor: FieldRedactionActor, tenant: TenantContext,
+    flow: { tradeDirection: string; allocations: { bill: FinanceBillRedactionShape }[] }, remarkBill?: FinanceBillRedactionShape,
+  ) {
+    const amountVisible = this.resolveFinanceFlowAmountVisible(actor, flow);
+    const remarkVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, flow, remarkBill);
+    return {
+      ...base,
+      remark: !remarkVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
+      itemDetails: base.itemDetails.map(item => ({
+        ...item, allocatedAmount: redactBillAmount(item.allocatedAmount, amountVisible),
+        remark: !remarkVisible && item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
+      })),
+      tradeAmount: redactBillAmount(base.tradeAmount, amountVisible),
+      companyServiceFee: redactBillAmount(base.companyServiceFee, amountVisible),
+      tenantServiceFee: redactBillAmount(base.tenantServiceFee, amountVisible),
+      payeeServiceFee: redactBillAmount(base.payeeServiceFee, amountVisible),
+    };
   }
 
   async updateBill(
@@ -2554,79 +2584,77 @@ export class FinanceService {
   async transitionFlowAuditStage(
     tenant: TenantContext,
     flowId: string,
-    input: { stage: FlowAuditStageName; decision: 'APPROVED' | 'REJECTED'; comment?: string | null; version: number },
+    input: FlowAuditInput,
   ) {
     this.assertFlowStagePermission(tenant, input.stage);
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
-      const flow = await tx.financeFlowRecord.findFirst({
-        where: { AND: [flowScopeWhere, { id: flowId }] },
-        include: { allocations: { select: { billId: true } } },
-      });
+      const id = flowId.toLowerCase();
+      const flow = (await scopedAuditFlows(tx, tenant, [id], input.stage)).get(id);
       if (!flow) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
       }
-      if (flow.version !== input.version) {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Flow version mismatch');
-      }
-
-      let nextState;
-      try {
-        nextState = evaluateFlowAuditTransition(
-          {
-            auditStatus: flow.auditStatus as FlowStageStatus,
-            reviewStatus: flow.reviewStatus as FlowStageStatus,
-            cashierStatus: flow.cashierStatus as FlowStageStatus,
-            finalAuditStatus: flow.finalAuditStatus as FlowStageStatus,
-          },
-          input.stage,
-          input.decision,
-        );
-      } catch (err) {
-        throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, (err as Error).message);
-      }
-
-      if (input.stage === 'CASHIER' && input.decision === 'APPROVED') {
-        nextState = applyQftCashierAutoFinalSkip(nextState);
-      }
-
-      const now = new Date();
-      const updated = await tx.financeFlowRecord.update({
-        where: { id: flow.id },
-        data: {
-          ...nextState,
-          ...(input.stage === 'AUDIT' ? { auditorMemberId: tenant.memberId, auditedAt: now } : {}),
-          ...(input.stage === 'REVIEW' ? { reviewerMemberId: tenant.memberId, reviewedAt: now } : {}),
-          ...(input.stage === 'CASHIER' ? { cashierMemberId: tenant.memberId, cashierConfirmedAt: now } : {}),
-          ...(input.stage === 'FINAL_AUDIT' ? { finalAuditorMemberId: tenant.memberId, finalAuditedAt: now } : {}),
-          version: { increment: 1 },
-        },
-      });
-
-      if (input.stage === 'FINAL_AUDIT') {
-        const billIds = Array.from(new Set(flow.allocations.map((a) => a.billId)));
-        if (billIds.length > 0) {
-          await tx.financeBill.updateMany({
-            where: { id: { in: billIds } },
-            data: { flowAuditStatus: input.decision },
-          });
+      const updated = await this.advanceFlowAudit(tx, tenant, flow, input);
+      if (!flow.allocations.length && updated.tradeDirection === 'PAYABLE' && updated.natureCode === 'NORMAL') {
+        const payment = { ...updated, allocations: [] };
+        const remarkBill = (await stageRemarkBillsByFlow(tx, tenant.companyId, [payment])).get(flow.id);
+        if (remarkBill) {
+          const actor = await loadFinanceRedactionActor(tx, tenant);
+          return this.redactFlowAmounts(this.serializeFlow(payment, tenant, actor), actor, tenant, payment, remarkBill);
         }
       }
-
-      await appendAuditLog(tx, {
-        companyId: tenant.companyId,
-        entityType: 'FinanceFlowRecord',
-        entityId: flow.id,
-        actionCode: `FLOW_${input.stage}_${input.decision}`,
-        actorMemberId: tenant.memberId,
-        requestId: tenant.requestId,
-        afterState: { ...nextState, comment: input.comment },
-      });
-
       const remark = await this.redactStoredFlowRemark(tx, tenant, updated);
       return this.serializeFlow({ ...updated, remark }, tenant);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  }
+
+  private async advanceFlowAudit(tx: Prisma.TransactionClient, tenant: TenantContext, flow: AuditFlow, input: FlowAuditInput) {
+    if (flow.version !== input.version) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Flow version mismatch');
+    }
+
+    const { auditStatus, reviewStatus, cashierStatus, finalAuditStatus } = flow;
+    let nextState;
+    try {
+      nextState = evaluateFlowAuditTransition({ auditStatus, reviewStatus, cashierStatus, finalAuditStatus }, input.stage, input.decision);
+    } catch (err) {
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, (err as Error).message);
+    }
+    if (input.stage === 'CASHIER' && input.decision === 'APPROVED') {
+      nextState = applyQftCashierAutoFinalSkip(nextState);
+    }
+
+    const now = new Date();
+    const updated = await tx.financeFlowRecord.update({
+      where: { id: flow.id, version: input.version },
+      data: {
+        ...nextState,
+        ...(input.stage === 'AUDIT' ? { auditorMemberId: tenant.memberId, auditedAt: now } : {}),
+        ...(input.stage === 'REVIEW' ? { reviewerMemberId: tenant.memberId, reviewedAt: now } : {}),
+        ...(input.stage === 'CASHIER' ? { cashierMemberId: tenant.memberId, cashierConfirmedAt: now } : {}),
+        ...(input.stage === 'FINAL_AUDIT' ? { finalAuditorMemberId: tenant.memberId, finalAuditedAt: now } : {}),
+        version: { increment: 1 },
+      },
     });
+
+    if (input.stage === 'FINAL_AUDIT' && flow.allocations.length) {
+      const billIds = [...new Set(flow.allocations.map(a => a.billId))];
+      await tx.financeBill.updateMany({
+        where: { id: { in: billIds } },
+        data: { flowAuditStatus: input.decision },
+      });
+    }
+
+    await appendAuditLog(tx, {
+      companyId: tenant.companyId,
+      entityType: 'FinanceFlowRecord',
+      entityId: flow.id,
+      actionCode: `FLOW_${input.stage}_${input.decision}`,
+      actorMemberId: tenant.memberId,
+      requestId: tenant.requestId,
+      afterState: { ...nextState, comment: input.comment },
+    });
+    return updated;
   }
 
   async reverseFlow(
