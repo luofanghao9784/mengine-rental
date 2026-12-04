@@ -4849,9 +4849,8 @@ export class ContractService {
           }).stages.map(tenantRentStageForBilling);
       const ordinary = !isOriginal && oldC.rentType === 'TENANT_RECEIVABLE';
       if (ordinary) await lockExchangeBills(tx, oldC);
-      const changedBills = await reconcileExchangeCycleBills(tx, tenant, oldC, input.exchangeDate, stages);
+      const { changedBills, retainedMixedBillIds } = await reconcileExchangeCycleBills(tx, tenant, oldC, input.exchangeDate, stages, ordinary);
       if (ordinary && oldC.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION && oldC.depositMoney.gt(0)) exchangeReview();
-      const retainedMixedBillIds = new Set(changedBills.filter(({ after }) => after.billStatus === 'PENDING').map(({ after }) => after.id));
       const exchange = ordinary ? await prepareExchange(tx, oldC, effDeposit, targetRoom.id, retainedMixedBillIds) : null;
 
       await tx.contractTreaty.update({
