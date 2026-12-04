@@ -169,8 +169,12 @@ describe('租客合同计费条款详情与保存', () => {
     { label: '所选期限不符，回落到仍匹配的库中期限',
       body: { ...newDates, leaseStarttime: '2026-11-29', selectedLeaseTerm: derived },
       expected: original },
-  ])('月末合同：$label', async ({ body, expected }) => {
-    const { service, id } = contractFixture({ lease });
+    { label: 'R2-3 一天合同改成一个月',
+      initial: { start: '2027-01-15', end: '2027-01-15', term: { limitYear: 0, limitMonth: 0, limitDay: 1 } },
+      body: { leaseStarttime: '2027-01-15', leaseEndtime: '2027-02-14', selectedLeaseTerm: { limitYear: 0, limitMonth: 1, limitDay: 0 } },
+      expected: { limitYear: 0, limitMonth: 1, limitDay: 0 } },
+  ])('月末合同：$label', async ({ body, expected, initial }) => {
+    const { service, id } = contractFixture({ lease: initial ?? lease });
     const expectedDetail = { version: 2, contractStart: body.leaseStarttime, contractEnd: body.leaseEndtime, contractExtrasJson: expected };
     await expect(service.updateTenantContract(tenant, id, { version: 1, mode: 'UPDATE', ...body })).resolves.toMatchObject(expectedDetail);
     await expect(service.getContractDetail(tenant, id)).resolves.toMatchObject(expectedDetail);

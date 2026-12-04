@@ -231,3 +231,35 @@ it.each(['连续改起日', '停在 11-29 保存并重开'])('手填止日登记
   await expectDates(start, end, term);
   await saveStart(start, step === '连续改起日');
 });
+
+it('两端回到打开值，再改起日按已存的两个月三十天保存', async () => {
+  const room = await createVacantHousing(api, '307恢复', { start: '2026-11-01', end: '2027-02-28', roomNumberSuffix: '房' });
+  const id = await register(room, newStart, end);
+  const path = `/api/v1/contracts/${id}`;
+  const getDetail = async () => apiData('独立读取恢复期限合同', await api.get<ContractDetail>(path));
+  const original = await getDetail();
+  const saved = { limitYear: 0, limitMonth: 2, limitDay: 30 };
+  expect(original.contractExtrasJson).toMatchObject(saved);
+  await openEditor(room.roomId, '修改租客', newStart, end, saved);
+  await browser.fill(await field(browser, form, '* 起租日期'), '2026-11-28');
+  await expectDates('2026-11-28', '2027-02-26', saved);
+  await browser.fill(await field(browser, form, '* 到期日期'), end);
+  await expectDates('2026-11-28', end, term);
+  await browser.fill(await field(browser, form, '* 起租日期'), newStart);
+  await expectDates(newStart, end, saved);
+  await browser.fill(await field(browser, form, '* 起租日期'), start);
+  const finalEnd = '2027-02-28';
+  await expectDates(start, finalEnd, saved);
+  const cursor = network.mark();
+  await clickText(browser, `${form} footer`, '保存');
+  const call = await network.next(cursor, 'tenant', '恢复快照后改起日', (req) => req.method === 'PUT' && req.path === `${path}/tenant`);
+  expect(call.status).toBe(200);
+  const expected = { mode: 'UPDATE', version: original.version, leaseStarttime: start, leaseEndtime: finalEnd };
+  const body = call.body as Record<string, unknown>;
+  expect(Object.keys(body).sort()).toEqual(Object.keys(expected).sort());
+  for (const [key, value] of Object.entries(expected)) expect(body[key]).toEqual(value);
+  for (const detail of [await network.data<ContractDetail>(call), await getDetail()]) {
+    expect([detail.id, detail.version, detail.contractStart, detail.contractEnd]).toEqual([id, original.version + 1, start, finalEnd]);
+    expect(detail.contractExtrasJson).toMatchObject(saved);
+  }
+});

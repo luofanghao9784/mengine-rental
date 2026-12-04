@@ -13,6 +13,18 @@ function addMonthsClampedUtc(date: Date, months: number): Date {
   return new Date(Date.UTC(year, month, Math.min(date.getUTCDate(), lastDay)));
 }
 
+function inclusiveEndTime(start: Date, { limitYear, limitMonth, limitDay }: TenantLeaseTerm): number {
+  return addMonthsClampedUtc(start, limitYear * 12 + limitMonth).getTime() + (limitDay - 1) * DAY_MS;
+}
+
+function endForInput(start: string, term: TenantLeaseTerm): string {
+  const date = parseLeaseDate(start);
+  // 全零只是逐格填写的中间态：与 calculateEndDateByTerm 一致，止日显示起日。
+  if (!date || (term.limitYear === 0 && term.limitMonth === 0 && term.limitDay === 0)) return start;
+  const end = new Date(inclusiveEndTime(date, term));
+  return Number.isFinite(end.getTime()) ? end.toISOString().slice(0, 10) : '';
+}
+
 export function deriveLeaseTermFromDates(startIso: string, endIso: string): TenantLeaseTerm {
   const start = parseLeaseDate(startIso);
   const end = parseLeaseDate(endIso);
@@ -49,28 +61,113 @@ export function matchSavedLeaseTerm(
   });
   if (!parts.every((value) => Number.isSafeInteger(value) && value >= 0)) return null;
   const [limitYear, limitMonth, limitDay] = parts;
-  const anchor = addMonthsClampedUtc(start, limitYear * 12 + limitMonth);
-  return anchor.getTime() + (limitDay - 1) * DAY_MS === end.getTime()
-    ? { limitYear, limitMonth, limitDay } : null;
+  const term = { limitYear, limitMonth, limitDay };
+  return inclusiveEndTime(start, term) === end.getTime() ? term : null;
 }
 
-/** 最终日期先验本次明确选择，再验已核实的库中快照，否则反推。
- * 未改选时，普通改起日保留正算三格，只有止日发生变化才需尝试恢复快照。 */
-export function resolveEditedLeaseTerm({ start, end, saved, selected, forward }: {
+/** 给定权威起止日，只解释三格，不改写止日：吻合的选择 → 已核实快照 → 反推。 */
+export function resolveSavedLeaseTerm({ start, end, saved, selected }: {
   start: string;
   end: string;
   saved?: TenantLeaseTerm | null;
   selected?: unknown;
-  forward?: { term: TenantLeaseTerm; previousEnd?: string };
-}): { term: TenantLeaseTerm; source: 'selected' | 'saved' | 'forward' | 'derived' } {
+}): { term: TenantLeaseTerm; source: 'selected' | 'saved' | 'derived' } {
   const selection = matchSavedLeaseTerm(selected, start, end);
   if (selection) return { term: selection, source: 'selected' };
-  if (!selected && forward && forward.previousEnd === end) return { term: forward.term, source: 'forward' };
   const snapshot = matchSavedLeaseTerm(saved, start, end);
   if (snapshot) return { term: snapshot, source: 'saved' };
-  // 正在逐格填期限（无 previousEnd）或暂时清空起日时保留输入，不作为吻合的选择提交。
-  if (forward && (!selected || forward.previousEnd === undefined || !start)) {
-    return { term: forward.term, source: 'forward' };
-  }
   return { term: deriveLeaseTermFromDates(start, end), source: 'derived' };
+}
+
+type OpeningDates = { start: string; end?: string; extras?: unknown };
+interface LeaseTermEditState {
+  initialStart: string;
+  initialEnd: string;
+  saved: TenantLeaseTerm | null;
+  start: string;
+  end: string;
+  term: TenantLeaseTerm;
+  source: 'saved' | 'selected' | 'derived' | 'linked';
+  selected: TenantLeaseTerm | null;
+  landlordEnd: string | null; // null：未对齐；空串：已勾选，预检还没有返回日期。
+}
+
+export function openLeaseTermEdit({ start, end, extras }: OpeningDates): LeaseTermEditState {
+  // 登记没有原合同；修改/完善的不可见端由调用方传空串，不能补填。
+  const initialTerm = { limitYear: 1, limitMonth: 0, limitDay: 0 };
+  const initialEnd = end ?? endForInput(start, initialTerm);
+  const saved = matchSavedLeaseTerm(extras, start, initialEnd);
+  return {
+    initialStart: start, initialEnd, saved, start, end: initialEnd, selected: null, landlordEnd: null,
+    term: end === undefined ? initialTerm : saved ?? deriveLeaseTermFromDates(start, end),
+    source: end === undefined ? 'linked' : saved ? 'saved' : 'derived',
+  };
+}
+
+export type LeaseTermEditEvent =
+  | ({ type: 'open' } & OpeningDates)
+  | { type: 'setTerm'; parts: Partial<TenantLeaseTerm> }
+  | { type: 'setStart'; start: string }
+  | { type: 'setEnd'; end: string }
+  | { type: 'landlordEndChanged'; landlordEnd: string }
+  | { type: 'alignLandlord'; landlordEnd: string | null };
+
+function termAtDates(state: LeaseTermEditState, start: string, end: string): LeaseTermEditState {
+  return { ...state, start, end, ...resolveSavedLeaseTerm({ start, end, saved: state.saved, selected: state.selected }) };
+}
+
+function keepAlignment(landlordEnd: string | null, end: string) {
+  return !landlordEnd || landlordEnd === end ? landlordEnd : null;
+}
+
+export function reduceLeaseTermEdit(state: LeaseTermEditState, event: LeaseTermEditEvent): LeaseTermEditState {
+  const canLink = Boolean(state.initialStart && state.initialEnd);
+  switch (event.type) {
+    case 'open':
+      return openLeaseTermEdit(event);
+    case 'setTerm': {
+      const term = { ...state.term, ...event.parts };
+      const end = endForInput(state.start, term);
+      return { ...state, term, end, selected: term, source: 'selected', landlordEnd: keepAlignment(state.landlordEnd, end) };
+    }
+    case 'setEnd': {
+      const next = { ...state, end: event.end, landlordEnd: keepAlignment(state.landlordEnd, event.end) };
+      return canLink ? termAtDates(next, next.start, next.end) : next;
+    }
+    case 'landlordEndChanged':
+    case 'alignLandlord': {
+      if (event.type === 'landlordEndChanged' && state.landlordEnd === null) return state;
+      const next = { ...state, landlordEnd: event.landlordEnd };
+      return canLink && event.landlordEnd && state.start && event.landlordEnd >= state.start
+        ? termAtDates(next, state.start, event.landlordEnd) : next;
+    }
+    case 'setStart': {
+      const { start } = event;
+      if (!canLink) return { ...state, start };
+      if (state.landlordEnd && start && state.landlordEnd >= start) return termAtDates(state, start, state.landlordEnd);
+      // 普通改起日只用、且保留当前三格。两端回到打开值才恢复快照（吻合的明确输入优先）。
+      const end = endForInput(start, state.term);
+      if (state.saved && start === state.initialStart && end === state.initialEnd) return termAtDates(state, start, end);
+      return { ...state, start, end, source: 'linked' };
+    }
+  }
+}
+
+function sameTerm(left: TenantLeaseTerm, right: TenantLeaseTerm | null): boolean {
+  return right !== null && left.limitYear === right.limitYear &&
+    left.limitMonth === right.limitMonth && left.limitDay === right.limitDay;
+}
+
+export function leaseTermDatePatch(state: LeaseTermEditState) {
+  const { initialStart, initialEnd, start, end, saved, term, selected } = state;
+  const patch: { leaseStarttime?: string; leaseEndtime?: string; selectedLeaseTerm?: TenantLeaseTerm } = {};
+  if (initialStart && start && start !== initialStart) patch.leaseStarttime = start;
+  if (initialEnd && end && end !== initialEnd) patch.leaseEndtime = end;
+  // 日期未变不能单写期限；受限端也不能随选择重传。
+  if ((!patch.leaseStarttime && !patch.leaseEndtime) || !initialStart || !initialEnd) return patch;
+  const fallback = resolveSavedLeaseTerm({ start, end, saved });
+  if ((sameTerm(term, selected) || !sameTerm(term, fallback.term)) && matchSavedLeaseTerm(term, start, end)) {
+    return { leaseStarttime: start, leaseEndtime: end, selectedLeaseTerm: term };
+  }
+  return patch;
 }

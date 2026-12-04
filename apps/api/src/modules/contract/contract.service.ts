@@ -16,7 +16,7 @@ import {
   addMoney,
   alignLandlordEndDate,
   matchSavedLeaseTerm,
-  resolveEditedLeaseTerm,
+  resolveSavedLeaseTerm,
   automaticallySignedContract,
   buildRoomDataScopeWhere,
   calculateCheckoutPreview,
@@ -2828,7 +2828,7 @@ export class ContractService {
       const prevExtras = (existing.contractExtrasJson ?? {}) as Record<string, unknown>;
       const nextExtras: Record<string, unknown> = { ...prevExtras };
       if (resolvedStart !== originalStart || resolvedEnd !== originalEnd) {
-        const resolved = resolveEditedLeaseTerm({
+        const resolved = resolveSavedLeaseTerm({
           start: resolvedStart, end: resolvedEnd,
           saved: matchSavedLeaseTerm(prevExtras, originalStart, originalEnd),
           // 只有两端日期都经过核心字段校验，才接收随日期提交的选择。

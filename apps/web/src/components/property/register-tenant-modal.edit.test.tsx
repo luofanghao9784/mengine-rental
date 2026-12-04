@@ -251,7 +251,7 @@ describe('修改／完善租客弹窗', () => {
     expectTerm(2, 29);
   });
 
-  it('选 6月 后手改日期，两组期限都不符时反推；止日再改回仍恢复 6月', async () => {
+  it('选 6月 后手改止日，普通改起日保留一个月；手填吻合时仍恢复 6月', async () => {
     vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
     renderModal('edit', threeMonths);
     act(() => button('6月').click());
@@ -259,11 +259,74 @@ describe('修改／完善租客弹窗', () => {
     setNativeValue(end(), '2026-12-29');
     expectEndAndTerm('2026-12-29', 0, 1, 0);
     setNativeValue(start(), '2027-01-31');
-    expectEndAndTerm('2027-02-27', 0, 0, 28);
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
     setNativeValue(end(), '2027-07-30');
     expectEndAndTerm('2027-07-30', 0, 6, 0);
     await save({ mode: 'UPDATE', leaseStarttime: '2027-01-31', leaseEndtime: '2027-07-30',
       selectedLeaseTerm: { limitYear: 0, limitMonth: 6, limitDay: 0 } });
+  });
+
+  it.each([
+    ['R2-1', '2027-01-28', '2027-04-27', '3月', 3, '2027-04-27', '2027-02-27', '2027-01-29'],
+    ['R2-2', '2026-11-30', '2027-02-27', '6月', 6, '2027-05-29', '2026-12-29', '2027-01-31'],
+  ] as const)('%s 点预设再手填止日，起日往返后只提交手填止日', async (_label, from, to, preset, months, presetEnd, manualEnd, nextStart) => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', { ...threeMonths, contractStart: from, contractEnd: to });
+    expectEndAndTerm(to, 0, 3, 0);
+    act(() => button(preset).click());
+    expectEndAndTerm(presetEnd, 0, months, 0);
+    setNativeValue(end(), manualEnd);
+    expectEndAndTerm(manualEnd, 0, 1, 0);
+    setNativeValue(start(), nextStart);
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
+    setNativeValue(start(), from);
+    expectEndAndTerm(manualEnd, 0, 1, 0);
+    await save({ mode: 'UPDATE', leaseEndtime: manualEnd });
+  });
+
+  it('R2-3 一天合同先清天再填月，保存重开一个月', async () => {
+    const oneMonth = { limitYear: 0, limitMonth: 1, limitDay: 0 };
+    const contractStart = '2027-01-15';
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...contractDetail, contractStart, contractEnd: '2027-02-14',
+      contractExtrasJson: oneMonth, version: 2 }));
+    renderModal('edit', { contractStart, contractEnd: contractStart, contractExtrasJson: { limitYear: 0, limitMonth: 0, limitDay: 1 } });
+    expectEndAndTerm(contractStart, 0, 0, 1);
+    setNativeValue(termFields()[2], '0');
+    expectEndAndTerm(contractStart, 0, 0, 0);
+    setNativeValue(termFields()[1], '1');
+    expectEndAndTerm('2027-02-14', 0, 1, 0);
+    await save({ mode: 'UPDATE', leaseStarttime: contractStart, leaseEndtime: '2027-02-14', selectedLeaseTerm: oneMonth });
+    renderModal('edit');
+    expectEndAndTerm('2027-02-14', 0, 1, 0);
+  });
+
+  it.each(['原样保存', '再改起日'] as const)('R2-4 两端往返恢复已存期限：%s', async (action) => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', { ...threeMonths, contractStart: '2026-11-29', contractExtrasJson: { limitYear: 0, limitMonth: 2, limitDay: 30 } });
+    expectEndAndTerm('2027-02-27', 0, 2, 30);
+    setNativeValue(start(), '2026-11-28');
+    expectEndAndTerm('2027-02-26', 0, 2, 30);
+    setNativeValue(end(), '2027-02-27');
+    expectEndAndTerm('2027-02-27', 0, 3, 0);
+    setNativeValue(start(), '2026-11-29');
+    expectEndAndTerm('2027-02-27', 0, 2, 30);
+    if (action === '原样保存') {
+      await save({ mode: 'UPDATE' });
+    } else {
+      setNativeValue(start(), '2026-11-30');
+      expectEndAndTerm('2027-02-28', 0, 2, 30);
+      await save({ mode: 'UPDATE', leaseStarttime: '2026-11-30', leaseEndtime: '2027-02-28' });
+    }
+  });
+
+  it('#360 只手填止日再改起日，提交界面保留的一个月', async () => {
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', { ...threeMonths, contractStart: '2027-01-28', contractEnd: '2027-04-27' });
+    setNativeValue(end(), '2027-02-27');
+    setNativeValue(start(), '2027-01-29');
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
+    await save({ mode: 'UPDATE', leaseStarttime: '2027-01-29', leaseEndtime: '2027-02-27',
+      selectedLeaseTerm: { limitYear: 0, limitMonth: 1, limitDay: 0 } });
   });
 
   it('先改起日，再手改止日往返，恢复原起日后 PUT 只有模式和版本', async () => {
@@ -384,7 +447,7 @@ describe('修改／完善租客弹窗', () => {
       expectTerm(3, 0);
     }
     await save({ mode: 'UPDATE', leaseStarttime: '2026-11-30', leaseEndtime: '2027-02-27',
-      ...(choice === '手填止日' ? {} : { selectedLeaseTerm: threeMonths.contractExtrasJson }) });
+      selectedLeaseTerm: threeMonths.contractExtrasJson });
   });
 
   it.each([
