@@ -1257,6 +1257,9 @@ export class PropertyService {
               where: { id: { in: activeContractIds } },
               select: {
                 id: true,
+                businessType: true,
+                creatorMemberId: true,
+                housekeeperMemberId: true,
                 counterpartyNameSnapshot: true,
                 counterpartyPhoneMasked: true,
                 contractStart: true,
@@ -1376,7 +1379,16 @@ export class PropertyService {
           const canSeeLeaseEnd =
             proj._fieldPermissions.viewLeaseEndtime &&
             canAccessCoreField(tenant, coreCtx, r.businessType, 'TENANT', 'endDate', selfMatch);
-          const canSeeGiveDays = proj._fieldPermissions.viewGiveDays;
+          // 缴费方式和赠送天数属于租客合同，本人豁免只认这份合同的归属。
+          const contractSelfMatch = {
+            isCreator: ac?.creatorMemberId === tenant.memberId,
+            isSalesman: ac?.salesmanMemberId === tenant.memberId,
+            isButler: ac?.housekeeperMemberId === tenant.memberId,
+          };
+          const canSeePaymentMethod = ac &&
+            canAccessCoreField(tenant, coreCtx, ac.businessType, 'TENANT', 'paymentMethod', contractSelfMatch);
+          const canSeeGiveDays = ac && proj._fieldPermissions.viewGiveDays &&
+            canAccessCoreField(tenant, coreCtx, ac.businessType, 'TENANT', 'bonusDays', contractSelfMatch);
           const canSeeEarnest = proj._fieldPermissions.viewTenantsDepositMoney && canCoreDeposit;
 
           const effectiveFloorPrice = canCoreFloor ? proj.ownerFloorPrice : null;
@@ -1490,7 +1502,7 @@ export class PropertyService {
               proj._fieldPermissions.viewTenantsDepositMoney && canCoreDeposit && ac?.depositMoney
                 ? toMoneyStr(ac.depositMoney)
                 : null,
-            activePaymentMethod: ac?.paymentMethodCode ?? null,
+            activePaymentMethod: canSeePaymentMethod ? ac.paymentMethodCode : null,
             activeContractNature: ac
               ? canSeeContractNature
                 ? ac.contractNature === 'RENEWAL'

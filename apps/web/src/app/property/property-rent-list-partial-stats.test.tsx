@@ -10,6 +10,7 @@ import type { ClassicSplitView } from '@/components/property/classic-split-view'
 const roomQueries = vi.hoisted(() => ({
   rooms: [] as unknown[],
   feeSubjects: [] as unknown[],
+  views: [],
   invalidateQueries: vi.fn(async () => undefined),
 }));
 
@@ -82,7 +83,7 @@ vi.mock('@tanstack/react-query', () => {
         return { ...emptyQuery, data: roomQueries.feeSubjects };
       }
       if (key === 'views') {
-        return { ...emptyQuery, data: [] };
+        return { ...emptyQuery, data: roomQueries.views };
       }
       return emptyQuery;
     },
@@ -118,6 +119,66 @@ describe('租赁列表页面对部分统计响应的容错（9.6 复审 #3）', 
     expect(html).toContain('可租');
     expect(html).toContain('已定');
     expect(html).toContain('冻结');
+  });
+});
+
+describe('房态列表字段权限（#280）', () => {
+  it('勾选缴费方式和赠送天数后，受限行不显示原值，有权行正常显示', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const rooms = ['受限', '有权', '授权零天'].map((label) => ({
+      id: `测试-勿用-房间-${label}`, housingId: `测试-勿用-房源-${label}`, businessType: 'WHOLE',
+      houseCode: `测试-勿用-编号-${label}`, roomNumber: `测试-勿用-${label}`,
+      leaseState: 'LEASED', pricingAmount: '3000.00', availableActions: [],
+      activeContractId: `测试-勿用-合同-${label}`, _fieldPermissions: { viewGiveDays: true },
+      activePaymentMethod: label === '授权零天' ? '3' : 'quarterly', activeGiveDays: label === '授权零天' ? 0 : 7,
+    }));
+    roomQueries.rooms = rooms;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<ExclusiveHouseRentPage />));
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="列显示设置"]')!.click());
+      const dialog = host.querySelector('[data-testid="qft-column-settings"]')!;
+      const labels = ['缴费方式', '赠送天数'];
+      for (const label of labels) {
+        const box = dialog.querySelector<HTMLInputElement>(`input[aria-label="显示 ${label}"]`)!;
+        expect(box.checked).toBe(false);
+        await act(async () => box.click());
+        expect(box.checked).toBe(true);
+      }
+      const save = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === '保存')!;
+      await act(async () => save.click());
+      expect(host.contains(dialog)).toBe(false);
+
+      function cellsFor(room: (typeof rooms)[number]) {
+        const row = host.querySelector(`input[aria-label="选择 ${room.houseCode}-${room.roomNumber}"]`)?.closest('tr');
+        expect(row).toBeTruthy();
+        const headers = Array.from(row!.closest('table')!.querySelectorAll('thead th'), (th) => th.textContent);
+        return labels.map((label) => {
+          const index = headers.indexOf(label);
+          expect(index, label).toBeGreaterThanOrEqual(0);
+          const cell = row!.cells.item(index);
+          expect(cell, label).not.toBeNull();
+          return cell!.textContent;
+        });
+      }
+
+      // 基线响应会让受限行也显示原值；刷新为按合同裁剪的响应，保留相同的列偏好。
+      expect(cellsFor(rooms[0])).toEqual(['季付', '7天']);
+      roomQueries.rooms = [{ ...rooms[0], activePaymentMethod: null, activeGiveDays: '***' }, ...rooms.slice(1)];
+      await act(async () => root.render(<ExclusiveHouseRentPage />));
+      expect(cellsFor(rooms[0])).toEqual(['—', '***']);
+      const restrictedRow = host.querySelector(`input[aria-label="选择 ${rooms[0].houseCode}-${rooms[0].roomNumber}"]`)!.closest('tr')!;
+      expect(restrictedRow.innerHTML).not.toMatch(/quarterly|季付|7天/);
+      expect(cellsFor(rooms[1])).toEqual(['季付', '7天']);
+      expect(cellsFor(rooms[2])).toEqual(['季付', '0天']);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      roomQueries.rooms = [];
+      vi.unstubAllGlobals();
+    }
   });
 });
 
