@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AUTH_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { toMoneyStr } from '@mengine/domain-rules';
 import { ContractService } from '../src/modules/contract/contract.service';
@@ -11,6 +12,12 @@ const exchangeDate = '2026-11-13';
 const same = day(exchangeDate);
 const later = day('2026-11-14');
 const earlier = day('2026-10-13');
+const storeA = '测试-勿用-A店';
+const storeB = '测试-勿用-B店';
+const storeBOperator = {
+  memberId: '测试-勿用-B店经办人', storeId: storeB, dataRange: 'STORE', isSuperManager: false,
+  authCodes: [AUTH_CODES.CONTRACT_TREATY_CHECKOUT],
+} satisfies Partial<TenantContext>;
 
 function line(code: string, amount: number, periodStart: Date | null) {
   return {
@@ -26,7 +33,7 @@ function oldBill(items = [line('rent', 3000, same)], billPeriodStart: Date | nul
   const total = items.reduce((sum, i) => sum.plus(i.amount), money(0));
   return {
     id: '测试-勿用-账单', companyId: '测试-勿用-企业', deletedAt: null, billCode: '测试-勿用-原单号', version: 7, items, billPeriodStart, billPeriodEnd: null as Date | null, tradeDate: later,
-    contractId: '测试-勿用-旧约', sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT',
+    storeId: storeB, contractId: '测试-勿用-旧约', sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT',
     billStatus: 'PENDING', receivableAmount: total, debtAmount: total, realAmount: money(0),
     serviceFeeAmount: money(0), lateFeeAmount: money(0), overdueDays: 0, isOverdue: false, isInvalid: false, isBadDebt: false, isFrozen: false,
     flowAllocations: [] as { id: string }[], invoiceRecords: [] as { id: string }[],
@@ -59,25 +66,38 @@ function balances(b: Bill) {
     b.items.map((i) => [i.id, toMoneyStr(i.amount), toMoneyStr(i.realAmount)])];
 }
 
+// 夹具中的公司/单店范围只用到门店、软删除和记录 ID，按查询中的 AND 逐项匹配。
+type ScopeWhere = { AND?: ScopeWhere[]; storeId?: string | { equals: string }; deletedAt?: null; id?: string };
+function matchesScope(row: { storeId: string; deletedAt: null; id: string }, where: ScopeWhere): boolean {
+  const { storeId, deletedAt, id, AND = [] } = where;
+  return (storeId === undefined || row.storeId === (typeof storeId === 'string' ? storeId : storeId.equals)) &&
+    (deletedAt === undefined || row.deletedAt === deletedAt) && (id === undefined || row.id === id) &&
+    AND.every(part => matchesScope(row, part));
+}
+
 // 运行实际 exchangeContract；内存账本同时支持基线的日期批量更新和按单号/版本的更新。
-function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
+function fixture(bills: Bill[], stages: Stage[] = [], { actor, staleId }: { actor?: Partial<TenantContext>; staleId?: string } = {}) {
   const companyId = '测试-勿用-企业';
-  const parent = { id: '测试-勿用-旧约', companyId, lifecycleVersion: 2, roomId: '测试-勿用-原房', contractStatus: 'ACTIVE', rentType: 'TENANT_RECEIVABLE',
+  const oldRoom = { id: '测试-勿用-原房', storeId: storeB, deletedAt: null, leaseState: 'LEASED' };
+  const targetRoom = { id: '测试-勿用-新房', storeId: storeB, deletedAt: null, leaseState: 'VACANT', housing: { community: {} } };
+  const parent = { id: '测试-勿用-旧约', companyId, storeId: storeB, deletedAt: null, lifecycleVersion: 2, roomId: oldRoom.id, contractStatus: 'ACTIVE', rentType: 'TENANT_RECEIVABLE',
     contractEnd: day('2026-12-31'), contractStart: earlier, rentPrice: money(3000), priceUnit: 'PER_MONTH', depositMoney: money(0), version: 3 };
   const tx = {
     $queryRaw: vi.fn().mockResolvedValue(bills.filter(b => b.contractId === parent.id).map(({ id }) => ({ id }))),
     $executeRaw: vi.fn().mockResolvedValue(1),
-    contractTreaty: { findFirst: vi.fn().mockResolvedValue(parent), update: vi.fn(), create: vi.fn().mockResolvedValue({ id: '测试-勿用-新约' }) },
-    room: { findFirst: vi.fn().mockResolvedValue({ id: '测试-勿用-新房', leaseState: 'VACANT', housing: { community: {} } }),
+    contractTreaty: { findFirst: vi.fn(({ where }: { where: ScopeWhere }) => matchesScope(parent, where) ? parent : null),
+      update: vi.fn(), create: vi.fn().mockResolvedValue({ id: '测试-勿用-新约' }) },
+    room: { findFirst: vi.fn(({ where }: { where: ScopeWhere }) => [oldRoom, targetRoom].find(room => matchesScope(room, where)) ?? null),
       updateMany: vi.fn(), update: vi.fn() },
     businessRuleConfig: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     financeBill: {
       findMany: vi.fn(({ where: { id } }: { where: { id?: { in: string[] } } }) =>
         id ? bills.filter(b => id.in.includes(b.id)) : bills),
-      findFirst: vi.fn(({ where: { OR, id, contractId } }: { where: { OR?: unknown; id?: string; contractId?: { in: string[] } } }) => {
+      findFirst: vi.fn(({ where: { AND, OR, id, contractId } }: { where: { AND?: ScopeWhere[]; OR?: unknown; id?: string; contractId?: { in: string[] } } }) => {
+        if (AND) return bills.find(b => AND.every(part => matchesScope(b, part))) ?? null;
         if (contractId) return bills.find(b => contractId.in.includes(b.contractId) && b.debtAmount.gt(0));
         if (OR) return bills.find(b => b.sourceType === 'CHECKOUT_SETTLEMENT' || b.tradeDirection === 'PAYABLE');
-        return bills.find(b => b.id === id) ?? bills[0];
+        return bills.find(b => b.id === id) ?? null;
       }),
       updateMany: vi.fn(({ where, data }: { where: { id?: string; version?: number; OR?: [{ billPeriodStart: { gt: Date } }, unknown] }; data: {
         billStatus?: string; receivableAmount?: string; debtAmount?: string; version: { increment: number };
@@ -118,14 +138,77 @@ function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
     }
   } };
   const service = new ContractService(prisma as unknown as TenantPrismaService);
-  vi.spyOn(service as unknown as { generateScheduleBillsInTx(): Promise<void> }, 'generateScheduleBillsInTx').mockResolvedValue();
+  const generateBills = vi.spyOn(service as unknown as { generateScheduleBillsInTx(): Promise<void> }, 'generateScheduleBillsInTx').mockResolvedValue();
   vi.spyOn(service, 'getContractDetail').mockResolvedValue({} as never);
-  const tenant = { companyId, isSuperManager: true, authCodes: [], dataRange: 'COMPANY' } as unknown as TenantContext;
+  const tenant = { companyId, isSuperManager: true, authCodes: [], dataRange: 'COMPANY', ...actor } as TenantContext;
   const run = (date = exchangeDate, newRentPrice = '3600.00', mode: 'RE_SIGN' | 'ORIGINAL_TERMS' = 'RE_SIGN') => service.exchangeContract(tenant, parent.id, {
     exchangeDate: date, version: 3, targetRoomId: '测试-勿用-新房', newRentPrice, newDepositMoney: toMoneyStr(parent.depositMoney), paymentMethodCode: 'monthly', mode,
   });
-  return { run, tx, tenant, parent };
+  return { run, tx, tenant, parent, generateBills };
 }
+
+describe('换房作废原账单的财务数据范围', () => {
+  const periods = [
+    { period: '同日', start: same, cancelledDebt: '0.00' },
+    { period: '严格未来', start: later, cancelledDebt: '3000.00' },
+  ];
+
+  async function expectScopeRejection(bills: Bill[], blocked: Bill) {
+    const before = bills.map(balances);
+    const { run, tx, generateBills } = fixture(bills, [], { actor: storeBOperator });
+    await expect(run()).rejects.toMatchObject({
+      status: 404, errorCode: 'NOT_FOUND', message: expect.not.stringContaining(blocked.billCode),
+    });
+    expect(bills.map(balances)).toEqual(before);
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+    expect(tx.room.updateMany).not.toHaveBeenCalled();
+    expect(tx.room.update).not.toHaveBeenCalled();
+    expect(tx.contractRentStage.create).not.toHaveBeenCalled();
+    expect(generateBills).not.toHaveBeenCalled();
+    expect(tx.financialAuditLog.create).not.toHaveBeenCalled();
+  }
+
+  it.each(periods)('$period：B 店能办合同和目标房，不能作废 A 店的纯租原单', async ({ start }) => {
+    const bill = { ...oldBill([line('rent', 3000, start)], start), storeId: storeA };
+    await expectScopeRejection([bill], bill);
+  });
+
+  it('第一张在 B 店、第二张在 A 店：整批拒办，第一张也不写', async () => {
+    const first = oldBill();
+    const second = { ...oldBill([line('rent', 3000, later)], later), storeId: storeA, id: '测试-勿用-账单二', billCode: '测试-勿用-第二张原单号' };
+    second.items[0].id = '测试-勿用-第二张房租行';
+    await expectScopeRejection([first, second], second);
+  });
+
+  it.each(periods)('$period：B 店原单在范围内，无财务改价权也能换房', async ({ start, cancelledDebt }) => {
+    const bill = oldBill([line('rent', 3000, start)], start);
+    const { run, tx, parent, generateBills } = fixture([bill], [], { actor: storeBOperator });
+    await run();
+    expect(balances(bill)).toEqual(['CANCELLED', 8, '3000.00', '0.00', cancelledDebt, [['测试-勿用-rent', '3000.00', '0.00']]]);
+    expect(tx.financeBill.updateMany).toHaveBeenCalledOnce();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).toHaveBeenCalledWith({
+      where: { id: parent.id, version: 3 }, data: expect.objectContaining({ contractStatus: 'SETTLED_CLOSED' }),
+    });
+    expect(tx.contractTreaty.create).toHaveBeenCalledWith({ data: expect.objectContaining({ storeId: storeB, roomId: '测试-勿用-新房' }) });
+    expect(tx.room.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({ id: parent.roomId }), data: expect.objectContaining({ leaseState: 'VACANT', activeContractId: null }),
+    });
+    expect(tx.room.update).toHaveBeenCalledWith({
+      where: expect.objectContaining({ id: '测试-勿用-新房' }), data: expect.objectContaining({ activeContractId: '测试-勿用-新约' }),
+    });
+    expect(tx.contractRentStage.create).toHaveBeenCalled();
+    expect(generateBills).toHaveBeenCalledOnce();
+    expect(tx.financialAuditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      actionCode: 'CONTRACT_ROOM_EXCHANGED',
+      beforeState: expect.objectContaining({ bills: [expect.objectContaining({ id: bill.id, version: 7, billStatus: 'PENDING' })] }),
+      afterState: expect.objectContaining({ bills: [expect.objectContaining({ id: bill.id, version: 8, billStatus: 'CANCELLED' })] }),
+    }) });
+  });
+});
 
 describe('换房按旧房租账期判定（非自然月首日）', () => {
   it('同日混单缺改价权不能因延后应收被整单取消', async () => {
@@ -418,7 +501,7 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
     const first = oldBill();
     const second = { ...oldBill([line('rent', 3000, later)], later), id: '测试-勿用-账单二' };
     const before = [balances(first), balances(second)];
-    const { run, tx } = fixture([first, second], [], second.id);
+    const { run, tx } = fixture([first, second], [], { staleId: second.id });
     await expect(run()).rejects.toMatchObject({ status: 409, errorCode: 'VERSION_CONFLICT' });
     expect([balances(first), balances(second)]).toEqual(before);
     expect(tx.contractTreaty.update).not.toHaveBeenCalled();
