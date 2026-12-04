@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import type { ApiClient } from '../e2e/lib/api-client.js';
 import { WEB_BASE_URL } from '../e2e/lib/env.js';
-import { clickText, field, fieldValue, NetworkLog, openContractAction, readText, switchToPudong } from './browser.js';
+import { clickText, field, fieldValue, NetworkLog, openContractAction, readText, selectMwOption, switchToPudong } from './browser.js';
 import { apiData, createRental, createVacantHousing, fixtureApi, settle } from './fixtures.js';
 import { billQuery } from './network-match.js';
 
@@ -67,13 +67,11 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
 
   await browser.goto(`${WEB_BASE_URL}/contracts`);
   await openContractAction(browser, source, '换房');
-  const choose = `${modal} button[aria-label="选择新房间"]`;
-  await browser.click(choose);
-  const option = `[role="listbox"] [role="option"][data-value="${target.roomId}"]`;
-  expect((await readText(browser, option))?.split(' · ')[0]).toBe(roomCode);
-  await browser.click(option);
+  const choose = 'button[aria-label="选择新房间"]';
+  const optionText = await selectMwOption(browser, modal, { selector: choose }, { value: target.roomId });
+  expect(optionText.split(' · ')[0]).toBe(roomCode);
   expect(await fieldValue(browser, `${modal} :has(> button[aria-label="选择新房间"]) > input`)).toBe(target.roomId);
-  expect((await readText(browser, choose))?.split(' · ')[0]).toBe(roomCode);
+  expect((await readText(browser, `${modal} ${choose}`))?.split(' · ')[0]).toBe(roomCode);
   for (const [label, value] of [['退房时间*', bill.billPeriodStart], ['新月租', '3600'], ['新押金', '200'], ['换房服务费 (元)', '50']]) {
     await browser.fill(await field(browser, modal, label), value);
   }

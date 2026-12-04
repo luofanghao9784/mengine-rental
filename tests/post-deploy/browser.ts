@@ -11,7 +11,7 @@ export const dialog = 'div.fixed.inset-0 > div:has(h3)';
 const roomMenu = '[aria-label="更多行操作"]';
 const target = '[data-post-deploy-target]';
 
-// 同步等待异步渲染或 Network 事件；每个 UI 动作仍只执行一次。
+// 同步等待异步渲染或 Network 事件。
 async function waitFor<T>(step: string, read: () => T | Promise<T>): Promise<NonNullable<T>> {
   const deadline = Date.now() + 8_000;
   do {
@@ -42,6 +42,72 @@ export async function clickText(browser: CdpBrowser, scope: string, text: string
   const { selector: button, label } = await locate(browser, scope, selector, text);
   await browser.click(button);
   return label;
+}
+
+type MwOptionTarget = { text: string } | { value: string };
+
+interface ClickedMwOption {
+  listboxId: string;
+  label: string;
+  previousLabel: string;
+}
+
+export async function selectMwOption(
+  browser: Pick<CdpBrowser, 'evaluate'>,
+  scope: string,
+  trigger: { text: string } | { selector: string },
+  option: MwOptionTarget,
+): Promise<string> {
+  const selector = 'selector' in trigger ? trigger.selector : 'button[role="combobox"]';
+  const triggerText = 'text' in trigger ? trigger.text : null;
+  const optionName = 'text' in option ? option.text : option.value;
+  let clickedOption: ClickedMwOption | null = null;
+
+  const confirmed = await waitFor(`选择下拉：${scope} → ${triggerText ?? selector} → ${optionName}`, async () => {
+    const match = await browser.evaluate((
+      scope: string, selector: string, triggerText: string | null, option: MwOptionTarget, clicked: ClickedMwOption | null,
+    ) => {
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>(`${scope} ${selector}`));
+      if (clicked) {
+        const listbox = document.getElementById(clicked.listboxId);
+        const button = buttons.find((el) => el.getAttribute('aria-controls') === clicked.listboxId);
+        if (!listbox || (clicked.label !== clicked.previousLabel && button?.innerText.trim() === clicked.label)) {
+          return clicked;
+        }
+        return;
+      }
+
+      const visible = (el: HTMLElement) =>
+        el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+      const button = buttons.find((el) =>
+        !el.matches(':disabled') && visible(el) && (triggerText === null || el.innerText.trim() === triggerText),
+      );
+      if (!button) return;
+
+      const listboxId = button.getAttribute('aria-controls') ?? '';
+      const listbox = document.getElementById(listboxId);
+      if (button.getAttribute('aria-expanded') !== 'true' || !listbox?.matches('[role="listbox"]')) {
+        // 同一页面调用里检查并点开，避免 browser.click 额外等待或滚动后切换菜单。
+        button.click();
+        return;
+      }
+
+      const options = Array.from(listbox.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled)'));
+      const item = options.find((el) => visible(el) && (
+        'text' in option ? el.innerText.trim() === option.text : el.getAttribute('data-value') === option.value
+      ));
+      if (!item) return;
+      const label = item.innerText.trim();
+      const previousLabel = button.innerText.trim();
+      item.click();
+      return { listboxId, label, previousLabel };
+    }, scope, selector, triggerText, option, clickedOption);
+
+    if (!match) return;
+    if (clickedOption) return match;
+    clickedOption = match;
+  });
+  return confirmed.label;
 }
 
 export async function field(browser: CdpBrowser, scope: string, label: string, control: 'input' | 'textarea' = 'input') {

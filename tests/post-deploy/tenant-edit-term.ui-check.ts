@@ -5,7 +5,7 @@ import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import { signThroughAfterAudit } from '../e2e/lib/contract-activation.js';
 import { WEB_BASE_URL } from '../e2e/lib/env.js';
 import { generateChineseIdCard } from '../e2e/lib/fixtures.js';
-import { clickText, field, fieldValue, NetworkLog, openRoomPage, readText, switchToPudong } from './browser.js';
+import { clickText, field, fieldValue, NetworkLog, openRoomPage, readText, selectMwOption, switchToPudong } from './browser.js';
 import { apiData, createVacantHousing, fixtureApi } from './fixtures.js';
 
 const start = '2026-11-30';
@@ -56,8 +56,7 @@ async function register(room: Awaited<ReturnType<typeof createVacantHousing>>, r
   expect(matches, '唯一的本轮空房').toBe(1);
   await browser.click('[data-term-check-room] button[aria-label="登记租客"]', { strict: true });
   await browser.waitForText('基本信息（来自房间，只读）');
-  await clickText(browser, form, '电子合同', 'button[role="combobox"]');
-  await clickText(browser, '[role="listbox"]', '纸质合同');
+  await selectMwOption(browser, form, { text: '电子合同' }, { text: '纸质合同' });
   await browser.fill(`${form} input[placeholder="请输入真实姓名"]`, `${room.label}租客`);
   await browser.fill(`${form} input[placeholder="11位手机号"]`, `138${randomInt(10_000_000, 100_000_000)}`);
   await browser.fill(`${form} input[placeholder="请输入证件号（身份证自动解析年龄）"]`, generateChineseIdCard(30, 'F', new Date(registrationStart)));

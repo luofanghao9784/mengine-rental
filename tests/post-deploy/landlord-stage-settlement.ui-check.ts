@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import { API_BASE_URL, DEMO_IDS, WEB_BASE_URL } from '../e2e/lib/env.js';
 import type { ApiClient } from '../e2e/lib/api-client.js';
-import { clickText, field, NetworkLog, readText, switchToPudong } from './browser.js';
+import { clickText, field, NetworkLog, readText, selectMwOption, switchToPudong } from './browser.js';
 import { apiData, createVacantHousing, fixtureApi } from './fixtures.js';
 import { billQuery } from './network-match.js';
 
@@ -259,8 +259,7 @@ async function submit(kind: Submit['kind'], selected: Bill[], button: string, or
 }
 
 async function cash() {
-  await browser.click('form button[role="combobox"]');
-  await browser.click('[role="listbox"] [data-value="cash"]');
+  await selectMwOption(browser, 'form', { selector: 'button[role="combobox"]' }, { value: 'cash' });
 }
 async function payTwenty(b: Bill) {
   await openBill(b, '0.00', '100.00', '待平账');
