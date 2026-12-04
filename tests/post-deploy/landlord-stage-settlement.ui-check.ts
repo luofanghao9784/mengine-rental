@@ -31,19 +31,20 @@ function save() { writeFileSync(file, JSON.stringify(journal), { mode: 0o600 });
 async function registerSingleInUi() {
   const label = `${journal.prefix}352-首期`;
   const form = 'dialog[open]';
+  const codeInput = `${form} div:has(> button[title="自动生成编号"]) > input`;
   await browser.goto(`${WEB_BASE_URL}/renting/exclusive-house`);
+  const from = network.mark();
   await clickText(browser, '[data-qft-rent-business-type="WHOLE"]', '登记房东');
-  // 表单默认当前工作门店，先等自动编号回填，再写本轮前缀。
-  await browser.waitForSelector(`${form} div:has(> button[title="自动生成编号"]) > input[value]:not([value=""])`);
+  await browser.waitForSelector(`${codeInput}[value]:not([value=""])`);
   await selectMwOption(browser, form, { selector: 'button[aria-label="所属小区"]' }, { value: DEMO_IDS.communityAlpha1 });
   await browser.fill(`${form} input[placeholder="如 1001室"]`, label);
   await browser.fill(`${form} input[placeholder="请输入真实姓名"]`, `${label}房东`);
   await browser.fill(`${form} input[placeholder="请输入手机号"]`, `138${randomInt(10_000_000, 100_000_000)}`);
   for (const [name, value] of [
     ['* 托管开始日期', '2031-01-01'], ['* 托管结束日期', '2031-01-31'],
-    ['* 收房价格', '100.00'], ['房东押金 (元)', '0.00'], ['* 房源编号', label],
+    ['* 收房价格', '100.00'], ['房东押金 (元)', '0.00'],
   ]) {
-    // 收房价格与编号的输入框还包有单位或按钮，按可见字段名定位各自的输入框。
+    // 收房价格的输入框还包有单位，按可见字段名定位各自的输入框。
     await browser.evaluate((scope, name) => {
       const title = Array.from(document.querySelectorAll<HTMLElement>(`${scope} :is(label, span)`))
         .find(el => el.innerText.trim() === name);
@@ -55,6 +56,9 @@ async function registerSingleInUi() {
     await browser.fill(`${form} input[data-stage-field]`, value);
   }
   await clickText(browser, form, '月');
+  // 旧部署打开弹窗和补齐工作门店都可能取号；首个非空回显并不代表取号结束。
+  await network.waitForHouseCodes(from);
+  await browser.fill(codeInput, label);
   await clickText(browser, form, '核对账单后保存');
   await clickText(browser, form, '确认登记并生成账单');
   await browser.waitForText(`已成功登记房东房源「${label} · ${label}」`);

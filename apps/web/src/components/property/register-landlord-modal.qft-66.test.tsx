@@ -172,6 +172,27 @@ describe('登记房东 D06/D07 余项', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(['成功', '失败'])('自动编号请求晚到（%s）时，核对和最终登记仍使用后输入的编号', async outcome => {
+    const manualCode = '测试-勿用-手填编号';
+    const pending = Promise.withResolvers<ReturnType<typeof ok<{ nextHouseCode: string }>>>();
+    vi.mocked(apiRequest).mockImplementationOnce(() => pending.promise);
+    const generate = container.querySelector<HTMLButtonElement>('button[title="自动生成编号"]')!;
+    act(() => generate.click());
+    const code = inputByLabel(container, '房源编号');
+    setNativeValue(code, manualCode);
+    await act(async () => {
+      if (outcome === '成功') pending.resolve(ok({ nextHouseCode: '测试-勿用-旧自动编号' }));
+      else pending.reject(new Error('测试-勿用-取号失败'));
+    });
+    expect(code.value).toBe(manualCode);
+    await fillRequiredCreateFields();
+    await clickButton(container, '核对账单后保存');
+    expect(callsTo('/expend-bill-preview').at(-1)?.[1]?.body).toMatchObject({ houseCode: manualCode });
+    await clickButton(container, '确认登记并生成账单');
+    expect(vi.mocked(apiRequest)).toHaveBeenCalledWith('/api/v1/housings/register',
+      expect.objectContaining({ body: expect.objectContaining({ houseCode: manualCode }) }));
+  });
+
   it('整租主按钮为「核对账单后保存」，合租为「核对账单后下一步」', async () => {
     expect(container.textContent).toContain('核对账单后保存');
     expect(container.textContent).not.toContain('核对账单后下一步');

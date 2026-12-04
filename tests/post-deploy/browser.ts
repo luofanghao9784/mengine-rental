@@ -206,7 +206,7 @@ export class NetworkLog {
       const { requestId: id, request, response } = params;
       if (method === 'Network.requestWillBeSent' && request) {
         const url = new URL(request.url);
-        const match = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange|tenant)|contracts\/(register-tenant)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
+        const match = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange|tenant)|contracts\/(register-tenant)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills)|housings\/(next-code))$/);
         const update = request.method === 'PATCH' && /^\/api\/v1\/finance\/bills\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(url.pathname);
         const endpoint = update ? 'bill-update' : match?.slice(1).find(Boolean) as Endpoint | undefined;
         if (!endpoint) return;
@@ -256,6 +256,14 @@ export class NetworkLog {
 
   mark() {
     return this.calls.length;
+  }
+
+  async waitForHouseCodes(from: number) {
+    const requests = await waitFor('登记弹窗的自动取号全部完成', () => {
+      const calls = this.calls.slice(from).filter(call => call.endpoint === 'next-code' && call.method === 'GET');
+      return calls.length > 0 && calls.every(call => call.finished) ? calls : undefined;
+    });
+    for (const call of requests) expect(call.status, '房源自动取号 HTTP').toBe(200);
   }
 
   submissionsSince(from: number) {
