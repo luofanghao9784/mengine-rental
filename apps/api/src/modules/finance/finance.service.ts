@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
-import { AUTH_CODES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, uuidSchema, type CoreBizType } from '@mengine/contracts';
 import { Prisma, type Room } from '@mengine/database';
 import {
   addMoney,
@@ -165,6 +165,95 @@ export const contractAuditSelect = {
 
 const contractRentSubjects = ['rent', 'overdue_rent', 'landlord_rent'];
 
+const stageSettlementAudit = { entityType: 'FinanceFlowRecord', actionCode: 'LANDLORD_STAGE_SETTLED' };
+type StageReceipt = { billId: string; gross: Prisma.Decimal };
+type PaymentAmounts = {
+  tradeDirection: string;
+  natureCode: string;
+  reversedFromFlowId: string | null;
+  tradeAmount: Prisma.Decimal;
+  companyServiceFee: Prisma.Decimal;
+};
+
+function invalidStageSettlement(): never {
+  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '分期账单与核销凭据不一致，无法入账');
+}
+
+function isLandlordCycle(bill: { sourceType: string; tradeDirection: string; counterpartyType: string }) {
+  return bill.sourceType === 'CONTRACT_CYCLE' && bill.tradeDirection === 'PAYABLE' && bill.counterpartyType === 'LANDLORD';
+}
+
+type SettlementBill = Parameters<typeof billDecreaseEvidenceInTx>[1];
+
+function settlementDebt(bill: SettlementBill) {
+  const debt = toDecimal(bill.debtAmount);
+  // 在单笔限额或批付跳过零余款之前核对账头，不能把坏账头当作正常的零待付。
+  if (!bill.items.length && isLandlordCycle(bill) &&
+      (bill.realAmount.lt(0) || bill.realAmount.gt(bill.receivableAmount) ||
+       !bill.receivableAmount.minus(bill.realAmount).eq(debt))) invalidStageSettlement();
+  return debt;
+}
+
+async function assertHeadOnlyStage(tx: Prisma.TransactionClient, bill: SettlementBill) {
+  if (bill.items.length || !(await billDecreaseEvidenceInTx(tx, bill)).headOnlyStage) invalidStageSettlement();
+}
+
+// 凭据按原流唯一。保留 null 以区分「该流有坏凭据」与「该流只有费用行分摊」。
+async function stageReceiptsByFlow(tx: Prisma.TransactionClient, companyId: string, ids: string[]) {
+  const receipts = new Map<string, StageReceipt | null>();
+  if (!ids.length) return receipts;
+  const logs = await tx.financialAuditLog.findMany({
+    where: { companyId, ...stageSettlementAudit, entityId: { in: ids } },
+    select: { entityId: true, afterState: true, deltaAmount: true },
+  });
+  for (const { entityId, afterState, deltaAmount } of logs) {
+    const state = afterState && typeof afterState === 'object' && !Array.isArray(afterState) ? afterState : {};
+    const billId = uuidSchema.safeParse(state.billId);
+    if (receipts.has(entityId) || !billId.success || state.tradeDirection !== 'PAYABLE' || !deltaAmount?.gt(0)) {
+      receipts.set(entityId, null);
+    } else {
+      receipts.set(entityId, { billId: billId.data, gross: deltaAmount });
+    }
+  }
+  return receipts;
+}
+
+function matchesStagePayment(flow: PaymentAmounts, receipt: StageReceipt) {
+  return flow.tradeDirection === 'PAYABLE' && flow.natureCode === 'NORMAL' && !flow.reversedFromFlowId &&
+    receipt.gross.eq(flow.tradeAmount.plus(flow.companyServiceFee));
+}
+
+async function activeStagePayments(
+  tx: Prisma.TransactionClient, companyId: string, bills: { id: string; storeId: string }[], strict: boolean,
+) {
+  const valid = new Map<string, StageReceipt & { version: number }>();
+  if (!bills.length) return valid;
+  const candidates = await tx.financialAuditLog.findMany({
+    where: { companyId, ...stageSettlementAudit, OR: bills.map(b => ({ afterState: { path: ['billId'], equals: b.id } })) },
+    select: { entityId: true }, distinct: ['entityId'],
+  });
+  const ids = candidates.map(l => l.entityId);
+  if (!ids.length) return valid;
+  // 再按原流读取全部凭据，避免同流另指其他单的重复凭据被按单过滤掉。
+  const [receipts, flows] = await Promise.all([
+    stageReceiptsByFlow(tx, companyId, ids),
+    tx.financeFlowRecord.findMany({ where: { companyId, id: { in: ids } }, select: {
+      id: true, version: true, storeId: true, tradeAmount: true, companyServiceFee: true, isReversed: true,
+      reversedFromFlowId: true, tradeDirection: true, natureCode: true, _count: { select: { allocations: true } },
+    } }),
+  ]);
+  if (strict && flows.length !== ids.length) invalidStageSettlement();
+  const stores = new Map(bills.map(b => [b.id, b.storeId]));
+  for (const flow of flows) {
+    if (flow.isReversed || flow.natureCode === 'REVERSAL') continue;
+    const receipt = receipts.get(flow.id);
+    if (receipt && stores.get(receipt.billId) === flow.storeId && !flow._count.allocations && matchesStagePayment(flow, receipt)) {
+      valid.set(flow.id, { ...receipt, version: flow.version });
+    } else if (strict) invalidStageSettlement();
+  }
+  return valid;
+}
+
 export function assertContractAllowsFinance(
   contract: Prisma.ContractTreatyGetPayload<{ select: typeof contractAuditSelect }> | null,
   subjectCodes: string[],
@@ -243,13 +332,13 @@ export class FinanceService {
       salesman?: { displayName: string } | null;
       butler?: { displayName: string } | null;
     },
-    options: { includeCounterpartyPhone?: boolean; includeReceivedWithoutFlow?: boolean } = {},
+    options: { includeCounterpartyPhone?: boolean; includeReceivedWithoutFlow?: boolean; hasStagePayment?: boolean } = {},
   ) {
     const receivedWithoutFlow =
       options.includeReceivedWithoutFlow && b.flowAllocations !== undefined
         ? isReceivedWithoutFlow(
             toMoneyStr(b.realAmount),
-            b.flowAllocations.some((a) => a.flow && !a.flow.isReversed),
+            options.hasStagePayment || b.flowAllocations.some((a) => a.flow && !a.flow.isReversed),
           )
         : undefined;
     return {
@@ -295,9 +384,10 @@ export class FinanceService {
     b: Parameters<FinanceService['serializeBill']>[0] & FinanceBillRedactionShape & FinanceBillNameShape,
     actor: FieldRedactionActor,
     tenant: TenantContext,
+    hasStagePayment: boolean,
   ) {
     const amountVisible = resolveFinanceBillAmountVisible(actor, tenant, b);
-    const serialized = this.serializeBill(b, { includeReceivedWithoutFlow: true });
+    const serialized = this.serializeBill(b, { includeReceivedWithoutFlow: true, hasStagePayment });
     serialized.counterpartyName = redactFinanceBillName(actor, tenant, b);
     if (!amountVisible) delete serialized.receivedWithoutFlow;
     return redactBillAmounts(serialized, amountVisible);
@@ -784,8 +874,11 @@ export class FinanceService {
         tx.financeBill.count({ where }),
       ]);
 
+      const payments = await activeStagePayments(tx, tenant.companyId,
+        items.filter(b => !b.items.length && isLandlordCycle(b) && b.realAmount.gt(0)), false);
+      const paidIds = new Set(Array.from(payments.values(), p => p.billId));
       return {
-        items: items.map((b) => this.serializeBillWithRedaction(b, actor, tenant)),
+        items: items.map((b) => this.serializeBillWithRedaction(b, actor, tenant, paidIds.has(b.id))),
         total,
       };
     });
@@ -1122,12 +1215,20 @@ export class FinanceService {
   private async applySettleAllocationsInTx(
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
-    bill: Prisma.FinanceBillGetPayload<{
-      include: { items: true };
-    }>,
+    bill: SettlementBill,
     flowId: string,
     payAmt: ReturnType<typeof toDecimal>,
   ): Promise<void> {
+    if (!bill.items.length && isLandlordCycle(bill)) {
+      await assertHeadOnlyStage(tx, bill);
+      if (payAmt.lte(0) || payAmt.gt(bill.debtAmount)) invalidStageSettlement();
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId, ...stageSettlementAudit, entityId: flowId,
+        actorMemberId: tenant.memberId, requestId: tenant.requestId, deltaAmount: toMoneyStr(payAmt),
+        afterState: { billId: bill.id, tradeDirection: bill.tradeDirection },
+      });
+      return;
+    }
     const orderedItems = sortBillItemsForSettlement(bill);
     const offsetDirection = bill.tradeDirection === 'PAYABLE' ? 'RECEIVABLE' : 'PAYABLE';
     const hasOffsetItems = orderedItems.some((item) => item.tradeDirection === offsetDirection);
@@ -1718,7 +1819,7 @@ export class FinanceService {
     }
 
     const payAmt = toDecimal(input.tradeAmount);
-    const currentDebt = toDecimal(bill.debtAmount);
+    const currentDebt = settlementDebt(bill);
     if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -1975,10 +2076,9 @@ export class FinanceService {
           generatedFlowIds.push(existing.id);
           continue;
         }
-        const debt = toDecimal(bill.debtAmount);
-        if (debt.lte(0) || bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
-          continue;
-        }
+        if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') continue;
+        const debt = settlementDebt(bill);
+        if (debt.lte(0)) continue;
 
         assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
         const flow = await tx.financeFlowRecord.create({
@@ -2137,13 +2237,26 @@ export class FinanceService {
         tx.financeFlowRecord.findMany({ ...query, include: this.flowSerializeInclude }),
         matchedTotal ?? tx.financeFlowRecord.count({ where: query.where }),
       ]);
+      const receipts = await stageReceiptsByFlow(tx, tenant.companyId, items
+        .filter(f => !f.allocations.length && f.tradeDirection === 'PAYABLE' && f.natureCode === 'NORMAL')
+        .map(f => f.id));
+      const billIds = Array.from(receipts.values()).flatMap(r => r ? [r.billId] : []);
+      const stageBills = billIds.length ? await tx.financeBill.findMany({
+        where: { AND: [buildFinanceBillScopeWhere(tenant), { companyId: tenant.companyId, id: { in: billIds },
+          sourceType: 'CONTRACT_CYCLE', counterpartyType: 'LANDLORD', tradeDirection: 'PAYABLE', items: { none: {} } }] },
+        select: { id: true, billCode: true, storeId: true },
+      }) : [];
+      const billById = new Map(stageBills.map(b => [b.id, b]));
       return {
         items: items.map((f) => {
           const base = this.serializeFlow(f, tenant, actor);
+          const receipt = receipts.get(f.id);
+          const bill = receipt && matchesStagePayment(f, receipt) ? billById.get(receipt.billId) : undefined;
           const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
           const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, f);
           return {
             ...base,
+            linkedBills: bill && bill.storeId === f.storeId ? [{ billId: bill.id, billCode: bill.billCode }] : base.linkedBills,
             remark: !remarkAmountVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
             itemDetails: base.itemDetails.map((item) => ({
               ...item,
@@ -2517,9 +2630,33 @@ export class FinanceService {
       }
 
       // 退房结转与红冲共用余额锁，避免按旧账单状态写回欠款。
-      const affectedBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
+      const receipts = await stageReceiptsByFlow(tx, tenant.companyId, [flow.id]);
+      const receipt = receipts.get(flow.id);
+      const allocationBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
+      if (!allocationBillIds.length && !receipt) invalidStageSettlement();
+      if (allocationBillIds.length && receipts.size) invalidStageSettlement();
+      const affectedBillIds = receipt ? [receipt.billId] : allocationBillIds;
       for (const billId of affectedBillIds) {
         await lockBillBalance(tx, billId);
+      }
+      if (receipt) {
+        const bill = await tx.financeBill.findFirst({
+          where: { companyId: tenant.companyId, id: receipt.billId, storeId: flow.storeId, deletedAt: null },
+          include: { items: true, contract: { select: contractAuditSelect } },
+        });
+        if (!bill || bill.isInvalid || bill.billStatus === 'CANCELLED') invalidStageSettlement();
+        await assertHeadOnlyStage(tx, bill);
+        const debt = settlementDebt(bill);
+        const payments = await activeStagePayments(tx, tenant.companyId, [bill], true);
+        const current = payments.get(flow.id);
+        if (!current || current.version !== flow.version || !current.gross.eq(receipt.gross)) invalidStageSettlement();
+        const total = Array.from(payments.values()).reduce((sum, p) => sum.plus(p.gross), toDecimal(0));
+        if (!total.eq(bill.realAmount) || current.gross.gt(bill.realAmount)) invalidStageSettlement();
+        const remaining = bill.realAmount.minus(current.gross);
+        await updateBillBalance(tx, bill, {
+          realAmount: toMoneyStr(remaining), debtAmount: toMoneyStr(debt.plus(current.gross)),
+          billStatus: remaining.isZero() ? 'PENDING' : 'PARTIAL', flowAuditStatus: 'PENDING',
+        });
       }
       await tx.financeFlowRecord.update({
         where: { id: flow.id },
@@ -2549,10 +2686,10 @@ export class FinanceService {
       });
 
       // Reopen affected bills and items（保留分摊记录，汇总时排除 isReversed）
-      const affectedBills = await tx.financeBill.findMany({
-        where: { id: { in: affectedBillIds } },
+      const affectedBills = allocationBillIds.length ? await tx.financeBill.findMany({
+        where: { id: { in: allocationBillIds } },
         include: { items: { where: carriedBillItemWhere, select: { id: true }, take: 1 } },
-      });
+      }) : [];
       const billById = new Map(affectedBills.map((bill) => [bill.id, bill]));
       // 账单已收按原分摊（毛额）冲回，不能按线上流水扣除服务费后的净额冲回：
       // 线上收款 100.00 / 服务费 0.30 时，账单与明细记 100.00、流水记 99.70；
@@ -2574,7 +2711,7 @@ export class FinanceService {
         reversedByBill.set(alloc.billId, (reversedByBill.get(alloc.billId) ?? toDecimal(0)).plus(signedAmount));
       }
 
-      for (const billId of affectedBillIds) {
+      for (const billId of allocationBillIds) {
         const bill = billById.get(billId);
         if (!bill) continue;
         const reversedAmount = reversedByBill.get(billId) ?? toDecimal(0);
