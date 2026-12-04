@@ -152,6 +152,7 @@ export async function reconcileExchangeCycleBills(
       const remaining = rent.reduce((sum, i) => sum.minus(i.amount), bill.receivableAmount);
       changes.push({ bill, removeRent: rent.map((i) => i.id), receivable: toMoneyStr(remaining), debt: toMoneyStr(remaining) });
     } else {
+      await assertBillInScope(tx, tenant, bill.id);
       changes.push({ bill, removeRent: [], receivable: toMoneyStr(bill.receivableAmount),
         debt: future ? toMoneyStr(bill.debtAmount) : '0.00' });
     }
