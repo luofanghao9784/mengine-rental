@@ -3,10 +3,10 @@ import { randomInt, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { buildDefaultPositionCorePermissions } from '@mengine/contracts';
+import { AUTH_CODES, buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { REDACTED_MONEY } from '@mengine/domain-rules';
+import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, REDACTED_MONEY } from '@mengine/domain-rules';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as XLSX from 'xlsx';
 import { AppModule } from '../src/app.module';
@@ -157,6 +157,7 @@ function detailFixture() {
   type ReceiptFilter = { companyId: string; entityType: string; actionCode: string;
     OR?: { afterState: { equals: string } }[]; entityId?: { in: string[] } };
   const tx = {
+    $queryRaw: async () => originals.map(f => ({ id: f.id, at: f.transactionAt.toISOString() })),
     businessRuleConfig: { findFirst: async () => null },
     positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
     financeBill: {
@@ -172,8 +173,15 @@ function detailFixture() {
         (!where.entityId || where.entityId.in.includes(l.entityId)))),
     },
     financeFlowRecord: {
-      findMany: async ({ where, select }: { where: { companyId: string; id: { in: string[] } }; select?: unknown }) =>
-        select ? originals.filter(f => f.companyId === where.companyId && where.id.in.includes(f.id)) : originals,
+      findMany: async ({ where }: Prisma.FinanceFlowRecordFindManyArgs) => {
+        const byId = typeof where?.id === 'object' ? where.id.in : undefined;
+        if (Array.isArray(byId)) return originals.filter(f => byId.includes(f.id) && f.companyId === where?.companyId);
+        // 此夹具唯一的 SELF 场景：命中的是出纳本人，原单另行查权。
+        if (tenant.dataRange === 'SELF' && where?.OR) {
+          return originals.filter(f => 'cashierMemberId' in f && f.cashierMemberId === tenant.memberId);
+        }
+        return originals;
+      },
       count: async () => originals.length,
       findFirst: async ({ where }: { where: { AND: [unknown, { serialNumber: string }] } }) =>
         originals.find(f => f.serialNumber === where.AND[1].serialNumber),
@@ -525,10 +533,11 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
   let token: string;
   const housingIds: string[] = [];
   const paymentKeys: string[] = [];
+  const userIds: string[] = [], positionIds: string[] = [];
   function inTx<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) { return db.withTenant(companyId, work); }
-  async function request<T>(method: 'POST' | 'PUT' | 'GET', url: string, status: number, body?: object, key: string = randomUUID()) {
+  async function request<T>(method: 'POST' | 'PUT' | 'GET', url: string, status: number, body?: object, key: string = randomUUID(), actor = token) {
     const res = await app.inject({
-      method, url, headers: { ...(token && { authorization: `Bearer ${token}` }), 'idempotency-key': key,
+      method, url, headers: { ...(actor && { authorization: `Bearer ${actor}` }), 'idempotency-key': key,
         ...(body && { 'content-type': 'application/json' }) }, payload: body && JSON.stringify(body),
     });
     expect(res.statusCode, `${method} ${url}: ${res.json().error?.code ?? ''}`).toBe(status);
@@ -560,7 +569,10 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
           await tx.financeFlowAllocation.deleteMany({ where: { companyId, flowId: { in: ids } } });
           await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: ids } } });
           expect(await cleanup(tx, { prefix, housingIds })).toBeTruthy();
+          await tx.companyMember.deleteMany({ where: { companyId, userId: { in: userIds } } });
+          await tx.positionRole.deleteMany({ where: { companyId, id: { in: positionIds } } });
         });
+        await db.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
       }
     } finally { await app?.close(); }
   });
@@ -620,6 +632,62 @@ describe('无明细房东分期逐笔核销与红冲 HTTP', () => {
       events: await tx.domainOutboxEvent.findMany({ where: { companyId, aggregateId: flowId, eventType: 'flow.reversed' } }),
     }));
   }
+  it('真实 STORE + SELF_RELATED：同一原流只读者可查不能冲；有权者切店查空，切回才可冲', async () => {
+    async function employee(label: string, codes: string[]) {
+      const name = `${prefix}${label}`, account = `${name}@example.invalid`;
+      const phone = `000${randomInt(10000000, 100000000)}`;
+      const user = await db.runtime.userAccount.create({ data: { username: account, realName: name,
+        passwordHash: hashPassword(process.env.E2E_SEED_PASSWORD!), phoneEncrypted: encryptPii(phone),
+        phoneHash: hmacBlindIndex(phone), phoneMasked: maskPhone(phone) } });
+      userIds.push(user.id);
+      const { positionId, memberId } = await inTx(async tx => {
+        const position = await tx.positionRole.create({ data: { companyId, roleCode: name, roleName: name,
+          dataRange: 'STORE', viewHousingDataMode: 1, visibleRangePolicy: { create: { companyId,
+            viewRefineDataMode: 1, primaryScopeMode: 'SELF_RELATED', canSeeStoreIds: [DEMO_IDS.storeXuhui] } } } });
+        const perms = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: codes } } });
+        await tx.positionPermission.createMany({ data: perms.map(p => ({ companyId, positionId: position.id, permissionId: p.id, authCode: p.authCode })) });
+        const member = await tx.companyMember.create({ data: { companyId, storeId, userId: user.id,
+          positionId: position.id, userNumber: name, displayName: name } });
+        return { positionId: position.id, memberId: member.id };
+      });
+      positionIds.push(positionId);
+      const login = await request<{ tokens: { accessToken: string } }>('POST', '/api/v1/auth/login', 200,
+        { account, password: process.env.E2E_SEED_PASSWORD, companyId }, undefined, '');
+      const actor = login.tokens.accessToken;
+      const me = await request<{ authCodes: string[] }>('GET', '/api/v1/auth/me', 200, undefined, undefined, actor);
+      expect(me).toMatchObject({ memberId, dataRange: 'STORE', isSuperManager: false, visibleRangePolicy: { primaryScopeMode: 'SELF_RELATED' } });
+      expect([...me.authCodes].sort()).toEqual([...codes].sort());
+      return { actor, memberId };
+    }
+    const view = [AUTH_CODES.FINANCE_BILL_VIEW, AUTH_CODES.FINANCE_FLOW_VIEW];
+    const reader = await employee('只读', view), writer = await employee('红冲', [...view, AUTH_CODES.FINANCE_FLOW_REVERSE]);
+    const { stage } = await register(), other = (await register()).stage;
+    await inTx(tx => tx.financeBill.update({ where: { id: stage.id }, data: { salesmanMemberId: writer.memberId, helperMemberId: reader.memberId } }));
+    const flow = await pay(stage, '20.00'), control = await pay(other, '20.00');
+    expect((await effects(stage, flow.id)).original).toMatchObject({
+      auditorMemberId: null, reviewerMemberId: null, cashierMemberId: null, finalAuditorMemberId: null,
+    });
+    const lookup = (actor: string, f: Flow) => request<Flow[]>('GET', `${flows}?keyword=${encodeURIComponent(f.serialNumber)}`, 200, undefined, undefined, actor);
+    const post = (actor: string, f: Flow, status: number) => request('POST', `${flows}/${f.id}/reverse`, status,
+      { version: f.version, reverseReason: reason }, undefined, actor);
+    const switchStore = (id: string) => request('PUT', '/api/v1/auth/work-context', 200, { mode: 'STORE', storeId: id }, undefined, writer.actor);
+    expect(await request<Bill>('GET', `${bills}/${stage.id}`, 200, undefined, undefined, reader.actor)).toMatchObject({ id: stage.id });
+    await request('GET', `${bills}/${other.id}`, 404, undefined, undefined, writer.actor);
+    expect(await lookup(reader.actor, flow)).toMatchObject([{ id: flow.id, linkedBills: [{ billId: stage.id, billCode: stage.billCode }] }]);
+    await post(reader.actor, flow, 403);
+    expect(await lookup(writer.actor, control)).toEqual([]);
+    await post(writer.actor, control, 404);
+    await switchStore(DEMO_IDS.storeXuhui);
+    expect(await lookup(writer.actor, flow)).toEqual([]);
+    await post(writer.actor, flow, 404);
+    await head(stage, '20.00', '80.00', 'PARTIAL');
+    await switchStore(storeId);
+    expect(await lookup(writer.actor, flow)).toMatchObject([{ id: flow.id }]);
+    await post(writer.actor, flow, 200);
+    await head(stage, '0.00', '100.00', 'PENDING');
+    expect(await lookup(writer.actor, flow)).toEqual([]);
+    await head(other, '20.00', '80.00', 'PARTIAL');
+  });
   it.each([['20.00', '80.00'], ['0.01', '99.99']])('单付 %s，同键仍是同一原流，红冲精确归零', async (amount, debt) => {
     const { stage: b } = await register();
     await head(b, '0.00', '100.00', 'PENDING');

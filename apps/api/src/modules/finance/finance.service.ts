@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
-import { AUTH_CODES, ERROR_CODES, uuidSchema, type CoreBizType } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
 import { Prisma, type Room } from '@mengine/database';
 import {
   addMoney,
@@ -52,6 +52,11 @@ import { assertExchangeItemsMutable, exchangeConfirmation, exchangeReview, verif
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { summarizeFinanceFlows } from './finance-flow-summary';
+import {
+  activeStagePayments, invalidStageSettlement, stageBillWhere, stageReceiptsByFlow, stageRemarkBillsByFlow,
+  stageCandidateWindows, stageFlowBatchSize, stageSettlementAudit, visibleStageFlowIds, type BillDetailFlow,
+} from './landlord-stage-receipt';
+export { stageRemarkBillsByFlow } from './landlord-stage-receipt';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   financeBillNameSearchScope,
@@ -108,6 +113,25 @@ const flowListMatchSelect = {
 } satisfies Prisma.FinanceFlowRecordSelect;
 
 type FinanceFlowListMatch = Prisma.FinanceFlowRecordGetPayload<{ select: typeof flowListMatchSelect }>;
+const flowListOrder = [{ transactionAt: 'desc' }, { id: 'asc' }] satisfies Prisma.FinanceFlowRecordOrderByWithRelationInput[];
+
+function needsStageFlowScope(tenant: TenantContext) {
+  return !isUnrestrictedScope(tenant) && (tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP' ||
+    tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED');
+}
+
+async function* orderedFlowBatches(tx: Prisma.TransactionClient, where: Prisma.FinanceFlowRecordWhereInput) {
+  let cursor: string | undefined;
+  for (;;) {
+    const rows: FinanceFlowListMatch[] = await tx.financeFlowRecord.findMany({
+      where, select: flowListMatchSelect, orderBy: flowListOrder, take: stageFlowBatchSize,
+      ...(cursor && { cursor: { id: cursor }, skip: 1 }),
+    });
+    if (rows.length) yield rows;
+    if (rows.length < stageFlowBatchSize) return;
+    cursor = rows[rows.length - 1].id;
+  }
+}
 
 export interface CreateBillInput {
   storeId?: string;
@@ -166,25 +190,6 @@ export const contractAuditSelect = {
 
 const contractRentSubjects = ['rent', 'overdue_rent', 'landlord_rent'];
 
-const stageSettlementAudit = { entityType: 'FinanceFlowRecord', actionCode: 'LANDLORD_STAGE_SETTLED' };
-const billDetailFlowSelect = {
-  id: true, serialNumber: true, transactionAt: true, paymentMethodCode: true, tradeDirection: true,
-  isReversed: true, finalAuditStatus: true, remark: true, remarkTenantName: true, remarkTemplate: true,
-} satisfies Prisma.FinanceFlowRecordSelect;
-type BillDetailFlow = Prisma.FinanceFlowRecordGetPayload<{ select: typeof billDetailFlowSelect }>;
-type StageReceipt = { billId: string; gross: Prisma.Decimal };
-type PaymentAmounts = {
-  tradeDirection: string;
-  natureCode: string;
-  reversedFromFlowId: string | null;
-  tradeAmount: Prisma.Decimal;
-  companyServiceFee: Prisma.Decimal;
-};
-
-function invalidStageSettlement(): never {
-  throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '分期账单与核销凭据不一致，无法入账');
-}
-
 function isLandlordCycle(bill: { sourceType: string; tradeDirection: string; counterpartyType: string }) {
   return bill.sourceType === 'CONTRACT_CYCLE' && bill.tradeDirection === 'PAYABLE' && bill.counterpartyType === 'LANDLORD';
 }
@@ -206,87 +211,6 @@ function settlementDebt(bill: SettlementBill) {
 
 async function assertHeadOnlyStage(tx: Prisma.TransactionClient, bill: SettlementBill) {
   if (bill.items.length || !(await billDecreaseEvidenceInTx(tx, bill)).headOnlyStage) invalidStageSettlement();
-}
-
-// 凭据按原流唯一。保留 null 以区分「该流有坏凭据」与「该流只有费用行分摊」。
-async function stageReceiptsByFlow(tx: Prisma.TransactionClient, companyId: string, ids: string[]) {
-  const receipts = new Map<string, StageReceipt | null>();
-  if (!ids.length) return receipts;
-  const logs = await tx.financialAuditLog.findMany({
-    where: { companyId, ...stageSettlementAudit, entityId: { in: ids } },
-    select: { entityId: true, afterState: true, deltaAmount: true },
-  });
-  for (const { entityId, afterState, deltaAmount } of logs) {
-    const state = afterState && typeof afterState === 'object' && !Array.isArray(afterState) ? afterState : {};
-    const billId = uuidSchema.safeParse(state.billId);
-    if (receipts.has(entityId) || !billId.success || state.tradeDirection !== 'PAYABLE' || !deltaAmount?.gt(0)) {
-      receipts.set(entityId, null);
-    } else {
-      receipts.set(entityId, { billId: billId.data, gross: deltaAmount });
-    }
-  }
-  return receipts;
-}
-
-function matchesStagePayment(flow: PaymentAmounts, receipt: StageReceipt) {
-  return flow.tradeDirection === 'PAYABLE' && flow.natureCode === 'NORMAL' && !flow.reversedFromFlowId &&
-    receipt.gross.eq(flow.tradeAmount.plus(flow.companyServiceFee));
-}
-
-// 红冲、结清或作废后，已核验的同店原单仍决定备注权限；这里不授权展示原单号。
-export async function stageRemarkBillsByFlow(
-  tx: Prisma.TransactionClient, companyId: string,
-  flows: (PaymentAmounts & { id: string; storeId: string; allocations: unknown[] })[],
-) {
-  const remarkBills = new Map<string, FinanceBillRedactionShape>();
-  const candidates = flows.filter(f => !f.allocations.length && f.tradeDirection === 'PAYABLE' && f.natureCode === 'NORMAL');
-  const receipts = await stageReceiptsByFlow(tx, companyId, candidates.map(f => f.id));
-  const billIds = Array.from(receipts.values()).flatMap(r => r ? [r.billId] : []);
-  if (!billIds.length) return remarkBills;
-  const bills = await tx.financeBill.findMany({
-    where: { companyId, id: { in: billIds } },
-    select: { id: true, storeId: true, sourceType: true, tradeDirection: true, billTerm: true,
-      salesmanMemberId: true, butlerMemberId: true, housing: flowRemarkBillSelect.housing, items: flowRemarkBillSelect.items },
-  });
-  const billById = new Map(bills.map(bill => [bill.id, bill]));
-  for (const flow of candidates) {
-    const receipt = receipts.get(flow.id);
-    if (!receipt || !matchesStagePayment(flow, receipt)) continue;
-    const bill = billById.get(receipt.billId);
-    if (bill && bill.storeId === flow.storeId) remarkBills.set(flow.id, bill);
-  }
-  return remarkBills;
-}
-
-async function activeStagePayments(
-  tx: Prisma.TransactionClient, companyId: string, bills: { id: string; storeId: string }[], strict: boolean,
-) {
-  const valid = new Map<string, StageReceipt & BillDetailFlow & { version: number }>();
-  if (!bills.length) return valid;
-  const candidates = await tx.financialAuditLog.findMany({
-    where: { companyId, ...stageSettlementAudit, OR: bills.map(b => ({ afterState: { path: ['billId'], equals: b.id } })) },
-    select: { entityId: true }, distinct: ['entityId'],
-  });
-  const ids = candidates.map(l => l.entityId);
-  if (!ids.length) return valid;
-  // 再按原流读取全部凭据，避免同流另指其他单的重复凭据被按单过滤掉。
-  const [receipts, flows] = await Promise.all([
-    stageReceiptsByFlow(tx, companyId, ids),
-    tx.financeFlowRecord.findMany({ where: { companyId, id: { in: ids } }, select: {
-      ...billDetailFlowSelect, version: true, storeId: true, tradeAmount: true, companyServiceFee: true,
-      reversedFromFlowId: true, natureCode: true, _count: { select: { allocations: true } },
-    } }),
-  ]);
-  if (strict && flows.length !== ids.length) invalidStageSettlement();
-  const stores = new Map(bills.map(b => [b.id, b.storeId]));
-  for (const flow of flows) {
-    if (flow.isReversed || flow.natureCode === 'REVERSAL') continue;
-    const receipt = receipts.get(flow.id);
-    if (receipt && stores.get(receipt.billId) === flow.storeId && !flow._count.allocations && matchesStagePayment(flow, receipt)) {
-      valid.set(flow.id, { ...receipt, ...flow });
-    } else if (strict) invalidStageSettlement();
-  }
-  return valid;
 }
 
 export function assertContractAllowsFinance(
@@ -622,7 +546,8 @@ export class FinanceService {
     tenant: TenantContext,
     filters: FinanceFlowListFilters,
     actor: FieldRedactionActor,
-  ): Promise<{ where: Prisma.FinanceFlowRecordWhereInput; projectedMatches: FinanceFlowListMatch[] }> {
+    range: Prisma.FinanceFlowRecordWhereInput = {},
+  ) {
     const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
     const natureWhere: Prisma.FinanceFlowRecordWhereInput =
       filters.natureCode === 'REVERSAL'
@@ -630,9 +555,9 @@ export class FinanceService {
         : filters.natureCode === 'NORMAL'
           ? { isReversed: false, natureCode: 'NORMAL' }
           : {};
-    const where: Prisma.FinanceFlowRecordWhereInput = {
+    const commonWhere: Prisma.FinanceFlowRecordWhereInput = {
       AND: [
-        flowScopeWhere,
+        range,
         natureWhere,
         ...(filters.finalAuditStatus
           ? [{ finalAuditStatus: filters.finalAuditStatus as Prisma.EnumFlowAuditStageStatusFilter }]
@@ -656,8 +581,9 @@ export class FinanceService {
           : []),
       ],
     };
+    const where = { AND: [commonWhere, flowScopeWhere] };
     const { keyword } = filters;
-    if (!keyword) return { where, projectedMatches: [] };
+    if (!keyword) return { where, commonWhere, projectedMatches: [] };
 
     const nameSearchScope = financeBillNameSearchScope(actor, tenant);
     const hiddenBill = { bill: { isNot: nameSearchScope } };
@@ -691,7 +617,7 @@ export class FinanceService {
       },
     ];
     const directWhere = { AND: [where, { OR: matches }] };
-    if (actor.isSuperManager) return { where: directWhere, projectedMatches: [] };
+    if (actor.isSuperManager) return { where: directWhere, commonWhere, projectedMatches: [] };
 
     // 补入可见备注的命中；候选流水仍受相同的门店、状态、日期等条件限制。
     const needsProjection = {
@@ -716,7 +642,36 @@ export class FinanceService {
       ...candidates.filter(matchesRemark),
       ...reversals.filter(({ reversedFrom }) => reversedFrom && matchesRemark(reversedFrom)),
     ];
-    return { where: directWhere, projectedMatches };
+    return { where: directWhere, commonWhere, projectedMatches };
+  }
+
+  private async *scopedFlowQueries(
+    tx: Prisma.TransactionClient, tenant: TenantContext, actor: FieldRedactionActor, filters: FinanceFlowListFilters,
+  ): AsyncGenerator<Prisma.FinanceFlowRecordWhereInput> {
+    const text = filters.keyword?.toLowerCase();
+    for await (const { range, candidateFlowIds } of stageCandidateWindows(tx, tenant, filters)) {
+      const search = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor, range);
+      const ids = await visibleStageFlowIds(tx, tenant, candidateFlowIds, (flow, bill) => {
+        if (!text || flow.serialNumber.toLowerCase().includes(text)) return true;
+        const remark = projectFlowRemark(flow, canViewFlowRemarkName(actor, tenant, []));
+        const visible = this.resolveFlowRemarkAmountVisible(actor, tenant, { tradeDirection: flow.tradeDirection, allocations: [] }, bill);
+        const displayed = remark && !visible ? redactSettlementCommentNumbers(remark) : remark;
+        return displayed?.toLowerCase().includes(text) ?? false;
+      });
+      // 每个区间的授权、筛选和去重都在 count、skip、take 之前完成。
+      const direct = { OR: [search.where, { companyId: tenant.companyId, AND: [search.commonWhere], id: { in: [...ids] } }] };
+      const projected = new Set(search.projectedMatches.map(f => f.id));
+      if (projected.size <= stageFlowBatchSize) {
+        yield projected.size ? { OR: [direct, { id: { in: [...projected] } }] } : direct;
+        continue;
+      }
+      // 常见姓名关键词可能命中上万条旧流。仍按数据库顺序有界归并，不把整组 ID 放进 SQL。
+      const candidates = { AND: [search.commonWhere, { OR: [buildFinanceFlowScopeWhere(tenant), direct] }] };
+      for await (const rows of orderedFlowBatches(tx, candidates)) {
+        const matches = await tx.financeFlowRecord.findMany({ where: { AND: [direct, { id: { in: rows.map(r => r.id) } }] }, select: { id: true } });
+        yield { id: { in: [...matches.map(r => r.id), ...rows.filter(r => projected.has(r.id)).map(r => r.id)] } };
+      }
+    }
   }
 
   private async loadFinanceFlowListMatches(
@@ -2212,12 +2167,25 @@ export class FinanceService {
   async getFlowListSummary(tenant: TenantContext, filters: FinanceFlowListFilters) {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
+      if (needsStageFlowScope(tenant)) {
+        const total = summarizeFinanceFlows([]);
+        for await (const where of this.scopedFlowQueries(tx, tenant, actor, filters)) {
+          for await (const batch of orderedFlowBatches(tx, where)) {
+            const part = summarizeFinanceFlows(batch.map(f => ({ ...f, visible: this.resolveFinanceFlowAmountVisible(actor, f) })));
+            total.totalCount += part.totalCount;
+            for (const key of ['incomeTotal', 'expenseTotal', 'balance'] as const) {
+              total[key] = total[key] === REDACTED_MONEY || part[key] === REDACTED_MONEY ? REDACTED_MONEY : addMoney(total[key], part[key]);
+            }
+          }
+        }
+        return total;
+      }
       const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
       const flows = await this.loadFinanceFlowListMatches(tx, where, projectedMatches);
       return summarizeFinanceFlows(flows.map((flow) => ({
         ...flow, visible: this.resolveFinanceFlowAmountVisible(actor, flow),
       })));
-    }, filters.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
+    }, filters.keyword || needsStageFlowScope(tenant) ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async batchTransitionFlowAudit(
@@ -2263,11 +2231,23 @@ export class FinanceService {
   async resolveFinanceFlowListPage(
     tx: Prisma.TransactionClient, tenant: TenantContext, filters: FinanceFlowListFilters,
     actor: FieldRedactionActor, skip: number, take: number,
-  ) {
+  ): Promise<{ query: Pick<Prisma.FinanceFlowRecordFindManyArgs, 'where' | 'orderBy' | 'skip' | 'take'>; total?: number }> {
+    if (needsStageFlowScope(tenant)) {
+      const ids: string[] = [];
+      let total = 0;
+      for await (const where of this.scopedFlowQueries(tx, tenant, actor, filters)) {
+        const count = await tx.financeFlowRecord.count({ where });
+        const offset = Math.max(0, skip - total);
+        if (offset < count && ids.length < take) {
+          const rows = await tx.financeFlowRecord.findMany({ where, orderBy: flowListOrder, skip: offset, take: take - ids.length, select: { id: true } });
+          ids.push(...rows.map(f => f.id));
+        }
+        total += count;
+      }
+      return { query: { orderBy: flowListOrder, take, where: { companyId: tenant.companyId, id: { in: ids } } }, total };
+    }
     const { where, projectedMatches } = await this.resolveFinanceFlowListSearch(tx, tenant, filters, actor);
-    const query = {
-      where, skip, take, orderBy: [{ transactionAt: 'desc' }, { id: 'asc' }],
-    } satisfies Prisma.FinanceFlowRecordFindManyArgs;
+    const query = { where, skip, take, orderBy: flowListOrder };
     if (!projectedMatches.length) return { query };
 
     const matches = await this.loadFinanceFlowListMatches(tx, where, projectedMatches);
@@ -2292,8 +2272,7 @@ export class FinanceService {
       const billIds = Array.from(remarkBills.values(), bill => bill.id);
       const visibleBills = billIds.length ? await tx.financeBill.findMany({
         where: { AND: [buildFinanceBillScopeWhere(tenant), {
-          companyId: tenant.companyId, id: { in: billIds }, sourceType: 'CONTRACT_CYCLE', counterpartyType: 'LANDLORD',
-          tradeDirection: 'PAYABLE', items: { none: {} }, billStatus: { not: 'CANCELLED' }, isInvalid: false,
+          ...stageBillWhere, companyId: tenant.companyId, id: { in: billIds },
         }] },
         select: { id: true, billCode: true, storeId: true },
       }) : [];
@@ -2322,7 +2301,7 @@ export class FinanceService {
         }),
         total,
       };
-    }, filters.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
+    }, filters.keyword || needsStageFlowScope(tenant) ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async updateBill(
@@ -2675,10 +2654,17 @@ export class FinanceService {
         return this.serializeFlow({ ...existingReversal, remark }, tenant);
       }
 
-      const flow = await tx.financeFlowRecord.findFirst({
+      let flow = await tx.financeFlowRecord.findFirst({
         where: { AND: [flowScopeWhere, { id: flowId }] },
         include: { allocations: true },
       });
+      const needsBillScope = !flow;
+      if (needsBillScope && needsStageFlowScope(tenant)) {
+        const visible = await visibleStageFlowIds(tx, tenant, [flowId]);
+        if (visible.has(flowId)) {
+          flow = await tx.financeFlowRecord.findFirst({ where: { companyId: tenant.companyId, id: flowId }, include: { allocations: true } });
+        }
+      }
       if (!flow) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
       }
@@ -2692,6 +2678,7 @@ export class FinanceService {
       // 退房结转与红冲共用余额锁，避免按旧账单状态写回欠款。
       const receipts = await stageReceiptsByFlow(tx, tenant.companyId, [flow.id]);
       const receipt = receipts.get(flow.id);
+      if (needsBillScope && (!receipt || flow.allocations.length)) invalidStageSettlement();
       const allocationBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
       if (!allocationBillIds.length && !receipt) invalidStageSettlement();
       if (allocationBillIds.length && receipts.size) invalidStageSettlement();
@@ -2707,9 +2694,11 @@ export class FinanceService {
       }
       if (receipt) {
         const bill = await tx.financeBill.findFirst({
-          where: { companyId: tenant.companyId, id: receipt.billId, storeId: flow.storeId, deletedAt: null },
+          where: { companyId: tenant.companyId, id: receipt.billId, storeId: flow.storeId, deletedAt: null,
+            ...(needsBillScope && { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere, { realAmount: { gt: 0 } }] }) },
           include: { items: true, contract: { select: contractAuditSelect } },
         });
+        if (!bill && needsBillScope) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
         if (!bill || bill.isInvalid || bill.billStatus === 'CANCELLED') invalidStageSettlement();
         await assertHeadOnlyStage(tx, bill);
         const debt = settlementDebt(bill);
