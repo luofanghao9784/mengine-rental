@@ -31,8 +31,9 @@ import {
 import { sortBillItemsForSettlement } from '../src/modules/finance/finance-settlement-order';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
-import type { TenantCheckoutSettlementLineInput } from '../src/modules/contract/checkout-finalizer';
-import { redactTenantCheckoutSettlementForActor } from '../src/modules/contract/tenant-checkout-runtime';
+import { finalizeCheckoutInTx, type TenantCheckoutSettlementLineInput } from '../src/modules/contract/checkout-finalizer';
+import { checkoutExchange, verifyConfirmedPayment } from '../src/modules/contract/exchange-deposit';
+import { redactTenantCheckoutSettlementForActor, resolveTenantV2CheckoutSettlement } from '../src/modules/contract/tenant-checkout-runtime';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
@@ -50,6 +51,7 @@ const DEMO_ADMIN_PASSWORD = 'DemoPass123!';
 const SEASON_START = '2026-11-27';
 const SEASON_END = '2027-02-26';
 const CHECKOUT_DATE = '2026-11-27';
+const FUTURE_EXCHANGE_DATE = '2026-11-28';
 const PERIOD_END_CHECKOUT = '2027-02-26';
 
 describe('租客退房结算 API 脱敏与注释', () => {
@@ -116,6 +118,137 @@ it('分摊读取乱序明细：同向优先，再按科目与 ID 排序，保留
 describe('权限码回归', () => {
   it('退房权限码仍存在', () => {
     expect(AUTH_CODES.CONTRACT_TREATY_CHECKOUT).toBe('contract:treaty:checkout');
+  });
+});
+
+describe('无库：已确认应退押金的取消凭据', () => {
+  function paymentFixture(legacy: boolean) {
+    const money = (amount: number) => new Prisma.Decimal(amount);
+    const companyId = '测试-勿用-企业';
+    const child = '测试-勿用-B';
+    const checkoutAt = new Date(CHECKOUT_DATE);
+    const contractStart = new Date(FUTURE_EXCHANGE_DATE);
+    const contract = { id: child, companyId, contractStart, checkoutAt, contractStatus: 'SETTLED_CLOSED',
+      rentType: 'TENANT_RECEIVABLE', contractNature: 'ROOM_EXCHANGE', depositMoney: money(3500) };
+    function depositBill(contractId: string, amount: number, received: number) {
+      const id = `${contractId}-来源单`;
+      const item = { id: `${id}-押金`, companyId, billId: id, level1Code: '121', level2Code: 'deposit',
+        currentRefundContractId: received ? child : null, tradeDirection: 'RECEIVABLE',
+        amount: money(amount), realAmount: money(received), arrearsCarryMoney: money(0) };
+      const allocations = received ? [{ id: `${id}-分摊`, flowId: `${id}-流水`, billId: id, billItemId: item.id,
+        companyId, allocatedAmount: money(received), flow: { companyId, tradeDirection: 'RECEIVABLE',
+          natureCode: 'NORMAL', isReversed: false } }] : [];
+      return { id, billCode: `${id}-编号`, companyId, contractId, sourceType: 'CONTRACT_CYCLE',
+        counterpartyType: 'TENANT', tradeDirection: 'RECEIVABLE', billStatus: received ? 'SETTLED' : 'CANCELLED',
+        receivableAmount: item.amount, realAmount: item.realAmount, debtAmount: money(amount - received),
+        billPeriodStart: contractStart as Date | null, tradeDate: contractStart, version: 2, deletedAt: null, isInvalid: false,
+        items: [item], flowAllocations: allocations };
+    }
+    const main = depositBill('测试-勿用-A', 3000, 3000);
+    const future = depositBill(child, 500, 0);
+    const sources = [main, future].map(b => ({ itemId: b.items[0].id, billId: b.id,
+      contractId: b.contractId, amount: toMoneyStr(b.receivableAmount),
+      receipts: b.flowAllocations.map(a => ({ id: a.id, flowId: a.flowId, amount: toMoneyStr(a.allocatedAmount) })) }));
+    const exchange = { mode: 'RE_SIGN', newContractId: child, exchangeDeposit: {
+      version: 1, sources: [sources[0]], openedItemId: sources[1].itemId, openedAmount: '500.00',
+      contractIds: [main.contractId, child], roomIds: [],
+    } };
+    const bill = { id: '测试-勿用-结算单', companyId, contractId: child, tradeDate: checkoutAt,
+      sourceType: 'CHECKOUT_SETTLEMENT', tradeDirection: 'PAYABLE', receivableAmount: money(3000),
+      debtAmount: money(3000), realAmount: money(0) } as const;
+    const cancellation = { billId: future.id, billCode: future.billCode, itemId: sources[1].itemId,
+      from: 'PENDING', to: 'CANCELLED', version: 2 };
+    const topUp = { itemId: sources[1].itemId, carried: '0.00', remaining: legacy ? '500.00' : '0.00',
+      ...(!legacy ? { cancellation: cancellation as typeof cancellation | null } : {}) };
+    const confirmation = { billId: bill.id, direction: 'PAYABLE', amount: '3000.00', consumedSources: sources,
+      topUps: [topUp], transfers: [] as { billId: string; carry: string; remaining: string }[] };
+    const tx = {
+      financialAuditLog: {
+        findFirst: vi.fn(async ({ where }) => {
+          if (where.actionCode === 'CONTRACT_ROOM_EXCHANGED') return { afterState: exchange };
+          if (where.actionCode === 'CONTRACT_CHECKOUT_EXECUTED') return { afterState: { exchangeConfirmation: confirmation } };
+          return null;
+        }),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      domainOutboxEvent: { findFirst: vi.fn().mockResolvedValue(null) },
+      contractTreaty: { findUniqueOrThrow: vi.fn().mockResolvedValue(contract) },
+      contractRentStage: { findFirst: vi.fn().mockResolvedValue({ id: '测试-勿用-首期' }) },
+      approvalInstance: { findFirst: vi.fn().mockResolvedValue(null) },
+      financeBill: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([main, future]) },
+      financeFlowAllocation: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
+      financeBillItem: { findMany: vi.fn().mockResolvedValue([
+        { id: `${bill.id}-明细`, tradeDirection: 'PAYABLE', amount: money(3000), realAmount: money(0) },
+      ]) },
+    };
+    return { check: () => verifyConfirmedPayment(tx as unknown as Prisma.TransactionClient, bill),
+      main, future, exchange, confirmation, topUp, cancellation, contract, tx };
+  }
+
+  it.each([false, true])('首单确由起租前退房取消且从未收款：允许原单付款（旧格式=%s）', async legacy => {
+    const f = paymentFixture(legacy);
+    // 无账期起日时，沿用终结事务的应收日截止条件。
+    f.future.billPeriodStart = null;
+    const snapshot = structuredClone(f.confirmation);
+    await expect(f.check()).resolves.toBeUndefined();
+    expect(f.confirmation).toEqual(snapshot);
+  });
+
+  it.each([true, false])('终结审计只清零本次实际取消的补差（取消结果命中=%s）', async hit => {
+    const { contract, exchange, future, main, tx: ledger } = paymentFixture(false);
+    const active = { ...contract, lifecycleVersion: 2, checkoutAt: null, contractStatus: 'ACTIVE' };
+    future.version = 1;
+    future.billStatus = hit ? 'PENDING' : 'BAD_DEBT';
+    // 两种情况都返回取消成功；只有返回的单号命中补差时才清零。
+    const cancelled = [{ id: hit ? future.id : '测试-勿用-另一期', billCode: hit ? future.billCode : '测试-勿用-另一期单号', version: 2 }];
+    const audit = vi.fn();
+    const tx = {
+      ...ledger, $queryRaw: vi.fn(), $executeRaw: vi.fn(),
+      contractTreaty: { findFirst: vi.fn().mockResolvedValue(active), update: vi.fn() },
+      financeBill: { ...ledger.financeBill, create: vi.fn().mockResolvedValue({ id: '测试-勿用-结算单' }),
+        findMany: vi.fn(({ include, where }) => include ? [main, future] : where.sourceType ? [future] : []),
+        updateMany: vi.fn().mockResolvedValue({ count: cancelled.length }), updateManyAndReturn: vi.fn().mockResolvedValue(cancelled) },
+      financeBillItem: { findMany: vi.fn().mockResolvedValue(future.items), create: vi.fn() },
+      financeFlowAllocation: { findMany: vi.fn().mockResolvedValue(main.flowAllocations) },
+      feeSubject: { findFirst: vi.fn().mockResolvedValue({ id: '测试-勿用-押金科目', groupCode: '121', subjectCode: 'deposit' }) },
+      financialAuditLog: { ...ledger.financialAuditLog, create: audit,
+        findFirst: vi.fn(({ where }) => where.actionCode === 'CONTRACT_ROOM_EXCHANGED' ? { afterState: exchange } : null) },
+      domainOutboxEvent: { create: vi.fn() },
+    } as unknown as Prisma.TransactionClient;
+    const c = await tx.contractTreaty.findFirst({ where: { id: contract.id } });
+    const params = { contractId: contract.id, checkoutTypeCode: 'normal_expire', actualCheckoutDate: CHECKOUT_DATE };
+    const trial = await resolveTenantV2CheckoutSettlement(tx, c!, params, '0.00', {
+      exchange: await checkoutExchange(tx, c!, false), unpaidBills: [], previewOnly: true,
+    });
+    await finalizeCheckoutInTx(tx, contract.companyId, '测试-勿用-经办人', undefined, { ...params, previewBillLineKeys: trial.billLineKeys });
+    const itemId = future.items[0].id;
+    expect(audit.mock.calls[0][0].data.afterState.exchangeConfirmation).toMatchObject({
+      amount: '3000.00', transfers: [], topUps: [{ itemId, carried: '0.00', remaining: hit ? '0.00' : '500.00',
+        cancellation: hit ? { billId: future.id, billCode: future.billCode, itemId, from: 'PENDING', to: 'CANCELLED', version: 2 } : null }],
+    });
+  });
+
+  it.each([
+    ['新单明确未取消', false, (f) => { f.topUp.cancellation = null; f.topUp.remaining = '500.00'; }],
+    ['新单取消单号不符', false, (f) => { f.cancellation.billCode += '-其他'; }],
+    ['新单取消后又恢复', false, (f) => { f.future.billStatus = 'PENDING'; }],
+    ['新单首单已有结转', false, (f) => { f.confirmation.transfers.push({ billId: f.future.id, carry: '1.00', remaining: '499.00' }); }],
+    ['补差行分摊错挂其他单头', false, (f) => {
+      f.tx.financeFlowAllocation.findFirst.mockImplementation(({ where }) =>
+        where.billItemId === f.topUp.itemId ? { id: '测试-勿用-错链分摊' } : null);
+    }],
+    ['主押金原流已冲正', false, (f) => { f.main.flowAllocations[0].flow.isReversed = true; }],
+    ['未记录承接主押金', false, (f) => { f.confirmation.consumedSources.shift(); }],
+    ['换房模式缺失', true, (f) => { f.exchange.mode = ''; }],
+    ['旧单首期已到期', true, (f) => { f.future.billPeriodStart = f.contract.checkoutAt; }],
+    ['旧单退房日期不符', true, (f) => { f.contract.checkoutAt = new Date('2026-11-26'); }],
+    ['旧单多一次版本变化', true, (f) => { f.future.version++; }],
+    ['旧单补差余额矛盾', true, (f) => { f.topUp.remaining = '0.00'; }],
+    ['旧单终结前补差有分摊', true, (f) => { f.confirmation.consumedSources[1].receipts.push(...f.confirmation.consumedSources[0].receipts); }],
+  ] satisfies [string, boolean, (f: ReturnType<typeof paymentFixture>) => void][])('%s：拒付', async (_name, legacy, change) => {
+    const f = paymentFixture(legacy);
+    change(f);
+    await expect(f.check()).rejects.toMatchObject({ status: 409, message: '押金无法承接，请转财务复核' });
   });
 });
 
@@ -960,7 +1093,7 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     return res;
   }
 
-  async function carriedCheckout(newDeposit: string, received: string) {
+  async function carriedCheckout(newDeposit: string, received: string, exchangeDate = CHECKOUT_DATE) {
     const source = await vacantExchangeRoom();
     const target = await vacantExchangeRoom();
     const result = await req('POST', '/api/v1/contracts/register-tenant', { token: adminToken, body: {
@@ -975,9 +1108,15 @@ describe('租客退房 v2 权限清单与金额核对', () => {
       where: { contractId: parent, billTerm: '押金' },
     }));
     expect((await cash(deposit, '3000.00')).status).toBe(200);
+    if (exchangeDate === FUTURE_EXCHANGE_DATE) {
+      const otherBills = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financeBill.findMany({
+        where: { contractId: parent, tradeDirection: 'RECEIVABLE', debtAmount: { gt: 0 } },
+      }));
+      for (const bill of otherBills) expect((await cash(bill, toMoneyStr(bill.debtAmount))).status).toBe(200);
+    }
     const parentView = await req('GET', `/api/v1/contracts/${parent}`, { token: adminToken });
     const exchange = await req('POST', `/api/v1/contracts/${parent}/exchange`, { token: adminToken,
-      body: { targetRoomId: target.roomId, mode: 'RE_SIGN', exchangeDate: CHECKOUT_DATE, newRentPrice: '0.00',
+      body: { targetRoomId: target.roomId, mode: 'RE_SIGN', exchangeDate, newRentPrice: '0.00',
         newDepositMoney: newDeposit, paymentMethodCode: 'monthly', version: previewOf(parentView).version } });
     expect(exchange.status, JSON.stringify(exchange.json.error)).toBe(200);
     const child = previewOf(exchange);
@@ -998,8 +1137,176 @@ describe('租客退房 v2 权限清单与金额核对', () => {
         settlementRefundLines: p.settlement!.refundLines.map(l => edit && l.key === 'deposit' ? { ...l, amount: '190.00', manuallyEdited: true } : l),
         settlementDeductLines: p.settlement!.deductLines.map(l => edit && l.key === 'unpaid_debt' ? { ...l, amount: '150.00', manuallyEdited: true } : l),
       } });
-    return { id, parent, roomId: target.roomId, topUp, trial, submit };
+    return { id, parent, deposit, roomId: target.roomId, topUp, trial, submit };
   }
+
+  const companyId = DEMO_IDS.companyAlpha;
+  type ExchangeFixture = Awaited<ReturnType<typeof carriedCheckout>>;
+
+  async function batchPay(billId: string, key: string) {
+    const res = await req('POST', '/api/v1/finance/bills/batch-settle', { token: adminToken,
+      headers: { 'idempotency-key': key }, body: { billIds: [billId], paymentMethodCode: 'cash',
+        transactionAt: `${CHECKOUT_DATE}T12:00:00Z` } });
+    expect(res.status, JSON.stringify(res.json.error)).toBe(200);
+    const result = res.json.data as { generatedFlowIds: string[] };
+    expect(result.generatedFlowIds).toHaveLength(1);
+    flowIds.push(...result.generatedFlowIds);
+    return result.generatedFlowIds[0];
+  }
+
+  function checkoutLog(id: string) {
+    return tenantPrisma.withTenant(companyId, tx => tx.financialAuditLog.findFirstOrThrow({
+      where: { entityType: 'ContractTreaty', entityId: id, actionCode: 'CONTRACT_CHECKOUT_EXECUTED' },
+    }));
+  }
+
+  // 单独建立历史确认单；终结日志从插入起就是旧格式，付款不得改写它。
+  async function createLegacyConfirmation(f: ExchangeFixture) {
+    await tenantPrisma.withTenant(companyId, async tx => {
+      const topUp = f.topUp!;
+      const item = await tx.financeBillItem.findFirstOrThrow({ where: { billId: topUp.id, level2Code: 'deposit' } });
+      const receipt = await tx.financeFlowAllocation.findFirstOrThrow({ where: { billId: f.deposit.id } });
+      const tradeDate = new Date(CHECKOUT_DATE);
+      const settlement = await tx.financeBill.create({ data: {
+        companyId, storeId: topUp.storeId, roomId: f.roomId, housingId: topUp.housingId, contractId: f.id,
+        billCode: `测试-勿用-${randomUUID()}`, sourceType: 'CHECKOUT_SETTLEMENT', billTerm: '退房结算单',
+        tradeDirection: 'PAYABLE', counterpartyType: 'TENANT', counterpartyName: topUp.counterpartyName,
+        tradeDate, receivableAmount: '3000.00', realAmount: '0.00', debtAmount: '3000.00',
+      } });
+      await tx.financeBillItem.create({ data: { companyId, billId: settlement.id,
+        billItemCode: `测试-勿用-${randomUUID()}`, feeSubjectId: item.feeSubjectId, level1Code: '121', level2Code: 'deposit',
+        tradeDirection: 'PAYABLE', amount: '3000.00', itemTradeDate: tradeDate, costBearingParty: 'COMPANY' } });
+      await tx.financeBill.update({ where: { id: topUp.id, billStatus: 'PENDING' },
+        data: { billStatus: 'CANCELLED', version: { increment: 1 } } });
+      await tx.contractTreaty.update({ where: { id: f.id }, data: { checkoutAt: tradeDate, contractStatus: 'SETTLED_CLOSED',
+        checkoutTypeCode: 'normal_expire', version: { increment: 1 } } });
+      await tx.financialAuditLog.create({ data: { companyId, entityType: 'ContractTreaty',
+        entityId: f.id, actionCode: 'CONTRACT_CHECKOUT_EXECUTED', actorMemberId: DEMO_IDS.memberAlphaAdmin,
+        afterState: { exchangeConfirmation: { billId: settlement.id, direction: 'PAYABLE', amount: '3000.00',
+          consumedSources: [
+            { billId: f.deposit.id, contractId: f.parent, itemId: receipt.billItemId, amount: '3000.00',
+              receipts: [{ id: receipt.id, flowId: receipt.flowId, amount: '3000.00' }] },
+            { billId: topUp.id, contractId: f.id, itemId: item.id, amount: '500.00', receipts: [] },
+          ], topUps: [{ itemId: item.id, carried: '0.00', remaining: '500.00' }], transfers: [] } } } });
+    });
+  }
+
+  async function futureCheckout(approval = false, legacy = false) {
+    const f = await carriedCheckout('3500.00', '0.00', FUTURE_EXCHANGE_DATE);
+    const p = await f.trial();
+    expect(p).toMatchObject({ depositHeld: '3000.00', unpaidBillsTotal: '0.00', netRefundOrCollect: '3000.00' });
+    if (legacy) await createLegacyConfirmation(f);
+    else {
+      expect((await f.submit(p)).status).toBe(200);
+      if (approval) await approveTenantCheckout(f.id);
+    }
+    const [bill] = await settlementBills(f.id);
+    expect([bill.tradeDirection, ...[bill.receivableAmount, bill.realAmount, bill.debtAmount].map(toMoneyStr)])
+      .toEqual(['PAYABLE', '3000.00', '0.00', '3000.00']);
+    return { f, bill };
+  }
+
+  it.each(['直接确认后单笔付清', '审批通过后批量付清', '同单先付400再批量付2600', '旧格式原单付清'])(
+    '未来补差未收：%s', async mode => {
+      const approval = mode === '审批通过后批量付清';
+      const legacy = mode === '旧格式原单付清';
+      await setTenantCheckoutGate(approval);
+      try {
+        const { f, bill } = await futureCheckout(approval, legacy);
+        const audit = await checkoutLog(f.id);
+        const originalReceipt = () => tenantPrisma.withTenant(companyId, tx => tx.financeFlowAllocation.findMany({
+          where: { billId: f.deposit.id }, include: { flow: true },
+        }));
+        const receipts = await originalReceipt();
+        expect(receipts).toHaveLength(1);
+        expect(toMoneyStr(receipts[0].allocatedAmount)).toBe('3000.00');
+        expect(receipts[0].flow).toMatchObject({ isReversed: false, tradeDirection: 'RECEIVABLE' });
+        const countFlows = () => tenantPrisma.withTenant(companyId, tx => tx.financeFlowRecord.count());
+        const before = await countFlows();
+        const first = await reloadCheckoutBill(f.topUp!.id);
+        const item = first.items.find(i => i.level2Code === 'deposit')!;
+        expect(first.billStatus).toBe('CANCELLED');
+        expect([item.amount, item.realAmount, item.arrearsCarryMoney].map(toMoneyStr)).toEqual(['500.00', '0.00', '0.00']);
+        const payments = new Map<string, string>();
+        const partial = mode === '同单先付400再批量付2600';
+        if (!approval) {
+          const amount = partial ? '400.00' : '3000.00';
+          const paid = await cash(bill, amount);
+          expect(paid.status, JSON.stringify(paid.json.error)).toBe(200);
+          payments.set(previewOf(paid).id!, amount);
+        }
+        if (partial) {
+          const paid = await reloadCheckoutBill(bill.id);
+          expect([paid.realAmount, paid.debtAmount].map(toMoneyStr)).toEqual(['400.00', '2600.00']);
+        }
+        if (approval || partial) {
+          const key = randomUUID();
+          const id = await batchPay(bill.id, key);
+          payments.set(id, partial ? '2600.00' : '3000.00');
+          if (partial) expect(await batchPay(bill.id, key)).toBe(id);
+        }
+        const final = await reloadCheckoutBill(bill.id);
+        expect([final.receivableAmount, final.realAmount, final.debtAmount].map(toMoneyStr)).toEqual(['3000.00', '3000.00', '0.00']);
+        expect((await settlementBills(f.id)).map(b => b.id)).toEqual([bill.id]);
+        await assertBillFinanceInvariants(bill.id);
+        expect(await originalReceipt()).toEqual(receipts);
+        expect(await countFlows()).toBe(before + (partial ? 2 : 1));
+        await tenantPrisma.withTenant(companyId, async tx => {
+          const allocations = await tx.financeFlowAllocation.findMany({ where: { billId: bill.id }, include: { flow: true } });
+          expect(allocations).toHaveLength(partial ? 2 : 1);
+          expect(new Map(allocations.map(a => [a.flowId, toMoneyStr(a.allocatedAmount)]))).toEqual(payments);
+          for (const { flow } of allocations) {
+            expect([flow.tradeDirection, toMoneyStr(flow.tradeAmount)]).toEqual(['PAYABLE', payments.get(flow.id)]);
+          }
+          expect(await tx.financeFlowAllocation.count({ where: { billId: first.id } })).toBe(0);
+        });
+        expect(await checkoutLog(f.id)).toEqual(audit);
+        expect(audit.afterState).toMatchObject({ exchangeConfirmation: { billId: bill.id, transfers: [],
+          topUps: [legacy ? { itemId: item.id, carried: '0.00', remaining: '500.00' } :
+            { itemId: item.id, carried: '0.00', remaining: '0.00',
+              cancellation: { billId: first.id, billCode: first.billCode, itemId: item.id, from: 'PENDING', to: 'CANCELLED', version: first.version } }] } });
+      } finally { await restoreTenantCheckoutGate(); }
+    });
+
+  it.each(['主押金缺分摊', '已取消补差有实收', '已取消补差有分摊', '首期回链错误', '旧单另次作废记录'])(
+    '未来补差来源证据异常仍拒付：%s', async fault => {
+      await setTenantCheckoutGate(false);
+      try {
+        const { f, bill } = await futureCheckout(false, fault === '旧单另次作废记录');
+        const firstId = f.topUp!.id;
+        await tenantPrisma.withTenant(companyId, async tx => {
+          const item = await tx.financeBillItem.findFirstOrThrow({ where: { billId: firstId, level2Code: 'deposit' } });
+          switch (fault) {
+            case '主押金缺分摊':
+              await tx.financeFlowAllocation.deleteMany({ where: { billId: f.deposit.id } });
+              break;
+            case '已取消补差有实收':
+              await tx.financeBillItem.update({ where: { id: item.id }, data: { realAmount: '1.00' } });
+              await tx.financeBill.update({ where: { id: firstId }, data: { realAmount: '1.00', debtAmount: { decrement: 1 } } });
+              break;
+            case '已取消补差有分摊': {
+              const receipt = await tx.financeFlowAllocation.findFirstOrThrow({ where: { billId: f.deposit.id } });
+              await tx.financeFlowAllocation.create({ data: { companyId, flowId: receipt.flowId,
+                billId: firstId, billItemId: item.id, allocatedAmount: '1.00' } });
+              break;
+            }
+            case '首期回链错误':
+              await tx.contractRentStage.updateMany({ where: { contractId: f.id, payCount: 1 }, data: { generatedBillId: null } });
+              break;
+            case '旧单另次作废记录':
+              await tx.financialAuditLog.create({ data: { companyId, entityType: 'FinanceBill', entityId: firstId,
+                actionCode: 'BILL_DELETED', actorMemberId: DEMO_IDS.memberAlphaAdmin } });
+          }
+        });
+        const count = () => tenantPrisma.withTenant(companyId, tx => tx.financeFlowRecord.count());
+        const before = await count();
+        const res = await cash(bill, '3000.00');
+        expect(res.status).toBe(409);
+        expect(res.json.error).toMatchObject({ code: 'CONFLICT', message: '押金无法承接，请转财务复核' });
+        expect(await reloadCheckoutBill(bill.id)).toEqual(bill);
+        expect(await count()).toBe(before);
+      } finally { await restoreTenantCheckoutGate(); }
+    });
 
   describe.each([false, true])('普通换房后退房，审批=%s', gate => {
     it.each([

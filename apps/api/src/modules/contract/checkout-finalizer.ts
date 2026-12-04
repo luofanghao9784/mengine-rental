@@ -572,8 +572,8 @@ export async function finalizeCheckoutInTx(
     }
   }
 
-  // Cancel un-due future cycle bills whose period has not yet begun after checkout date
-  await tx.financeBill.updateMany({
+  // 返回本次实际取消的未来单，不能把退房前就已作废的单记作本次取消。
+  const cancelledBills = await tx.financeBill.updateManyAndReturn({
     where: {
       contractId: c.id,
       deletedAt: null,
@@ -585,6 +585,7 @@ export async function finalizeCheckoutInTx(
       ],
     },
     data: { billStatus: 'CANCELLED', version: { increment: 1 } },
+    select: { id: true, billCode: true, version: true },
   });
 
   const netDec = toDecimal(preview.netRefundOrCollect);
@@ -731,7 +732,7 @@ export async function finalizeCheckoutInTx(
 
   const topUpIds = exchange?.sources.filter(s => s.contractId === c.id).map(s => s.itemId) ?? [];
   const topUps = topUpIds.length ? await tx.financeBillItem.findMany({ where: { companyId, id: { in: topUpIds } },
-    select: { id: true, amount: true, arrearsCarryMoney: true, realAmount: true } }) : [];
+    select: { id: true, billId: true, amount: true, arrearsCarryMoney: true, realAmount: true } }) : [];
   await appendAuditLog(tx, {
     companyId,
     entityType: 'ContractTreaty',
@@ -743,8 +744,15 @@ export async function finalizeCheckoutInTx(
       ...preview,
       exchangeConfirmation: { billId: settlementBillId, direction: settlement.tradeDirection ?? 'NONE',
         amount: toMoneyStr(netDec.abs()), consumedSources: exchange.sources,
-        topUps: topUps.map(i => ({ itemId: i.id, carried: toMoneyStr(i.arrearsCarryMoney),
-          remaining: toMoneyStr(i.amount.minus(i.realAmount).minus(i.arrearsCarryMoney)) })),
+        topUps: topUps.map(item => {
+          const cancelled = cancelledBills.find(bill => bill.id === item.billId);
+          return {
+            itemId: item.id, carried: toMoneyStr(item.arrearsCarryMoney),
+            remaining: cancelled ? '0.00' : toMoneyStr(item.amount.minus(item.realAmount).minus(item.arrearsCarryMoney)),
+            cancellation: cancelled ? { billId: cancelled.id, billCode: cancelled.billCode, itemId: item.id,
+              from: 'PENDING', to: 'CANCELLED', version: cancelled.version } : null,
+          };
+        }),
         transfers: transfers.map(t => ({ billId: t.bill.id, carry: t.amount, remaining: toMoneyStr(t.bill.debtAmount.minus(t.amount)) })) },
     } : preview,
   });
