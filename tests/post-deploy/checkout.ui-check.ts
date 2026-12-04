@@ -227,7 +227,7 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   const a = await createRental(api, '234-A', term);
   const b = await createRental(api, '234-B', term);
   await browser.goto(`${WEB_BASE_URL}/contracts`);
-  await openContractCheckout(browser, a);
+  await openContractCheckout(browser, a, network);
   let from = network.mark();
   await browser.fill(await contractDate(), NOV_END);
   await contractPreview(from, a, '#234.1 A 选 11-30');
@@ -242,7 +242,7 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   await screenshot('234-A-预存电费');
   from = network.mark();
   await clickText(browser, dialog, '关闭');
-  await openContractCheckout(browser, b);
+  await openContractCheckout(browser, b, network);
   const firstB = await preview(from, b, '#234.2 关闭 A 后 B 首笔试算', new Date().toISOString().slice(0, 10), {
     firstForContract: true,
   });
@@ -322,7 +322,7 @@ it('#234 合同退房：隐藏电费、违约金和过期系统行不参与结�
   if (!subject) throw new Error('#234.5 缺少应收科目');
   await addFixtureArrears(api, a, '2026-11-25', subject);
   await browser.goto(`${WEB_BASE_URL}/contracts`);
-  await openContractCheckout(browser, a);
+  await openContractCheckout(browser, a, network);
   from = network.mark();
   await browser.fill(await contractDate(), NOV_END);
   await contractPreview(from, a, '#234.5 A 11-30 试算');

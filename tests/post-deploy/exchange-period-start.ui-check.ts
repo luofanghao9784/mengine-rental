@@ -70,7 +70,7 @@ it.each([false, true])('账期首日换房重签，旧租已部分核销：%s', 
   const roomCode = before[1].houseCode;
 
   await browser.goto(`${WEB_BASE_URL}/contracts`);
-  await openContractAction(browser, source, '换房');
+  await openContractAction(browser, source, '换房', network);
   const choose = 'button[aria-label="选择新房间"]';
   const optionText = await selectMwOption(browser, modal, { selector: choose }, { value: target.roomId });
   expect(optionText.split(' · ')[0]).toBe(roomCode);
