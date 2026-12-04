@@ -46,7 +46,8 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertWorkStoreWritable, defaultWorkStoreId, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt, lockBillBalance, overdueBillWhere, resolveRoomArrearsDates, updateBillBalance } from './bill-balance';
-import { billArrearsCarryAmount, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
+import { billArrearsCarryAmount, billDecreaseEvidenceInTx, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
+import { getEarnestUsedAmountInTx } from '../property/earnest-deposit.helper';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { summarizeFinanceFlows } from './finance-flow-summary';
@@ -54,6 +55,7 @@ import { isReceivedWithoutFlow } from './finance-receipt-display';
 import {
   financeBillNameSearchScope,
   financeBillNameSelect,
+  flowRemarkBillSelect,
   canViewFlowRemarkName,
   loadFinanceRedactionActor,
   projectFlowRemark,
@@ -310,6 +312,19 @@ export class FinanceService {
       return resolveFieldVisible(actor, { party: 'LANDLORD', businessType: 'WHOLE', field: 'rent' });
     }
     return resolveFieldVisible(actor, { party: 'TENANT', businessType: 'WHOLE', field: 'rent' });
+  }
+
+  resolveFlowRemarkAmountVisible(
+    actor: FieldRedactionActor,
+    tenant: TenantContext,
+    flow: {
+      tradeDirection: string;
+      allocations: { bill: Prisma.FinanceBillGetPayload<{ select: typeof flowRemarkBillSelect }> }[];
+    },
+  ): boolean {
+    // 一笔流水只有一份备注。从任一关联账单复制时，都要能安全地按流水号导回。
+    return this.resolveFinanceFlowAmountVisible(actor, flow) &&
+      flow.allocations.every(({ bill }) => resolveFinanceBillAmountVisible(actor, tenant, bill));
   }
 
   private buildFinanceBillListWhere(
@@ -800,7 +815,7 @@ export class FinanceService {
           contract: { select: { counterpartyPhoneMasked: true } },
           items: { include: { feeSubject: { select: { subjectName: true } } } },
           flowAllocations: { include: {
-            flow: { include: { allocations: { select: { bill: { select: financeBillNameSelect } } } } },
+            flow: { include: { allocations: { select: { bill: { select: flowRemarkBillSelect } } } } },
             billItem: { select: { tradeDirection: true } },
           } },
           collectionRecords: {
@@ -906,6 +921,7 @@ export class FinanceService {
         flows: bill.flowAllocations.map((al) => {
           const nameVisible = canViewFlowRemarkName(actor, tenant, al.flow.allocations.map(({ bill }) => bill));
           const remark = projectFlowRemark(al.flow, nameVisible);
+          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, al.flow);
           return {
             id: al.flow.id,
             billItemId: al.billItemId,
@@ -919,7 +935,7 @@ export class FinanceService {
             finalAuditStatus: al.flow.finalAuditStatus,
             isReversed: al.flow.isReversed,
             transactionAt: al.flow.transactionAt.toISOString(),
-            remark: remark && !amountVisible ? redactSettlementCommentNumbers(remark) : remark || null,
+            remark: remark && !remarkAmountVisible ? redactSettlementCommentNumbers(remark) : remark || null,
           };
         }),
         collectionRecords: bill.collectionRecords.map((record) => this.serializeCollectionRecord(record)),
@@ -1054,16 +1070,13 @@ export class FinanceService {
       include: {
         bill: {
           select: {
-            id: true,
+            ...flowRemarkBillSelect,
             billCode: true,
             houseCodeSnapshot: true,
-            sourceType: true,
             contractId: true,
             roomId: true,
-            ...financeBillNameSelect,
             propertyAddressSnapshot: true,
             tradeDate: true,
-            tradeDirection: true,
           },
         },
         billItem: {
@@ -1099,7 +1112,7 @@ export class FinanceService {
     if (tenant.isSuperManager || flow.remarkTenantName === null) return flow.remark;
     const allocations = await tx.financeFlowAllocation.findMany({
       where: { flowId: flow.id },
-      select: { bill: this.flowSerializeInclude.allocations.include.bill },
+      select: { bill: { select: financeBillNameSelect } },
     });
     const actor = await loadFinanceRedactionActor(tx, tenant);
     return projectFlowRemark(flow, canViewFlowRemarkName(actor, tenant, allocations.map(({ bill }) => bill)));
@@ -2128,8 +2141,15 @@ export class FinanceService {
         items: items.map((f) => {
           const base = this.serializeFlow(f, tenant, actor);
           const amountVisible = this.resolveFinanceFlowAmountVisible(actor, f);
+          const remarkAmountVisible = this.resolveFlowRemarkAmountVisible(actor, tenant, f);
           return {
             ...base,
+            remark: !remarkAmountVisible && base.remark ? redactSettlementCommentNumbers(base.remark) : base.remark,
+            itemDetails: base.itemDetails.map((item) => ({
+              ...item,
+              allocatedAmount: amountVisible ? item.allocatedAmount : redactMoney(item.allocatedAmount, false)!,
+              remark: !remarkAmountVisible && item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
+            })),
             tradeAmount: redactMoney(base.tradeAmount, amountVisible) ?? redactMoney('0', amountVisible)!,
             companyServiceFee: redactMoney(base.companyServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
             tenantServiceFee: redactMoney(base.tenantServiceFee, amountVisible) ?? redactMoney('0', amountVisible)!,
@@ -2225,7 +2245,12 @@ export class FinanceService {
       const unpaidStatus = clearsOverdueStatus ? 'PENDING' : bill.billStatus;
       const nextStatus = debtAfterEdit.isZero() ? 'SETTLED' : realDec.greaterThan(0) ? 'PARTIAL' : unpaidStatus;
 
-      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec, input.remark) : null;
+      const decrease = !hasCarry && bill.sourceType !== 'CHECKOUT_SETTLEMENT' && nextRecvDec.lt(bill.receivableAmount);
+      const evidence = decrease ? await billDecreaseEvidenceInTx(tx, bill) : undefined;
+      if (evidence && bill.roomId && bill.sourceType === 'DEPOSIT_EARNEST' && bill.tradeDirection === 'RECEIVABLE') {
+        evidence.earnestUsed = await getEarnestUsedAmountInTx(tx, bill.roomId, bill.id);
+      }
+      const adjustment = amountChanged ? billPriceAdjustment(bill, nextRecvDec, input.remark, evidence) : null;
       if (adjustment && 'error' in adjustment) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, adjustment.error);
       }

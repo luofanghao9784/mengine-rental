@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_CODES } from '@mengine/contracts';
+import { REDACTED_MONEY, redactSettlementCommentNumbers } from '@mengine/domain-rules';
 import FinancePage from './page';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -455,18 +456,16 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     await settle();
   }
 
-  it.each(['flows', 'reversals', 'unposted'] as const)('%s 两种导出都使用列表的完整筛选，不带分页', async (tab) => {
-    await mount(tab);
-    const selectFilter = async (label: string, option: string) => {
+  async function setFlowFilters(tab: 'flows' | 'reversals' | 'unposted', keyword: string) {
+    async function selectFilter(label: string, option: string) {
       await click(host.querySelector(`[role="combobox"][aria-label="${label}"]`));
       await click(buttonByText(document.querySelector('[role="listbox"]')!, option));
-    };
+    }
     await selectFilter('流水店面', '测试-勿用 门店A');
     await selectFilter('流水性质', '收入');
     await selectFilter('交易方式', '现金收讫');
     if (tab !== 'unposted') await selectFilter('审核状态', '待终审');
 
-    const keyword = '测试-勿用 流水&289';
     const [start, end] = host.querySelectorAll<HTMLInputElement>('input[type="date"]');
     const search = host.querySelector<HTMLInputElement>('input[placeholder^="综合查询"]')!;
     await act(async () => {
@@ -476,6 +475,12 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
       }
     });
     await settle();
+  }
+
+  it.each(['flows', 'reversals', 'unposted'] as const)('%s 两种导出都使用列表的完整筛选，不带分页', async (tab) => {
+    await mount(tab);
+    const keyword = '测试-勿用 流水&289';
+    await setFlowFilters(tab, keyword);
     const listPath = apiCallsTo('/api/v1/finance/flows?').at(-1)![0];
     const filters = new URL(listPath, 'http://localhost').searchParams;
     filters.delete('page');
@@ -493,6 +498,107 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
       `/api/v1/finance/flows/export?${filters}&viewMode=summary`,
       `/api/v1/finance/flows/export?${filters}&viewMode=items`,
     ]);
+  });
+
+  function flowTableColumns(...labels: string[]) {
+    const table = host.querySelector<HTMLTableElement>('.mw-qft-table');
+    const headers = Array.from(table?.querySelectorAll('thead th') ?? [], (cell) => cell.textContent);
+    for (const label of labels) expect(headers).toContain(label);
+    return Array.from(table!.tBodies[0].rows, (row) => labels.map((label) => row.cells[headers.indexOf(label)].textContent));
+  }
+
+  const serial = '测试-勿用-未出纳流水';
+  const rent = '测试-勿用 房租';
+  const power = '测试-勿用 预存电费';
+  const powerRemark = '测试-勿用 预存电费：预存电费，共5.00元=电量剩余10度*0.50元/度';
+  const detailLabels = ['流水号', '费用科目', '分摊核销金额', '备注'];
+
+  it.each([true, false])('未出纳明细：金额可见=%s，一笔两项逐格核对，切回一行', async (visible) => {
+    const amount = (value: string) => visible ? value : REDACTED_MONEY;
+    const remark = visible ? powerRemark : redactSettlementCommentNumbers(powerRemark);
+    flowCatalog = [fixtureFlow({
+      serialNumber: serial, tradeDirection: 'RECEIVABLE', tradeAmount: amount('80.50'),
+      itemDetails: [
+        { subjectName: rent, level1Code: 'income', level2Code: 'rent', remark: null, allocatedAmount: amount('85.50') },
+        { subjectName: power, level1Code: 'expense', level2Code: 'electricity', remark, allocatedAmount: amount('-5.00') },
+      ],
+    })];
+    await mount('unposted');
+    expect(flowTableColumns('实收付金额')).toEqual([[`¥${amount('80.50')}`]]);
+    await click(buttonByText(host, '明细'));
+    expect(flowTableColumns(...detailLabels)).toEqual([
+      [serial, rent, `¥${amount('85.50')}`, '—'], [serial, power, `¥${amount('-5.00')}`, remark],
+    ]);
+    expect(host.textContent).toContain('第 1 页/共 1 条');
+    await click(buttonByText(host, '汇总'));
+    expect(flowTableColumns('实收付金额')).toEqual([[`¥${amount('80.50')}`]]);
+    expect(host.querySelector(`tbody input[aria-label="选择流水 ${serial}"]`)).not.toBeNull();
+  });
+
+  it.each([true, false])('未出纳明细：金额可见=%s，缺少分摊或空分摊均回退到流水金额和备注', async (visible) => {
+    const original = '测试-勿用 1.【预存电费】-5.00';
+    const remark = visible ? original : redactSettlementCommentNumbers(original);
+    const tradeAmount = visible ? '5.00' : REDACTED_MONEY;
+    flowCatalog = [
+      fixtureFlow({ serialNumber: `${serial}收`, tradeDirection: 'RECEIVABLE', itemDetails: undefined, tradeAmount, remark }),
+      fixtureFlow({ id: `${serial}付`, serialNumber: `${serial}付`, tradeDirection: 'PAYABLE', itemDetails: [], tradeAmount, remark }),
+    ];
+    await mount('unposted');
+    await click(buttonByText(host, '明细'));
+    expect(flowTableColumns(...detailLabels)).toEqual([
+      [`${serial}收`, '应收核销', `¥${tradeAmount}`, remark], [`${serial}付`, '应付核销', `¥${tradeAmount}`, remark],
+    ]);
+  });
+
+  it('未出纳明细：线上收款明细为分摊毛额，汇总为扣服务费后的净额', async () => {
+    flowCatalog = [fixtureFlow({
+      serialNumber: serial, tradeDirection: 'RECEIVABLE', paymentMethodCode: 'online_collect', tradeAmount: '99.70',
+      itemDetails: [{ subjectName: rent, level1Code: 'income', level2Code: 'rent', allocatedAmount: '100.00', remark: null }],
+    })];
+    await mount('unposted');
+    await click(buttonByText(host, '明细'));
+    expect(flowTableColumns(...detailLabels)).toEqual([[serial, rent, '¥100.00', '—']]);
+    await click(buttonByText(host, '汇总'));
+    expect(flowTableColumns('实收付金额')).toEqual([['¥99.70']]);
+  });
+
+  it('未出纳明细：零笔时仍有表头和空态', async () => {
+    flowCatalog = [];
+    await mount('unposted');
+    await click(buttonByText(host, '明细'));
+    expect(host.querySelector('thead')?.textContent).toContain('分摊核销金额');
+    expect(host.querySelector('tbody')?.textContent?.trim()).toBe('暂无匹配的流水明细记录');
+  });
+
+  it('未出纳明细：两次从第 2 页切换都保留筛选并回到第 1 页', async () => {
+    flowCatalog = Array.from({ length: 31 }, (_, index) => fixtureFlow({
+      id: `${serial}-${index}`, serialNumber: `${serial}-${index}`, tradeDirection: 'RECEIVABLE', paymentMethodCode: 'cash',
+    }));
+    const defaultRequest = apiRequest.getMockImplementation()!;
+    apiRequest.mockImplementation(async (path: string) => {
+      if (!isApiPath(path, '/api/v1/finance/flows')) return defaultRequest(path);
+      const page = Number(new URL(path, 'http://localhost').searchParams.get('page'));
+      return { data: flowCatalog.slice((page - 1) * 30, page * 30), meta: { pagination: { page, pageSize: 30, total: 31 } } };
+    });
+    await mount('unposted');
+    await setFlowFilters('unposted', serial);
+    function checkPage(page: number) {
+      const path = apiCallsTo('/api/v1/finance/flows?').at(-1)![0];
+      expect(Object.fromEntries(new URL(path, 'http://localhost').searchParams)).toEqual({
+        storeId: 'store-a', tradeDirection: 'RECEIVABLE', paymentMethodCode: 'cash',
+        keyword: serial, startDate: '2026-11-01', endDate: '2026-11-30',
+        cashierStatus: 'PENDING', natureCode: 'NORMAL', page: String(page), pageSize: '30',
+      });
+      expect(host.textContent).toContain(`第 ${page} 页/共 31 条`);
+    }
+    for (const view of ['明细', '汇总']) {
+      await click(host.querySelector('[aria-label="下一页"]'));
+      checkPage(2);
+      expect(host.querySelectorAll('tbody tr')).toHaveLength(1);
+      await click(buttonByText(host, view));
+      checkPage(1);
+      expect(host.querySelectorAll('tbody tr')).toHaveLength(30);
+    }
   });
 
   it.each([
