@@ -15,6 +15,8 @@ import { Prisma } from '@mengine/database';
 import {
   addMoney,
   alignLandlordEndDate,
+  matchSavedLeaseTerm,
+  resolveSavedLeaseTerm,
   automaticallySignedContract,
   buildRoomDataScopeWhere,
   calculateCheckoutPreview,
@@ -2765,8 +2767,10 @@ export class ContractService {
         );
       }
 
-      const resolvedStart = nextStartStr ?? existing.contractStart.toISOString().slice(0, 10);
-      let resolvedEnd = nextEndStr ?? existing.contractEnd.toISOString().slice(0, 10);
+      const originalStart = existing.contractStart.toISOString().slice(0, 10);
+      const originalEnd = existing.contractEnd.toISOString().slice(0, 10);
+      const resolvedStart = nextStartStr ?? originalStart;
+      let resolvedEnd = nextEndStr ?? originalEnd;
       let effectiveNextEnd = nextEndStr;
       if (resolvedEnd < resolvedStart) {
         throw new DomainHttpException(
@@ -2827,11 +2831,14 @@ export class ContractService {
 
       const prevExtras = (existing.contractExtrasJson ?? {}) as Record<string, unknown>;
       const nextExtras: Record<string, unknown> = { ...prevExtras };
-      if (nextStartStr !== undefined || effectiveNextEnd !== undefined) {
-        const derived = deriveLeaseTermFromDates(resolvedStart, resolvedEnd);
-        nextExtras.limitYear = derived.limitYear;
-        nextExtras.limitMonth = derived.limitMonth;
-        nextExtras.limitDay = derived.limitDay;
+      if (resolvedStart !== originalStart || resolvedEnd !== originalEnd) {
+        const resolved = resolveSavedLeaseTerm({
+          start: resolvedStart, end: resolvedEnd,
+          saved: matchSavedLeaseTerm(prevExtras, originalStart, originalEnd),
+          // 只有两端日期都经过核心字段校验，才接收随日期提交的选择。
+          selected: nextStartStr && nextEndStr ? rawInput.selectedLeaseTerm : undefined,
+        });
+        if (resolved.source !== 'saved') Object.assign(nextExtras, resolved.term);
       }
       if (rawInput.remark !== undefined || rawInput.tenantNote !== undefined) {
         nextExtras.remark = (rawInput.remark ?? rawInput.tenantNote ?? null) as unknown;

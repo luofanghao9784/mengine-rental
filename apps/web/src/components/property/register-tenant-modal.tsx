@@ -2,7 +2,8 @@
 
 import { isContactDisplayPlaceholder, nonNegativeMoneySchema, PriceUnitSchema } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
-import React, { useEffect, useMemo, useState } from 'react';
+import { leaseTermDatePatch, openLeaseTermEdit, reduceLeaseTermEdit } from '@mengine/domain-rules/tenant-lease-term';
+import React, { useEffect, useMemo, useReducer, useState } from 'react';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { QftFrozenRegisterDialog } from '@/components/qft/qft-frozen-register-dialog';
 import { RegisterFormBasicReadonly, useRegisterFormUnsaved } from '@/components/qft/register-form-qft';
@@ -20,10 +21,8 @@ import {
 import { MwSelect } from '@/components/mw-select';
 import {
   BANK_LIST_OPTIONS,
-  calculateEndDateByTerm,
   CONTRACT_NATURE_SHORT_LABELS,
   COST_METHOD_OPTIONS,
-  deriveTermFromDates,
   ESCALATION_TYPE_LABELS,
   extractDictOptions,
   flattenOrgTree,
@@ -243,8 +242,6 @@ interface InitialTenantEditSnapshot {
   housekeeperMemberId: string;
   channelDicId: string;
   useType: string;
-  leaseStarttime: string;
-  leaseEndtime: string;
   leasePrice: string;
   priceUnit: keyof typeof PRICE_UNIT_LABELS | '';
   depositMoney: string;
@@ -325,7 +322,6 @@ export function RegisterTenantModal({
   const isEditOrPerfect = isEdit || isPerfect;
 
   const today = new Date().toISOString().slice(0, 10);
-  const defaultEnd = calculateEndDateByTerm(today, 1, 0, 0);
 
   const [selectedRoomId, setSelectedRoomId] = useState<string>(propRoomId || '');
   const [billPreviewOpen, setBillPreviewOpen] = useState(false);
@@ -375,12 +371,10 @@ export function RegisterTenantModal({
   const [refundNameTouched, setRefundNameTouched] = useState(false);
 
   // Lease terms & pricing
-  const [leaseStarttime, setLeaseStarttime] = useState(today);
-  const [leaseEndtime, setLeaseEndtime] = useState(defaultEnd);
-  const [limitYear, setLimitYear] = useState(1);
-  const [limitMonth, setLimitMonth] = useState(0);
-  const [limitDay, setLimitDay] = useState(0);
-  const [alignLandlord, setAlignLandlord] = useState(false);
+  const [leaseEdit, dispatchLease] = useReducer(reduceLeaseTermEdit, { start: today }, openLeaseTermEdit);
+  const { start: leaseStarttime, end: leaseEndtime, term, landlordEnd } = leaseEdit;
+  const { limitYear, limitMonth, limitDay } = term;
+  const alignLandlord = landlordEnd !== null;
   const [leasePrice, setLeasePrice] = useState('2800.00');
   const [priceUnit, setPriceUnit] = useState<'PER_MONTH' | 'PER_SQM_MONTH' | 'PER_HALF_MONTH' | 'PER_DAY'>('PER_MONTH');
   const [editPriceUnit, setEditPriceUnit] = useState<InitialTenantEditSnapshot['priceUnit']>('');
@@ -490,6 +484,17 @@ export function RegisterTenantModal({
   const contractReady = !isEditOrPerfect || Boolean(
     initialTenantSnap && initialTenantSnap.detail === contractDetail && contractDetail.id === contractId,
   );
+  const startMasked = isEditOrPerfect && (contractDetail?._fieldPermissions?.viewLeaseStarttime === false ||
+    contractDetail?._coreRestrictedFields?.startDate === true || contractDetail?.contractStart?.includes('*'));
+  const endMasked = isEditOrPerfect && (contractDetail?._fieldPermissions?.viewLeaseEndtime === false ||
+    contractDetail?._coreRestrictedFields?.endDate === true || contractDetail?.contractEnd?.includes('*'));
+  const initStart = !startMasked && contractDetail?.contractStart && isValidCalendarDate(contractDetail.contractStart)
+    ? contractDetail.contractStart : '';
+  const initEnd = !endMasked && contractDetail?.contractEnd && isValidCalendarDate(contractDetail.contractEnd)
+    ? contractDetail.contractEnd : '';
+  const isStartDateRestricted = isEditOrPerfect && !initStart;
+  const isEndDateRestricted = isEditOrPerfect && !initEnd;
+  const canLinkDates = !isStartDateRestricted && !isEndDateRestricted;
 
   // 修改／完善只读取详情中已裁剪的计费条款，保存时不提交这些条款。
   const displayedPaymentCode = isEditOrPerfect ? contractDetail?.paymentMethodCode?.trim() ?? '' : String(paymentMethod);
@@ -552,12 +557,7 @@ export function RegisterTenantModal({
         transferBank: '中国工商银行',
       });
       setRefundNameTouched(false);
-      setLeaseStarttime(today);
-      setLeaseEndtime(calculateEndDateByTerm(today, 1, 0, 0));
-      setLimitYear(1);
-      setLimitMonth(0);
-      setLimitDay(0);
-      setAlignLandlord(false);
+      dispatchLease({ type: 'open', start: today });
       setPaymentMethod(1);
       setUseCustomIrregularPay(false);
       setIrregularPayList([]);
@@ -610,7 +610,7 @@ export function RegisterTenantModal({
     if (!open || mode !== 'create' || !defaultSets) return;
     if (typeof defaultSets.tenantsAdvanceDays === 'number') setAdvanceDay(defaultSets.tenantsAdvanceDays);
     if (typeof defaultSets.advanceDay === 'number') setAdvanceDay(defaultSets.advanceDay);
-    if (defaultSets.alignLandlordExpireDate) setAlignLandlord(Boolean(defaultSets.alignLandlordExpireDate));
+    if (defaultSets.alignLandlordExpireDate) dispatchLease({ type: 'alignLandlord', landlordEnd: '' });
   }, [open, mode, defaultSets]);
 
   // Populate edit / perfect mode from contractDetail
@@ -649,30 +649,7 @@ export function RegisterTenantModal({
     setUseType(initUseType);
     setInternalRemark(initInternalRemark);
     setTenantNote(extrasRemark);
-    const startRestricted =
-      contractDetail._fieldPermissions?.viewLeaseStarttime === false ||
-      contractDetail._coreRestrictedFields?.startDate === true ||
-      !contractDetail.contractStart ||
-      contractDetail.contractStart.includes('*');
-    const endRestricted =
-      contractDetail._fieldPermissions?.viewLeaseEndtime === false ||
-      contractDetail._coreRestrictedFields?.endDate === true ||
-      !contractDetail.contractEnd ||
-      contractDetail.contractEnd.includes('*');
-    const initStart = startRestricted ? '' : contractDetail.contractStart;
-    const initEnd = endRestricted ? '' : contractDetail.contractEnd;
-    setLeaseStarttime(initStart);
-    setLeaseEndtime(initEnd);
-    if (!startRestricted && !endRestricted) {
-      const derived = deriveTermFromDates(initStart, initEnd);
-      setLimitYear(derived.years);
-      setLimitMonth(derived.months);
-      setLimitDay(derived.days);
-    } else {
-      setLimitYear(0);
-      setLimitMonth(0);
-      setLimitDay(0);
-    }
+    dispatchLease({ type: 'open', start: initStart, end: initEnd, extras: contractDetail.contractExtrasJson });
     const initRent =
       contractDetail.rentPrice && !String(contractDetail.rentPrice).includes('*') ? contractDetail.rentPrice : '';
     const initDeposit =
@@ -747,8 +724,6 @@ export function RegisterTenantModal({
       housekeeperMemberId: initHousekeeper,
       channelDicId: initChannel,
       useType: initUseType,
-      leaseStarttime: initStart,
-      leaseEndtime: initEnd,
       leasePrice: initRent,
       priceUnit: initPriceUnit,
       depositMoney: initDeposit,
@@ -758,7 +733,7 @@ export function RegisterTenantModal({
       internalRemark: initInternalRemark,
       attachmentUrlsText: initAttachmentsText,
     });
-  }, [open, isEditOrPerfect, contractDetail]);
+  }, [open, isEditOrPerfect, contractDetail, initStart, initEnd]);
 
   // Escape handling
   useEffect(() => {
@@ -788,22 +763,13 @@ export function RegisterTenantModal({
     }
   }, [mode, refundNameTouched, name, enterpriseInfo.companyName, tenantNature]);
 
-  // Align to landlord contract end date if toggle enabled
+  // 预检日期可能晚于登记默认设置返回；只同步房东日期，联动由 reducer 处理。
+  const availableLandlordEnd = precheck?.landlordEndTime ?? '';
   useEffect(() => {
-    if (
-      alignLandlord &&
-      precheck?.landlordEndTime &&
-      leaseStarttime &&
-      precheck.landlordEndTime >= leaseStarttime &&
-      leaseEndtime !== precheck.landlordEndTime
-    ) {
-      setLeaseEndtime(precheck.landlordEndTime);
-      const d = deriveTermFromDates(leaseStarttime, precheck.landlordEndTime);
-      setLimitYear(d.years);
-      setLimitMonth(d.months);
-      setLimitDay(d.days);
+    if (landlordEnd !== null && availableLandlordEnd !== landlordEnd) {
+      dispatchLease({ type: 'landlordEndChanged', landlordEnd: availableLandlordEnd });
     }
-  }, [alignLandlord, precheck?.landlordEndTime, leaseEndtime, leaseStarttime]);
+  }, [landlordEnd, availableLandlordEnd]);
 
   const effectiveYears = Math.max(1, limitYear + (limitMonth > 0 || limitDay > 0 ? 1 : 0));
   useEffect(() => {
@@ -842,47 +808,6 @@ export function RegisterTenantModal({
     mode === 'create' && !freezePromptDismissed && precheck?.blockers.some((b) => b.code === 'ROOM_FROZEN'),
   );
   const otherBlockers = (precheck?.blockers || []).filter((b) => b.code !== 'ROOM_FROZEN');
-
-  const applyTermPreset = (yrs: number, mos: number, dys: number) => {
-    const nextEnd = calculateEndDateByTerm(leaseStarttime, yrs, mos, dys);
-    if (alignLandlord && precheck?.landlordEndTime && nextEnd !== precheck.landlordEndTime) {
-      setAlignLandlord(false);
-    }
-    setLimitYear(yrs);
-    setLimitMonth(mos);
-    setLimitDay(dys);
-    setLeaseEndtime(nextEnd);
-  };
-
-  const handleStartChange = (nextStart: string) => {
-    setLeaseStarttime(nextStart);
-    if (
-      alignLandlord &&
-      precheck?.landlordEndTime &&
-      nextStart &&
-      precheck.landlordEndTime >= nextStart
-    ) {
-      setLeaseEndtime(precheck.landlordEndTime);
-      const d = deriveTermFromDates(nextStart, precheck.landlordEndTime);
-      setLimitYear(d.years);
-      setLimitMonth(d.months);
-      setLimitDay(d.days);
-      return;
-    }
-    const nextEnd = calculateEndDateByTerm(nextStart, limitYear, limitMonth, limitDay);
-    setLeaseEndtime(nextEnd);
-  };
-
-  const handleEndChange = (nextEnd: string) => {
-    if (alignLandlord && precheck?.landlordEndTime && nextEnd !== precheck.landlordEndTime) {
-      setAlignLandlord(false);
-    }
-    setLeaseEndtime(nextEnd);
-    const derived = deriveTermFromDates(leaseStarttime, nextEnd);
-    setLimitYear(derived.years);
-    setLimitMonth(derived.months);
-    setLimitDay(derived.days);
-  };
 
   const handleUnfreezeRoom = async () => {
     if (!activeRoomId) return;
@@ -953,22 +878,6 @@ export function RegisterTenantModal({
         String(contractDetail.depositMoney).includes('*')),
   );
   const isEditPriceUnavailable = isEditOrPerfect && !editPriceUnit;
-  const isStartDateRestricted = Boolean(
-    isEditOrPerfect &&
-      contractDetail &&
-      (contractDetail._fieldPermissions?.viewLeaseStarttime === false ||
-        contractDetail._coreRestrictedFields?.startDate === true ||
-        contractDetail.contractStart === '***' ||
-        contractDetail.contractStart?.includes('*')),
-  );
-  const isEndDateRestricted = Boolean(
-    isEditOrPerfect &&
-      contractDetail &&
-      (contractDetail._fieldPermissions?.viewLeaseEndtime === false ||
-        contractDetail._coreRestrictedFields?.endDate === true ||
-        contractDetail.contractEnd === '***' ||
-        contractDetail.contractEnd?.includes('*')),
-  );
   const isGiveDaysRestricted = Boolean(
     isEditOrPerfect &&
       contractDetail &&
@@ -1321,24 +1230,7 @@ export function RegisterTenantModal({
     if (useTypeDirty && useType !== (snap?.useType ?? '')) {
       payload.useType = useType.trim() || null;
     }
-    if (
-      !isPerfect &&
-      !isStartDateRestricted &&
-      leaseStarttime &&
-      !leaseStarttime.includes('*') &&
-      leaseStarttime !== (snap?.leaseStarttime ?? '')
-    ) {
-      payload.leaseStarttime = leaseStarttime;
-    }
-    if (
-      !isPerfect &&
-      !isEndDateRestricted &&
-      leaseEndtime &&
-      !leaseEndtime.includes('*') &&
-      leaseEndtime !== (snap?.leaseEndtime ?? '')
-    ) {
-      payload.leaseEndtime = leaseEndtime;
-    }
+    if (!isPerfect) Object.assign(payload, leaseTermDatePatch(leaseEdit));
     if (
       !isPerfect &&
       !isPriceRestricted &&
@@ -2511,9 +2403,9 @@ export function RegisterTenantModal({
                     <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-[#245ce5]">
                       <input
                         type="checkbox"
-                        disabled={isPerfect}
+                        disabled={!canLinkDates || isPerfect}
                         checked={alignLandlord}
-                        onChange={(e) => setAlignLandlord(e.target.checked)}
+                        onChange={(e) => dispatchLease({ type: 'alignLandlord', landlordEnd: e.target.checked ? availableLandlordEnd : null })}
                       />
                       <span>对齐房东到期日 ({precheck.landlordEndTime})</span>
                     </label>
@@ -2526,11 +2418,11 @@ export function RegisterTenantModal({
                       {!isStartDateRestricted && <span className="text-[#a43e42]">* </span>}起租日期
                     </label>
                     <input
-                      type={isStartDateRestricted ? 'text' : 'date'}
+                      type={startMasked ? 'text' : 'date'}
                       disabled={isStartDateRestricted || isPerfect}
                       readOnly={isStartDateRestricted}
-                      value={isStartDateRestricted ? '无权查看' : leaseStarttime}
-                      onChange={(e) => handleStartChange(e.target.value)}
+                      value={startMasked ? '无权查看' : leaseStarttime}
+                      onChange={(e) => dispatchLease({ type: 'setStart', start: e.target.value })}
                       className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                     />
                   </div>
@@ -2539,11 +2431,11 @@ export function RegisterTenantModal({
                       {!isEndDateRestricted && <span className="text-[#a43e42]">* </span>}到期日期
                     </label>
                     <input
-                      type={isEndDateRestricted ? 'text' : 'date'}
+                      type={endMasked ? 'text' : 'date'}
                       disabled={isEndDateRestricted || isPerfect}
                       readOnly={isEndDateRestricted}
-                      value={isEndDateRestricted ? '无权查看' : leaseEndtime}
-                      onChange={(e) => handleEndChange(e.target.value)}
+                      value={endMasked ? '无权查看' : leaseEndtime}
+                      onChange={(e) => dispatchLease({ type: 'setEnd', end: e.target.value })}
                       className="h-[32px] w-full rounded-[6px] border border-[#dce4ec] px-2.5 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                     />
                   </div>
@@ -2560,8 +2452,8 @@ export function RegisterTenantModal({
                           <button
                             key={chip.label}
                             type="button"
-                            disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
-                            onClick={() => applyTermPreset(chip.y, chip.m, 0)}
+                            disabled={!canLinkDates || isPerfect}
+                            onClick={() => dispatchLease({ type: 'setTerm', parts: { limitYear: chip.y, limitMonth: chip.m, limitDay: 0 } })}
                             className="rounded border border-[#dce4ec] bg-[#f8fafc] px-1.5 py-0.5 text-[10.5px] text-[#245ce5] hover:bg-[#e4eeff] disabled:opacity-40"
                           >
                             {chip.label}
@@ -2573,25 +2465,25 @@ export function RegisterTenantModal({
                       <input
                         type="number"
                         min={0}
-                        disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
+                        disabled={!canLinkDates || isPerfect}
                         value={limitYear}
-                        onChange={(e) => applyTermPreset(Math.max(0, Number(e.target.value)), limitMonth, limitDay)}
+                        onChange={(e) => dispatchLease({ type: 'setTerm', parts: { limitYear: Math.max(0, Number(e.target.value)) } })}
                         className="h-[32px] rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                       />
                       <input
                         type="number"
                         min={0}
-                        disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
+                        disabled={!canLinkDates || isPerfect}
                         value={limitMonth}
-                        onChange={(e) => applyTermPreset(limitYear, Math.max(0, Number(e.target.value)), limitDay)}
+                        onChange={(e) => dispatchLease({ type: 'setTerm', parts: { limitMonth: Math.max(0, Number(e.target.value)) } })}
                         className="h-[32px] rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                       />
                       <input
                         type="number"
                         min={0}
-                        disabled={isStartDateRestricted || isEndDateRestricted || isPerfect}
+                        disabled={!canLinkDates || isPerfect}
                         value={limitDay}
-                        onChange={(e) => applyTermPreset(limitYear, limitMonth, Math.max(0, Number(e.target.value)))}
+                        onChange={(e) => dispatchLease({ type: 'setTerm', parts: { limitDay: Math.max(0, Number(e.target.value)) } })}
                         className="h-[32px] rounded-[6px] border border-[#dce4ec] px-2 font-mono disabled:bg-[#f8fafc] disabled:text-[#647189]"
                       />
                     </div>

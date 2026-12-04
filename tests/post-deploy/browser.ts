@@ -44,9 +44,9 @@ export async function clickText(browser: CdpBrowser, scope: string, text: string
   return label;
 }
 
-export async function field(browser: CdpBrowser, scope: string, label: string) {
+export async function field(browser: CdpBrowser, scope: string, label: string, control: 'input' | 'textarea' = 'input') {
   const { selector: marker } = await locate(browser, scope, 'label', label);
-  return `${scope} :has(> label${marker}) > input`;
+  return `${scope} :has(> label${marker}) > ${control}`;
 }
 
 export function fieldValue(browser: CdpBrowser, selector: string) {
@@ -140,14 +140,14 @@ export class NetworkLog {
       const { requestId: id, request, response } = params;
       if (method === 'Network.requestWillBeSent' && request) {
         const url = new URL(request.url);
-        const match = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
+        const match = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange|tenant)|contracts\/(register-tenant)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
         const update = request.method === 'PATCH' && /^\/api\/v1\/finance\/bills\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(url.pathname);
         const endpoint = update ? 'bill-update' : match?.slice(1).find(Boolean) as Endpoint | undefined;
         if (!endpoint) return;
         const call = {
           id, endpoint,
           method: request.method, path: url.pathname, query: url.searchParams,
-          body: request.postData ? JSON.parse(request.postData) as unknown : null,
+          body: endpoint !== 'register-tenant' && request.postData ? JSON.parse(request.postData) as unknown : null,
         };
         this.calls.push(call);
         this.byId.set(id, call);

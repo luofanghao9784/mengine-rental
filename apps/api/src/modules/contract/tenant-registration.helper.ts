@@ -9,9 +9,11 @@ import {
 import type { TenantTxClient } from '@mengine/database';
 import {
   alignLandlordEndDate,
+  deriveLeaseTermFromDates,
   evaluateCoreFieldEffectiveAccess,
   hmacBlindIndex,
   isMaskedPlaceholder,
+  matchSavedLeaseTerm,
   previewTenantReceivableBillsQft,
   redactAggregate,
   redactMoney,
@@ -29,6 +31,8 @@ import type { TenantContext } from '../../common/tenant.context';
 import { assertOptionalUuid, assertRequiredUuid } from '../../common/zod-validation.pipe';
 
 export type BizType = 'CENTRALIZED' | 'WHOLE' | 'JOINT';
+
+export { deriveLeaseTermFromDates };
 
 export interface ContractCoreFieldContext {
   companyCoreConfig: CoreField3BizMatrix;
@@ -253,23 +257,6 @@ function mapRegistrationNature(
   return 'NEW_SIGN';
 }
 
-function addMonthsClampedUtc(date: Date, months: number): Date {
-  const targetYear = date.getUTCFullYear();
-  const targetMonthIndex = date.getUTCMonth() + months;
-  const desiredDay = date.getUTCDate();
-  const firstOfMonth = new Date(Date.UTC(targetYear, targetMonthIndex, 1));
-  const lastDayOfMonth = new Date(
-    Date.UTC(firstOfMonth.getUTCFullYear(), firstOfMonth.getUTCMonth() + 1, 0),
-  ).getUTCDate();
-  return new Date(
-    Date.UTC(
-      firstOfMonth.getUTCFullYear(),
-      firstOfMonth.getUTCMonth(),
-      Math.min(desiredDay, lastDayOfMonth),
-    ),
-  );
-}
-
 export function parseOptionalBooleanFlag(val: unknown): boolean | undefined {
   if (val === undefined || val === null) return undefined;
   return val === true || val === 'true' || val === 1;
@@ -281,43 +268,11 @@ export function isValidIsoDateStr(iso: string): boolean {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === iso;
 }
 
-export function deriveLeaseTermFromDates(
-  startIso: string,
-  endIso: string,
-): { limitYear: number; limitMonth: number; limitDay: number } {
-  const start = new Date(`${startIso}T00:00:00Z`);
-  const end = new Date(`${endIso}T00:00:00Z`);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
-    return { limitYear: 0, limitMonth: 0, limitDay: 0 };
-  }
-  const endPlus1 = new Date(end.getTime() + 86_400_000);
-  let totalMonths =
-    (endPlus1.getUTCFullYear() - start.getUTCFullYear()) * 12 +
-    (endPlus1.getUTCMonth() - start.getUTCMonth());
-  let remDays = endPlus1.getUTCDate() - start.getUTCDate();
-  if (remDays < 0) {
-    totalMonths = Math.max(0, totalMonths - 1);
-    const anchor = addMonthsClampedUtc(start, totalMonths);
-    remDays = Math.max(0, Math.round((endPlus1.getTime() - anchor.getTime()) / 86_400_000));
-  }
-  const limitYear = Math.floor(totalMonths / 12);
-  const limitMonth = totalMonths % 12;
-  return { limitYear, limitMonth, limitDay: remDays };
-}
-
 export function resolveFeeLeaseTerm(raw: Record<string, unknown>, startIso: string, endIso: string) {
-  const parts = [raw.limitYear ?? 0, raw.limitMonth ?? 0, raw.limitDay ?? 0].map((value) =>
-    typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN,
-  );
-  if (parts.every((value) => Number.isSafeInteger(value) && value >= 0)) {
-    const [limitYear, limitMonth, limitDay] = parts;
-    // 与弹窗快捷期限同口径：先加整月，再加天数；合同止日包含当天。
-    const anchor = addMonthsClampedUtc(new Date(`${startIso}T00:00:00Z`), limitYear * 12 + limitMonth);
-    if (anchor.getTime() + (limitDay - 1) * 86_400_000 === Date.parse(`${endIso}T00:00:00Z`)) {
-      return { limitYear, limitMonth, limitDay };
-    }
-  }
-  return deriveLeaseTermFromDates(startIso, endIso);
+  // 登记表单沿用 #294 的输入口径：空串或 null 分量按 0；已存 JSON 则直接核验。
+  const formPart = (value: unknown) => typeof value === 'string' ? Number(value) : value ?? 0;
+  const term = { limitYear: formPart(raw.limitYear), limitMonth: formPart(raw.limitMonth), limitDay: formPart(raw.limitDay) };
+  return matchSavedLeaseTerm(term, startIso, endIso) ?? deriveLeaseTermFromDates(startIso, endIso);
 }
 
 /** 全额支付。数值 0 必须原样保留，不能再被抬成月付。 */

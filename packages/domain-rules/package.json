@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./tenant-lease-term": {
+      "types": "./src/tenant-lease-term.ts",
+      "default": "./src/tenant-lease-term.ts"
+    },
     "./redacted-money": {
       "types": "./src/redacted-money.ts",
       "default": "./src/redacted-money.ts"

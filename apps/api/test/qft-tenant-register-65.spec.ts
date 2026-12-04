@@ -33,7 +33,7 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
   const createdHousingIds: string[] = [];
 
   async function req(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH',
     url: string,
     opts?: { token?: string; body?: unknown },
   ): Promise<ApiResult> {
@@ -245,6 +245,111 @@ describe('第 5 批 6.5：登记租客余项（D01/D02）与房东期数一致�
       '3000.00',
       '3000.00',
     ]);
+  });
+
+  describe('#307 编辑月末三个月合同', () => {
+    const start = '2026-11-30';
+    const end = '2027-02-27';
+    const term = { limitYear: 0, limitMonth: 3, limitDay: 0 };
+    const companyId = DEMO_IDS.companyAlpha;
+    const remark = `${TEST_PREFIX} 原合同备注`;
+
+    async function register(label: string) {
+      const room = await createRoom(label);
+      const created = await req('POST', '/api/v1/contracts/register-tenant', {
+        token: adminToken,
+        body: sampleABody(room, 0, { leaseStarttime: start, leaseEndtime: end, ...term, remark,
+          otherFees: [{ costName: '物管费', costMethod: 6, costMoney: '86.00' }] }),
+      });
+      expect(created.status, created.json.error?.message).toBe(201);
+      expect(created.json.data.contractExtrasJson).toMatchObject({ ...term, remark });
+      return { ...room, id: created.json.data.id as string };
+    }
+
+    async function snapshot(id: string) {
+      return tenantPrisma.withTenant(companyId, async (tx) => {
+        const { contractStart, contractEnd, contractExtrasJson, depositMoney, otherExpensesSnapshot } =
+          await tx.contractTreaty.findUniqueOrThrow({ where: { id } });
+        const stages = await tx.contractRentStage.findMany({ where: { contractId: id }, orderBy: { payCount: 'asc' } });
+        const bills = await tx.financeBill.findMany({
+          where: { contractId: id }, orderBy: { id: 'asc' },
+          select: { id: true, billPeriodStart: true, billPeriodEnd: true, tradeDate: true, receivableAmount: true,
+            debtAmount: true, billTerm: true, items: { orderBy: { id: 'asc' } } },
+        });
+        expect(stages).toHaveLength(1);
+        expect(bills).toHaveLength(2);
+        return { start: dateOnly(contractStart), end: dateOnly(contractEnd), extras: contractExtrasJson as Record<string, unknown>,
+          billing: { stages, bills, depositMoney, otherExpensesSnapshot } };
+      });
+    }
+
+    async function checkEdit(id: string, method: 'PUT' | 'PATCH', body: Record<string, unknown>,
+      expected: { start: string; end: string; term?: typeof term; rejected?: boolean }) {
+      const before = await snapshot(id);
+      const path = `/api/v1/contracts/${id}`;
+      const res = await req(method, method === 'PUT' ? `${path}/tenant` : path, { token: adminToken, body });
+      expect(res.status, res.json.error?.message).toBe(expected.rejected ? 400 : 200);
+      if (expected.rejected) expect(res.json.error.message).toContain('合同结束日期已锁定');
+      const detail = await req('GET', path, { token: adminToken });
+      expect(detail.status).toBe(200);
+      const after = await snapshot(id);
+      const extras: Record<string, unknown> = { ...before.extras, ...expected.term };
+      expect(after).toEqual({ start: expected.start, end: expected.end, extras, billing: before.billing });
+      expect(detail.json.data).toMatchObject({ contractStart: expected.start, contractEnd: expected.end });
+      for (const key of ['limitYear', 'limitMonth', 'limitDay', 'remark']) {
+        if (key in extras) expect(detail.json.data.contractExtrasJson[key]).toEqual(extras[key]);
+        else expect(detail.json.data.contractExtrasJson).not.toHaveProperty(key);
+      }
+      if (body.internalRemark) expect(detail.json.data.internalRemark).toBe(body.internalRemark);
+    }
+
+    it.each([
+      ['只改起日', 'PUT', { leaseStarttime: '2026-11-29' }, '2026-11-29', end, term],
+      ['只改止日', 'PATCH', { leaseEndtime: '2027-02-28' },
+        start, '2027-02-28', { ...term, limitDay: 1 }],
+      ['忽略请求中另一种同止日期限', 'PUT', { leaseStarttime: '2026-11-29', limitMonth: 2, limitDay: 30,
+        contractExtrasJson: { limitMonth: 2, limitDay: 30 } }, '2026-11-29', end, term],
+      ['重传原日期', 'PATCH', { contractStart: start, contractEnd: end }, start, end, term],
+    ] as const)('%s', async (label, method, body, from, to, expectedTerm) => {
+      const { id } = await register(label);
+      await checkEdit(id, method, body, { start: from, end: to, term: expectedTerm });
+    });
+
+    it('只对齐至原止日，不改写期限', async () => {
+      const { housingId, id } = await register('对齐');
+      const phone = nextPhone();
+      await tenantPrisma.withTenant(companyId, async (tx) => {
+        await tx.contractTreaty.create({ data: {
+          companyId, housingId, storeId: DEMO_IDS.storePudong, businessType: 'WHOLE', rentType: 'LANDLORD_PAYABLE',
+          contractNo: `${TEST_PREFIX}-${randomUUID()}`, contractType: 'PAPER_ARCHIVE', contractStatus: 'ACTIVE',
+          contractStart: new Date(start), contractEnd: new Date(end), rentPrice: '1000.00',
+          propertyAddressSnapshot: `${TEST_PREFIX} 地址`, houseCodeSnapshot: `${TEST_PREFIX} 房号`,
+          counterpartyNameSnapshot: `${TEST_PREFIX} 房东`, counterpartyPhoneEncrypted: encryptPii(phone),
+          counterpartyPhoneHash: hmacBlindIndex(phone), counterpartyPhoneMasked: maskPhone(phone),
+        } });
+        expect(await tx.contractTreaty.count({ where: { housingId, rentType: 'LANDLORD_PAYABLE', deletedAt: null } })).toBe(1);
+      });
+      await checkEdit(id, 'PUT', { alignLandlord: true }, { start, end, term });
+    });
+
+    it('延期后的旧期限不回填，真实改期时先验原日期', async () => {
+      const { id } = await register('延期');
+      await tenantPrisma.withTenant(companyId, (tx) => tx.contractTreaty.update({ where: { id },
+        data: { contractEnd: new Date('2027-02-28'), version: { increment: 1 } } }));
+      await checkEdit(id, 'PUT', { internalRemark: `${TEST_PREFIX} 延期备注` }, { start, end: '2027-02-28' });
+      await checkEdit(id, 'PUT', { leaseEndtime: end }, { start, end, term: { limitYear: 0, limitMonth: 2, limitDay: 29 } });
+    });
+
+    it.each(['UPDATE', 'PERFECT'])('%s 未改日期保留缺键', async (mode) => {
+      const { id } = await register(mode);
+      await tenantPrisma.withTenant(companyId, (tx) => tx.contractTreaty.update({ where: { id }, data: { contractExtrasJson: { remark } } }));
+      await checkEdit(id, 'PUT', { mode }, { start, end });
+    });
+
+    it('完善拒绝改期', async () => {
+      const { id } = await register('完善');
+      await checkEdit(id, 'PUT', { mode: 'PERFECT', leaseEndtime: '2027-02-28' }, { start, end, rejected: true });
+    });
   });
 
   describe('#278 登记试算与周期应收', () => {
