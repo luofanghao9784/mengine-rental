@@ -436,6 +436,26 @@ describe('租客合同列表对齐', () => {
     expect(buttonByText(host, '重置')).toBeInstanceOf(HTMLButtonElement);
   });
 
+  it('租客合同列表的合同种类筛选选中后显示 F1 采集文案', async () => {
+    await mount();
+    const kind = host.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="合同种类"]')!;
+
+    for (const expectedLabel of ['租赁合同', '非租赁合同']) {
+      await act(async () => {
+        kind.click();
+      });
+      const listbox = document.getElementById(kind.getAttribute('aria-controls') ?? '');
+      const option = Array.from(listbox?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])
+        .find((item) => item.textContent?.trim() === expectedLabel);
+      if (!option) throw new Error(`找不到合同种类选项：${expectedLabel}`);
+      await act(async () => {
+        option.click();
+      });
+      await settle();
+      expect(kind.textContent?.trim()).toBe(expectedLabel);
+    }
+  });
+
   it('筛选值按接口枚举接线：续签仍用 RENEWAL，日期类型切到合同结束会带上 dateType', async () => {
     await mount();
     const pick = async (label: string, option: string) => {

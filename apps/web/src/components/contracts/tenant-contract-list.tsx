@@ -117,7 +117,7 @@ function listParams(filters: Filters, stores: ContractStoreOption[], page: numbe
   return params;
 }
 
-/** 合同种类的真实选项未采集。待与全房通核对。电子 / 纸质显示在「合同类型」列。 */
+/** 合同种类选项已采集：「租赁合同 / 非租赁合同」。空值展示与写入来源仍待采集（见 issue#201）。电子 / 纸质显示在「合同类型」列。 */
 function kindLabel(): string {
   return '待采集';
 }
