@@ -13,10 +13,11 @@ import {
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
-import { workStoreWhere } from '../../common/work-context';
+import { isUnrestrictedScope, resolveAllowedStoreIds, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { overdueBillWhere } from './bill-balance';
-import { FinanceService, stageRemarkBillsByFlow, type FinanceFlowListFilters } from './finance.service';
+import { FinanceService, type FinanceFlowListFilters } from './finance.service';
+import { stageFlowBatchSize, stageRemarkBillsByFlow, visibleStageFlowIds } from './landlord-stage-receipt';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
@@ -299,6 +300,53 @@ async function couldUndoRemarkImport(
   if (flow.remarkTenantName !== null && !nameVisible) return true;
   const before = (previous.beforeState as { remark: string | null } | null)?.remark;
   return cell === (before ?? '') || (!before && couldBeItemRemark);
+}
+
+async function* scopedRemarkImportGroups(
+  tx: Prisma.TransactionClient, tenant: TenantContext, rowsBySerial: Map<string, ExcelRows>, isItemsReport: boolean,
+) {
+  const { companyId } = tenant;
+  const scope = buildFinanceFlowScopeWhere(tenant);
+  const needsReceipt = !isUnrestrictedScope(tenant) && (tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP' ||
+    tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED');
+  const stores = needsReceipt ? resolveAllowedStoreIds(tenant) ?? [] : [];
+  const select = {
+    id: true, serialNumber: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
+    storeId: true, natureCode: true, reversedFromFlowId: true, tradeAmount: true, companyServiceFee: true,
+    allocations: { select: {
+      id: isItemsReport, bill: { select: flowRemarkBillSelect }, billItem: isItemsReport && { select: { remark: true } },
+    } },
+  } satisfies Prisma.FinanceFlowRecordSelect;
+  const serials = [...rowsBySerial.keys()];
+  for (let start = 0; start < serials.length; start += stageFlowBatchSize) {
+    const batch = serials.slice(start, start + stageFlowBatchSize);
+    const direct = await tx.financeFlowRecord.findMany({ where: { companyId, AND: [scope, { serialNumber: { in: batch } }] }, select });
+    const bySerial = new Map(direct.map(flow => [flow.serialNumber, flow]));
+    const missing = batch.filter(serial => !bySerial.has(serial));
+    if (missing.length && stores.length) {
+      const candidates = await tx.financeFlowRecord.findMany({
+        where: { companyId, storeId: { in: stores }, serialNumber: { in: missing } }, select: { id: true, version: true },
+      });
+      const ids = await visibleStageFlowIds(tx, tenant, candidates.map(f => f.id));
+      if (ids.size) {
+        const approved = await tx.financeFlowRecord.findMany({ where: { companyId, id: { in: [...ids] } }, select });
+        const versions = new Map(candidates.map(f => [f.id, f.version]));
+        for (const flow of approved) {
+          // 查证期间若原流已改变，不得用重读的新版本覆盖其备注。
+          if (flow.version !== versions.get(flow.id)) {
+            throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, '流水已更新，请重新导出');
+          }
+          bySerial.set(flow.serialNumber, flow);
+        }
+      }
+    }
+    // 判字段的原单只供已获行权的流水使用；不根据这次查询增加任何匹配。
+    const remarkBills = await stageRemarkBillsByFlow(tx, companyId, [...bySerial.values()]);
+    for (const serial of batch) {
+      const existing = bySerial.get(serial);
+      yield { serial, group: rowsBySerial.get(serial)!, existing, stageBill: existing && remarkBills.get(existing.id) };
+    }
+  }
 }
 
 @Injectable()
@@ -983,21 +1031,7 @@ export class FinanceExcelService {
 
     await this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
-      for (const [serial, group] of rowsBySerial) {
-        const existing = await tx.financeFlowRecord.findFirst({
-          where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
-          select: {
-            id: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
-            storeId: true, natureCode: true, reversedFromFlowId: true, tradeAmount: true, companyServiceFee: true,
-            allocations: {
-              select: {
-                id: isItemsReport,
-                bill: { select: flowRemarkBillSelect },
-                billItem: isItemsReport && { select: { remark: true } },
-              },
-            },
-          },
-        });
+      for await (const { serial, group, existing, stageBill } of scopedRemarkImportGroups(tx, tenant, rowsBySerial, isItemsReport)) {
         if (!existing) {
           missingSerials.add(serial);
           continue;
@@ -1022,10 +1056,7 @@ export class FinanceExcelService {
         }
         let edit;
         try {
-          const remarkBills = await stageRemarkBillsByFlow(tx, tenant.companyId, [existing]);
-          const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(
-            actor, tenant, existing, remarkBills.get(existing.id),
-          );
+          const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, existing, stageBill);
           edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;
