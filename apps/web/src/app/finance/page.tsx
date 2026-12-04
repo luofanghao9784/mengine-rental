@@ -229,7 +229,7 @@ interface BillDetail extends BillRow {
   }>;
   flows?: Array<{
     id: string;
-    billItemId: string;
+    billItemId: string | null;
     serialNumber: string;
     tradeDirection: 'RECEIVABLE' | 'PAYABLE';
     paymentMethodCode: string;
@@ -3203,6 +3203,7 @@ function FinanceContent() {
                     {
                       total: number;
                       redacted: boolean;
+                      redactedStageExpense: boolean;
                       paymentMethodCode: string;
                       transactionAt: string;
                       remark: string | null;
@@ -3218,6 +3219,7 @@ function FinanceContent() {
                       grouped.set(fl.id, {
                         total: redacted ? 0 : Number(fl.allocatedAmount),
                         redacted,
+                        redactedStageExpense: redacted && fl.billItemId === null && fl.tradeDirection === 'PAYABLE',
                         paymentMethodCode: fl.paymentMethodCode,
                         transactionAt: fl.transactionAt,
                         remark: fl.remark ?? null,
@@ -3227,7 +3229,7 @@ function FinanceContent() {
                   return (
                     <div className="space-y-2">
                       {Array.from(grouped.values()).map((flow, idx) => {
-                        const isIncome = flow.total >= 0;
+                        const isIncome = !flow.redactedStageExpense && flow.total >= 0;
                         const date = String(flow.transactionAt || '').slice(0, 10);
                         const amountText = flow.redacted ? '***元' : `${Math.abs(flow.total).toFixed(2)}元`;
                         return (
