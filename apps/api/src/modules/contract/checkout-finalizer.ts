@@ -26,6 +26,7 @@ import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
 import { billItemAmountsAlreadyNet, billItemSettlementAmount } from '../finance/bill-item-balance';
 import { sortBillItemsForSettlement } from '../finance/finance-settlement-order';
 import { isFirstHostingPayableCycleBill } from '../property/hosting-bill-term';
+import { checkoutExchange, lockExchangeBills } from './exchange-deposit';
 import { hashCheckoutDebtTransfers, planTenantCheckoutDebtTransfers, tenantCheckoutDebtLineTotal } from './tenant-checkout-context';
 import {
   assertFrozenTenantV2CheckoutCurrent,
@@ -80,13 +81,14 @@ export async function computeAccruedUnpaidBills(
   tx: Prisma.TransactionClient,
   contractId: string,
   actualCheckoutDate: string,
+  includeBadDebt = false,
 ) {
   const checkoutDateObj = new Date(`${actualCheckoutDate}T23:59:59Z`);
   return tx.financeBill.findMany({
     where: {
       contractId,
       deletedAt: null,
-      billStatus: { in: ['PENDING', 'OVERDUE', 'PARTIAL'] },
+      billStatus: { in: ['PENDING', 'OVERDUE', 'PARTIAL', ...(includeBadDebt ? ['BAD_DEBT' as const] : [])] },
       OR: [
         { billPeriodStart: { lte: checkoutDateObj } },
         { AND: [{ billPeriodStart: null }, { tradeDate: { lte: checkoutDateObj } }] },
@@ -122,13 +124,20 @@ export async function computeAccruedUnpaidBills(
 export async function computeCheckoutDeposit(
   tx: Prisma.TransactionClient,
   contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  consumed = false,
 ) {
   if (contract.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION) return toMoneyStr(contract.depositMoney);
+  if (consumed) return '0.00';
 
   // 按明细分摊取实收实付金额，避免把同一张账单的租金计入押金。
   const allocations = await tx.financeFlowAllocation.findMany({
     where: {
-      bill: { contractId: contract.id, deletedAt: null, sourceType: { not: 'CHECKOUT_SETTLEMENT' } },
+      bill: { deletedAt: null, sourceType: { not: 'CHECKOUT_SETTLEMENT' },
+        ...(contract.rentType === 'LANDLORD_PAYABLE' ? { contractId: contract.id } : {}) },
+      ...(contract.rentType === 'TENANT_RECEIVABLE' ? { OR: [
+        { bill: { contractId: contract.id }, billItem: { currentRefundContractId: null } },
+        { billItem: { currentRefundContractId: contract.id } },
+      ] } : {}),
       billItem: { level1Code: '121', level2Code: 'deposit' },
       flow: { isReversed: false, natureCode: { not: 'REVERSAL' } },
     },
@@ -499,18 +508,12 @@ export async function finalizeCheckoutInTx(
   const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
   if (isTenantV2) {
     // 退款与结转都要在财务核销的余额锁内复核；包括尚未收款的未来账单和独立押金单。
-    const bills = await tx.financeBill.findMany({
-      where: { contractId: c.id, deletedAt: null },
-      select: { id: true },
-      orderBy: { id: 'asc' },
-    });
-    for (const { id } of bills) {
-      await lockBillBalance(tx, id);
-    }
+    await lockExchangeBills(tx, c);
   }
 
   const checkoutDateCutoff = new Date(`${params.actualCheckoutDate}T23:59:59Z`);
-  const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, params.actualCheckoutDate);
+  const exchange = isTenantV2 ? await checkoutExchange(tx, c, false) : null;
+  const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, params.actualCheckoutDate, !!exchange);
   const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
   const runtimeParams = params as TenantCheckoutRuntimeParams;
@@ -518,7 +521,7 @@ export async function finalizeCheckoutInTx(
   let preview: ReturnType<typeof calculateCheckoutPreview>;
   if (isTenantV2 && tenantV2Settlement) {
     const depositHeld = await computeCheckoutDeposit(tx, c);
-    await assertFrozenTenantV2CheckoutCurrent(tx, c.id, runtimeParams, depositHeld, debtSum);
+    await assertFrozenTenantV2CheckoutCurrent(tx, c.id, runtimeParams, depositHeld, debtSum, { exchange, unpaidBills, companyId });
     preview = {
       depositHeld,
       proratedRentAmount: tenantV2Settlement.occupiedRentAmount,
@@ -528,7 +531,7 @@ export async function finalizeCheckoutInTx(
       netRefundOrCollect: tenantV2Settlement.netRefundOrCollect,
     };
   } else if (isTenantV2) {
-    const tenantV2Resolved = await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum);
+    const tenantV2Resolved = await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum, { exchange, unpaidBills });
     preview = tenantV2Resolved.preview;
     tenantV2Settlement = tenantV2Resolved.settlement;
   } else {
@@ -726,6 +729,9 @@ export async function finalizeCheckoutInTx(
     }
   }
 
+  const topUpIds = exchange?.sources.filter(s => s.contractId === c.id).map(s => s.itemId) ?? [];
+  const topUps = topUpIds.length ? await tx.financeBillItem.findMany({ where: { companyId, id: { in: topUpIds } },
+    select: { id: true, amount: true, arrearsCarryMoney: true, realAmount: true } }) : [];
   await appendAuditLog(tx, {
     companyId,
     entityType: 'ContractTreaty',
@@ -733,7 +739,14 @@ export async function finalizeCheckoutInTx(
     actionCode: 'CONTRACT_CHECKOUT_EXECUTED',
     actorMemberId,
     requestId,
-    afterState: preview,
+    afterState: exchange ? {
+      ...preview,
+      exchangeConfirmation: { billId: settlementBillId, direction: settlement.tradeDirection ?? 'NONE',
+        amount: toMoneyStr(netDec.abs()), consumedSources: exchange.sources,
+        topUps: topUps.map(i => ({ itemId: i.id, carried: toMoneyStr(i.arrearsCarryMoney),
+          remaining: toMoneyStr(i.amount.minus(i.realAmount).minus(i.arrearsCarryMoney)) })),
+        transfers: transfers.map(t => ({ billId: t.bill.id, carry: t.amount, remaining: toMoneyStr(t.bill.debtAmount.minus(t.amount)) })) },
+    } : preview,
   });
 
   await appendOutboxEvent(tx, companyId, 'ContractTreaty', c.id, 'contract.checked_out', {

@@ -15,6 +15,7 @@ const earlier = day('2026-10-13');
 function line(code: string, amount: number, periodStart: Date | null) {
   return {
     id: `测试-勿用-${code}`, level1Code: '121', level2Code: code, tradeDirection: 'RECEIVABLE', periodStart,
+    currentRefundContractId: null as string | null,
     feeSubject: { groupCode: '121', subjectCode: code, subjectName: code },
     amount: money(amount), realAmount: money(0), couponMoney: money(0), earnestMoney: money(0), discountMoney: money(0),
     rentFreeMoney: money(0), lateMoney: money(0), reductionLateMoney: money(0), arrearsCarryMoney: money(0), unfinanceMoney: money(0),
@@ -24,7 +25,7 @@ function line(code: string, amount: number, periodStart: Date | null) {
 function oldBill(items = [line('rent', 3000, same)], billPeriodStart: Date | null = null) {
   const total = items.reduce((sum, i) => sum.plus(i.amount), money(0));
   return {
-    id: '测试-勿用-账单', billCode: '测试-勿用-原单号', version: 7, items, billPeriodStart, billPeriodEnd: null as Date | null, tradeDate: later,
+    id: '测试-勿用-账单', companyId: '测试-勿用-企业', deletedAt: null, billCode: '测试-勿用-原单号', version: 7, items, billPeriodStart, billPeriodEnd: null as Date | null, tradeDate: later,
     contractId: '测试-勿用-旧约', sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT',
     billStatus: 'PENDING', receivableAmount: total, debtAmount: total, realAmount: money(0),
     serviceFeeAmount: money(0), lateFeeAmount: money(0), overdueDays: 0, isOverdue: false, isInvalid: false, isBadDebt: false, isFrozen: false,
@@ -41,7 +42,8 @@ function balances(b: Bill) {
 
 // 运行实际 exchangeContract；内存账本同时支持基线的日期批量更新和按单号/版本的更新。
 function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
-  const parent = { id: '测试-勿用-旧约', roomId: '测试-勿用-原房', contractStatus: 'ACTIVE', rentType: 'TENANT_RECEIVABLE',
+  const companyId = '测试-勿用-企业';
+  const parent = { id: '测试-勿用-旧约', companyId, lifecycleVersion: 2, roomId: '测试-勿用-原房', contractStatus: 'ACTIVE', rentType: 'TENANT_RECEIVABLE',
     contractEnd: day('2026-12-31'), contractStart: earlier, rentPrice: money(3000), priceUnit: 'PER_MONTH', depositMoney: money(0), version: 3 };
   const tx = {
     $queryRaw: vi.fn().mockResolvedValue(bills.map(({ id }) => ({ id }))),
@@ -52,7 +54,9 @@ function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
     businessRuleConfig: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     financeBill: {
       findMany: vi.fn().mockResolvedValue(bills),
-      findFirst: vi.fn().mockResolvedValue(bills[0]),
+      findFirst: vi.fn(({ where }: { where: { OR?: unknown; id?: string } }) => where.OR
+        ? bills.find(b => b.sourceType === 'CHECKOUT_SETTLEMENT' || b.tradeDirection === 'PAYABLE')
+        : bills.find(b => b.id === where.id) ?? bills[0]),
       updateMany: vi.fn(({ where, data }: { where: { id?: string; version?: number; OR?: [{ billPeriodStart: { gt: Date } }, unknown] }; data: {
         billStatus?: string; receivableAmount?: string; debtAmount?: string; version: { increment: number };
       } }) => {
@@ -69,14 +73,20 @@ function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
       }),
     },
     financeBillItem: {
-      updateMany: vi.fn(({ where, data }: { where: { billId: string; id: { in: string[] } }; data: { amount: string } }) => {
-        const items = bills.find((b) => b.id === where.billId)?.items.filter((i) => where.id.in.includes(i.id)) ?? [];
-        for (const i of items) i.amount = money(data.amount);
+      updateMany: vi.fn(({ where, data }: { where: { billId: string; id: string | { in: string[] }; currentRefundContractId?: string | null };
+        data: { amount?: string; currentRefundContractId?: string } }) => {
+        const items = bills.find((b) => b.id === where.billId)?.items.filter((i) => typeof where.id === 'string'
+          ? where.id === i.id && where.currentRefundContractId === i.currentRefundContractId : where.id.in.includes(i.id)) ?? [];
+        for (const i of items) {
+          if (data.amount !== undefined) i.amount = money(data.amount);
+          if (data.currentRefundContractId) i.currentRefundContractId = data.currentRefundContractId;
+        }
         return { count: items.length };
       }),
     },
     lockPasswordAuth: { updateMany: vi.fn() }, contractRentStage: { findMany: vi.fn().mockResolvedValue(stages), create: vi.fn() },
-    financialAuditLog: { create: vi.fn() },
+    financialAuditLog: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+    approvalInstance: { findFirst: vi.fn() },
   };
   const prisma = { withTenant: async (_id: string, run: (t: typeof tx) => Promise<unknown>) => {
     const originals = bills.map((b) => ({ ...b, items: b.items.map((i) => ({ ...i })) }));
@@ -88,9 +98,9 @@ function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
   const service = new ContractService(prisma as unknown as TenantPrismaService);
   vi.spyOn(service as unknown as { generateScheduleBillsInTx(): Promise<void> }, 'generateScheduleBillsInTx').mockResolvedValue();
   vi.spyOn(service, 'getContractDetail').mockResolvedValue({} as never);
-  const tenant = { isSuperManager: true, authCodes: [], dataRange: 'COMPANY' } as unknown as TenantContext;
-  const run = (date = exchangeDate, newRentPrice = '3600.00') => service.exchangeContract(tenant, parent.id, {
-    exchangeDate: date, version: 3, targetRoomId: '测试-勿用-新房', newRentPrice, newDepositMoney: '0.00', paymentMethodCode: 'monthly',
+  const tenant = { companyId, isSuperManager: true, authCodes: [], dataRange: 'COMPANY' } as unknown as TenantContext;
+  const run = (date = exchangeDate, newRentPrice = '3600.00', mode: 'RE_SIGN' | 'ORIGINAL_TERMS' = 'RE_SIGN') => service.exchangeContract(tenant, parent.id, {
+    exchangeDate: date, version: 3, targetRoomId: '测试-勿用-新房', newRentPrice, newDepositMoney: toMoneyStr(parent.depositMoney), paymentMethodCode: 'monthly', mode,
   });
   return { run, tx, tenant, parent };
 }
@@ -109,7 +119,7 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
   it('单头起日空、应收日 D+1：同日起租的混单只余原押金行 80', async () => {
     const bill = oldBill([line('rent', 3000, same), line('deposit', 80, null)]);
     const { run, tx } = fixture([bill]);
-    await run();
+    await run(exchangeDate, '3600.00', 'ORIGINAL_TERMS');
     expect(balances(bill)).toEqual(['PENDING', 8, '80.00', '0.00', '80.00', [
       ['测试-勿用-rent', '0.00', '0.00'], ['测试-勿用-deposit', '80.00', '0.00'],
     ]]);
@@ -166,7 +176,7 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
   it('独立押金行已有同日起日，不能被次日应收误取消', async () => {
     const bill = oldBill([line('deposit', 80, same)]);
     const before = balances(bill);
-    await fixture([bill]).run();
+    await fixture([bill]).run(exchangeDate, '3600.00', 'ORIGINAL_TERMS');
     expect(balances(bill)).toEqual(before);
   });
 
@@ -175,7 +185,7 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
     const before = balances(bill);
     const { run, tenant } = fixture([bill]);
     tenant.isSuperManager = false;
-    await run();
+    await run(exchangeDate, '3600.00', 'ORIGINAL_TERMS');
     expect(balances(bill)).toEqual(before);
   });
 
@@ -213,7 +223,7 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
       const deposit = oldBill([line('deposit', 80, null)], start);
       deposit.tradeDate = due;
       const before = balances(deposit);
-      await fixture([deposit]).run();
+      await fixture([deposit]).run(exchangeDate, '3600.00', 'ORIGINAL_TERMS');
       expect(deposit.billStatus).toBe(expected);
       if (expected === 'PENDING') expect(balances(deposit)).toEqual(before);
     }
@@ -313,7 +323,7 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
     await expect(run()).rejects.toMatchObject({ status: 409 });
   });
 
-  it('更早已收旧租与同日已收独立押金不触发首日拒办', async () => {
+  it.each([true, false])('更早已收旧租与同日已收独立押金：具备原行收款分摊 %s', async (hasReceipt) => {
     const rent = oldBill([line('rent', 3000, earlier)], earlier);
     const deposit = { ...oldBill([line('deposit', 80, same)], same), id: '测试-勿用-押金单' };
     for (const b of [rent, deposit]) {
@@ -322,8 +332,25 @@ describe('换房按旧房租账期判定（非自然月首日）', () => {
       b.debtAmount = money(0);
       b.items[0].realAmount = b.realAmount;
     }
+    const item = deposit.items[0];
+    Object.assign(deposit, { companyId: '测试-勿用-企业', deletedAt: null, billTerm: '押金' });
+    Object.assign(item, { companyId: deposit.companyId, billId: deposit.id, currentRefundContractId: null });
+    if (hasReceipt) deposit.flowAllocations.push({
+      id: '测试-勿用-押金分摊', ...{ companyId: deposit.companyId, billId: deposit.id, billItemId: item.id,
+        flowId: '测试-勿用-流水', allocatedAmount: money(80), flow: { companyId: deposit.companyId,
+          tradeDirection: 'RECEIVABLE', natureCode: 'NORMAL', isReversed: false } },
+    });
     const before = [balances(rent), balances(deposit)];
-    await fixture([rent, deposit], [{ generatedBillId: null, startDate: same }]).run();
+    const f = fixture([rent, deposit], [{ generatedBillId: null, startDate: same }]);
+    f.parent.depositMoney = money(80);
+    if (hasReceipt) {
+      await f.run();
+      expect(item.currentRefundContractId).toBe('测试-勿用-新约');
+    }
+    else {
+      await expect(f.run()).rejects.toMatchObject({ status: 409, message: '押金无法承接，请转财务复核' });
+      expect(f.tx.contractTreaty.update).not.toHaveBeenCalled();
+    }
     expect([balances(rent), balances(deposit)]).toEqual(before);
   });
 

@@ -131,7 +131,7 @@ function ContractCheckoutForm({
     setLatchedLifecycleVersion((prev) => prev ?? version);
   }, [contract, preview?.lifecycleVersion]);
 
-  const { data: v2PreviewData, isFetching: v2PreviewFetching, isPlaceholderData: v2PreviewPlaceholder } = useQuery({
+  const { data: v2PreviewData, isFetching: v2PreviewFetching, isPlaceholderData: v2PreviewPlaceholder, refetch: refetchV2 } = useQuery({
     queryKey: [
       'checkout-preview-v2',
       contract.id,
@@ -181,8 +181,14 @@ function ContractCheckoutForm({
   const defaultDeductLines = previewPenaltyAmount
     ? settlement?.deductLines
     : settlement?.deductLines.filter((line) => line.key !== PENALTY_LINE_KEY);
-  const { lines: refundLines, edit: editRefund } = useSettlementLines(settlementReady, settlement?.refundLines);
-  const { lines: deductLines, edit: editDeduct } = useSettlementLines(
+  const draftBaseline = useRef<string | undefined>(undefined);
+  function bindDraft() {
+    const baseline = activePreview?.previewBillLineKeys;
+    if (baseline?.startsWith('ex1-')) draftBaseline.current ??= baseline;
+  }
+  const { lines: refundLines, edit: editRefund, clear: clearRefund } = useSettlementLines(bindDraft, settlementReady, settlement?.refundLines);
+  const { lines: deductLines, edit: editDeduct, clear: clearDeduct } = useSettlementLines(
+    bindDraft,
     settlementReady,
     defaultDeductLines,
     isBreach ? undefined : PENALTY_LINE_KEY,
@@ -222,7 +228,7 @@ function ContractCheckoutForm({
     onBeforeSubmit?.();
     try {
       const confirmation = isLegacyTenant ? legacyConfirmation : null;
-      const billLineKeys = isV2Tenant ? activePreview?.previewBillLineKeys : confirmation?.preview.previewBillLineKeys;
+      const billLineKeys = isV2Tenant ? draftBaseline.current ?? activePreview?.previewBillLineKeys : confirmation?.preview.previewBillLineKeys;
       const path = contractCheckoutPath(contract.id, billLineKeys);
       const res = await apiRequest<{ contractStatus: string }>(path, {
         method: 'POST',
@@ -263,6 +269,12 @@ function ContractCheckoutForm({
       onClose();
     } catch (err) {
       setModalError((err as Error).message);
+      if (isV2Tenant && activePreview?.previewBillLineKeys?.startsWith('ex1-') && isCheckoutPreviewConflict(err)) {
+        draftBaseline.current = undefined;
+        clearRefund();
+        clearDeduct();
+        void refetchV2();
+      }
       if (isLegacyTenant && isCheckoutPreviewConflict(err)) {
         setLegacyConfirmation(null);
         setCheckoutStep(1);
@@ -617,6 +629,7 @@ function motionlessP(text: string) {
 }
 
 function useSettlementLines(
+  bindDraft: () => void,
   settlementReady: boolean,
   serverLines: SettlementLineRow[] = [],
   resetLineKey?: string,
@@ -624,6 +637,7 @@ function useSettlementLines(
   const [edits, setEdits] = useState(() => new Map<string, SettlementLineRow | null>());
 
   function edit(key: string, line: SettlementLineRow | null) {
+    bindDraft();
     setEdits((current) => new Map(current).set(key, line));
   }
 
@@ -656,7 +670,7 @@ function useSettlementLines(
     for (const key of discardedKeys) next.delete(key);
     setEdits(next);
   }
-  return { lines: restoreDefaults ? serverLines : lines, edit };
+  return { lines: restoreDefaults ? serverLines : lines, edit, clear: () => setEdits(new Map()) };
 }
 
 function sumSettlementCents(lines: SettlementLineRow[]): bigint | null {

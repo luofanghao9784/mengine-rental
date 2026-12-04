@@ -941,6 +941,299 @@ describe('租客退房 v2 权限清单与金额核对', () => {
     });
   }
 
+  async function vacantExchangeRoom() {
+    const housingId = await insertHousing(DEMO_IDS.memberAlphaAdmin);
+    const room = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.room.create({ data: {
+      companyId: DEMO_IDS.companyAlpha, storeId: DEMO_IDS.storePudong, housingId, businessType: 'WHOLE',
+      houseCode: `测试-勿用-${randomUUID().slice(0, 8)}`, roomNumber: '测试-勿用-321', leaseState: 'VACANT',
+      pricingAmount: '3000.00',
+    } }));
+    roomIds.push(room.id);
+    return { housingId, roomId: room.id };
+  }
+
+  async function cash(bill: { id: string; version: number }, amount: string) {
+    const res = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, { token: adminToken,
+      headers: { 'idempotency-key': `321-${randomUUID()}` }, body: { version: bill.version, paymentMethodCode: 'cash',
+        tradeAmount: amount, transactionAt: new Date().toISOString(), evidencePictureUrls: [] } });
+    if (res.status === 200) flowIds.push(previewOf(res).id!);
+    return res;
+  }
+
+  async function carriedCheckout(newDeposit: string, received: string) {
+    const source = await vacantExchangeRoom();
+    const target = await vacantExchangeRoom();
+    const result = await req('POST', '/api/v1/contracts/register-tenant', { token: adminToken, body: {
+      ...source, businessType: 'WHOLE', tenantNature: 'PERSONAL', name: '测试-勿用 承接', phone: nextPhone(),
+      leaseStarttime: CHECKOUT_DATE, leaseEndtime: SEASON_END, leasePrice: '3000.00', depositMoney: '3000.00',
+      paymentMethod: 1, applyEarnestDeduction: false,
+    } });
+    expect(result.status, JSON.stringify(result.json.error)).toBe(201);
+    const parent = previewOf(result).id!;
+    contractIds.push(parent);
+    const deposit = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financeBill.findFirstOrThrow({
+      where: { contractId: parent, billTerm: '押金' },
+    }));
+    expect((await cash(deposit, '3000.00')).status).toBe(200);
+    const parentView = await req('GET', `/api/v1/contracts/${parent}`, { token: adminToken });
+    const exchange = await req('POST', `/api/v1/contracts/${parent}/exchange`, { token: adminToken,
+      body: { targetRoomId: target.roomId, mode: 'RE_SIGN', exchangeDate: CHECKOUT_DATE, newRentPrice: '0.00',
+        newDepositMoney: newDeposit, paymentMethodCode: 'monthly', version: previewOf(parentView).version } });
+    expect(exchange.status, JSON.stringify(exchange.json.error)).toBe(200);
+    const child = previewOf(exchange);
+    const id = child.id!;
+    contractIds.push(id);
+    const topUp = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financeBill.findFirst({
+      where: { contractId: id, items: { some: { level2Code: 'deposit' } } },
+    }));
+    if (received !== '0.00') expect((await cash(topUp!, received)).status).toBe(200);
+    const trial = async () => {
+      const res = await tenantPreview(id, adminToken);
+      expect(res.status, JSON.stringify(res.json.error)).toBe(200);
+      return previewOf(res);
+    };
+    const submit = (p: PreviewData, edit = false) => req('POST',
+      `/api/v1/contracts/${id}/checkout?previewBillLineKeys=${p.previewBillLineKeys}`, { token: adminToken, body: {
+        checkoutTypeCode: 'normal_expire', actualCheckoutDate: CHECKOUT_DATE, version: child.version,
+        settlementRefundLines: p.settlement!.refundLines.map(l => edit && l.key === 'deposit' ? { ...l, amount: '190.00', manuallyEdited: true } : l),
+        settlementDeductLines: p.settlement!.deductLines.map(l => edit && l.key === 'unpaid_debt' ? { ...l, amount: '150.00', manuallyEdited: true } : l),
+      } });
+    return { id, parent, roomId: target.roomId, topUp, trial, submit };
+  }
+
+  describe.each([false, true])('普通换房后退房，审批=%s', gate => {
+    it.each([
+      ['3000.00', '0.00', '3000.00', '0.00', '3000.00', '默认'],
+      ['3500.00', '0.00', '3000.00', '500.00', '2500.00', '默认'],
+      ['3500.00', '200.00', '3200.00', '300.00', '2900.00', '默认'],
+      ['3500.00', '500.00', '3500.00', '0.00', '3500.00', '默认'],
+      ['3500.00', '200.00', '3200.00', '300.00', '2900.00', '坏账'],
+      ['3500.00', '200.00', '3200.00', '300.00', '40.00', '手改'],
+    ])('新约 %s，补收 %s：押金 %s、欠款 %s、确认及实付 %s（%s）', async (face, received, held, debt, net, mode) => {
+      await setTenantCheckoutGate(gate);
+      try {
+        const f = await carriedCheckout(face, received);
+        if (mode === '坏账') {
+          const bill = await reloadCheckoutBill(f.topUp!.id);
+          expect((await req('PATCH', `/api/v1/finance/bills/${bill.id}`, { token: adminToken,
+            body: { isBadDebt: true, version: bill.version } })).status).toBe(200);
+        }
+        const p = await f.trial();
+        expect(p).toMatchObject({ depositHeld: held, unpaidBillsTotal: debt });
+        const post = await req('POST', `/api/v1/contracts/${f.id}/checkout-preview`, { token: adminToken,
+          body: { actualCheckoutDate: CHECKOUT_DATE, adjustments: [] } });
+        expect(previewOf(post)).toMatchObject({ depositHeld: held, previewBillLineKeys: p.previewBillLineKeys });
+        expect(previewOf(await tenantPreview(f.parent, adminToken)).depositHeld).toBe('0.00');
+        expect((await f.submit(p, mode === '手改')).status).toBe(200);
+        if (gate) await approveTenantCheckout(f.id);
+        const [bill] = await settlementBills(f.id);
+        expect([bill.tradeDirection, ...[bill.receivableAmount, bill.realAmount, bill.debtAmount].map(toMoneyStr)])
+          .toEqual(['PAYABLE', net, '0.00', net]);
+        const paid = await settleCheckoutBill(f.id, net);
+        flowIds.push(paid.flowId);
+        const final = await reloadCheckoutBill(bill.id);
+        expect([final.realAmount, final.debtAmount].map(toMoneyStr)).toEqual([net, '0.00']);
+        await assertBillFinanceInvariants(bill.id);
+        expect((await cash(final, '0.01')).status).toBe(409);
+        if (f.topUp) {
+          const source = await reloadCheckoutBill(f.topUp.id);
+          const line = source.items.find(i => i.level2Code === 'deposit')!;
+          expect([line.amount, line.realAmount, line.arrearsCarryMoney, source.debtAmount].map(toMoneyStr))
+            .toEqual(['500.00', received, mode === '手改' ? '150.00' : debt, mode === '手改' ? '150.00' : '0.00']);
+          if (mode === '手改') {
+            expect(toMoneyStr(source.receivableAmount)).toBe('350.00');
+            expect((await cash(source, '150.00')).status).toBe(200);
+            const collected = await reloadCheckoutBill(source.id);
+            expect([collected.items.find(i => i.id === line.id)!.realAmount, collected.realAmount, collected.debtAmount].map(toMoneyStr))
+              .toEqual(['350.00', '350.00', '0.00']);
+            expect(await reloadCheckoutBill(bill.id)).toEqual(final);
+          }
+        }
+        expect((await f.trial()).depositHeld).toBe('0.00');
+        expect(await settlementBills(f.id)).toHaveLength(1);
+      } finally { await restoreTenantCheckoutGate(); }
+    });
+  });
+
+  it.each(['直接确认', '送审', '批准'])('两行手改后再收 100：%s 重新核试算摘要', async stage => {
+    await setTenantCheckoutGate(stage !== '直接确认');
+    try {
+      const f = await carriedCheckout('3500.00', '200.00');
+      const p = await f.trial();
+      if (stage === '批准') expect((await f.submit(p, true)).status).toBe(200);
+      expect((await cash(await reloadCheckoutBill(f.topUp!.id), '100.00')).status).toBe(200);
+      const refused = stage === '批准' ? await decideIssue252(await issue252PendingApproval(f.id), 'APPROVE') : await f.submit(p, true);
+      expect(refused.status).toBe(409);
+      expect(refused.json.error).toMatchObject({ code: 'CONFLICT', message: '资金已变化，请重新试算' });
+      expect(await settlementBills(f.id)).toHaveLength(0);
+      const pending = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.approvalInstance.count({
+        where: { bizEntityId: f.id, bizScene: 'TENANT_CHECKOUT', auditStatus: 'PENDING' },
+      }));
+      expect(pending).toBe(stage === '批准' ? 1 : 0);
+      if (stage === '批准') {
+        const rejected = await decideIssue252(await issue252PendingApproval(f.id), 'REJECT');
+        expect(rejected.status).toBe(200);
+        const fresh = await f.trial();
+        const latest = await req('GET', `/api/v1/contracts/${f.id}`, { token: adminToken });
+        expect((await req('POST', `/api/v1/contracts/${f.id}/checkout?previewBillLineKeys=${fresh.previewBillLineKeys}`, {
+          token: adminToken, body: { checkoutTypeCode: 'normal_expire', actualCheckoutDate: CHECKOUT_DATE, version: previewOf(latest).version },
+        })).status).toBe(200);
+        await approveTenantCheckout(f.id);
+        const paid = await settleCheckoutBill(f.id, '3100.00');
+        flowIds.push(paid.flowId);
+      }
+    } finally { await restoreTenantCheckoutGate(); }
+  });
+
+  it('缺摘要不能关约；资金不变时可删除押金行，零净额仍终结退款权', async () => {
+    await setTenantCheckoutGate(false);
+    try {
+      const f = await carriedCheckout('3000.00', '0.00');
+      const p = await tenantPreview(f.id, adminToken, { prepaidElectricityQuantity: '1.00', prepaidElectricityUnitPrice: '5.00',
+        checkoutNature: 'BREACH', penaltyAmount: '5.00' });
+      const trial = previewOf(p);
+      expect(trial.settlement!.refundLines.map(l => l.key)).toEqual(['deposit', 'prepaid_electricity']);
+      const detail = await req('GET', `/api/v1/contracts/${f.id}`, { token: adminToken });
+      const opts = { token: adminToken, body: { version: previewOf(detail).version, actualCheckoutDate: CHECKOUT_DATE,
+        checkoutTypeCode: 'breach', checkoutNature: 'BREACH', penaltyAmount: '5.00', prepaidElectricity: { quantity: '1.00', unitPrice: '5.00' },
+        settlementRefundLines: trial.settlement!.refundLines.filter(l => l.key !== 'deposit'), settlementDeductLines: trial.settlement!.deductLines } };
+      const url = `/api/v1/contracts/${f.id}/checkout`;
+      const missing = await req('POST', url, opts);
+      expect(missing.status).toBe(409);
+      expect(missing.json.error?.message).toBe('资金已变化，请重新试算');
+      expect((await req('POST', `${url}?previewBillLineKeys=${trial.previewBillLineKeys}`, opts)).status).toBe(200);
+      expect(await settlementBills(f.id)).toEqual([]);
+      expect((await f.trial()).depositHeld).toBe('0.00');
+      const log = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financialAuditLog.findFirstOrThrow({
+        where: { entityId: f.id, actionCode: 'CONTRACT_CHECKOUT_EXECUTED' },
+      }));
+      expect(log.afterState).toMatchObject({ exchangeConfirmation: { billId: null, direction: 'NONE', amount: '0.00' } });
+    } finally { await restoreTenantCheckoutGate(); }
+  });
+
+  it.each(['无关支出', '直接确认', '批准', '付款'])('财务支出与本案的关联：%s', async stage => {
+    const unrelated = stage === '无关支出';
+    const companyId = DEMO_IDS.companyAlpha;
+    const ids: { billIds: string[]; flowIds: string[] } = { billIds: [], flowIds: [] };
+    async function expense(roomId?: string) {
+      const subjects = await req('GET', '/api/v1/finance/fee-subjects', { token: adminToken });
+      const deposit = await tenantPrisma.withTenant(companyId, tx => tx.feeSubject.findFirstOrThrow({
+        where: { groupCode: '121', subjectCode: 'deposit' },
+      }));
+      const feeSubjectId = unrelated ? (subjects.json.data as unknown as { id: string }[])[0].id : deposit.id;
+      const res = await req('POST', unrelated ? '/api/v1/finance/ledger-entries' : `/api/v1/rooms/${roomId}/quick-accounting`,
+        { token: adminToken, body: { settled: true, generateFlow: true, storeId: unrelated ? DEMO_IDS.storeXuhui : DEMO_IDS.storePudong,
+          businessType: 'WHOLE', counterpartyType: unrelated ? 'OTHER' : 'TENANT',
+          propertyAddress: '测试-勿用 地址', counterpartyName: '测试-勿用 经办', tradeDate: CHECKOUT_DATE, paymentMethodCode: 'cash',
+          rows: [{ direction: 'PAYABLE', feeSubjectId, ...(unrelated ? { detailGroup: '公司其他收支' } : {}),
+            receivableAmount: '1000.00', realAmount: '1000.00' }] } });
+      expect(res.status, JSON.stringify(res.json.error)).toBe(201);
+      Object.assign(ids, res.json.data);
+      expect(ids.billIds).toHaveLength(1);
+      expect(ids.flowIds).toHaveLength(1);
+    }
+    await setTenantCheckoutGate(stage === '批准');
+    try {
+      if (unrelated) await expense();
+      const f = await carriedCheckout(unrelated ? '3000.00' : '3500.00', unrelated ? '0.00' : '500.00');
+      if (unrelated) {
+        const log = await tenantPrisma.withTenant(companyId, tx => tx.financialAuditLog.findFirstOrThrow({
+          where: { entityId: f.id, actionCode: 'CONTRACT_ROOM_EXCHANGED' },
+        }));
+        expect(log.afterState).toMatchObject({ exchangeDeposit: { hasUnlinkedExpenseForReview: true } });
+      }
+      const p = await f.trial();
+      if (stage === '直接确认') await expense(f.roomId);
+      const confirm = await f.submit(p);
+      if (stage === '直接确认') expect(confirm.status).toBe(409);
+      else {
+        expect(confirm.status).toBe(200);
+        if (!unrelated) await expense(f.roomId);
+        if (stage === '批准') expect((await decideIssue252(await issue252PendingApproval(f.id), 'APPROVE')).status).toBe(409);
+        else {
+          const [b] = await settlementBills(f.id);
+          if (unrelated) {
+            expect(toMoneyStr(b.receivableAmount)).toBe('3000.00');
+            expect((await cash(b, '3000.00')).status).toBe(200);
+            const paid = await reloadCheckoutBill(b.id);
+            expect([paid.billCode, toMoneyStr(paid.realAmount), toMoneyStr(paid.debtAmount)]).toEqual([b.billCode, '3000.00', '0.00']);
+            expect((await cash(paid, '1.00')).status).toBe(409);
+          } else {
+            expect((await cash(b, '1.00')).status).toBe(409);
+            expect(await reloadCheckoutBill(b.id)).toEqual(b);
+          }
+        }
+      }
+      if (stage === '批准' || stage === '直接确认') expect(await settlementBills(f.id)).toEqual([]);
+    } finally {
+      await tenantPrisma.withTenant(companyId, async tx => {
+        const billId = { in: ids.billIds };
+        await tx.financeFlowAllocation.deleteMany({ where: { companyId, billId } });
+        await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: ids.flowIds } } });
+        await tx.financeBillItem.deleteMany({ where: { companyId, billId } });
+        await tx.financeBill.deleteMany({ where: { companyId, id: billId } });
+        expect(await tx.financeFlowAllocation.count({ where: { companyId, billId } })).toBe(0);
+        expect(await tx.financeBillItem.count({ where: { companyId, billId } })).toBe(0);
+        expect(await tx.financeBill.count({ where: { companyId, id: billId } })).toBe(0);
+        expect(await tx.financeFlowRecord.count({ where: { companyId, id: { in: ids.flowIds } } })).toBe(0);
+      });
+      await restoreTenantCheckoutGate();
+    }
+  });
+
+  it('确认应付 3000 后不可改为 4000 或作废；已付 400 只可再付 2600', async () => {
+    await setTenantCheckoutGate(false);
+    const companyId = DEMO_IDS.companyAlpha;
+    const policy = await tenantPrisma.withTenant(companyId, tx => tx.businessRuleConfig.create({ data: {
+      companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'FINANCE_POLICY', ruleKey: `测试-勿用-${randomUUID()}`,
+      rulePayload: { noUpdateMoney: false, directDeleteFinance: true },
+    } }));
+    try {
+      const f = await carriedCheckout('6000.00', '3000.00');
+      const p = await f.trial();
+      const deposit = p.settlement!.refundLines.find(l => l.key === 'deposit')!;
+      deposit.amount = '3000.00';
+      deposit.manuallyEdited = true;
+      expect((await f.submit(p)).status).toBe(200);
+      const [bill] = await settlementBills(f.id);
+      const url = `/api/v1/finance/bills/${bill.id}`;
+      expect(toMoneyStr(bill.receivableAmount)).toBe('3000.00');
+      expect((await req('PATCH', url, { token: adminToken, body: { receivableAmount: '4000.00', version: bill.version } })).status).toBe(409);
+      expect((await req('DELETE', url, { token: adminToken, body: { reason: '测试-勿用 作废', version: bill.version } })).status).toBe(409);
+      expect(await reloadCheckoutBill(bill.id)).toEqual(bill);
+      expect((await cash(bill, '400.00')).status).toBe(200);
+      const partial = await reloadCheckoutBill(bill.id);
+      expect([partial.realAmount, partial.debtAmount].map(toMoneyStr)).toEqual(['400.00', '2600.00']);
+      expect((await cash(partial, '2600.01')).status).toBe(400);
+      const batched = await req('POST', '/api/v1/finance/bills/batch-settle', { token: adminToken,
+        headers: { 'idempotency-key': `321-${randomUUID()}` }, body: { billIds: [bill.id], paymentMethodCode: 'cash',
+          transactionAt: new Date().toISOString() } });
+      expect(batched.status).toBe(200);
+      const [secondPayment] = (batched.json.data as { generatedFlowIds: string[] }).generatedFlowIds;
+      flowIds.push(secondPayment);
+      const final = await reloadCheckoutBill(bill.id);
+      expect([final.realAmount, final.debtAmount].map(toMoneyStr)).toEqual(['3000.00', '0.00']);
+      await assertBillFinanceInvariants(bill.id);
+      const reverse = await req('POST', `/api/v1/finance/flows/${secondPayment}/reverse`, { token: adminToken,
+        headers: { 'idempotency-key': `321-${randomUUID()}` }, body: { version: 1, reverseReason: '测试-勿用 仅账面冲正' } });
+      expect(reverse.status).toBe(200);
+      flowIds.push(previewOf(reverse).id!);
+      const reopened = await reloadCheckoutBill(bill.id);
+      expect([reopened.realAmount, reopened.debtAmount].map(toMoneyStr)).toEqual(['400.00', '2600.00']);
+      const count = () => tenantPrisma.withTenant(companyId, tx => tx.financeFlowRecord.count());
+      const before = await count();
+      expect((await cash(reopened, '2600.00')).status).toBe(409);
+      expect((await req('POST', '/api/v1/finance/bills/batch-settle', { token: adminToken,
+        headers: { 'idempotency-key': `321-${randomUUID()}` }, body: { billIds: [bill.id], paymentMethodCode: 'cash',
+          transactionAt: new Date().toISOString() } })).status).toBe(409);
+      expect(await count()).toBe(before);
+      expect(await reloadCheckoutBill(bill.id)).toEqual(reopened);
+    } finally {
+      await tenantPrisma.withTenant(companyId, tx => tx.businessRuleConfig.delete({ where: { id: policy.id } }));
+      await restoreTenantCheckoutGate();
+    }
+  });
+
   async function ensureTenantCheckoutGateClosed() {
     const existing = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       return tx.businessRuleConfig.findUnique({ where: gateWhere });

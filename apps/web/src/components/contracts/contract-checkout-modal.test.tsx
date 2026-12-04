@@ -332,6 +332,33 @@ describe('租客退房弹窗：稳定形态、输入保留与防抖（Issue #49�
     expect(host.textContent).toContain(message);
   });
 
+  it('承接草稿的两行手改后刷新，仍提交最初试算的资金摘要', async () => {
+    const original = `ex1-${'a'.repeat(64)}`;
+    const refreshed = `ex1-${'b'.repeat(64)}`;
+    const trial = (baseline: string, received: string, owed: string) => ({ data: makePreview({
+      previewBillLineKeys: baseline,
+      settlement: { moneyVisible: true,
+        refundLines: [{ ...settlementLine('deposit', received, 'REFUND'), feeName: '押金' }],
+        deductLines: [{ ...settlementLine('unpaid_debt', owed, 'DEDUCT'), feeName: '欠款' }],
+      },
+    }) });
+    apiRequest.mockResolvedValueOnce(trial(original, '3200.00', '300.00'))
+      .mockResolvedValueOnce(trial(refreshed, '3300.00', '200.00'))
+      .mockRejectedValueOnce(new Error('资金已变化，请重新试算'));
+    await renderModal(CONTRACT_V2);
+    await settle();
+    await setInputValue(settlementAmountInput(host, '押金'), '190.00');
+    await setInputValue(settlementAmountInput(host, '欠款'), '150.00');
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['checkout-preview-v2'] }); });
+    await settle();
+    await clickText(host, '确定');
+    expect(apiRequest).toHaveBeenLastCalledWith(`/api/v1/contracts/${CONTRACT.id}/checkout?previewBillLineKeys=${original}`,
+      expect.objectContaining({ body: expect.objectContaining({
+        settlementRefundLines: [expect.objectContaining({ amount: '190.00', manuallyEdited: true })],
+        settlementDeductLines: [expect.objectContaining({ amount: '150.00', manuallyEdited: true })],
+      }) }));
+  });
+
   it('可删除非最后一行；最后一行只能改额，两侧小计、净额方向与提交行一致', async () => {
     const deposit = { ...settlementLine('deposit', '100.00', 'REFUND'), feeName: '押金' };
     const prepaid = { ...settlementLine('prepaid_electricity', '5.00', 'REFUND'), feeName: '预存电费' };

@@ -48,6 +48,7 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { carriedBillItemWhere, carriedBillOverdueFields, lastCarriedBillReceipt, lockBillBalance, overdueBillWhere, resolveRoomArrearsDates, updateBillBalance } from './bill-balance';
 import { billArrearsCarryAmount, billDecreaseEvidenceInTx, billItemAmountsAlreadyNet, billItemSettlementAmount, billPriceAdjustment, isTenantV2CheckoutBill } from './bill-item-balance';
 import { getEarnestUsedAmountInTx } from '../property/earnest-deposit.helper';
+import { assertExchangeItemsMutable, exchangeConfirmation, exchangeReview, verifyConfirmedPayment } from '../contract/exchange-deposit';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { summarizeFinanceFlows } from './finance-flow-summary';
@@ -1820,6 +1821,7 @@ export class FinanceService {
 
     const payAmt = toDecimal(input.tradeAmount);
     const currentDebt = settlementDebt(bill);
+    await verifyConfirmedPayment(tx, bill);
     if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
       throw new DomainHttpException(
         HttpStatus.BAD_REQUEST,
@@ -1992,6 +1994,7 @@ export class FinanceService {
       );
     }
     const payAmt = toDecimal(tradeAmount);
+    if (await exchangeConfirmation(tx, bill)) exchangeReview();
     const currentDebt = toDecimal(bill.debtAmount);
     if (payAmt.lte(0) || payAmt.gt(currentDebt)) {
       throw new DomainHttpException(
@@ -2009,6 +2012,7 @@ export class FinanceService {
       const itemDebt = itemAmount.minus(item.realAmount);
       if (itemDebt.lte(0)) continue;
       const alloc = remaining.gt(itemDebt) ? itemDebt : remaining;
+      await assertExchangeItemsMutable(tx, tenant.companyId, [item]);
       await tx.financeBillItem.update({
         where: { id: item.id },
         data: { realAmount: toMoneyStr(toDecimal(item.realAmount).plus(alloc)) },
@@ -2078,6 +2082,7 @@ export class FinanceService {
         }
         if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') continue;
         const debt = settlementDebt(bill);
+        await verifyConfirmedPayment(tx, bill);
         if (debt.lte(0)) continue;
 
         assertContractAllowsFinance(bill.contract, bill.items.map((item) => item.feeSubject.subjectCode));
@@ -2320,6 +2325,7 @@ export class FinanceService {
       }
       const amountChanged = input.receivableAmount !== undefined && input.receivableAmount !== oldRecv;
       if (amountChanged) {
+        if (await exchangeConfirmation(tx, bill)) exchangeReview();
         if (bill.billStatus === 'SETTLED' || bill.billStatus === 'CANCELLED') {
           throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, '已结清或已作废账单不可改价');
         }
@@ -2367,11 +2373,16 @@ export class FinanceService {
       if (adjustment && 'error' in adjustment) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, adjustment.error);
       }
+      let changedItemIds: string[] = [];
       if (adjustment) {
         if (hasCarry) {
           await lockBillBalance(tx, bill.id);
         }
         const { additionalAdjustments = [], ...first } = adjustment;
+        const updates = [first, ...additionalAdjustments];
+        const changed = bill.items.filter(item => updates.some(u => u.id === item.id && !item.amount.eq(u.amount)));
+        changedItemIds = changed.map(i => i.id);
+        await assertExchangeItemsMutable(tx, tenant.companyId, changed);
         for (const { id, ...data } of [first, ...additionalAdjustments]) {
           await tx.financeBillItem.update({ where: { id }, data });
         }
@@ -2411,7 +2422,8 @@ export class FinanceService {
         requestId: tenant.requestId,
         deltaAmount: amountChanged ? toMoneyStr(nextRecvDec.minus(oldRecv)) : undefined,
         beforeState: { receivableAmount: oldRecv, billStatus: bill.billStatus },
-        afterState: { receivableAmount: nextRecv, billStatus: updated.billStatus, remark: input.remark ?? null },
+        afterState: { receivableAmount: nextRecv, billStatus: updated.billStatus, remark: input.remark ?? null,
+          ...(amountChanged && bill.items.some(i => i.level2Code === 'deposit') ? { changedItemIds } : {}) },
       });
 
       if (amountChanged) {
@@ -2461,6 +2473,8 @@ export class FinanceService {
         );
       }
 
+      if (await exchangeConfirmation(tx, bill)) exchangeReview();
+      await assertExchangeItemsMutable(tx, tenant.companyId, bill.items);
       const policy = await getFinancePolicyInTx(tx, tenant.companyId);
       if (!policy.directDeleteFinance) {
         throw new DomainHttpException(
@@ -2638,6 +2652,12 @@ export class FinanceService {
       const affectedBillIds = receipt ? [receipt.billId] : allocationBillIds;
       for (const billId of affectedBillIds) {
         await lockBillBalance(tx, billId);
+      }
+      if (allocationBillIds.length) {
+        const items = await tx.financeBillItem.findMany({ where: {
+          companyId: tenant.companyId, id: { in: flow.allocations.map(a => a.billItemId) }, level1Code: '121', level2Code: 'deposit',
+        } });
+        await assertExchangeItemsMutable(tx, tenant.companyId, items);
       }
       if (receipt) {
         const bill = await tx.financeBill.findFirst({

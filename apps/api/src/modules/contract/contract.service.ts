@@ -336,6 +336,7 @@ import {
 } from './tenant-checkout-runtime';
 import { enqueueContractSignAudit, loadContractAuditGates } from './contract-audit.helper';
 import { reconcileExchangeCycleBills } from './exchange-cycle-bills';
+import { assertNoActiveExchange, checkoutExchange, exchangeReview, lockExchangeBills, prepareExchange, transferExchangeSources } from './exchange-deposit';
 import {
   canManageContractSettings,
   contractTypesForMedium,
@@ -2065,6 +2066,7 @@ export class ContractService {
       generateAllStageBills: params.generateAllStageBills,
     });
 
+    let openedDepositItemId: string | null = null;
     for (const item of plan) {
       if (!item.willGenerateBill) continue;
       const { stage } = item;
@@ -2123,7 +2125,7 @@ export class ContractService {
       });
 
       if (toDecimal(item.depositAmount).greaterThan(0) && depositSubj) {
-        await tx.financeBillItem.create({
+        const opened = await tx.financeBillItem.create({
           data: {
             companyId: params.companyId,
             billId: bill.id,
@@ -2137,6 +2139,7 @@ export class ContractService {
             costBearingParty: bearingParty,
           },
         });
+        openedDepositItemId = opened.id;
       }
 
       for (const f of item.stageOtherFees) {
@@ -2159,6 +2162,7 @@ export class ContractService {
         });
       }
     }
+    return openedDepositItemId;
   }
 
   async registerTenantCheck(tenant: TenantContext, rawInput: Record<string, unknown>) {
@@ -3493,6 +3497,7 @@ export class ContractService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Contract version mismatch');
       }
 
+      await assertNoActiveExchange(tx, parent);
       const nextStart = nextRenewContractStart(parent.contractEnd);
       const nextEnd = new Date(`${input.newContractEnd}T00:00:00Z`);
       if (nextEnd < nextStart) {
@@ -3888,7 +3893,8 @@ export class ContractService {
       }
       await this.assertContractInScope(tx, tenant, c);
 
-      const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, actualCheckoutDate);
+      const exchange = await checkoutExchange(tx, c, false);
+      const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, actualCheckoutDate, !!exchange);
       const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
 
       const isTenantV2 = c.rentType === 'TENANT_RECEIVABLE' && c.lifecycleVersion === NEW_CONTRACT_LIFECYCLE_VERSION;
@@ -3903,7 +3909,8 @@ export class ContractService {
         energyDeductTotal: options?.energyDeductTotal,
       };
 
-      const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum) : null;
+      const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum,
+        { exchange, unpaidBills, previewOnly: true }) : null;
       const preview = tenantV2Resolved
         ? tenantV2Resolved.preview
         : calculateCheckoutPreview({
@@ -4141,7 +4148,8 @@ export class ContractService {
           });
         }
 
-        const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate);
+        const exchange = await checkoutExchange(tx, c, true);
+        const unpaidBills = await computeAccruedUnpaidBills(tx, c.id, input.actualCheckoutDate, !!exchange);
         const debtSum = computeCheckoutDebtSum(unpaidBills, c.rentType);
         const runtimeParams: TenantCheckoutRuntimeParams = {
           contractId: c.id,
@@ -4157,7 +4165,8 @@ export class ContractService {
           previewBillLineKeys: input.previewBillLineKeys,
           checkoutRemark: input.checkoutRemark,
         };
-        const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum) : null;
+        const tenantV2Resolved = isTenantV2 ? await resolveTenantV2CheckoutSettlement(tx, c, runtimeParams, debtSum,
+          { exchange, unpaidBills }) : null;
         const preview = tenantV2Resolved
           ? tenantV2Resolved.preview
           : calculateCheckoutPreview({
@@ -4831,7 +4840,11 @@ export class ContractService {
             depositMoney: '0.00',
             advanceDay: 0,
           }).stages.map(tenantRentStageForBilling);
+      const ordinary = !isOriginal && oldC.rentType === 'TENANT_RECEIVABLE';
+      if (ordinary) await lockExchangeBills(tx, oldC);
       const changedBills = await reconcileExchangeCycleBills(tx, tenant, oldC, input.exchangeDate, stages);
+      if (ordinary && oldC.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION && oldC.depositMoney.gt(0)) exchangeReview();
+      const exchange = ordinary ? await prepareExchange(tx, oldC, effDeposit, targetRoom.id) : null;
 
       await tx.contractTreaty.update({
         where: { id: oldC.id, version: oldC.version },
@@ -4916,7 +4929,7 @@ export class ContractService {
         });
       }
 
-      const depDiff = toDecimal(effDeposit).minus(oldC.depositMoney);
+      const depDiff = exchange ? toDecimal(exchange.openedAmount) : toDecimal(effDeposit).minus(oldC.depositMoney);
       const otherFees: Array<{ feeSubjectId: string; amount: string; remark?: string }> = [];
       if (input.serviceFee && toDecimal(input.serviceFee).greaterThan(0)) {
         const svcSubj = await tx.feeSubject.findFirst({
@@ -4927,7 +4940,7 @@ export class ContractService {
         }
       }
 
-      await this.generateScheduleBillsInTx(tx, {
+      const openedItemId = await this.generateScheduleBillsInTx(tx, {
         companyId: tenant.companyId,
         actorMemberId: tenant.memberId,
         contractId: newContract.id,
@@ -4942,6 +4955,10 @@ export class ContractService {
         depositAmount: depDiff.greaterThan(0) ? toMoneyStr(depDiff) : '0.00',
         otherFees,
       });
+      if (exchange) {
+        if (depDiff.gt(0) && !openedItemId) exchangeReview();
+        await transferExchangeSources(tx, exchange.sources, oldC, newContract.id);
+      }
 
       await tx.room.update({
         where: { id: targetRoom.id, version: targetRoom.version, leaseState: 'VACANT', isFrozen: false },
@@ -4966,6 +4983,9 @@ export class ContractService {
         requestId: tenant.requestId,
         beforeState: { oldContractId: oldC.id, oldRoomId: oldC.roomId, bills: changedBills.map((c) => c.before) },
         afterState: { newContractId: newContract.id, targetRoomId: targetRoom.id, mode: input.mode ?? 'RE_SIGN',
+          ...(exchange ? { exchangeDeposit: { ...exchange, openedItemId: openedItemId ?? null,
+            contractIds: [...exchange.contractIds, newContract.id],
+            reviewNote: '仅凭本案合同、来源单及相关房间核对退款；企业其他支出仅作财务核对线索' } } : {}),
           bills: changedBills.map((c) => c.after) },
       });
 
@@ -5016,6 +5036,7 @@ export class ContractService {
         return { mode: 'MARKED_SUBLEASE' as const, contractId: oldC.id };
       }
 
+      await assertNoActiveExchange(tx, oldC);
       const pHash = hmacBlindIndex(input.newTenantPhone);
       const idHash = input.newTenantIdNumber ? hmacBlindIndex(input.newTenantIdNumber) : null;
       const blacklisted = await tx.tenantBlacklist.findFirst({

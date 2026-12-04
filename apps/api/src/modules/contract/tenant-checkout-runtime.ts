@@ -27,6 +27,7 @@ import { DomainHttpException } from '../../common/http-envelope';
 import type { FinalizeCheckoutParams, TenantCheckoutSettlementLineInput } from './checkout-finalizer';
 import { assertCheckoutApprovalBaseline, computeCheckoutDeposit } from './checkout-finalizer';
 import { loadTenantV2CheckoutContext } from './tenant-checkout-context';
+import type { CheckoutExchange } from './exchange-deposit';
 
 export interface TenantCheckoutRuntimeParams extends FinalizeCheckoutParams {
   checkoutNature?: 'NORMAL' | 'BREACH' | 'NO_DEAL';
@@ -47,6 +48,26 @@ function sumAdjustments(items: CheckoutAdjustmentItem[] | undefined, direction: 
 
 const deductConflictMessage = '欠款已变化，请重新试算后再提交退房';
 const refundConflictMessage = '应退金额已变化，请重新试算后再提交退房';
+
+type ExchangeBaseline = {
+  exchange: CheckoutExchange;
+  unpaidBills: readonly { id: string; tradeDirection: string; debtAmount: Prisma.Decimal }[];
+  previewOnly?: boolean;
+};
+
+function exchangeBaseline(companyId: string, contractId: string, date: string, defaults: TenantCheckoutSettlementResult,
+  context: ExchangeBaseline | undefined) {
+  if (!context?.exchange) return null;
+  const rows = [...defaults.refundLines.filter(isBillRefund), ...defaults.deductLines.filter(l => l.key === 'unpaid_debt')]
+    .map(l => `${l.key}:${l.amount}`).sort();
+  const debts = context.unpaidBills.filter(b => b.tradeDirection === 'RECEIVABLE' && b.debtAmount.gt(0))
+    .map(b => `${b.id}:${toMoneyStr(b.debtAmount)}`).sort();
+  return 'ex1-' + hmacBlindIndex(JSON.stringify(['exchange-deposit-v1', companyId, contractId, date, context.exchange, rows, debts]));
+}
+
+function assertExchangeBaseline(submitted: string | undefined, expected: string) {
+  if (submitted !== expected) throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '资金已变化，请重新试算');
+}
 
 function isBillRefund(line: TenantCheckoutSettlementLineInput) {
   return line.key === 'deposit' || line.key === 'remaining_rent' || line.key === 'remaining_property_mgmt' ||
@@ -148,11 +169,14 @@ export async function assertFrozenTenantV2CheckoutCurrent(
   params: TenantCheckoutRuntimeParams,
   depositHeld: string,
   unpaidDebt: string,
+  context?: ExchangeBaseline & { companyId: string },
 ) {
   const { input } = await loadTenantV2CheckoutInput(tx, contractId, params, depositHeld, unpaidDebt);
   const current = calculateTenantCheckoutSettlement(input);
+  const baseline = context && exchangeBaseline(context.companyId, contractId, params.actualCheckoutDate, current, context);
+  if (baseline) assertExchangeBaseline(params.frozenTenantV2RefundBaseline, baseline);
   assertTenantV2CheckoutLineKeysCurrent(params, current);
-  assertCheckoutApprovalBaseline(
+  if (!baseline) assertCheckoutApprovalBaseline(
     params.frozenTenantV2RefundBaseline,
     tenantV2CheckoutRefundBaseline(contractId, params.actualCheckoutDate, current.refundLines),
   );
@@ -160,18 +184,21 @@ export async function assertFrozenTenantV2CheckoutCurrent(
 
 export async function resolveTenantV2CheckoutSettlement(
   tx: Prisma.TransactionClient,
-  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney'>,
+  contract: Pick<ContractTreaty, 'id' | 'rentType' | 'lifecycleVersion' | 'depositMoney' | 'companyId'>,
   params: TenantCheckoutRuntimeParams,
   unpaidDebt: string,
+  context?: ExchangeBaseline,
 ) {
-  const depositHeld = await computeCheckoutDeposit(tx, contract);
+  const depositHeld = await computeCheckoutDeposit(tx, contract, context?.exchange?.consumed);
   const { ctx, input } = await loadTenantV2CheckoutInput(tx, contract.id, params, depositHeld, unpaidDebt);
   const defaults = calculateTenantCheckoutSettlement(input);
+  const baseline = exchangeBaseline(contract.companyId, contract.id, params.actualCheckoutDate, defaults, context);
+  if (baseline && !context?.previewOnly) assertExchangeBaseline(params.previewBillLineKeys, baseline);
   const billRefunds = defaults.refundLines.filter(isBillRefund);
   const isDebt = (line: TenantCheckoutSettlementLineInput) => line.key === 'unpaid_debt';
   const billDebts = defaults.deductLines.filter(isDebt);
   const billLineKeys = [...billDebts, ...billRefunds].map((line) => line.key).join(',');
-  const previewKeys = params.previewBillLineKeys === undefined ? undefined : new Set(params.previewBillLineKeys.split(','));
+  const previewKeys = baseline || params.previewBillLineKeys === undefined ? undefined : new Set(params.previewBillLineKeys.split(','));
   let settlement = defaults;
   if (params.settlementDeductLines || params.settlementRefundLines) {
     assertBillLinesCurrent(params.settlementDeductLines, billDebts, isDebt, previewKeys, deductConflictMessage);
@@ -199,8 +226,8 @@ export async function resolveTenantV2CheckoutSettlement(
   return {
     preview,
     settlement,
-    billLineKeys,
-    refundBaseline: tenantV2CheckoutRefundBaseline(contract.id, params.actualCheckoutDate, defaults.refundLines),
+    billLineKeys: baseline ?? billLineKeys,
+    refundBaseline: baseline ?? tenantV2CheckoutRefundBaseline(contract.id, params.actualCheckoutDate, defaults.refundLines),
   };
 }
 

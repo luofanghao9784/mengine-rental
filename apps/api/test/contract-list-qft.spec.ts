@@ -98,11 +98,12 @@ describe('全房通租客合同列表', () => {
   let storeBContractId = '';
   let storeBHouseCode = '';
   const salesmanName = '测试-勿用 业务员';
+  const exchangeReceiptIds: string[] = [];
 
   async function req(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     url: string,
-    opts?: { token?: string; body?: unknown },
+    opts?: { token?: string; body?: unknown; headers?: Record<string, string> },
   ) {
     const res = await app.inject({
       method,
@@ -110,6 +111,7 @@ describe('全房通租客合同列表', () => {
       headers: {
         ...(opts?.token ? { authorization: `Bearer ${opts.token}` } : {}),
         ...(opts?.body ? { 'content-type': 'application/json' } : {}),
+        ...opts?.headers,
       },
       payload: opts?.body ? JSON.stringify(opts.body) : undefined,
     });
@@ -536,6 +538,9 @@ describe('全房通租客合同列表', () => {
           });
         }
         if (createdContractIds.length > 0) {
+          await tx.financeFlowAllocation.deleteMany({ where: { flowId: { in: exchangeReceiptIds } } });
+          await tx.financeFlowRecord.deleteMany({ where: { id: { in: exchangeReceiptIds } } });
+          await tx.domainOutboxEvent.deleteMany({ where: { aggregateType: 'FinanceFlowRecord', aggregateId: { in: exchangeReceiptIds } } });
           await tx.financeBill.updateMany({
             where: { contractId: { in: createdContractIds } },
             data: { deletedAt: new Date() },
@@ -1221,6 +1226,18 @@ describe('全房通租客合同列表', () => {
     if (typeof renewed.json?.data?.id === 'string') createdContractIds.push(renewed.json.data.id);
 
     const exchangeContract = await unsigned(`C4${stamp}`, '13800006735');
+    const payable = await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, tx => tx.financeBill.findMany({
+      where: { contractId: exchangeContract.id, OR: [{ billTerm: '押金' }, { billPeriodStart: new Date('2026-11-27') }] },
+    }));
+    expect(payable).toHaveLength(2);
+    for (const bill of payable) {
+      const collected = await req('POST', `/api/v1/finance/bills/${bill.id}/settle`, { token: adminToken,
+        headers: { 'idempotency-key': `321-${bill.id}` },
+        body: { tradeAmount: bill.debtAmount.toFixed(2), paymentMethodCode: 'CASH', transactionAt: '2026-11-27T08:00:00Z',
+          evidencePictureUrls: [], version: bill.version } });
+      expectOk(collected, 200);
+      exchangeReceiptIds.push(collected.json.data.id);
+    }
     const exchanged = await req('POST', `/api/v1/contracts/${exchangeContract.id}/exchange`, {
       token: adminToken,
       body: { ...exchangeBody, targetRoomId: vacant.roomId, version: exchangeContract.version },
