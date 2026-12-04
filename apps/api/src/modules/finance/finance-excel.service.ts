@@ -16,7 +16,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { overdueBillWhere } from './bill-balance';
-import { FinanceService, stageBillLinksByFlow, type FinanceFlowListFilters } from './finance.service';
+import { FinanceService, stageRemarkBillsByFlow, type FinanceFlowListFilters } from './finance.service';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
@@ -574,12 +574,12 @@ export class FinanceExcelService {
       const fmtAudit = (status: string, name?: string | null, passWord = '通过', waitWord = '未审核') =>
         status === 'APPROVED' ? (name ? `${passWord}(${name})` : passWord) : waitWord;
 
-      const stageLinks = await stageBillLinksByFlow(tx, tenant.companyId, flows);
+      const remarkBills = await stageRemarkBillsByFlow(tx, tenant.companyId, flows);
       const exportRemark = (flow: typeof flows[number]) => {
         const nameVisible = canViewFlowRemarkName(actor, tenant, flow.allocations.map(({ bill }) => bill));
         const remark = projectFlowRemark(flow, nameVisible);
-        const stageBill = stageLinks.get(flow.id)?.remarkBill;
-        // 两种表只在有效账头付款上补原单判定；保留老分摊和普通流水的导出值。
+        const stageBill = remarkBills.get(flow.id);
+        // 有已核验的原单才补判金额权限；保留老分摊和普通流水的导出值。
         if (!remark || !stageBill || this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, flow, stageBill)) return remark;
         return redactSettlementCommentNumbers(remark);
       };
@@ -988,7 +988,7 @@ export class FinanceExcelService {
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
           select: {
             id: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
-            storeId: true, isReversed: true, natureCode: true, reversedFromFlowId: true, tradeAmount: true, companyServiceFee: true,
+            storeId: true, natureCode: true, reversedFromFlowId: true, tradeAmount: true, companyServiceFee: true,
             allocations: {
               select: {
                 id: isItemsReport,
@@ -1022,9 +1022,9 @@ export class FinanceExcelService {
         }
         let edit;
         try {
-          const stageLinks = await stageBillLinksByFlow(tx, tenant.companyId, [existing]);
+          const remarkBills = await stageRemarkBillsByFlow(tx, tenant.companyId, [existing]);
           const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(
-            actor, tenant, existing, stageLinks.get(existing.id)?.remarkBill,
+            actor, tenant, existing, remarkBills.get(existing.id),
           );
           edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {

@@ -124,6 +124,7 @@ function detailFixture() {
     id: billId, companyId, storeId, billCode: `${prefix}首期`, tradeDate: new Date(transactionAt),
     sourceType: 'CONTRACT_CYCLE', tradeDirection: 'PAYABLE', counterpartyType: 'LANDLORD',
     counterpartyName: `${prefix}房东`, billTerm: '第1期', billStatus: 'PARTIAL', items: [], flowAllocations: [],
+    deletedAt: null as Date | null, isInvalid: false,
     collectionRecords: [], receivableAmount: money(100), realAmount: money(20), debtAmount: money(80),
     lateFeeAmount: money(0), serviceFeeAmount: money(0),
   };
@@ -143,6 +144,16 @@ function detailFixture() {
   const first = payment(20);
   const originals = [first];
   const logs = [receipt(first)];
+  // 分开模拟备注查原单和按范围查单号：不能无条件返回已经作废或软删除的单。
+  function matchesBill(where: Prisma.FinanceBillWhereInput = {}): boolean {
+    const conditions = where.AND ?? [];
+    return (Array.isArray(conditions) ? conditions : [conditions]).every(matchesBill) &&
+      (!where.companyId || where.companyId === bill.companyId) &&
+      (where.deletedAt !== null || bill.deletedAt === null) &&
+      (typeof where.billStatus !== 'object' || where.billStatus.not !== bill.billStatus) &&
+      (where.isInvalid !== false || !bill.isInvalid) &&
+      (!where.items?.none || bill.items.length === 0);
+  }
   type ReceiptFilter = { companyId: string; entityType: string; actionCode: string;
     OR?: { afterState: { equals: string } }[]; entityId?: { in: string[] } };
   const tx = {
@@ -150,7 +161,7 @@ function detailFixture() {
     positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
     financeBill: {
       findFirst: vi.fn(async (): Promise<typeof bill | null> => bill),
-      findMany: vi.fn(async (_query: Prisma.FinanceBillFindManyArgs) => [bill]),
+      findMany: vi.fn(async ({ where }: Prisma.FinanceBillFindManyArgs) => matchesBill(where) ? [bill] : []),
     },
     financialAuditLog: {
       create: vi.fn(),
@@ -308,6 +319,14 @@ describe('无库房东分期原流备注读出与导回', () => {
     return { ...fixture, importCell };
   }
 
+  function reverseOnlyPayment({ first, bill }: ReturnType<typeof setup>) {
+    first.isReversed = true;
+    first.version += 1;
+    bill.realAmount = new Prisma.Decimal(0);
+    bill.debtAmount = bill.receivableAmount;
+    bill.billStatus = 'PENDING';
+  }
+
   it('受限员工复制详情遮蔽备注原样导回，零更新且原文和版本不变', async () => {
     const { first, read, importCell, tx } = setup();
     const { flows } = await read();
@@ -377,6 +396,66 @@ describe('无库房东分期原流备注读出与导回', () => {
     }));
   });
 
+  describe.each(['红冲', '红冲后作废', '红冲后软删除'])('%s', state => {
+    function changeState(fixture: ReturnType<typeof setup>) {
+      reverseOnlyPayment(fixture);
+      if (state === '红冲后作废') fixture.bill.billStatus = 'CANCELLED';
+      if (state === '红冲后软删除') fixture.bill.deletedAt = new Date(transactionAt);
+    }
+
+    it.each(['summary', 'items'])('%s 旧表原样导回零更新，原文和红冲后版本不变', async viewMode => {
+      const fixture = setup();
+      const { first, excel, tenant, tx } = fixture;
+      const { buffer, filename } = await excel.exportFlowsExcel(tenant, { viewMode });
+      const sheet = XLSX.read(buffer, { type: 'buffer' }).Sheets['第1页'];
+      expect(XLSX.utils.sheet_to_json(sheet)).toMatchObject([{ 财务流水号: first.serialNumber, 备注: masked }]);
+      changeState(fixture);
+      const result = await excel.importFlowRemarksFromExcel(tenant, { fileName: filename, dataBase64: buffer.toString('base64') });
+      expect([result.updatedCount, first.remark, first.version]).toEqual([0, original, 4]);
+      expect(result).toEqual({ totalRows: 1, updatedCount: 0, notFoundSerials: [], errors: [] });
+      expect(tx.financeFlowRecord.updateMany).not.toHaveBeenCalled();
+      expect(tx.financialAuditLog.create).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('已冲原流列表和两种新导出按原单遮蔽，单号仍按范围返回（可见原单=%s）', async visible => {
+      const fixture = setup(visible);
+      const { service, excel, tenant, first, bill } = fixture;
+      changeState(fixture);
+      const remark = visible ? original : masked;
+      const linkedBills = state === '红冲' ? [{ billId: bill.id, billCode: bill.billCode }] : [];
+      expect((await service.listFlows(tenant, {})).items).toMatchObject([{
+        id: first.id, isReversed: true, remark, tradeAmount: '20.00', linkedBills,
+      }]);
+      for (const viewMode of ['summary', 'items']) {
+        const { buffer } = await excel.exportFlowsExcel(tenant, { viewMode });
+        const sheet = XLSX.read(buffer, { type: 'buffer' }).Sheets['第1页'];
+        expect(XLSX.utils.sheet_to_json(sheet)).toMatchObject([{ 财务流水号: first.serialNumber, 备注: remark, 实付金额: 20 }]);
+      }
+    });
+  });
+
+  it.each([false, true])('只冲后笔 80：两条原流备注均按原单判定，详情仅余 20（可见原单=%s）', async visible => {
+    const { service, tenant, first, originals, payment, logs, receipt, read } = setup(visible);
+    const last = payment(80);
+    last.isReversed = true;
+    originals.push(last);
+    logs.push(receipt(last));
+    const { items } = await service.listFlows(tenant, {});
+    expect(items).toMatchObject([
+      { id: first.id, isReversed: false, remark: visible ? original : masked },
+      { id: last.id, isReversed: true, remark: visible ? '测试-勿用-已付80.00元' : masked },
+    ]);
+    expect((await read()).flows).toMatchObject([{
+      id: first.id, allocatedAmount: visible ? '-20.00' : REDACTED_MONEY, remark: visible ? original : masked,
+    }]);
+  });
+
+  it('凭据原单后来有费用行：仍按原单遮蔽，但不增加关联单号', async () => {
+    const { service, tenant, first, bill } = setup();
+    Object.assign(bill, { items: [{ level2Code: 'deposit' }] });
+    expect((await service.listFlows(tenant, {})).items).toMatchObject([{ id: first.id, remark: masked, linkedBills: [] }]);
+  });
+
   it.each([false, true])('混入账头凭据的老押金分摊：仍按分摊显示和导回（可见收房价=%s）', async visible => {
     const { bill, first, read, tenant, service, excel, logs, importCell, tx } = setup();
     tenant.fieldMaskingConfig = { viewHouseJoePrice: visible, viewHouseDepositMoney: false };
@@ -417,12 +496,13 @@ describe('无库房东分期原流备注读出与导回', () => {
     ['毛额不符', ({ first }) => { first.companyServiceFee = new Prisma.Decimal(1); }],
     ['跨店', ({ bill }) => { bill.storeId = DEMO_IDS.storeXuhui; }],
     ['跨企业凭据', ({ logs }) => { logs[0].companyId = DEMO_IDS.companyBeta; }],
-    ['已冲原流', ({ first }) => { first.isReversed = true; }],
+    ['跨企业原单', ({ bill }) => { bill.companyId = DEMO_IDS.companyBeta; }],
+    ['冲正派生流水', ({ first }) => { first.natureCode = 'REVERSAL'; first.reversedFromFlowId = randomUUID(); }],
   ] satisfies [string, (fixture: ReturnType<typeof setup>) => void][])('%s：不把首期原单加入备注权限判定', async (_kind, invalidate) => {
     const fixture = setup();
     invalidate(fixture);
     const { items } = await fixture.service.listFlows(fixture.tenant, {});
-    expect(items).toMatchObject([{ id: fixture.first.id, tradeAmount: '20.00', remark: original }]);
+    expect(items).toMatchObject([{ id: fixture.first.id, tradeAmount: '20.00', remark: original, linkedBills: [] }]);
   });
 });
 
