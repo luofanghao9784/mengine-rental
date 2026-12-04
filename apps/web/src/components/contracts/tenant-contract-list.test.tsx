@@ -617,6 +617,44 @@ describe('租客合同列表对齐', () => {
     expect(host.textContent).toContain('第 1 页/共 5 条');
   });
 
+  it.each([true, false])('搜索响应提交到表体后标记请求号，初始请求晚到也不替换结果（有行：%s）', async (hasRows) => {
+    const keyword = '测试-勿用-HT-001';
+    const response = (requestId: string, data: TenantContractRow[]) => ({
+      data, meta: { requestId, pagination: { page: 1, pageSize: 20, total: data.length } },
+    });
+    const initial = Promise.withResolvers<ReturnType<typeof response>>();
+    const searched = Promise.withResolvers<ReturnType<typeof response>>();
+    const defaultResponse = apiRequest.getMockImplementation()!;
+    apiRequest.mockImplementation((path: string) => {
+      if (!path.startsWith('/api/v1/contracts?')) return defaultResponse(path);
+      calls.push(path);
+      return new URLSearchParams(path.split('?')[1]).has('keyword') ? searched.promise : initial.promise;
+    });
+
+    await mount();
+    expect(lastListParams().has('keyword')).toBe(false);
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="综合查询"]')!;
+    await act(async () => { setInputValue(input, keyword); });
+    await act(async () => { buttonByText(host, '搜索').click(); });
+    expect(lastListParams().get('keyword')).toBe(keyword);
+    const tbody = host.querySelector('tbody')!;
+    expect(tbody.textContent).toBe('加载中');
+    expect(tbody.hasAttribute('data-contract-list-request-id')).toBe(false);
+
+    const requestId = '测试-勿用-搜索响应';
+    const result = hasRows ? [{ ...ROWS[0], contractNo: keyword, counterpartyNameSnapshot: '测试-勿用-搜索租客' }] : [];
+    searched.resolve(response(requestId, result));
+    await settle();
+    expect(tbody.getAttribute('data-contract-list-request-id')).toBe(requestId);
+    expect(tbody.textContent).toContain(hasRows ? result[0].counterpartyNameSnapshot : '暂无租客合同');
+    const rendered = tbody.textContent;
+
+    initial.resolve(response('测试-勿用-初始响应', ROWS));
+    await settle();
+    expect(tbody.getAttribute('data-contract-list-request-id')).toBe(requestId);
+    expect(tbody.textContent).toBe(rendered);
+  });
+
   it('「查看」打开合同预览 PDF 阅读器，不是字段表单，且只读工具栏不提供写操作', async () => {
     await mount();
     const active = Array.from(host.querySelectorAll('tbody tr')).find((el) => el.textContent?.includes('在租中'));

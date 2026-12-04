@@ -10,19 +10,23 @@ import { findFinishedCall, type Call, type Endpoint, type RequestMatch } from '.
 export const dialog = 'div.fixed.inset-0 > div:has(h3)';
 const roomMenu = '[aria-label="更多行操作"]';
 const target = '[data-post-deploy-target]';
+const waitTimeoutMs = 8_000;
 
 // 同步等待异步渲染或 Network 事件。
-async function waitFor<T>(step: string, read: () => T | Promise<T>): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 8_000;
-  do {
+async function waitFor<T>(step: string, read: () => T | Promise<T>, deadline = Date.now() + waitTimeoutMs): Promise<NonNullable<T>> {
+  while (Date.now() < deadline) {
     const value = await read();
     if (value) return value;
-    await delay(50);
-  } while (Date.now() < deadline);
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await delay(Math.min(50, remaining));
+  }
   throw new Error(`${step}：期望目标出现，实际未出现`);
 }
 
-async function locate(browser: CdpBrowser, scope: string, selector: string, text: string | readonly string[], parent?: string) {
+async function locate(
+  browser: Pick<CdpBrowser, 'evaluate'>, scope: string, selector: string, text: string | readonly string[],
+  parent?: string, deadline?: number,
+) {
   const labels = typeof text === 'string' ? [text] : text;
   const label = await waitFor(`${scope} → ${labels.join(' / ')}`, () => browser.evaluate((scope, selector, labels, parent) => {
     const elements = Array.from(document.querySelectorAll<HTMLElement>(`${scope} ${selector}`));
@@ -34,11 +38,13 @@ async function locate(browser: CdpBrowser, scope: string, selector: string, text
     document.querySelector('[data-post-deploy-target]')?.removeAttribute('data-post-deploy-target');
     match.setAttribute('data-post-deploy-target', '');
     return element.innerText.trim();
-  }, scope, selector, labels, parent));
+  }, scope, selector, labels, parent), deadline);
   return { selector: target, label };
 }
 
-export async function clickText(browser: CdpBrowser, scope: string, text: string | readonly string[], selector = 'button:not(:disabled)') {
+export async function clickText(
+  browser: Pick<CdpBrowser, 'evaluate' | 'click'>, scope: string, text: string | readonly string[], selector = 'button:not(:disabled)',
+) {
   const { selector: button, label } = await locate(browser, scope, selector, text);
   await browser.click(button);
   return label;
@@ -144,15 +150,33 @@ export async function openRoomPage(browser: CdpBrowser) {
   await browser.click('[data-qft-rent-business-type] button[aria-label="房态图"]');
 }
 
-export async function openContractCheckout(browser: CdpBrowser, rental: Rental) {
-  await openContractAction(browser, rental, '退房');
+export async function openContractCheckout(browser: CdpBrowser, rental: Rental, network: NetworkLog) {
+  await openContractAction(browser, rental, '退房', network);
 }
 
-export async function openContractAction(browser: CdpBrowser, rental: Rental, action: '换房' | '退房') {
+export async function openContractAction(
+  browser: Pick<CdpBrowser, 'fill' | 'evaluate' | 'click' | 'waitForText'>,
+  rental: Pick<Rental, 'contractNo' | 'label'>,
+  action: '换房' | '退房',
+  network: Pick<NetworkLog, 'mark' | 'next' | 'envelope'>,
+) {
   const list = '[data-tenant-contract-list]';
   await browser.fill(`${list} input[aria-label="综合查询"]`, rental.contractNo);
+  const from = network.mark();
   await clickText(browser, list, '搜索');
-  const { selector: row } = await locate(browser, list, 'td', `${rental.label}租客`, 'tr');
+  // 请求结束与表体提交共用原来的 8 秒；旧列表即使含同名租客也不能作为本次结果。
+  const deadline = Date.now() + waitTimeoutMs;
+  const step = `按合同号 ${rental.contractNo} 搜索租客合同`;
+  const call = await network.next(from, 'contract-list', step, ({ method, path, query }) =>
+    method === 'GET' && path === '/api/v1/contracts' && query.get('rentType') === 'TENANT_RECEIVABLE' &&
+    query.get('keyword') === rental.contractNo && query.get('page') === '1', deadline);
+  expect(call.status, `${step} HTTP`).toBe(200);
+  const { meta: { requestId } } = await network.envelope(call);
+  expect(requestId, `${step} 响应请求号`).toBeTruthy();
+  const results = `${list} tbody[data-contract-list-request-id=${JSON.stringify(requestId)}]`;
+  const tenant = `${rental.label}租客`;
+  const { selector: row, label } = await locate(browser, results, 'td', [tenant, '暂无租客合同'], 'tr', deadline);
+  expect(label, `${step} 已刷新，应包含目标租客行`).toBe(tenant);
   await clickText(browser, row, '更多');
   await clickText(browser, '[data-row-menu]', action);
   await browser.waitForText(`租客${action} — ${rental.contractNo}`);
@@ -208,7 +232,8 @@ export class NetworkLog {
         const url = new URL(request.url);
         const match = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange|tenant)|contracts\/(register-tenant)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills)|housings\/(next-code))$/);
         const update = request.method === 'PATCH' && /^\/api\/v1\/finance\/bills\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(url.pathname);
-        const endpoint = update ? 'bill-update' : match?.slice(1).find(Boolean) as Endpoint | undefined;
+        const endpoint = url.pathname === '/api/v1/contracts' ? 'contract-list'
+          : update ? 'bill-update' : match?.slice(1).find(Boolean) as Endpoint | undefined;
         if (!endpoint) return;
         const call = {
           id, endpoint,
@@ -270,11 +295,11 @@ export class NetworkLog {
     return this.calls.slice(from).filter(({ endpoint }) => endpoint === 'checkout').map(({ path }) => path);
   }
 
-  next(from: number, endpoint: Endpoint, step: string, matches: RequestMatch) {
-    return waitFor(`${step} Network ${endpoint}`, () => findFinishedCall(this.calls, from, endpoint, matches));
+  next(from: number, endpoint: Endpoint, step: string, matches: RequestMatch, deadline?: number) {
+    return waitFor(`${step} Network ${endpoint}`, () => findFinishedCall(this.calls, from, endpoint, matches), deadline);
   }
 
-  async envelope<T>(call: Call): Promise<{ data: T; error?: { code: string; message: string } }> {
+  async envelope<T>(call: Call): Promise<{ data: T; meta: { requestId: string }; error?: { code: string; message: string } }> {
     const result = await this.browser.send<{ body: string; base64Encoded: boolean }>('Network.getResponseBody', { requestId: call.id });
     const text = result.base64Encoded ? Buffer.from(result.body, 'base64').toString('utf8') : result.body;
     return JSON.parse(text);

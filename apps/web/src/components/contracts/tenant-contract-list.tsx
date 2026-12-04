@@ -204,7 +204,7 @@ export function TenantContractList({
     queryKey: ['contracts', 'tenant-qft', queryString],
     queryFn: async () => {
       const res = await apiRequest<TenantContractRow[]>(`/api/v1/contracts?${queryString}`);
-      return { items: res.data, total: res.meta.pagination?.total ?? res.data.length };
+      return { items: res.data, total: res.meta.pagination?.total ?? res.data.length, requestId: res.meta.requestId };
     },
   });
   const { data: counts } = useQuery({
@@ -384,7 +384,7 @@ export function TenantContractList({
               ))}
             </tr>
           </thead>
-          <tbody>
+          <tbody data-contract-list-request-id={data?.requestId}>
             {isLoading ? (
               <tr>
                 <td colSpan={COLUMNS.length} className="px-4 py-10 text-center text-[#8b8fa3]">加载中</td>

@@ -247,7 +247,7 @@ export async function exchangeRequest(
   if (tomorrow) expect(date, '起租前退房样本的换房日').toBe(shiftDay(shanghaiToday(), 1));
   else expect(date <= shanghaiToday(), '换房日不得晚于上海今天').toBe(true);
   await browser.goto(`${WEB_BASE_URL}/contracts`);
-  await openContractAction(browser, source, '换房');
+  await openContractAction(browser, source, '换房', network);
   const modal = '[data-testid="tenant-room-exchange-modal"]';
   await selectMwOption(browser, modal, { selector: 'button[aria-label="选择新房间"]' }, { value: target.roomId });
   for (const [label, value] of [['退房时间*', date], ['新月租', newRentPrice], ['新押金', deposit], ['换房服务费 (元)', '0.00']]) {
@@ -345,7 +345,7 @@ export async function checkCheckoutPreview(
 ) {
   await browser.goto(`${WEB_BASE_URL}/contracts`);
   const from = network.mark();
-  await openContractAction(browser, rental, '退房');
+  await openContractAction(browser, rental, '退房', network);
   await browser.fill(await field(browser, dialog, '实际退房时间（必填）'), date);
   if (nature === 'NO_DEAL') await clickText(browser, dialog, '没有签成');
   const preview = await network.next(from, 'checkout-preview', '按合同、日期及退房性质试算', ({ method, path, query }) =>
