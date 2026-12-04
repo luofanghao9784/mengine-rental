@@ -272,15 +272,35 @@ function editFlowRemarkTemplate(parts: string[], name: string, nameVisible: bool
   return edited.map(quoteFlowRemarkText).join('%n');
 }
 
+// 只在比对时统一占位的宽度；备注正文（含全角文字和空格）仍须逐字相同。
+function normalizeMoneyPlaceholder(text: string) {
+  return text.replaceAll('＊＊＊', REDACTED_MONEY);
+}
+
+function ambiguousRemarkAmount(amountVisible: boolean) {
+  return new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, amountVisible
+    ? '备注含脱敏金额占位且无法确认，请在页面修改'
+    : '备注含脱敏金额，请由可查看该方向金额的员工修改');
+}
+
+export function normalizeStageRemarkCell(cell: string, display: string, amountVisible: boolean): string {
+  if (cell === display || (display === '' && cell === '—')) return display;
+  const amountCell = normalizeMoneyPlaceholder(cell);
+  if (!amountCell.includes(REDACTED_MONEY)) return cell;
+  const masked = redactSettlementCommentNumbers(display);
+  // 有金额权时，只有确实遮过数字才是跨账号回显；无金额权仍兼容旧表的占位宽度。
+  if ((masked !== display || !amountVisible) && amountCell === normalizeMoneyPlaceholder(masked)) return display;
+  throw ambiguousRemarkAmount(amountVisible);
+}
+
 export function importedFlowRemark(
   flow: FlowRemark, nameVisible: boolean, cell: string, amountVisible: boolean,
 ): Pick<FlowRemark, 'remark' | 'remarkTemplate'> | null {
   const name = flow.remarkTenantName;
   const display = projectFlowRemark(flow, nameVisible) ?? '';
   if (cell === display) return null;
-  // 只在比对时统一占位的宽度；备注正文（含全角文字和空格）仍须逐字相同。
-  const amountCell = cell.replaceAll('＊＊＊', REDACTED_MONEY);
-  if (!amountVisible && amountCell === redactSettlementCommentNumbers(display).replaceAll('＊＊＊', REDACTED_MONEY)) {
+  const amountCell = normalizeMoneyPlaceholder(cell);
+  if (!amountVisible && amountCell === normalizeMoneyPlaceholder(redactSettlementCommentNumbers(display))) {
     return null;
   }
   if (name) {
@@ -290,7 +310,7 @@ export function importedFlowRemark(
     }
   }
   if (!amountVisible && amountCell.includes(REDACTED_MONEY)) {
-    throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, '备注含脱敏金额，请由可查看该方向金额的员工修改');
+    throw ambiguousRemarkAmount(amountVisible);
   }
   const source = flow.remarkTemplate;
   const hasNameTemplate = !!name && source !== null;

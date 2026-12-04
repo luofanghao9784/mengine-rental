@@ -135,7 +135,7 @@ function mockService(flows: ReturnType<typeof flow>[], bills: object[] = [], rec
         return row && { ...row };
       },
       count: ({ where }: Prisma.FinanceFlowRecordCountArgs) => flows.filter(f => matches(f, where)).length,
-      updateMany: ({ where, data }: {
+      updateMany: vi.fn(({ where, data }: {
         where: { id: string; version: number };
         data: { remark: string; remarkTemplate: string | null; version: { increment: number } };
       }) => {
@@ -143,7 +143,7 @@ function mockService(flows: ReturnType<typeof flow>[], bills: object[] = [], rec
         if (!match) return { count: 0 };
         Object.assign(match, data, { version: match.version + data.version.increment });
         return { count: 1 };
-      },
+      }),
     },
   };
   const prisma = {
@@ -209,18 +209,97 @@ function stageFixture(scope: Scope = 'GROUP') {
   const flows = [first, other], bills = [ownBill, otherBill];
   const logs = [voucher(first, ownBill, randomUUID()), voucher(other, otherBill, tenant.memberId)];
   const { service, audit, tx } = mockService(flows, bills, logs);
-  async function report(viewMode = 'summary') {
-    const { buffer } = await service.exportFlowsExcel(tenant, { keyword: first.serialNumber, viewMode });
+  async function report(viewMode = 'summary', exporter = tenant) {
+    const { buffer } = await service.exportFlowsExcel(exporter, { keyword: first.serialNumber, viewMode });
     return { buffer, ...editableReport(buffer, service, tenant) };
   }
   function uploadRows(rows: string[][]) {
     return service.importFlowRemarksFromExcel(tenant, { fileName: '测试-勿用-备注.xlsx',
       dataBase64: buildQftExcelBuffer(['财务流水号', '备注'], rows).toString('base64') });
   }
-  return { first, other, bills, flows, ownBill, otherBill, logs, tx, audit, report, uploadRows, bill, payment, voucher, tenant, otherStore };
+  return { first, other, bills, flows, ownBill, otherBill, logs, tx, audit, report, uploadRows, bill, payment, voucher, tenant, otherStore, service };
 }
 
+describe.each(['summary', 'items', 'template'] as const)('无库 #387 分期备注交接 %s', mode => {
+  const hidden = `测试-勿用-已付${REDACTED_MONEY}元`;
+  const ambiguous = '备注含脱敏金额占位且无法确认，请在页面修改';
+  async function handoff(remark: string | null = stageRemark) {
+    const f = stageFixture();
+    f.first.remark = remark;
+    const exporter = { ...f.tenant, memberId: randomUUID(), fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: false } };
+    const source = await f.report(mode === 'template' ? 'summary' : mode, exporter);
+    const buffer = mode === 'template' ? buildQftExcelBuffer(['财务流水号', '备注'],
+      source.rows.map(row => [row['财务流水号'], row['备注']])) : source.buffer;
+    const report = editableReport(buffer, f.service, f.tenant);
+    function expectUnwritten() {
+      expect(f.tx.financeFlowRecord.updateMany).not.toHaveBeenCalled();
+      expect(f.audit).not.toHaveBeenCalled();
+      expect([f.first.remark, f.first.version]).toEqual([remark, 1]);
+    }
+    return { ...f, buffer, report, expectUnwritten };
+  }
+
+  it('空备注复制页面的「—」不写入', async () => {
+    const f = await handoff(null);
+    expect(f.report.rows).toMatchObject([{ 财务流水号: f.first.serialNumber, 备注: '' }]);
+    expect(await f.report.upload(f.report.changeRemark('—'))).toEqual(matched);
+    f.expectUnwritten();
+  });
+
+  it('有金额权的同组财务原样导回金额占位（含全角）不写入', async () => {
+    const f = await handoff();
+    expect(f.report.rows).toMatchObject([{ 财务流水号: f.first.serialNumber, 备注: hidden }]);
+    expect(await f.report.upload(f.buffer)).toEqual(matched);
+    expect(await f.report.upload(f.report.changeRemark(hidden.replace(REDACTED_MONEY, '＊＊＊')))).toEqual(matched);
+    f.expectUnwritten();
+  });
+
+  it.each([REDACTED_MONEY, '＊＊＊'])('同号回显后有无法确认的 %s 编辑，只报该行错且整笔不写', async placeholder => {
+    const f = await handoff();
+    const [echo] = f.report.rows;
+    const changed = { ...echo, 备注: `测试-勿用-已付${placeholder}元，补充` };
+    expect(await f.report.importRows([changed])).toEqual({ ...matched, errors: [{ rowNo: 2, message: ambiguous }] });
+    expect(await f.report.importRows([echo, changed])).toEqual({
+      ...matched, totalRows: 2, errors: [{ rowNo: 3, message: ambiguous }],
+    });
+    f.expectUnwritten();
+  });
+
+  it('同号回显不参与冲突；无占位的改动只写目标一次', async () => {
+    const f = await handoff();
+    const [echo] = f.report.rows;
+    expect(await f.report.importRows([echo, { ...echo, 备注: edited }])).toEqual({ ...matched, totalRows: 2, updatedCount: 1 });
+    expect(f.tx.financeFlowRecord.updateMany).toHaveBeenCalledTimes(1);
+    expect([f.first.remark, f.first.version]).toEqual([edited, 2]);
+    expect(f.audit.mock.calls.map(([entry]) => entry.data)).toMatchObject([{ entityId: f.first.id, actionCode: 'FLOW_REMARK_IMPORTED',
+      actorMemberId: f.tenant.memberId, beforeState: { remark: stageRemark }, afterState: { remark: edited } }]);
+  });
+
+  it('原文中的字面星号原样导回不写入；非空原文可明确改成「—」', async () => {
+    const f = await handoff(`测试-勿用-标记${REDACTED_MONEY}`);
+    expect(await f.report.upload(f.buffer)).toEqual(matched);
+    f.expectUnwritten();
+    const dash = f.report.changeRemark('—');
+    expect(await f.report.upload(dash)).toEqual({ ...matched, updatedCount: 1 });
+    expect(await f.report.upload(dash)).toEqual(matched);
+    expect([f.first.remark, f.first.version]).toEqual(['—', 2]);
+    expect(f.audit).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('无库 #387 无明细分期原流按完整号导回', () => {
+  it('没有原单凭据但有旧行权的普通流水仍可写入「—」和字面星号', async () => {
+    const f = stageFixture();
+    f.logs.length = 0;
+    f.first.auditorMemberId = f.tenant.memberId;
+    f.first.remark = null;
+    for (const cell of ['—', `测试-勿用-${REDACTED_MONEY}`]) {
+      expect(await f.uploadRows([[f.first.serialNumber, cell]])).toEqual({ ...matched, updatedCount: 1 });
+      expect(f.first.remark).toBe(cell);
+    }
+    expect(f.first.version).toBe(3);
+    expect(f.audit).toHaveBeenCalledTimes(2);
+  });
   describe.each(['SELF', 'GROUP', 'SELF_RELATED', 'STORE', 'COMPANY'] as const)('%s', scope => {
     it.each(['summary', 'items'])('%s 原件已匹配，改单格写一笔，原文件的修改版重传不再写', async mode => {
       const f = stageFixture(scope);

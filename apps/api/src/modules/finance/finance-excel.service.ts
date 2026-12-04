@@ -26,6 +26,7 @@ import {
   canViewFlowRemarkName,
   importedFlowRemark,
   loadFinanceRedactionActor,
+  normalizeStageRemarkCell,
   projectFlowRemark,
   redactFinanceBillName,
   resolveFinanceBillAmountVisible,
@@ -1038,6 +1039,24 @@ export class FinanceExcelService {
         }
         const nameVisible = canViewFlowRemarkName(actor, tenant, existing.allocations.map(({ bill }) => bill));
         const display = projectFlowRemark(existing, nameVisible) ?? '';
+        const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, existing, stageBill);
+        if (stageBill) {
+          // 已核验的分期原流没有分摊，明细占位行与汇总、两列模板的原值都是 display。
+          // 在同号比较前逐行还原回显，保留行号和批注供下游校验。
+          const groupErrors = [];
+          for (const { rowNo, values } of group) {
+            try {
+              values['备注'] = normalizeStageRemarkCell(values['备注'], display, amountVisible);
+            } catch (err) {
+              if (!(err instanceof DomainHttpException)) throw err;
+              groupErrors.push({ rowNo, message: err.message });
+            }
+          }
+          if (groupErrors.length) {
+            errors.push(...groupErrors);
+            continue;
+          }
+        }
         const changes = isItemsReport
           ? detailRemarkEdits(group, existing.allocations, display, existing.remarkTenantName)
           : { editedRows: group.filter(({ values }) => values['备注'] !== display) };
@@ -1056,7 +1075,6 @@ export class FinanceExcelService {
         }
         let edit;
         try {
-          const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, existing, stageBill);
           edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;

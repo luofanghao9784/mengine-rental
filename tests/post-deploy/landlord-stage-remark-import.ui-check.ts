@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { redactSettlementCommentNumbers } from '../../packages/domain-rules/src/tenant-checkout-settlement.js';
 import { ApiClient } from '../e2e/lib/api-client.js';
 import { loginRole, type AuthMePayload } from '../e2e/lib/auth.js';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
@@ -24,7 +25,7 @@ type Flow = { id: string; serialNumber: string; version: number; remark: string 
 type Entry = { housingId: string; contractId: string; billId: string; payKey: string; reverseKeys: string[]; flow?: Pick<Flow, 'id' | 'serialNumber'> };
 const entries: Entry[] = [], sessions: { api: ApiClient; context: Context }[] = [];
 let manifest: string, prefix: string, dir: string;
-let browser: CdpBrowser, network: NetworkLog, admin: ApiClient, employee: ApiClient;
+let browser: CdpBrowser, reader: CdpBrowser, network: NetworkLog, admin: ApiClient, employee: ApiClient;
 let target: Awaited<ReturnType<typeof prepare>>, control: typeof target;
 
 const profile = async (api: ApiClient) => apiData('读取当前会话', await api.get<Profile>('/api/v1/auth/me'));
@@ -35,6 +36,18 @@ async function remember(api: ApiClient) {
   return me;
 }
 function save() { writeFileSync(manifest, JSON.stringify({ prefix, entries }), { mode: 0o600 }); }
+
+async function loginEmployee(page: CdpBrowser, account?: string, password?: string) {
+  if (!account || !password) throw new Error('未配置受限财务账号');
+  await page.loginWebUi(account, password).catch(() => { throw new Error('受限账号登录失败'); });
+  const token = await page.evaluate<string | null>(() => {
+    const key = 'mengine_auth_session_v2', head = JSON.parse(localStorage.getItem(key) ?? 'null');
+    if (!head?.scoped || localStorage.getItem(`${key}:revoked:${head.sessionId}`) !== '0') return null;
+    return JSON.parse(localStorage.getItem(`${key}:tokens:${head.sessionId}`) ?? 'null')?.accessToken ?? null;
+  });
+  if (!token) throw new Error('当前浏览器没有有效会话');
+  return new ApiClient({ token });
+}
 
 async function prepare(label: string, groupId: string) {
   const houseCode = `${prefix}387-${label}`;
@@ -84,17 +97,8 @@ beforeAll(async () => {
     throw new Error('没有本版本 Alpha 点检锁');
   }
   manifest = `${stateFile}.387.json`;
-  const account = process.env.POST_DEPLOY_FINANCE_SCOPE_ACCOUNT, password = process.env.POST_DEPLOY_FINANCE_SCOPE_PASSWORD;
-  if (!account || !password) throw new Error('未配置受限财务账号');
   browser = await CdpBrowser.launch();
-  await browser.loginWebUi(account, password).catch(() => { throw new Error('受限账号登录失败'); });
-  const token = await browser.evaluate<string | null>(() => {
-    const key = 'mengine_auth_session_v2', head = JSON.parse(localStorage.getItem(key) ?? 'null');
-    if (!head?.scoped || localStorage.getItem(`${key}:revoked:${head.sessionId}`) !== '0') return null;
-    return JSON.parse(localStorage.getItem(`${key}:tokens:${head.sessionId}`) ?? 'null')?.accessToken ?? null;
-  });
-  if (!token) throw new Error('当前浏览器没有有效会话');
-  employee = new ApiClient({ token });
+  employee = await loginEmployee(browser, process.env.POST_DEPLOY_FINANCE_SCOPE_ACCOUNT, process.env.POST_DEPLOY_FINANCE_SCOPE_PASSWORD);
   const me = await remember(employee);
   expect(me).toMatchObject({ isSuperManager: false, dataRange: 'GROUP', storeId, workContext: { workScopeMode: 'STORE', currentWorkStoreId: storeId },
     fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: true } });
@@ -105,6 +109,13 @@ beforeAll(async () => {
   expect(me.visibleRangePolicy.canSeeStoreGroupIds).not.toContain(other);
   const options = apiData('检查可切换门店', await employee.get<{ stores: { id: string }[] }>('/api/v1/auth/work-context'));
   expect(options.stores.map(s => s.id)).toEqual(expect.arrayContaining([storeId, DEMO_IDS.storeXuhui]));
+  reader = await CdpBrowser.launch();
+  const readonly = await loginEmployee(reader, process.env.POST_DEPLOY_FINANCE_READONLY_ACCOUNT, process.env.POST_DEPLOY_FINANCE_READONLY_PASSWORD);
+  const readerMe = await remember(readonly);
+  expect(readerMe.memberId).not.toBe(me.memberId);
+  expect(readerMe).toMatchObject({ isSuperManager: false, storeId, fieldMaskingConfig: { viewHouseDepositMoney: false } });
+  expect(readerMe.authCodes).toContain('finance:flow:view');
+  apiData('只读账号选择夹具门店', await readonly.put('/api/v1/auth/work-context', { mode: 'STORE', storeId }));
   const manager = await loginRole('adminAlpha').catch(() => { throw new Error('夹具账号登录失败'); });
   admin = new ApiClient({ token: manager.accessToken });
   expect((await remember(admin)).isSuperManager).toBe(true);
@@ -115,10 +126,10 @@ beforeAll(async () => {
   dir = mkdtempSync(join(browser.getUserDataDir(), '387-'));
 });
 
-async function searchTarget() {
-  await browser.goto(`${WEB_BASE_URL}/finance?tab=flows`);
-  await browser.waitForSelector(`${sheet} input[placeholder^="综合查询"]`);
-  await browser.evaluate((serial: string) => {
+async function searchTarget(page = browser) {
+  await page.goto(`${WEB_BASE_URL}/finance?tab=flows`);
+  await page.waitForSelector(`${sheet} input[placeholder^="综合查询"]`);
+  await page.evaluate((serial: string) => {
     const send = window.fetch.bind(window);
     window.fetch = async (url, init) => {
       const path = new URL(String(url), location.origin);
@@ -130,16 +141,16 @@ async function searchTarget() {
       return res;
     };
   }, target.flow.serialNumber);
-  await browser.fill(`${sheet} input[placeholder^="综合查询"]`, target.flow.serialNumber);
-  await browser.waitForSelector('body[data-remark-list]');
-  expect(await browser.evaluate(() => JSON.parse(document.body.dataset.remarkList!))).toEqual({ status: 200, ids: [target.flow.id], total: 1 });
-  await browser.waitForText('第 1 页/共 1 条');
+  await page.fill(`${sheet} input[placeholder^="综合查询"]`, target.flow.serialNumber);
+  await page.waitForSelector('body[data-remark-list]');
+  expect(await page.evaluate(() => JSON.parse(document.body.dataset.remarkList!))).toEqual({ status: 200, ids: [target.flow.id], total: 1 });
+  await page.waitForText('第 1 页/共 1 条');
   const row = `table tr:has(input[aria-label=${JSON.stringify(`选择流水 ${target.flow.serialNumber}`)}])`;
-  await browser.waitForSelector(row);
+  await page.waitForSelector(row);
   return row;
 }
-async function download() {
-  const [port, path] = readFileSync(join(browser.getUserDataDir(), 'DevToolsActivePort'), 'utf8').trim().split('\n');
+async function download(page = browser, mode: '汇总' | '明细' = '汇总') {
+  const [port, path] = readFileSync(join(page.getUserDataDir(), 'DevToolsActivePort'), 'utf8').trim().split('\n');
   const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`);
   try {
     await once(socket, 'open');
@@ -154,12 +165,12 @@ async function download() {
         if (method === 'Browser.downloadProgress' && params.guid === guid && params.state !== 'inProgress') resolve({ guid, filename, state: params.state });
       });
     });
-    await clickText(browser, sheet, '导出汇总');
-    await browser.waitForText('已导出实收付流水 Excel：流水账汇总列表_');
+    await clickText(page, sheet, `导出${mode}`);
+    await page.waitForText(`已导出实收付流水 Excel：流水账${mode}列表_`);
     const { guid, filename, state } = await downloaded;
     expect(state).toBe('completed');
-    expect(filename).toMatch(/^流水账汇总列表_\d+\.xlsx$/);
-    const file = join(dir, filename);
+    expect(filename).toMatch(new RegExp(`^流水账${mode}列表_\\d+\\.xlsx$`));
+    const file = join(dir, `${guid}-${filename}`);
     renameSync(join(dir, guid), file);
     return file;
   } finally { socket.close(); }
@@ -203,6 +214,10 @@ async function checkPayment({ bill, flow }: typeof target, version: number, rema
 }
 
 it('受限经办人导出后原件 0、改单格 1；同店他组和切店后的旧号均未匹配', async () => {
+  const emptyDetail = await openFinanceBill({ api: employee, browser, network }, target.bill, 'PAYABLE', '100.00', '20.00', '80.00');
+  expect(emptyDetail.flows).toMatchObject([{ id: target.flow.id, remark: null }]);
+  const display = (await readText(browser, '[aria-label="流水汇总"] span.break-all')) ?? '';
+  expect(display).toBe('备注：—');
   await searchTarget();
   const original = await download(), workbook = xlsx.readFile(original), worksheet = workbook.Sheets['第1页'];
   const [headers, row, ...rest] = xlsx.utils.sheet_to_json<string[]>(worksheet, { header: 1, defval: '' });
@@ -210,11 +225,28 @@ it('受限经办人导出后原件 0、改单格 1；同店他组和切店后的
   expect([row[serial], row[remark], rest.length]).toEqual([target.flow.serialNumber, target.flow.remark ?? '', 0]);
   await upload(original, 1, 0, [], storeId);
   await checkPayment(target, target.flow.version, target.flow.remark);
-  const note = `${prefix}已核对`, changed = join(dir, `${prefix}改单格.xlsx`);
+  const template = xlsx.utils.book_new(), copied = join(dir, `${prefix}复制空备注.xlsx`);
+  xlsx.utils.book_append_sheet(template, xlsx.utils.aoa_to_sheet([
+    ['财务流水号', '备注'], [row[serial], display.slice('备注：'.length)],
+  ]), '第1页');
+  xlsx.writeFile(template, copied);
+  await upload(copied, 1, 0, [], storeId);
+  await checkPayment(target, target.flow.version, null);
+  const note = `${prefix}已核对，已付20.00元`, changed = join(dir, `${prefix}改单格.xlsx`);
   worksheet[xlsx.utils.encode_cell({ r: 1, c: remark })] = { t: 's', v: note };
   xlsx.writeFile(workbook, changed);
   await upload(changed, 1, 1, [], storeId);
   expect(await readText(browser, await searchTarget())).toContain(note);
+  await searchTarget(reader);
+  for (const mode of ['汇总', '明细'] as const) {
+    const file = await download(reader, mode);
+    const masked = xlsx.readFile(file);
+    expect(xlsx.utils.sheet_to_json(masked.Sheets['第1页'])).toMatchObject([
+      { 财务流水号: target.flow.serialNumber, 备注: redactSettlementCommentNumbers(note) },
+    ]);
+    await upload(file, 1, 0, [], storeId);
+    await checkPayment(target, target.flow.version + 1, note);
+  }
   const otherRow = [...row];
   otherRow[serial] = control.flow.serialNumber;
   otherRow[remark] = `${prefix}不可写`;
@@ -297,7 +329,7 @@ afterAll(async () => {
   } finally {
     try {
       network?.close();
-      await browser?.close(); // 临时 XLSX 与本轮浏览器目录一起清理。
+      await Promise.all([browser?.close(), reader?.close()]); // 临时 XLSX 与本轮浏览器目录一起清理。
     } finally { cleanPayments(); }
   }
 });
