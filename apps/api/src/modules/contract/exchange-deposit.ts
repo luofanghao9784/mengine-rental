@@ -149,9 +149,12 @@ async function verifySources(tx: Tx, c: ContractTreaty, prior: Exchange | null, 
   return sources.sort((a, b) => a.itemId.localeCompare(b.itemId));
 }
 
-export async function prepareExchange(tx: Tx, c: ContractTreaty, nextDeposit: string, targetRoomId: string) {
+export async function prepareExchange(tx: Tx, c: ContractTreaty, nextDeposit: string, targetRoomId: string,
+  retainedMixedBillIds: ReadonlySet<string>) {
   const prior = await readExchange(tx, c);
-  const bills = await sourceBills(tx, c, prior);
+  // 本次期首去租后保留的杂费仍在原单核销。独立主押金、已转权或首单补差的来源仍须完整核账。
+  const bills = (await sourceBills(tx, c, prior)).filter(b => !retainedMixedBillIds.has(b.id) ||
+    b.billTerm === '押金' || b.items.some(i => i.currentRefundContractId !== null || i.id === prior?.openedItemId));
   const sources = await verifySources(tx, c, prior, bills, true);
   const contractIds = [...new Set([...(prior?.contractIds ?? []), c.id])];
   const roomIds = [...new Set([...(prior?.roomIds ?? []), ...(c.roomId ? [c.roomId] : []), targetRoomId])];
@@ -159,7 +162,7 @@ export async function prepareExchange(tx: Tx, c: ContractTreaty, nextDeposit: st
   if (difference.lt(0) || (sources.length && bills.some(b => !b.deletedAt && b.billStatus !== 'CANCELLED' &&
     b.tradeDirection === 'RECEIVABLE' && b.contractId === c.id && b.debtAmount.gt(0)))) exchangeReview();
   if (prior?.sources.length && await tx.financeBill.findFirst({
-    where: { companyId: c.companyId, contractId: { in: prior.contractIds }, tradeDirection: 'RECEIVABLE', deletedAt: null,
+    where: { companyId: c.companyId, contractId: { in: prior.contractIds.filter(id => id !== c.id) }, tradeDirection: 'RECEIVABLE', deletedAt: null,
       billStatus: { not: 'CANCELLED' }, debtAmount: { gt: 0 } }, select: { id: true },
   })) exchangeReview();
   await assertRefundEvidence(tx, c.companyId, { contractIds, roomIds });

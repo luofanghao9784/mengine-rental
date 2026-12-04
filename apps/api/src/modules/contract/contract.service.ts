@@ -4851,7 +4851,8 @@ export class ContractService {
       if (ordinary) await lockExchangeBills(tx, oldC);
       const changedBills = await reconcileExchangeCycleBills(tx, tenant, oldC, input.exchangeDate, stages);
       if (ordinary && oldC.lifecycleVersion !== NEW_CONTRACT_LIFECYCLE_VERSION && oldC.depositMoney.gt(0)) exchangeReview();
-      const exchange = ordinary ? await prepareExchange(tx, oldC, effDeposit, targetRoom.id) : null;
+      const retainedMixedBillIds = new Set(changedBills.filter(({ after }) => after.billStatus === 'PENDING').map(({ after }) => after.id));
+      const exchange = ordinary ? await prepareExchange(tx, oldC, effDeposit, targetRoom.id, retainedMixedBillIds) : null;
 
       await tx.contractTreaty.update({
         where: { id: oldC.id, version: oldC.version },
