@@ -3587,6 +3587,8 @@ export class PropertyRegistrationService {
                 ? rawInput.contractType
                 : 'ENTRUST_MANAGED',
             contractNature: 'NEW_SIGN',
+            contractCategory: null,
+            contractKind: null,
             storeId,
             housingId: housing.id,
             roomId: createdRooms.length === 1 ? createdRooms[0].id : null,

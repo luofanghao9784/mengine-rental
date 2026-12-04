@@ -43,6 +43,8 @@ describe('全房通房东合同列表', () => {
   let asymToken = '';
   let landlordId = '';
   let landlordName = '';
+  let secondLandlordName = '';
+  let pendingLandlordName = '';
   let landlordPhone = '';
   let landlordPhone2 = '';
   let landlordDoor = '';
@@ -373,6 +375,7 @@ describe('全房通房东合同列表', () => {
     landlordDoor = primary.doorNumber;
     const second = await registerLandlord(storeA, `${stamp}2`);
     landlordId2 = second.contractId;
+    secondLandlordName = second.landlordName;
     landlordPhone2 = second.landlordPhone;
 
     const storeBLd = await registerLandlord(storeB, `B${stamp}`);
@@ -413,6 +416,7 @@ describe('全房通房东合同列表', () => {
     }
     const pending = await registerLandlord(storeA, `P${stamp}`);
     landlordPendingId = pending.contractId;
+    pendingLandlordName = pending.landlordName;
 
     r6MaskToken = (
       await mint({
@@ -434,7 +438,11 @@ describe('全房通房东合同列表', () => {
     await tenantPrisma.withTenant(DEMO_IDS.companyAlpha, async (tx) => {
       await tx.contractTreaty.update({
         where: { id: landlordId },
-        data: { salesmanMemberId: r4MemberId, creatorMemberId: r4MemberId },
+        data: { salesmanMemberId: r4MemberId, creatorMemberId: r4MemberId, contractCategory: 'TWO_PARTY', contractKind: 'LEASE' },
+      });
+      await tx.contractTreaty.update({
+        where: { id: landlordId2 },
+        data: { contractCategory: 'THREE_PARTY', contractKind: 'NON_LEASE' },
       });
       await tx.room.updateMany({
         where: { housingId: primary.housingId },
@@ -738,18 +746,34 @@ describe('全房通房东合同列表', () => {
     expect(defaultStart.json.data.some((row: { id: string }) => row.id === landlordId)).toBe(false);
   });
 
-  it('房东导出合同种类为待采集，合同类型按 contractType', async () => {
+  it('房东列表与实际 XLSX 逐合同对应种类；空值保留占位，合同类型仍按媒介', async () => {
+    const result = await list(adminToken, 'LANDLORD_PAYABLE', { storeId: storeA });
+    expectOk(result, 200);
     const exp = await app.inject({
       method: 'GET',
-      url: `/api/v1/contracts/export?rentType=LANDLORD_PAYABLE&keyword=${encodeURIComponent(landlordDoor)}`,
+      url: `/api/v1/contracts/export?rentType=LANDLORD_PAYABLE&storeId=${storeA}`,
       headers: { authorization: `Bearer ${adminToken}` },
     });
     expect(exp.statusCode).toBe(200);
     const wb = XLSX.read(exp.rawPayload, { type: 'buffer' });
     const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]!]!, { header: 1, raw: false });
     const headers = rows[0] ?? [];
-    expect(rows[1]?.[headers.indexOf('合同种类')]).toBe('待采集');
-    expect(rows[1]?.[headers.indexOf('合同类型')]).toBe('电子合同');
+    expect(headers).toHaveLength(15);
+    for (const [id, name, category, kind, label] of [
+      [landlordId, landlordName, 'TWO_PARTY', 'LEASE', '租赁合同'],
+      [landlordId2, secondLandlordName, 'THREE_PARTY', 'NON_LEASE', '非租赁合同'],
+      [landlordPendingId, pendingLandlordName, null, null, '待采集'],
+    ] as const) {
+      const dto = result.json.data.find((item: { id: string }) => item.id === id);
+      expect(dto).toMatchObject({ contractCategory: category, contractKind: kind });
+      const detail = await req('GET', `/api/v1/contracts/${id}`, { token: adminToken });
+      expectOk(detail, 200);
+      expect(detail.json.data).toMatchObject({ contractCategory: category, contractKind: kind });
+      const matching = rows.slice(1).filter((row) => row[headers.indexOf('房东姓名')] === name);
+      expect(matching).toHaveLength(1);
+      expect(matching[0][headers.indexOf('合同种类')]).toBe(label);
+      expect(matching[0][headers.indexOf('合同类型')]).toBe('电子合同');
+    }
   });
 
   it('blast-radius：租客列表与导出 createdAt 倒序、平局 id desc（M3/M7）', async () => {

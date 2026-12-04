@@ -21,7 +21,7 @@ import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
   financeBillNameSearchScope,
-  financeBillNameSelect,
+  flowRemarkBillSelect,
   canViewFlowRemarkName,
   importedFlowRemark,
   loadFinanceRedactionActor,
@@ -979,11 +979,11 @@ export class FinanceExcelService {
         const existing = await tx.financeFlowRecord.findFirst({
           where: { AND: [buildFinanceFlowScopeWhere(tenant), { serialNumber: serial }] },
           select: {
-            id: true, version: true, remark: true, remarkTenantName: true, remarkTemplate: true,
+            id: true, version: true, tradeDirection: true, remark: true, remarkTenantName: true, remarkTemplate: true,
             allocations: {
               select: {
                 id: isItemsReport,
-                bill: { select: financeBillNameSelect },
+                bill: { select: flowRemarkBillSelect },
                 billItem: isItemsReport && { select: { remark: true } },
               },
             },
@@ -1013,7 +1013,8 @@ export class FinanceExcelService {
         }
         let edit;
         try {
-          edit = importedFlowRemark(existing, nameVisible, cell);
+          const amountVisible = this.financeService.resolveFlowRemarkAmountVisible(actor, tenant, existing);
+          edit = importedFlowRemark(existing, nameVisible, cell, amountVisible);
         } catch (err) {
           if (!(err instanceof DomainHttpException)) throw err;
           for (const { rowNo } of editedRows) errors.push({ rowNo, message: err.message });

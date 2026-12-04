@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { ContractClassification, PriceUnit } from '@mengine/contracts';
 import type { ContractRowActionDecision } from '@mengine/domain-rules';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { Download, Plus, Search } from 'lucide-react';
@@ -41,7 +42,7 @@ const COLUMNS = [
   '操作',
 ] as const;
 
-export interface TenantContractRow {
+export interface TenantContractRow extends Partial<ContractClassification> {
   id: string;
   housingId?: string;
   roomId?: string | null;
@@ -65,6 +66,7 @@ export interface TenantContractRow {
   contractStart: string;
   contractEnd: string;
   rentPrice: string | null;
+  priceUnit?: PriceUnit | null;
   depositMoney: string | null;
   salesmanName?: string | null;
   signedAt?: string | null;
@@ -294,7 +296,7 @@ export function TenantContractList({
           <option value="JOINT">合租</option>
           <option value="CENTRALIZED">集中</option>
         </FilterSelect>
-        {/* F1 原文：合同类别为双方合同 / 三方合同；本库暂无对应字段，选项先铺出，筛选能力标待采集。 */}
+        {/* F1 原文：合同类别为双方合同 / 三方合同；筛选接通留给 issue#202。 */}
         <FilterSelect label="合同类别" value={draft.contractCategory} onChange={(value) => changeFilter('contractCategory', value)} pending>
           <option value="">请选择</option>
           <option value="TWO_PARTY">双方合同</option>
@@ -323,7 +325,7 @@ export function TenantContractList({
           至
           <input aria-label="结束日期" type="date" value={draft.endDate} onChange={(e) => changeFilter('endDate', e.target.value)} className="h-[28px] rounded-[6px] border border-[#dce4ec] px-2" />
         </label>
-        {/* F1 原文：合同种类为租赁合同 / 非租赁合同；本库暂无对应字段，选项先铺出，筛选能力标待采集。 */}
+        {/* F1 原文：合同种类为租赁合同 / 非租赁合同；筛选接通留给 issue#202。 */}
         <FilterSelect label="合同种类" value={draft.contractKind} onChange={(value) => changeFilter('contractKind', value)} pending>
           <option value="">请选择</option>
           <option value="LEASE">租赁合同</option>

@@ -16,8 +16,14 @@ describe('room-contract-renew-form', () => {
   it('续约预填租金、押金等于当前合同', () => {
     const form = buildRenewFormFromContract(sampleContract);
     expect(form.newRentPrice).toBe('2800.00');
+    expect(form.priceUnit).toBe('PER_MONTH');
     expect(form.newDepositMoney).toBe('5600.00');
     expect(form.newContractEnd).toBe('2027-06-30');
+  });
+
+  it('房源页续约沿用半月单价及其单位', () => {
+    const form = buildRenewFormFromContract({ ...sampleContract, rentPrice: '1000.00', priceUnit: 'PER_HALF_MONTH' });
+    expect([form.newRentPrice, form.priceUnit]).toEqual(['1000.00', 'PER_HALF_MONTH']);
   });
 
   it('延期预填租金等于当前合同', () => {

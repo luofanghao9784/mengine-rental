@@ -2,8 +2,10 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import type { PriceUnit } from '@mengine/contracts';
 import { MwSelect } from '@/components/mw-select';
 import { PendingCollectionConfirmButton } from '@/components/property/pending-collection-confirm-button';
+import { PRICE_UNIT_LABELS } from '@/components/property/property-labels';
 import { apiRequest } from '@/lib/api';
 import { normalizeMoneyInput } from '@/lib/format';
 
@@ -13,6 +15,7 @@ export interface ContractExchangeTarget {
   contractEnd?: string | null;
   roomId?: string | null;
   rentPrice: string | null;
+  priceUnit?: PriceUnit | null;
   depositMoney: string | null;
   version: number;
   counterpartyNameSnapshot?: string | null;
@@ -37,6 +40,8 @@ interface EnergyReading {
 }
 
 interface ExchangeForm {
+  contractId: string;
+  version: number;
   targetRoomId: string;
   /** 全房通采集字段「原房间信息 · 退房时间*」。 */
   exchangeDate: string;
@@ -44,6 +49,7 @@ interface ExchangeForm {
   remark: string;
   /** 现有 /exchange 接口仍需要的字段；全房通换房弹窗未采集到。 */
   newRentPrice: string;
+  priceUnit: PriceUnit;
   newDepositMoney: string;
   serviceFee: string;
   energy: Record<EnergyKey, EnergyReading>;
@@ -61,14 +67,23 @@ function emptyEnergyReading(): EnergyReading {
   return { lastReading: '', currentReading: '', unitPrice: '', overdueFee: '' };
 }
 
+function exchangeContractTerms(contract: ContractExchangeTarget) {
+  return {
+    contractId: contract.id,
+    version: contract.version,
+    newRentPrice: editableMoney(contract.rentPrice),
+    priceUnit: contract.priceUnit ?? 'PER_MONTH',
+    newDepositMoney: editableMoney(contract.depositMoney),
+  };
+}
+
 function initialExchangeForm(contract: ContractExchangeTarget): ExchangeForm {
   return {
+    ...exchangeContractTerms(contract),
     targetRoomId: '',
     exchangeDate: new Date().toISOString().slice(0, 10),
     reason: '',
     remark: '',
-    newRentPrice: editableMoney(contract.rentPrice),
-    newDepositMoney: editableMoney(contract.depositMoney),
     serviceFee: '0.00',
     energy: {
       water: emptyEnergyReading(),
@@ -100,6 +115,7 @@ export function ContractExchangeModal({
   contract,
   companyId,
   vacantRooms: providedVacantRooms,
+  submitDisabled = false,
   showLegacyOriginalTerms = false,
   onClose,
   onCompleted,
@@ -109,6 +125,7 @@ export function ContractExchangeModal({
   companyId: string | null;
   /** 列表页已有空置房快照时传入，避免重复请求；不传则弹窗自行查询。 */
   vacantRooms?: VacantRoom[];
+  submitDisabled?: boolean;
   /** 保留旧的「按原合同条件平移」内部实现入口；全房通原条件换房表单仍待采集。 */
   showLegacyOriginalTerms?: boolean;
   onClose: () => void;
@@ -147,9 +164,15 @@ export function ContractExchangeModal({
         ...initialExchangeForm(contract),
         targetRoomId: vacantRooms?.[0]?.id || '',
       });
+    } else if (contract) {
+      // 新版本只重新带入合同条件，保留已选目标房间、退房时间等办理字段。
+      setExchangeForm((prev) =>
+        prev.contractId === contract.id && prev.version === contract.version
+          ? prev
+          : { ...prev, ...exchangeContractTerms(contract) },
+      );
     }
     wasOpen.current = open;
-    // 只在弹窗打开时初始化一次；后续 target 为空时由下面的 effect 补默认房间。
   }, [contract, vacantRooms]);
 
   useEffect(() => {
@@ -162,6 +185,8 @@ export function ContractExchangeModal({
   }, [contract, vacantRooms]);
 
   if (!contract) return null;
+  const { priceUnit } = exchangeForm;
+  const canSubmit = !submitDisabled && exchangeForm.contractId === contract.id && exchangeForm.version === contract.version;
 
   const setEnergy = (key: EnergyKey, field: keyof EnergyReading, value: string) => {
     setExchangeForm((prev) => ({
@@ -175,6 +200,7 @@ export function ContractExchangeModal({
 
   const handleConfirmExchange = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSubmit) return;
     if (!exchangeForm.targetRoomId) {
       setModalError('请选择新房间');
       return;
@@ -188,19 +214,18 @@ export function ContractExchangeModal({
     setModalError(null);
     onBeforeSubmit?.();
     try {
-      // 现有 /exchange 接口的请求体保持原样；新增的采集字段在字段含义与
-      // 结算口径核对前不进入请求，避免把未采集的规则写进办理流程。
-      await apiRequest(`/api/v1/contracts/${contract.id}/exchange`, {
+      await apiRequest(`/api/v1/contracts/${exchangeForm.contractId}/exchange`, {
         method: 'POST',
         body: {
           targetRoomId: exchangeForm.targetRoomId,
           exchangeDate: exchangeForm.exchangeDate,
           mode: 'RE_SIGN',
           newRentPrice: normalizeMoneyInput(rentRaw),
+          priceUnit,
           newDepositMoney: normalizeMoneyInput(depositRaw),
           paymentMethodCode: 'monthly',
           serviceFee: normalizeMoneyInput(exchangeForm.serviceFee || '0.00'),
-          version: contract.version,
+          version: exchangeForm.version,
         },
       });
       onCompleted(`合同 ${contract.contractNo} 已完成换房重签`);
@@ -452,7 +477,9 @@ export function ContractExchangeModal({
           </p>
           <div className="mt-2 grid grid-cols-1 gap-2.5 md:grid-cols-3">
             <div>
-              <label className="text-[12px] font-medium text-[#526077]">新月租</label>
+              <label className="text-[12px] font-medium text-[#526077]">
+                {priceUnit === 'PER_MONTH' ? '新月租' : `新租金（${PRICE_UNIT_LABELS[priceUnit]}）`}
+              </label>
               <input
                 required
                 value={exchangeForm.newRentPrice}
@@ -507,7 +534,7 @@ export function ContractExchangeModal({
           <button type="button" onClick={onClose} className="mw-btn-secondary px-3.5 py-2 text-[13px]">
             关闭
           </button>
-          <button type="submit" className="mw-btn-primary px-4 py-2 text-[13px] font-medium">
+          <button type="submit" disabled={!canSubmit} className="mw-btn-primary px-4 py-2 text-[13px] font-medium">
             保存
           </button>
         </div>

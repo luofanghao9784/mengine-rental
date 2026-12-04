@@ -5,6 +5,7 @@ import { expect } from 'vitest';
 import { CdpBrowser } from '../e2e/lib/cdp-browser.js';
 import { DEMO_IDS, WEB_BASE_URL } from '../e2e/lib/env.js';
 import type { Rental } from './fixtures.js';
+import { findFinishedCall, type Call, type Endpoint, type RequestMatch } from './network-match.js';
 
 export const dialog = 'div.fixed.inset-0 > div:has(h3)';
 const roomMenu = '[aria-label="更多行操作"]';
@@ -78,13 +79,17 @@ export async function openRoomPage(browser: CdpBrowser) {
 }
 
 export async function openContractCheckout(browser: CdpBrowser, rental: Rental) {
+  await openContractAction(browser, rental, '退房');
+}
+
+export async function openContractAction(browser: CdpBrowser, rental: Rental, action: '换房' | '退房') {
   const list = '[data-tenant-contract-list]';
   await browser.fill(`${list} input[aria-label="综合查询"]`, rental.contractNo);
   await clickText(browser, list, '搜索');
   const { selector: row } = await locate(browser, list, 'td', `${rental.label}租客`, 'tr');
   await clickText(browser, row, '更多');
-  await clickText(browser, '[data-row-menu]', '退房');
-  await browser.waitForText(`租客退房 — ${rental.contractNo}`);
+  await clickText(browser, '[data-row-menu]', action);
+  await browser.waitForText(`租客${action} — ${rental.contractNo}`);
 }
 
 export async function switchToPudong(browser: CdpBrowser, network: NetworkLog) {
@@ -104,26 +109,13 @@ export async function switchToPudong(browser: CdpBrowser, network: NetworkLog) {
   }
   const cursor = network.mark();
   await clickText(browser, tree, '确定');
-  const call = await network.next(cursor, 'work-context', '切换工作上下文');
+  const call = await network.next(cursor, 'work-context', '切换工作上下文', ({ method }) => method === 'PUT');
   expect(call.status, '切换工作上下文 HTTP').toBe(200);
   expect(call.body, '切换工作上下文请求体').toEqual({ mode: 'STORE', storeId: DEMO_IDS.storePudong });
   const storeButton = 'button[aria-label="工作门店"]';
   await waitFor('顶栏浦东门店模式', async () => (await browser.evaluate(
     (sel, label) => document.querySelector<HTMLElement>(sel)?.innerText.trim() === label, storeButton, pudong.label,
   )));
-}
-
-type Endpoint = 'checkout-preview' | 'checkout' | 'room-arrears' | 'work-context';
-
-interface Call {
-  id: string;
-  endpoint: Endpoint;
-  method: string;
-  path: string;
-  query: URLSearchParams;
-  body: unknown;
-  status?: number;
-  finished?: boolean;
 }
 
 interface NetworkEvent {
@@ -148,10 +140,10 @@ export class NetworkLog {
       const { requestId: id, request, response } = params;
       if (method === 'Network.requestWillBeSent' && request) {
         const url = new URL(request.url);
-        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout)|finance\/bills\/(room-arrears)|auth\/(work-context))$/);
-        if (!endpoint || (endpoint[3] && request.method !== 'PUT')) return;
+        const endpoint = url.pathname.match(/^\/api\/v1\/(?:contracts\/[^/]+\/(checkout-preview|checkout|exchange)|finance\/bills\/(room-arrears)|auth\/(work-context)|finance\/(bills))$/);
+        if (!endpoint) return;
         const call = {
-          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3]) as Endpoint,
+          id, endpoint: (endpoint[1] ?? endpoint[2] ?? endpoint[3] ?? endpoint[4]) as Endpoint,
           method: request.method, path: url.pathname, query: url.searchParams,
           body: request.postData ? JSON.parse(request.postData) as unknown : null,
         };
@@ -202,12 +194,8 @@ export class NetworkLog {
     return this.calls.slice(from).filter(({ endpoint }) => endpoint === 'checkout').map(({ path }) => path);
   }
 
-  async next(from: number, endpoint: Endpoint, step: string) {
-    const call = await waitFor(`${step} Network ${endpoint}`, () => {
-      const first = this.calls.slice(from).find((entry) => entry.endpoint === endpoint);
-      return first?.finished ? first : undefined;
-    });
-    return call;
+  next(from: number, endpoint: Endpoint, step: string, matches: RequestMatch) {
+    return waitFor(`${step} Network ${endpoint}`, () => findFinishedCall(this.calls, from, endpoint, matches));
   }
 
   async data<T>(call: Call): Promise<T> {

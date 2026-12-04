@@ -36,6 +36,7 @@ import {
   formatReserveCustomerShanghaiDate,
   isContactDisplayPlaceholder,
   type DeliveryAssetsSnapshot,
+  type PriceUnit,
 } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
@@ -133,6 +134,7 @@ import {
   flattenOrgTree,
   type OrgTreeNode,
   PAYMENT_PERIOD_CODE_LABELS,
+  PRICE_UNIT_LABELS,
   resolveDecorationStateLabel,
   STAFF_ROLE_FILTER_LABELS,
 } from '@/components/property/property-labels';
@@ -378,6 +380,8 @@ export function PropertyRentListContent() {
   return <PropertyContent key={identityKey} />;
 }
 
+type RoomRenewDraft = ReturnType<typeof buildRenewFormFromContract> & { contractId: string; version: number };
+
 export function PropertyContent() {
   const apiRequest = useSessionRequest();
   const { profile, sessionEpoch: profileSessionEpoch, hasPermission } = useAuth();
@@ -559,7 +563,6 @@ export function PropertyContent() {
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [frozenRegisterRoom, setFrozenRegisterRoom] = useState<RoomRow | null>(null);
   const [frozenResolveLoading, setFrozenResolveLoading] = useState(false);
-  const renewFormSyncedKey = useRef<string | null>(null);
   const extendFormSyncedKey = useRef<string | null>(null);
 
   const openRoomDetail = (room: RoomRow, initialTab?: DetailTabKey) => {
@@ -802,13 +805,7 @@ export function PropertyContent() {
   });
 
   const [renewModalRoom, setRenewModalRoom] = useState<RoomRow | null>(null);
-  const [renewForm, setRenewForm] = useState({
-    newContractEnd: `${new Date().getFullYear() + 1}${new Date().toISOString().slice(4, 10)}`,
-    newRentPrice: '2800.00',
-    newDepositMoney: '2800.00',
-    paymentMethodCode: 'monthly',
-    freeRentDays: 0,
-  });
+  const [renewEdits, setRenewEdits] = useState<RoomRenewDraft | null>(null);
 
   const [extendModalRoom, setExtendModalRoom] = useState<RoomRow | null>(null);
   const [extendForm, setExtendForm] = useState({
@@ -1174,9 +1171,10 @@ export function PropertyContent() {
   const activeTargetRoom =
     checkoutRoom || renewModalRoom || extendModalRoom || exchangeModalRoom || subleaseModalRoom;
   const actionContractId = activeTargetRoom?.activeContractId ?? null;
-  const { data: matchedContract, isFetching: matchedContractFetching } = useQuery({
+  const { data: matchedContract, isSuccess: contractLoaded, fetchStatus: contractFetchStatus } = useQuery({
     queryKey: ['room-action-contract', personalViewIdentityKey, actionContractId],
     enabled: Boolean(profile && actionContractId),
+    ...(renewModalRoom || exchangeModalRoom ? { staleTime: 0 } : {}),
     queryFn: async () =>
       (
         await apiRequest<{
@@ -1185,6 +1183,7 @@ export function PropertyContent() {
           contractStatus: string;
           contractEnd: string;
           rentPrice: string;
+          priceUnit: PriceUnit | null;
           depositMoney: string;
           version: number;
           counterpartyNameSnapshot: string;
@@ -1194,17 +1193,15 @@ export function PropertyContent() {
       ).data,
   });
 
-  useEffect(() => {
-    if (!renewModalRoom) {
-      renewFormSyncedKey.current = null;
-      return;
-    }
-    if (!matchedContract || renewModalRoom.activeContractId !== matchedContract.id) return;
-    const syncKey = `${renewModalRoom.id}:${matchedContract.id}`;
-    if (renewFormSyncedKey.current === syncKey) return;
-    renewFormSyncedKey.current = syncKey;
-    setRenewForm(buildRenewFormFromContract(matchedContract));
-  }, [renewModalRoom, matchedContract]);
+  const matchedContractFetching = contractFetchStatus === 'fetching';
+  const contractPriceReady = contractLoaded && contractFetchStatus === 'idle';
+  const renewContract = matchedContract?.id === renewModalRoom?.activeContractId ? matchedContract : null;
+  const exchangeContract = matchedContract?.id === exchangeModalRoom?.activeContractId ? matchedContract : null;
+  const renewForm = renewContract && (
+    renewEdits?.contractId === renewContract.id && renewEdits.version === renewContract.version
+      ? renewEdits
+      : { ...buildRenewFormFromContract(renewContract), contractId: renewContract.id, version: renewContract.version }
+  );
 
   useEffect(() => {
     if (!extendModalRoom) {
@@ -1597,23 +1594,24 @@ export function PropertyContent() {
 
   const handleConfirmRenew = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!matchedContract || !renewModalRoom) return;
+    if (!renewForm || !renewContract || !contractPriceReady) return;
     setModalError(null);
     try {
-      await apiRequest(`/api/v1/contracts/${matchedContract.id}/renew`, {
+      await apiRequest(`/api/v1/contracts/${renewForm.contractId}/renew`, {
         method: 'POST',
         withIdempotency: true,
         body: {
           newContractEnd: renewForm.newContractEnd,
           newRentPrice: normalizeMoneyInput(renewForm.newRentPrice),
+          priceUnit: renewForm.priceUnit,
           newDepositMoney: normalizeMoneyInput(renewForm.newDepositMoney),
           paymentMethodCode: renewForm.paymentMethodCode,
           freeRentDays: Number(renewForm.freeRentDays || 0),
-          version: matchedContract.version,
+          version: renewForm.version,
         },
       });
       setRenewModalRoom(null);
-      setStatusNotice(`合同 ${matchedContract.contractNo} 已续约至 ${renewForm.newContractEnd}`);
+      setStatusNotice(`合同 ${renewContract.contractNo} 已续约至 ${renewForm.newContractEnd}`);
       await refreshRooms();
     } catch (err) {
       setModalError((err as Error).message);
@@ -1925,7 +1923,7 @@ export function PropertyContent() {
         setCheckoutRoom(targetRoom);
         break;
       case 'renew':
-        renewFormSyncedKey.current = null;
+        setRenewEdits(null);
         setRenewModalRoom(targetRoom);
         break;
       case 'extend':
@@ -4845,9 +4843,10 @@ export function PropertyContent() {
         )}
 
         {/* Room Exchange Modal — 按第一轮「租客换房」已采字段校准，共用合同弹窗 */}
-        {exchangeModalRoom && matchedContract && matchedContract.id === exchangeModalRoom.activeContractId && (
+        {exchangeModalRoom && exchangeContract && (
           <ContractExchangeModal
-            contract={{ ...matchedContract, roomId: exchangeModalRoom.id }}
+            contract={{ ...exchangeContract, roomId: exchangeModalRoom.id }}
+            submitDisabled={!contractPriceReady}
             companyId={profile?.companyId ?? null}
             vacantRooms={vacantRoomsForPicker}
             showLegacyOriginalTerms
@@ -4859,7 +4858,7 @@ export function PropertyContent() {
             }}
           />
         )}
-        {exchangeModalRoom && (!matchedContract || matchedContract.id !== exchangeModalRoom.activeContractId) && (
+        {exchangeModalRoom && !exchangeContract && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#191b2e]/35 p-4">
             <div className="w-full max-w-sm rounded-[20px] bg-white p-6 text-center text-[13px] text-[#526077] shadow-2xl">
               正在加载当前合同信息…
@@ -4963,52 +4962,54 @@ export function PropertyContent() {
                 办理续约重签 — {renewModalRoom.houseCode} · {renewModalRoom.roomNumber}
               </h3>
               {renderModalError()}
-              {renewModalRoom.activeContractId && (matchedContractFetching || !matchedContract) && (
+              {renewModalRoom.activeContractId && (matchedContractFetching || !renewForm) && (
                 <p className="text-[12px] text-[#647189]">正在加载当前合同信息…</p>
               )}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">新到期日</label>
-                  <input type="date" required value={renewForm.newContractEnd} onChange={(e) => setRenewForm({ ...renewForm, newContractEnd: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">付款周期</label>
-                  <MwSelect
-                    size="md"
-                    value={renewForm.paymentMethodCode}
-                    onChange={(e) => setRenewForm({ ...renewForm, paymentMethodCode: e.target.value })}
-                    className="mt-1 w-full"
-                  >
-                    <option value="monthly">按月付</option>
-                    <option value="quarterly">按季付</option>
-                    <option value="half_yearly">半年付</option>
-                    <option value="yearly">年付</option>
-                  </MwSelect>
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">新月租金</label>
-                  <input required value={renewForm.newRentPrice} onChange={(e) => setRenewForm({ ...renewForm, newRentPrice: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">新押金</label>
-                  <input required value={renewForm.newDepositMoney} onChange={(e) => setRenewForm({ ...renewForm, newDepositMoney: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                </div>
-                <div>
-                  <label className="text-[12px] font-medium text-[#526077]">免租(天)</label>
-                  <input type="number" min={0} value={renewForm.freeRentDays} onChange={(e) => setRenewForm({ ...renewForm, freeRentDays: Number(e.target.value) })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
-                </div>
-              </div>
+              {renewForm && (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[12px] font-medium text-[#526077]">新到期日</label>
+                      <input type="date" required value={renewForm.newContractEnd} onChange={(e) => setRenewEdits({ ...renewForm, newContractEnd: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2.5 text-[13px]" />
+                    </div>
+                    <div>
+                      <label className="text-[12px] font-medium text-[#526077]">付款周期</label>
+                      <MwSelect
+                        size="md"
+                        value={renewForm.paymentMethodCode}
+                        onChange={(e) => setRenewEdits({ ...renewForm, paymentMethodCode: e.target.value })}
+                        className="mt-1 w-full"
+                      >
+                        <option value="monthly">按月付</option>
+                        <option value="quarterly">按季付</option>
+                        <option value="half_yearly">半年付</option>
+                        <option value="yearly">年付</option>
+                      </MwSelect>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="text-[12px] font-medium text-[#526077]">
+                        {renewForm.priceUnit === 'PER_MONTH' ? '新月租金' : `新租金（${PRICE_UNIT_LABELS[renewForm.priceUnit]}）`}
+                      </label>
+                      <input required value={renewForm.newRentPrice} onChange={(e) => setRenewEdits({ ...renewForm, newRentPrice: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
+                    </div>
+                    <div>
+                      <label className="text-[12px] font-medium text-[#526077]">新押金</label>
+                      <input required value={renewForm.newDepositMoney} onChange={(e) => setRenewEdits({ ...renewForm, newDepositMoney: e.target.value })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
+                    </div>
+                    <div>
+                      <label className="text-[12px] font-medium text-[#526077]">免租(天)</label>
+                      <input type="number" min={0} value={renewForm.freeRentDays} onChange={(e) => setRenewEdits({ ...renewForm, freeRentDays: Number(e.target.value) })} className="mt-1 h-[36px] w-full rounded-[8px] border border-[#dce4ec] px-2 font-mono text-[12px]" />
+                    </div>
+                  </div>
+                </>
+              )}
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setRenewModalRoom(null)} className="mw-btn-secondary px-3.5 py-2 text-[13px]">取消</button>
                 <button
                   type="submit"
-                  disabled={
-                    !matchedContract
-                    || matchedContractFetching
-                    || Boolean(renewModalRoom.activeContractId && matchedContract?.id !== renewModalRoom.activeContractId)
-                  }
+                  disabled={!renewForm || !contractPriceReady}
                   className="mw-btn-primary px-4 py-2 text-[13px] font-medium"
                 >
                   确认续约生成账单

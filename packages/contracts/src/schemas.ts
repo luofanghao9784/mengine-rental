@@ -104,6 +104,21 @@ export const ContractStatusSchema = z.enum([
   'SETTLED_CLOSED',
   'TERMINATED',
 ]);
+export const ContractTreatyCategorySchema = z.enum(['TWO_PARTY', 'THREE_PARTY']);
+export const ContractTreatyKindSchema = z.enum(['LEASE', 'NON_LEASE']);
+export const ContractClassificationSchema = z.object({
+  contractCategory: ContractTreatyCategorySchema.nullable(),
+  contractKind: ContractTreatyKindSchema.nullable(),
+});
+export type ContractClassification = z.infer<typeof ContractClassificationSchema>;
+const contractKindLabels: Record<z.infer<typeof ContractTreatyKindSchema>, string> = {
+  LEASE: '租赁合同',
+  NON_LEASE: '非租赁合同',
+};
+/** 房东列表与导出共用。全房通的空值文案待核，暂沿用本系统占位。 */
+export function landlordContractKindLabel(kind: ContractClassification['contractKind'] | undefined): string {
+  return kind == null ? '待采集' : contractKindLabels[kind];
+}
 export const TradeDirectionSchema = z.enum(['RECEIVABLE', 'PAYABLE']);
 export const BillStatusSchema = z.enum(['PENDING', 'OVERDUE', 'PARTIAL', 'SETTLED', 'CANCELLED', 'BAD_DEBT']);
 export const FlowAuditStageStatusSchema = z.enum(['PENDING', 'APPROVED', 'REJECTED', 'SKIPPED']);
@@ -427,10 +442,14 @@ const rejectMaskedMoney = (value: string | undefined, path: (string | number)[],
   }
 };
 
+export const PriceUnitSchema = z.enum(['PER_MONTH', 'PER_SQM_MONTH', 'PER_HALF_MONTH', 'PER_DAY']);
+export type PriceUnit = z.infer<typeof PriceUnitSchema>;
+
 export const RenewContractRequestSchema = z
   .object({
     newContractEnd: dateStringSchema,
     newRentPrice: decimalMoneySchema,
+    priceUnit: PriceUnitSchema.optional(),
     newDepositMoney: decimalMoneySchema.optional(),
     paymentMethodCode: z.string().max(64).optional(),
     freeRentDays: z.number().int().min(0).default(0),
@@ -742,6 +761,7 @@ export const ExchangeContractRequestSchema = z.object({
   targetRoomId: uuidSchema,
   exchangeDate: dateStringSchema,
   newRentPrice: decimalMoneySchema,
+  priceUnit: PriceUnitSchema.optional(),
   newDepositMoney: decimalMoneySchema,
   paymentMethodCode: z.string().min(1).max(64).default('monthly'),
   mode: z.enum(['RE_SIGN', 'ORIGINAL_TERMS']).default('RE_SIGN'),
@@ -2085,8 +2105,6 @@ export const EscalationTypeInputSchema = z.union([
   EscalationTypeSchema,
   z.enum(['0', '1', '2', '3']),
 ]);
-export const PriceUnitSchema = z.enum(['PER_MONTH', 'PER_SQM_MONTH', 'PER_HALF_MONTH', 'PER_DAY']);
-
 export const PayOtherFeeRowSchema = z.object({
   dicId: z.string().max(64).nullable().optional(),
   feeSubjectId: uuidSchema.nullable().optional(),

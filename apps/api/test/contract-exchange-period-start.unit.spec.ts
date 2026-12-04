@@ -1,0 +1,351 @@
+import { describe, expect, it, vi } from 'vitest';
+import { Prisma } from '@mengine/database';
+import { toMoneyStr } from '@mengine/domain-rules';
+import { ContractService } from '../src/modules/contract/contract.service';
+import type { TenantContext } from '../src/common/tenant.context';
+import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
+
+const day = (s: string) => new Date(`${s}T00:00:00Z`);
+const money = (amount: string | number) => new Prisma.Decimal(amount);
+const exchangeDate = '2026-11-13';
+const same = day(exchangeDate);
+const later = day('2026-11-14');
+const earlier = day('2026-10-13');
+
+function line(code: string, amount: number, periodStart: Date | null) {
+  return {
+    id: `测试-勿用-${code}`, level1Code: '121', level2Code: code, tradeDirection: 'RECEIVABLE', periodStart,
+    feeSubject: { groupCode: '121', subjectCode: code, subjectName: code },
+    amount: money(amount), realAmount: money(0), couponMoney: money(0), earnestMoney: money(0), discountMoney: money(0),
+    rentFreeMoney: money(0), lateMoney: money(0), reductionLateMoney: money(0), arrearsCarryMoney: money(0), unfinanceMoney: money(0),
+  };
+}
+
+function oldBill(items = [line('rent', 3000, same)], billPeriodStart: Date | null = null) {
+  const total = items.reduce((sum, i) => sum.plus(i.amount), money(0));
+  return {
+    id: '测试-勿用-账单', billCode: '测试-勿用-原单号', version: 7, items, billPeriodStart, billPeriodEnd: null as Date | null, tradeDate: later,
+    contractId: '测试-勿用-旧约', sourceType: 'CONTRACT_CYCLE', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT',
+    billStatus: 'PENDING', receivableAmount: total, debtAmount: total, realAmount: money(0),
+    serviceFeeAmount: money(0), lateFeeAmount: money(0), overdueDays: 0, isOverdue: false, isInvalid: false, isBadDebt: false, isFrozen: false,
+    flowAllocations: [] as { id: string }[], invoiceRecords: [] as { id: string }[],
+    housing: { businessType: 'WHOLE' },
+  };
+}
+type Bill = ReturnType<typeof oldBill>;
+type Stage = { generatedBillId: string | null; startDate: Date };
+function balances(b: Bill) {
+  return [b.billStatus, b.version, toMoneyStr(b.receivableAmount), toMoneyStr(b.realAmount), toMoneyStr(b.debtAmount),
+    b.items.map((i) => [i.id, toMoneyStr(i.amount), toMoneyStr(i.realAmount)])];
+}
+
+// 运行实际 exchangeContract；内存账本同时支持基线的日期批量更新和按单号/版本的更新。
+function fixture(bills: Bill[], stages: Stage[] = [], staleId?: string) {
+  const parent = { id: '测试-勿用-旧约', roomId: '测试-勿用-原房', contractStatus: 'ACTIVE', rentType: 'TENANT_RECEIVABLE',
+    contractEnd: day('2026-12-31'), contractStart: earlier, rentPrice: money(3000), priceUnit: 'PER_MONTH', depositMoney: money(0), version: 3 };
+  const tx = {
+    $queryRaw: vi.fn().mockResolvedValue(bills.map(({ id }) => ({ id }))),
+    $executeRaw: vi.fn().mockResolvedValue(1),
+    contractTreaty: { findFirst: vi.fn().mockResolvedValue(parent), update: vi.fn(), create: vi.fn().mockResolvedValue({ id: '测试-勿用-新约' }) },
+    room: { findFirst: vi.fn().mockResolvedValue({ id: '测试-勿用-新房', leaseState: 'VACANT', housing: { community: {} } }),
+      updateMany: vi.fn(), update: vi.fn() },
+    businessRuleConfig: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
+    financeBill: {
+      findMany: vi.fn().mockResolvedValue(bills),
+      findFirst: vi.fn().mockResolvedValue(bills[0]),
+      updateMany: vi.fn(({ where, data }: { where: { id?: string; version?: number; OR?: [{ billPeriodStart: { gt: Date } }, unknown] }; data: {
+        billStatus?: string; receivableAmount?: string; debtAmount?: string; version: { increment: number };
+      } }) => {
+        const after = where.OR?.[0].billPeriodStart.gt;
+        const matches = after ? bills.filter((b) => b.billStatus === 'PENDING' && (b.billPeriodStart ?? b.tradeDate) > after)
+          : bills.filter((b) => b.id === where.id && b.version === where.version && b.id !== staleId);
+        for (const b of matches) {
+          if (data.billStatus) b.billStatus = data.billStatus;
+          if (data.debtAmount !== undefined) b.debtAmount = money(data.debtAmount);
+          if (data.receivableAmount !== undefined) b.receivableAmount = money(data.receivableAmount);
+          b.version += data.version.increment;
+        }
+        return { count: matches.length };
+      }),
+    },
+    financeBillItem: {
+      updateMany: vi.fn(({ where, data }: { where: { billId: string; id: { in: string[] } }; data: { amount: string } }) => {
+        const items = bills.find((b) => b.id === where.billId)?.items.filter((i) => where.id.in.includes(i.id)) ?? [];
+        for (const i of items) i.amount = money(data.amount);
+        return { count: items.length };
+      }),
+    },
+    lockPasswordAuth: { updateMany: vi.fn() }, contractRentStage: { findMany: vi.fn().mockResolvedValue(stages), create: vi.fn() },
+    financialAuditLog: { create: vi.fn() },
+  };
+  const prisma = { withTenant: async (_id: string, run: (t: typeof tx) => Promise<unknown>) => {
+    const originals = bills.map((b) => ({ ...b, items: b.items.map((i) => ({ ...i })) }));
+    try { return await run(tx); } catch (e) {
+      bills.forEach((b, index) => Object.assign(b, originals[index]));
+      throw e;
+    }
+  } };
+  const service = new ContractService(prisma as unknown as TenantPrismaService);
+  vi.spyOn(service as unknown as { generateScheduleBillsInTx(): Promise<void> }, 'generateScheduleBillsInTx').mockResolvedValue();
+  vi.spyOn(service, 'getContractDetail').mockResolvedValue({} as never);
+  const tenant = { isSuperManager: true, authCodes: [], dataRange: 'COMPANY' } as unknown as TenantContext;
+  const run = (date = exchangeDate, newRentPrice = '3600.00') => service.exchangeContract(tenant, parent.id, {
+    exchangeDate: date, version: 3, targetRoomId: '测试-勿用-新房', newRentPrice, newDepositMoney: '0.00', paymentMethodCode: 'monthly',
+  });
+  return { run, tx, tenant, parent };
+}
+
+describe('换房按旧房租账期判定（非自然月首日）', () => {
+  it('同日混单缺改价权不能因延后应收被整单取消', async () => {
+    const bill = oldBill([line('rent', 3000, same), line('deposit', 80, null)]);
+    const before = balances(bill);
+    const { run, tenant, tx } = fixture([bill]);
+    tenant.isSuperManager = false;
+    await expect(run()).rejects.toMatchObject({ status: 403 });
+    expect(balances(bill)).toEqual(before);
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+  });
+
+  it('单头起日空、应收日 D+1：同日起租的混单只余原押金行 80', async () => {
+    const bill = oldBill([line('rent', 3000, same), line('deposit', 80, null)]);
+    const { run, tx } = fixture([bill]);
+    await run();
+    expect(balances(bill)).toEqual(['PENDING', 8, '80.00', '0.00', '80.00', [
+      ['测试-勿用-rent', '0.00', '0.00'], ['测试-勿用-deposit', '80.00', '0.00'],
+    ]]);
+    expect(tx.financialAuditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      actionCode: 'CONTRACT_ROOM_EXCHANGED',
+      beforeState: expect.objectContaining({ bills: [expect.objectContaining({ id: bill.id, version: 7,
+        billStatus: 'PENDING', receivableAmount: '3080.00', debtAmount: '3080.00', items: [
+          { id: '测试-勿用-rent', amount: '3000.00', realAmount: '0.00' }, { id: '测试-勿用-deposit', amount: '80.00', realAmount: '0.00' },
+        ] })] }),
+      afterState: expect.objectContaining({ bills: [expect.objectContaining({ id: bill.id, version: 8,
+        billStatus: 'PENDING', receivableAmount: '80.00', debtAmount: '80.00', items: [
+          { id: '测试-勿用-rent', amount: '0.00', realAmount: '0.00' }, { id: '测试-勿用-deposit', amount: '80.00', realAmount: '0.00' },
+        ] })] }),
+    }) });
+  });
+
+  it('单头起日空、应收日 D+1：更早起租的旧单全部不动', async () => {
+    const bill = oldBill([line('rent', 3000, earlier)]);
+    const before = balances(bill);
+    await fixture([bill]).run();
+    expect(balances(bill)).toEqual(before);
+  });
+
+  it('单头、房租行、分期均从换房日开始，提前应收的 3000 元只作废一次', async () => {
+    const bill = oldBill([line('rent', 3000, same)], same);
+    bill.tradeDate = earlier;
+    const { tx, run } = fixture([bill], [{ generatedBillId: bill.id, startDate: same }]);
+    await run();
+    expect(balances(bill)).toEqual(['CANCELLED', 8, '3000.00', '0.00', '0.00', [['测试-勿用-rent', '3000.00', '0.00']]]);
+    expect(tx.financeBill.updateMany).toHaveBeenCalledOnce();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('单头、行起日均空可由关联分期补证；保留票面只清待收', async () => {
+    const bill = oldBill([line('rent', 3000, null)]);
+    await fixture([bill], [{ generatedBillId: bill.id, startDate: same }]).run();
+    expect(balances(bill)).toEqual(['CANCELLED', 8, '3000.00', '0.00', '0.00', [['测试-勿用-rent', '3000.00', '0.00']]]);
+  });
+
+  it('单头较早，科目指向房租但行快照写成押金：不能漏掉该行的同日起租证据', async () => {
+    const bill = oldBill([line('rent', 3000, same)], earlier);
+    bill.items[0].level2Code = 'deposit';
+    await expect(fixture([bill]).run()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('无起日但账期已经结束的旧租不触发同日保护', async () => {
+    const bill = oldBill([line('rent', 3000, null)]);
+    bill.billPeriodEnd = earlier;
+    const before = balances(bill);
+    await fixture([bill]).run();
+    expect(balances(bill)).toEqual(before);
+  });
+
+  it('独立押金行已有同日起日，不能被次日应收误取消', async () => {
+    const bill = oldBill([line('deposit', 80, same)]);
+    const before = balances(bill);
+    await fixture([bill]).run();
+    expect(balances(bill)).toEqual(before);
+  });
+
+  it('原混单房租本来就是零且无抵扣，只剩押金：无需降价，也不增版本', async () => {
+    const bill = oldBill([line('rent', 0, same), line('deposit', 80, null)]);
+    const before = balances(bill);
+    const { run, tenant } = fixture([bill]);
+    tenant.isSuperManager = false;
+    await run();
+    expect(balances(bill)).toEqual(before);
+  });
+
+  it.each(['日期矛盾', '起日不明', '缺明细', '科目矛盾', '应收不符', '明细已收', '部分已收', '全部已收', '有效分摊',
+    '发票', '抵扣', '结转', '逾期', '坏账', '冻结', '失效'])('%s：保留账务，不结旧约', async (reason) => {
+    const bill = oldBill();
+    const rent = bill.items[0];
+    switch (reason) {
+      case '日期矛盾': bill.billPeriodStart = earlier; break;
+      case '起日不明': rent.periodStart = null; break;
+      case '缺明细': bill.items = []; bill.billPeriodStart = same; break;
+      case '科目矛盾': rent.level2Code = 'deposit'; bill.billPeriodStart = same; break;
+      case '应收不符': bill.receivableAmount = money(3100); break;
+      case '明细已收': rent.realAmount = money(10); break;
+      case '部分已收': bill.billStatus = 'PARTIAL'; bill.realAmount = money(900); bill.debtAmount = money(2100); break;
+      case '全部已收': bill.billStatus = 'SETTLED'; bill.realAmount = money(3000); bill.debtAmount = money(0); break;
+      case '有效分摊': bill.flowAllocations.push({ id: '测试-勿用-流水分摊' }); break;
+      case '发票': bill.invoiceRecords.push({ id: '测试-勿用-发票' }); break;
+      case '抵扣': rent.earnestMoney = money(20); break;
+      case '结转': rent.arrearsCarryMoney = money(30); break;
+      case '逾期': bill.isOverdue = true; break;
+      case '坏账': bill.isBadDebt = true; break;
+      case '冻结': bill.isFrozen = true; break;
+      case '失效': bill.isInvalid = true; break;
+    }
+    const before = balances(bill);
+    const { run, tx } = fixture([bill]);
+    await expect(run()).rejects.toMatchObject({ status: 409 });
+    expect(balances(bill)).toEqual(before);
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+  });
+
+  it('同日独立押金保留，无账期的独立押金只按严格未来判断；未来普通房租退出', async () => {
+    for (const [start, due, expected] of [[same, later, 'PENDING'], [null, same, 'PENDING'], [null, later, 'CANCELLED']] as const) {
+      const deposit = oldBill([line('deposit', 80, null)], start);
+      deposit.tradeDate = due;
+      const before = balances(deposit);
+      await fixture([deposit]).run();
+      expect(deposit.billStatus).toBe(expected);
+      if (expected === 'PENDING') expect(balances(deposit)).toEqual(before);
+    }
+    const future = oldBill([line('rent', 3000, later)], later);
+    await fixture([future]).run();
+    expect([future.billStatus, future.version]).toEqual(['CANCELLED', 8]);
+  });
+
+  it('本期未出旧单不补造；仅后期已收、且今天是未出账分期首日也拒办', async () => {
+    const stage = { generatedBillId: null, startDate: same };
+    const empty = fixture([], [stage]);
+    await empty.run();
+    expect(empty.tx.contractTreaty.create).toHaveBeenCalledOnce();
+    expect(empty.tx.financeBill.updateMany).not.toHaveBeenCalled();
+    const prepaid = oldBill([line('rent', 3000, later)], later);
+    prepaid.billStatus = 'SETTLED';
+    prepaid.realAmount = money(3000);
+    prepaid.debtAmount = money(0);
+    await expect(fixture([prepaid], [stage]).run()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it.each([
+    ['2026-11-16', '抵券'], ['2026-11-30', '抵券'],
+    ['2026-11-16', '冻结'], ['2026-11-30', '冻结'],
+    ['2026-11-16', '有效发票'], ['2026-11-30', '有效发票'],
+    ['2026-11-16', '部分已收'], ['2026-11-30', '部分已收'],
+    ['2026-11-16', '逾期待收'], ['2026-11-30', '逾期待收'],
+  ])('%s 换房，12 月旧租%s仍有待收：409 财务复核，不出新租', async (date, reason) => {
+    const start = day('2026-12-01');
+    const bill = oldBill([line('rent', 3000, start)], start);
+    bill.billPeriodEnd = day('2026-12-31');
+    const rent = bill.items[0];
+    switch (reason) {
+      case '抵券':
+        rent.couponMoney = money(20);
+        rent.amount = bill.receivableAmount = bill.debtAmount = money(2980);
+        break;
+      case '冻结': bill.isFrozen = true; break;
+      case '有效发票': bill.invoiceRecords.push({ id: '测试-勿用-12月发票' }); break;
+      case '部分已收':
+        bill.billStatus = 'PARTIAL';
+        rent.realAmount = bill.realAmount = money(900);
+        bill.debtAmount = money(2100);
+        bill.flowAllocations.push({ id: '测试-勿用-12月分摊' });
+        break;
+      case '逾期待收': bill.billStatus = 'OVERDUE'; break;
+    }
+    const { run, tx, parent } = fixture([bill], [{ generatedBillId: bill.id, startDate: start }]);
+    parent.contractStart = day('2026-11-01');
+    await expect(run(date)).rejects.toMatchObject({
+      status: 409, errorCode: 'CONFLICT', message: expect.stringContaining(`请财务复核账单 ${bill.billCode}`),
+    });
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+    expect(tx.room.updateMany).not.toHaveBeenCalled();
+    expect(tx.room.update).not.toHaveBeenCalled();
+  });
+
+  it('新租金为零也不能遗留严格未来的有票旧待收', async () => {
+    const current = oldBill();
+    const future = { ...oldBill([line('rent', 3000, later)], later), id: '测试-勿用-后期单', billCode: '测试-勿用-后期单号' };
+    future.invoiceRecords.push({ id: '测试-勿用-后期发票' });
+    const { run, tx } = fixture([current, future]);
+    await expect(run(exchangeDate, '0.00')).rejects.toMatchObject({
+      status: 409, errorCode: 'CONFLICT', message: expect.stringContaining(`请财务复核账单 ${future.billCode}`),
+    });
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['2026-11-01', 'CANCELLED', '0.00', '3000.00', ['3600.00', '3600.00']],
+    ['2026-11-16', 'PENDING', '3000.00', '3000.00', ['3600.00', '1920.00']],
+    ['2026-11-30', 'PENDING', '3000.00', '3000.00', ['3600.00', '240.00']],
+    ['2026-12-01', 'PENDING', '3000.00', '0.00', ['3600.00']],
+  ] as const)('%s 普通未收旧租按账期退出，新约分期金额不变', async (date, novemberStatus, novemberDebt, decemberDebt, amounts) => {
+    const november = oldBill([line('rent', 3000, day('2026-11-01'))]);
+    const december = { ...oldBill([line('rent', 3000, day('2026-12-01'))]), id: '测试-勿用-十二月单' };
+    const { run, tx } = fixture([november, december]);
+    await run(date);
+    expect([november.billStatus, toMoneyStr(november.debtAmount)]).toEqual([novemberStatus, novemberDebt]);
+    expect([december.billStatus, toMoneyStr(december.debtAmount)]).toEqual(['CANCELLED', decemberDebt]);
+    expect(tx.contractRentStage.create.mock.calls.map(([stage]) => stage.data.stageAmount)).toEqual(amounts);
+  });
+
+  it('缺历史分期的旧约，合同首日换房也不能重复收取后期已付房租', async () => {
+    const prepaid = oldBill([line('rent', 3000, later)], later);
+    prepaid.billStatus = 'SETTLED';
+    prepaid.realAmount = money(3000);
+    prepaid.debtAmount = money(0);
+    const { run, parent } = fixture([prepaid]);
+    parent.contractStart = same;
+    await expect(run()).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('更早已收旧租与同日已收独立押金不触发首日拒办', async () => {
+    const rent = oldBill([line('rent', 3000, earlier)], earlier);
+    const deposit = { ...oldBill([line('deposit', 80, same)], same), id: '测试-勿用-押金单' };
+    for (const b of [rent, deposit]) {
+      b.billStatus = 'SETTLED';
+      b.realAmount = b.receivableAmount;
+      b.debtAmount = money(0);
+      b.items[0].realAmount = b.realAmount;
+    }
+    const before = [balances(rent), balances(deposit)];
+    await fixture([rent, deposit], [{ generatedBillId: null, startDate: same }]).run();
+    expect([balances(rent), balances(deposit)]).toEqual(before);
+  });
+
+  it.each(['noUpdateMoney', 'forbidModifyReceivable'])('混单遵守企业禁改价策略 %s', async (key) => {
+    const bill = oldBill([line('rent', 3000, same), line('deposit', 80, null)]);
+    const { tx, run } = fixture([bill]);
+    tx.businessRuleConfig.findMany.mockResolvedValue([{ rulePayload: { [key]: true } }]);
+    const before = balances(bill);
+    await expect(run()).rejects.toMatchObject({ status: 409, message: expect.stringContaining(bill.billCode) });
+    expect(balances(bill)).toEqual(before);
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+  });
+
+  it('第二张单版本冲突：第一张回滚、合同与两房未更新', async () => {
+    const first = oldBill();
+    const second = { ...oldBill([line('rent', 3000, later)], later), id: '测试-勿用-账单二' };
+    const before = [balances(first), balances(second)];
+    const { run, tx } = fixture([first, second], [], second.id);
+    await expect(run()).rejects.toMatchObject({ status: 409, errorCode: 'VERSION_CONFLICT' });
+    expect([balances(first), balances(second)]).toEqual(before);
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.room.updateMany).not.toHaveBeenCalled();
+    expect(tx.room.update).not.toHaveBeenCalled();
+  });
+});

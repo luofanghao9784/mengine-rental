@@ -1,11 +1,11 @@
 import { buildDefaultCompanyCoreFieldConfig, buildDefaultPositionCorePermissions, CORE_BIZ_TYPES } from '@mengine/contracts';
-import { maskPersonName, type FieldRedactionActor } from '@mengine/domain-rules';
+import { maskPersonName, REDACTED_MONEY, type FieldRedactionActor } from '@mengine/domain-rules';
 import { describe, expect, it, vi } from 'vitest';
 import { DomainHttpException } from '../src/common/http-envelope';
 import {
   canViewFlowRemarkName,
   flowRemarkEditTemplate,
-  importedFlowRemark,
+  importedFlowRemark as importRemark,
   projectFlowRemark,
   redactFinanceBillName,
   type FinanceBillNameShape,
@@ -31,6 +31,31 @@ const bill = {
 } satisfies FinanceBillNameShape;
 const name = bill.counterpartyName;
 
+describe('流水备注导入的金额遮蔽', () => {
+  const original = '测试-勿用 1.【预存电费】-80.50';
+  const checkout = { remark: original, remarkTenantName: null, remarkTemplate: null };
+  const displayed = `测试-勿用 ${REDACTED_MONEY}.【预存电费】-${REDACTED_MONEY}`;
+
+  it('无金额权原样导回所见退房备注：不修改原备注', () => {
+    expect(importRemark(checkout, false, displayed, false)).toBeNull();
+    expect(importRemark(checkout, false, original, false)).toBeNull();
+  });
+
+  it('修改含金额占位的备注：无金额权报冲突，有金额权按原文导入', () => {
+    const edited = `${displayed} 已核对`;
+    expect(() => importRemark(checkout, false, edited, false)).toThrow('备注含脱敏金额');
+    expect(importRemark(checkout, false, edited, true)).toEqual({ remark: edited, remarkTemplate: null });
+    const plain = '测试-勿用 已核对';
+    expect(importRemark(checkout, false, plain, false)).toEqual({ remark: plain, remarkTemplate: null });
+  });
+
+  it.each([false, true])('姓名可见性 %s：无金额权原样导回姓名和金额的组合显示值不修改模板', (nameVisible) => {
+    const flow = { remark: `收取${name}80.50元`, remarkTenantName: name, remarkTemplate: '收取%n80.50元' };
+    const cell = `收取${nameVisible ? name : maskPersonName(name)}${REDACTED_MONEY}元`;
+    expect(importRemark(flow, nameVisible, cell, false)).toBeNull();
+  });
+});
+
 function actorWithNamePermissions(fieldFlag: boolean, coreGrant: boolean): FieldRedactionActor {
   const companyCoreConfig = buildDefaultCompanyCoreFieldConfig();
   const positionCorePerms = buildDefaultPositionCorePermissions(false);
@@ -45,6 +70,10 @@ function actorWithNamePermissions(fieldFlag: boolean, coreGrant: boolean): Field
 }
 
 describe('租客账单的姓名遮蔽', () => {
+  function importedFlowRemark(flow: FlowRemark, nameVisible: boolean, cell: string) {
+    return importRemark(flow, nameVisible, cell, true);
+  }
+
   it('房间业务类型对应的核心权限与姓名开关均通过时可见，超管仍可见', () => {
     expect(redactFinanceBillName(actorWithNamePermissions(false, true), tenant, bill)).toBe(maskPersonName(name));
     expect(redactFinanceBillName(actorWithNamePermissions(true, false), tenant, bill)).toBe(maskPersonName(name));

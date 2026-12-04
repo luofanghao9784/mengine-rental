@@ -4,7 +4,7 @@ import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus } from 'lucide-react';
-import { AUTH_CODES } from '@mengine/contracts';
+import { AUTH_CODES, type PriceUnit } from '@mengine/contracts';
 import { AppShell } from '@/components/app-shell';
 import { useWorkStores } from '@/lib/work-stores';
 import { useAuth } from '@/components/auth-provider';
@@ -52,6 +52,7 @@ interface ContractRow {
   contractStart: string;
   contractEnd: string;
   rentPrice: string | null;
+  priceUnit?: PriceUnit | null;
   depositMoney: string | null;
   salesmanName?: string | null;
   helperMemberId?: string | null;

@@ -2,11 +2,12 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import type { PriceUnit } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { QftFormDialog } from '@/components/qft/qft-form-dialog';
 import { ContractBillPreviewStep, type ContractBillPreviewResponse } from '@/components/contract-bill-preview-panel';
 import { MwSelect } from '@/components/mw-select';
-import { calculateEndDateByTerm } from '@/components/property/property-labels';
+import { calculateEndDateByTerm, PRICE_UNIT_LABELS } from '@/components/property/property-labels';
 import { apiRequest } from '@/lib/api';
 import { isMoneyRedacted, normalizeMoneyInput } from '@/lib/format';
 import { RenewalHintDialog, type RenewalHintData } from './renewal-hint-dialog';
@@ -17,6 +18,7 @@ export interface ContractRenewTarget {
   contractStart: string;
   contractEnd: string;
   rentPrice: string | null;
+  priceUnit?: PriceUnit | null;
   depositMoney: string | null;
   version: number;
   housingId?: string;
@@ -217,6 +219,7 @@ export function ContractRenewModal({
 
   if (!contract) return null;
 
+  const priceUnit = contract.priceUnit ?? 'PER_MONTH';
   const topUpDeposit = depositIncrease(contract.depositMoney ?? '', form.newDepositMoney);
   const topUpLabel = moneyHidden ? REDACTED_MONEY : topUpDeposit ?? '—';
 
@@ -240,6 +243,7 @@ export function ContractRenewModal({
     // 同时带全房通字段，让续约预览走新账单引擎（押金单列、首期应收日=新起租日）。
     return {
       rentType: 'TENANT_RECEIVABLE',
+      previewPurpose: 'RENEWAL',
       businessType: contract.businessType ?? 'WHOLE',
       housingId: contract.housingId,
       roomId: contract.roomId,
@@ -249,6 +253,7 @@ export function ContractRenewModal({
       leaseEndtime: form.newContractEnd,
       rentPrice: normalizeMoneyInput(form.newRentPrice),
       leasePrice: normalizeMoneyInput(form.newRentPrice),
+      priceUnit,
       depositMoney: depositDifference,
       paymentMethodCode: form.paymentMethodCode,
       paymentMethod: paymentMethodNumber,
@@ -263,6 +268,7 @@ export function ContractRenewModal({
   const buildRenewBody = () => ({
     newContractEnd: form.newContractEnd,
     newRentPrice: normalizeMoneyInput(form.newRentPrice),
+    priceUnit,
     newDepositMoney: normalizeMoneyInput(form.newDepositMoney),
     paymentMethodCode: form.paymentMethodCode,
     freeRentDays: Number(form.freeRentDays || 0),
@@ -527,7 +533,7 @@ export function ContractRenewModal({
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="text-[12px] font-medium text-[#526077]">出房价格（元/月）*</label>
+            <label className="text-[12px] font-medium text-[#526077]">出房价格（{PRICE_UNIT_LABELS[priceUnit]}）*</label>
             <input
               required
               disabled={moneyHidden}

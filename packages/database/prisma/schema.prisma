@@ -125,6 +125,16 @@ enum ContractNature {
   SUPPLEMENT
 }
 
+enum ContractTreatyCategory {
+  TWO_PARTY
+  THREE_PARTY
+}
+
+enum ContractTreatyKind {
+  LEASE
+  NON_LEASE
+}
+
 enum ContractSignStatus {
   PENDING_SIGN
   SIGNING_IN_PROGRESS
@@ -1443,6 +1453,8 @@ model ContractTreaty {
   businessType         BusinessType       @map("business_type")
   contractType         ContractType       @map("contract_type")
   contractNature       ContractNature     @default(NEW_SIGN) @map("contract_nature")
+  contractCategory     ContractTreatyCategory? @map("contract_category")
+  contractKind         ContractTreatyKind?     @map("contract_kind")
   storeId              String             @map("store_id") @db.Uuid
   housingId            String             @map("housing_id") @db.Uuid
   roomId               String?            @map("room_id") @db.Uuid
