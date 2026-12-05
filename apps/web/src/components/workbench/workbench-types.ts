@@ -1,3 +1,12 @@
+import type { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
+
+interface MonthForecast {
+  month: string;
+  label: string;
+  byTradeDate: number | typeof REDACTED_MONEY;
+  byValidDate: number | typeof REDACTED_MONEY;
+}
+
 export interface MonthlyPerfPoint {
   month: string;
   label: string;
@@ -196,8 +205,8 @@ export interface WorkbenchOverviewData {
     overdueLandlordAging: AgingBucketData;
     future4DaysRecv: { total: string; days: Array<{ label: string; date: string; amount: string }> };
     future4DaysPay: { total: string; days: Array<{ label: string; date: string; amount: string }> };
-    future4MonthsRecv: Array<{ month: string; label: string; byTradeDate: number; byValidDate: number }>;
-    future4MonthsPay: Array<{ month: string; label: string; byTradeDate: number; byValidDate: number }>;
+    future4MonthsRecv: MonthForecast[];
+    future4MonthsPay: MonthForecast[];
     depositStats: { tenantDepositHeld: string; landlordDepositPaid: string; earnestTotal: string; earnestBillCount: number };
     flowStats: { totalCount: number; incomeAmount: string; payoutAmount: string; netFlowAmount: string };
     profitStats: { totalIncome: string; totalExpense: string; netProfit: string };
