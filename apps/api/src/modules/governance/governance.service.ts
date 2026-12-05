@@ -20,12 +20,12 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { lockBillBalance, updateBillBalance } from '../finance/bill-balance';
 import { getCouponRentBalance } from '../finance/bill-item-balance';
 import {
-  loadFinanceBillAlertTitles,
   loadFinanceRedactionActor,
   resolveTenantNameVisible,
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
-import { assertContractAllowsFinance, contractAuditSelect } from '../finance/finance.service';
+import { projectFinanceAuditAlerts } from '../finance/finance-flow-alert-projection';
+import { assertContractAllowsFinance, contractAuditSelect, FinanceService } from '../finance/finance.service';
 import { lockRoomDeliveryAssets } from '../property/room-delivery-assets';
 import {
   applyEarnestRefundAccountingInTx,
@@ -126,7 +126,7 @@ const DEFAULT_SMS_TEMPLATES: SmsTemplateItem[] = [
 
 @Injectable()
 export class GovernanceService {
-  constructor(private readonly prisma: TenantPrismaService) {}
+  constructor(private readonly prisma: TenantPrismaService, private readonly finance: FinanceService) {}
 
   private async loadVisibleCheckoutContractIds(
     tx: Prisma.TransactionClient,
@@ -1130,18 +1130,7 @@ export class GovernanceService {
         where,
         orderBy: [{ isAcknowledged: 'asc' }, { createdAt: 'desc' }],
       });
-      const titles = await loadFinanceBillAlertTitles(tx, tenant, items);
-      return items.map((al) => ({
-        id: al.id,
-        alertType: al.alertType,
-        severity: al.severity,
-        entityType: al.entityType,
-        entityId: al.entityId,
-        summaryText: titles.get(al.id) ?? al.summaryText,
-        amountInvolved: al.amountInvolved ? toMoneyStr(al.amountInvolved) : null,
-        isAcknowledged: al.isAcknowledged,
-        createdAt: al.createdAt.toISOString(),
-      }));
+      return projectFinanceAuditAlerts(tx, tenant, items, this.finance);
     });
   }
 
@@ -1159,18 +1148,8 @@ export class GovernanceService {
           acknowledgedAt: new Date(),
         },
       });
-      const titles = await loadFinanceBillAlertTitles(tx, tenant, [updated]);
-      return {
-        id: updated.id,
-        alertType: updated.alertType,
-        severity: updated.severity,
-        entityType: updated.entityType,
-        entityId: updated.entityId,
-        summaryText: titles.get(updated.id) ?? updated.summaryText,
-        amountInvolved: updated.amountInvolved ? toMoneyStr(updated.amountInvolved) : null,
-        isAcknowledged: updated.isAcknowledged,
-        createdAt: updated.createdAt.toISOString(),
-      };
+      const [alert] = await projectFinanceAuditAlerts(tx, tenant, [updated], this.finance);
+      return alert;
     });
   }
 
