@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { ERROR_CODES, type WorkContextDto } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, type WorkContextDto } from '@mengine/contracts';
 import { Prisma, type EntrustPayoutOrder } from '@mengine/database';
 import { redactMoney, redactSettlementCommentNumbers, toDecimal, toMoneyStr, REDACTED_MONEY } from '@mengine/domain-rules';
 import {
@@ -17,7 +17,7 @@ import { isUnrestrictedScope, resolveAllowedStoreIds, workStoreWhere } from '../
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { overdueBillWhere } from './bill-balance';
 import { FinanceService, type FinanceFlowListFilters } from './finance.service';
-import { stageFlowBatchSize, stageRemarkBillsByFlow, visibleStageFlowIds } from './landlord-stage-receipt';
+import { stageFlowBatchSize, stageReceiptsByFlow, stageRemarkBillsByFlow, visibleStageFlowIds } from './landlord-stage-receipt';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
 import {
@@ -704,6 +704,44 @@ export class FinanceExcelService {
         };
       }
 
+      const candidates = flows.filter(f => f.tradeDirection === 'PAYABLE' && f.natureCode === 'NORMAL' &&
+        !f.isReversed && !f.reversedFromFlowId && !f.allocations.length);
+      const stageAmounts = new Map<string, number | string>();
+      const canViewBill = tenant.isSuperManager ||
+        (Array.isArray(tenant.authCodes) && tenant.authCodes.includes(AUTH_CODES.FINANCE_BILL_VIEW));
+      for (let start = 0; start < candidates.length; start += stageFlowBatchSize) {
+        const batch = candidates.slice(start, start + stageFlowBatchSize);
+        const receipts = await stageReceiptsByFlow(tx, tenant.companyId, batch.map(f => f.id));
+        // 只有无专用记录的流可回退到交易额；坏证、重证、失效或越界的原单一律遮票面。
+        const recorded = batch.filter(f => receipts.has(f.id));
+        for (const f of recorded) stageAmounts.set(f.id, REDACTED_MONEY);
+        if (!canViewBill || !recorded.length) continue;
+
+        const visible = await visibleStageFlowIds(tx, tenant, recorded.map(f => f.id));
+        const authorized = recorded.flatMap(f => {
+          const receipt = receipts.get(f.id);
+          return receipt && visible.has(f.id) && this.financeService.resolveFinanceFlowAmountVisible(actor, f)
+            ? [{ flow: f, billId: receipt.billId }] : [];
+        });
+        if (!authorized.length) continue;
+        // 单 ID 唯一，已核验的同一原单只能对应一个店；续付只需读取一次票面。
+        const billStores = new Map(authorized.map(({ flow, billId }) => [billId, flow.storeId]));
+        const bills = await tx.financeBill.findMany({
+          where: { companyId: tenant.companyId, AND: [buildFinanceBillScopeWhere(tenant)],
+            OR: Array.from(billStores, ([id, storeId]) => ({ id, storeId })) },
+          select: { id: true, storeId: true, receivableAmount: true, sourceType: true, tradeDirection: true,
+            billTerm: true, salesmanMemberId: true, butlerMemberId: true,
+            housing: flowRemarkBillSelect.housing, items: flowRemarkBillSelect.items },
+        });
+        const byId = new Map(bills.map(bill => [bill.id, bill]));
+        for (const { flow, billId } of authorized) {
+          const bill = byId.get(billId);
+          if (bill && bill.storeId === flow.storeId) {
+            stageAmounts.set(flow.id, flowMoneyCell(bill.receivableAmount, resolveFinanceBillAmountVisible(actor, tenant, bill)));
+          }
+        }
+      }
+
       const rows: Array<Array<string | number>> = flows.map((f) => {
         const amountVisible = this.financeService.resolveFinanceFlowAmountVisible(actor, f);
         const isRecv = f.tradeDirection === 'RECEIVABLE';
@@ -740,7 +778,7 @@ export class FinanceExcelService {
           f.auditor?.displayName || f.cashier?.displayName || '',
           isRecv ? '收入' : '支出',
           flowMoneyCell(f.lateAmount, amountVisible),
-          flowMoneyCell(firstBill?.receivableAmount ?? f.tradeAmount, amountVisible),
+          stageAmounts.get(f.id) ?? flowMoneyCell(firstBill?.receivableAmount ?? f.tradeAmount, amountVisible),
           isRecv ? tradeAmt : '',
           !isRecv ? tradeAmt : '',
           PAYMENT_METHOD_ZH[f.paymentMethodCode] || f.paymentMethodCode,
@@ -758,7 +796,7 @@ export class FinanceExcelService {
         filename: `流水账汇总列表_${stamp}.xlsx`,
         buffer: buildQftExcelBuffer(QFT_FLOWS_SUMMARY_HEADERS, rows, '第1页'),
       };
-    }, query.keyword ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   async exportArrearsExcel(tenant: TenantContext, counterpartyType?: string): Promise<{ filename: string; buffer: Buffer }> {
