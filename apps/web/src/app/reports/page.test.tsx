@@ -22,23 +22,37 @@ vi.mock('@/components/auth-provider', () => ({
   useAuth: () => ({ profile: { companyId: '测试-勿用 报表企业' } }),
 }));
 
-const labels = ['应收合计', '已收核销', '待收净欠', '应付合计', '已付实出', '待付净额'];
-const receivable = ['90.00', '30.00', '60.00'];
-const payable = ['83.00', '21.00', '62.00'];
-const masked = Array<string>(3).fill(REDACTED_MONEY);
-const empty = ['0.00', '0.00', '0.00'];
+type Amounts = readonly [total: string, settled: string, debt: string];
+
+const receivable: Amounts = ['90.00', '30.00', '60.00'];
+const payable: Amounts = ['83.00', '21.00', '62.00'];
+const masked: Amounts = [REDACTED_MONEY, REDACTED_MONEY, REDACTED_MONEY];
+const empty: Amounts = ['0.00', '0.00', '0.00'];
 
 it.each([
-  ['结转及代付可见', receivable, empty, '5158.40', '41.60'],
-  ['结转可见、代付遮蔽', receivable, empty, REDACTED_MONEY, REDACTED_MONEY],
-  ['结转可见、代付空集', receivable, empty, '0.00', '0.00'],
+  ['5158.40', '41.60'],
+  [REDACTED_MONEY, REDACTED_MONEY],
+  ['0.00', '0.00'],
+])('结转后账款与代付在页面和 CSV 中一致：%s／%s', async (net, fee) => {
+  await assertFinanceReport(receivable, empty, net, fee);
+});
+
+it.each([
   ['双侧可见', receivable, payable, '5158.40', '41.60'],
   ['双侧遮蔽', masked, masked, REDACTED_MONEY, REDACTED_MONEY],
   ['仅应收遮蔽', masked, payable, '0.00', '0.00'],
   ['仅应付遮蔽', receivable, masked, '0.00', '0.00'],
   ['双侧空集', empty, empty, '0.00', '0.00'],
-])('财务报表页面及实际 CSV：%s', async (_, [recTotal, recSettled, recDebt], [payTotal, paySettled, payDebt], net, fee) => {
-  const values = [recTotal, recSettled, recDebt, payTotal, paySettled, payDebt];
+])('六项账款在页面和 CSV 中一致：%s', async (_, incoming, outgoing, net, fee) => {
+  await assertFinanceReport(incoming, outgoing, net, fee);
+});
+
+async function assertFinanceReport(
+  [recTotal, recSettled, recDebt]: Amounts,
+  [payTotal, paySettled, payDebt]: Amounts,
+  net: string,
+  fee: string,
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
   queryClient.setQueryData(['reports-summary', '测试-勿用 报表企业', '', '', '', '', ''], {
     financeSummary: {
@@ -60,19 +74,25 @@ it.each([
     await act(async () => {
       root.render(<QueryClientProvider client={queryClient}><ReportsPage /></QueryClientProvider>);
     });
-    labels.forEach((label, index) => {
-      const value = values[index];
-      expect(host.textContent).toContain(`${label}${value === REDACTED_MONEY ? value : `¥${value}`}`);
-    });
-    expect(host.textContent).toContain('有效非红冲流水1 笔');
-    expect(host.textContent).toContain(`代付到账净额¥${net}`);
-    expect(host.textContent).toContain(`累计平台/通道手续费¥${fee}`);
+    const visibleValue = (label: string) => Array.from(host.querySelectorAll('span'))
+      .find((span) => span.textContent === label)?.nextElementSibling?.textContent;
+    const display = (amount: string) => amount === REDACTED_MONEY ? REDACTED_MONEY : `¥${amount}`;
+    expect(['应收合计', '已收核销', '待收净欠'].map(visibleValue))
+      .toEqual([recTotal, recSettled, recDebt].map(display));
+    expect(['应付合计', '已付实出', '待付净额'].map(visibleValue))
+      .toEqual([payTotal, paySettled, payDebt].map(display));
+    expect(visibleValue('有效非红冲流水')).toBe('1 笔');
+    expect(visibleValue('代付到账净额')).toBe(`¥${net}`);
+    expect(visibleValue('累计平台/通道手续费')).toBe(`¥${fee}`);
     const exportButton = Array.from(host.querySelectorAll('button'))
-      .find((button) => button.textContent?.trim() === '导出当前报表 CSV')!;
+      .find((button) => button.textContent?.trim() === '导出当前报表 CSV');
+    if (!exportButton) throw new Error('缺少导出当前报表 CSV 按钮');
     await act(async () => exportButton.click());
     expect(download).toHaveBeenCalledTimes(1);
     expect(createObjectURL).toHaveBeenCalledTimes(1);
-    const [csv] = createObjectURL.mock.calls[0]!;
+    const [csv] = createObjectURL.mock.calls[0] ?? [];
+    if (!csv) throw new Error('导出未生成 CSV 文件');
+    expect(csv.type).toBe('text/csv;charset=utf-8;');
     const text = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));
@@ -80,7 +100,8 @@ it.each([
       reader.readAsText(csv);
     });
     expect(text.split('\r\n')).toEqual([
-      '指标项,金额/数量', ...labels.map((label, index) => `${label},${values[index]}`),
+      '指标项,金额/数量', `应收合计,${recTotal}`, `已收核销,${recSettled}`, `待收净欠,${recDebt}`,
+      `应付合计,${payTotal}`, `已付实出,${paySettled}`, `待付净额,${payDebt}`,
       '有效非红冲流水笔数,1', `代付到账净额,${net}`, `累计通道手续费,${fee}`,
     ]);
   } finally {
@@ -90,4 +111,4 @@ it.each([
     download.mockRestore();
     vi.unstubAllGlobals();
   }
-});
+}
