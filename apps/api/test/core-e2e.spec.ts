@@ -2122,29 +2122,42 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
     expect(Array.isArray(hsGetBefore.json.data.positions)).toBe(true);
     const firstPosId = (hsGetBefore.json.data.positions as Array<{ id: string }>)[0]?.id;
 
-    const hsSave = await req('PUT', '/api/v1/workbench/home-settings', {
-      token: adminAlphaToken,
-      body: {
-        financeReminderEnabled: true,
-        financeReminderPositionIds: firstPosId ? [firstPosId] : [],
-        vacancyReminderEnabled: true,
-        vacancyReminderPositionIds: [],
-        lockScreenEnabled: false,
-        lockScreenCountdownSec: 900,
-        forceTodoPopupEnabled: false,
-        bossDataScope: 'ALL',
-        financeDataScope: 'VISIBLE_ROOMS',
-        salesStatsModes: ['BY_BUTLER', 'SELF_OUT'],
-        salesSeeAllExpiring: true,
-      },
-    });
-    expect(hsSave.status).toBe(200);
+    try {
+      const hsSave = await req('PUT', '/api/v1/workbench/home-settings', {
+        token: adminAlphaToken,
+        body: {
+          financeReminderEnabled: true,
+          financeReminderPositionIds: firstPosId ? [firstPosId] : [],
+          vacancyReminderEnabled: true,
+          vacancyReminderPositionIds: [],
+          lockScreenEnabled: false,
+          lockScreenCountdownSec: 900,
+          forceTodoPopupEnabled: false,
+          bossDataScope: 'ALL',
+          financeDataScope: 'VISIBLE_ROOMS',
+          salesStatsModes: ['BY_BUTLER', 'SELF_OUT'],
+          salesSeeAllExpiring: true,
+        },
+      });
+      expect(hsSave.status).toBe(200);
 
-    const hsGetAfter = await req('GET', '/api/v1/workbench/home-settings', { token: adminAlphaToken });
-    expect(hsGetAfter.status).toBe(200);
-    expect(hsGetAfter.json.data.settings.financeReminderEnabled).toBe(true);
-    expect(hsGetAfter.json.data.settings.lockScreenCountdownSec).toBe(900);
-    expect(hsGetAfter.json.data.settings.financeDataScope).toBe('VISIBLE_ROOMS');
+      const hsGetAfter = await req('GET', '/api/v1/workbench/home-settings', { token: adminAlphaToken });
+      expect(hsGetAfter.status).toBe(200);
+      expect(hsGetAfter.json.data.settings.financeReminderEnabled).toBe(true);
+      expect(hsGetAfter.json.data.settings.lockScreenCountdownSec).toBe(900);
+      expect(hsGetAfter.json.data.settings.financeDataScope).toBe('VISIBLE_ROOMS');
+    } finally {
+      // 在切换企业前还原；未保存过时，GET 返回的快照就是完整产品默认值。
+      const hsRestore = await req('PUT', '/api/v1/workbench/home-settings', {
+        token: adminAlphaToken,
+        body: hsGetBefore.json.data.settings,
+      });
+      expect(hsRestore.status, '还原工作台首页设置失败').toBe(200);
+
+      const hsGetRestored = await req('GET', '/api/v1/workbench/home-settings', { token: adminAlphaToken });
+      expect(hsGetRestored.status).toBe(200);
+      expect(hsGetRestored.json.data.settings).toStrictEqual(hsGetBefore.json.data.settings);
+    }
 
     // 4. System Announcements CRUD + Cross-tenant RLS isolation
     const annCreate = await req('POST', '/api/v1/workbench/announcements', {

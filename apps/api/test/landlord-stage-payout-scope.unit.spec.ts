@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { maskBankAccount } from '@mengine/domain-rules';
+import { maskBankAccount, REDACTED_MONEY as hidden } from '@mengine/domain-rules';
 import { describe, expect, it, vi } from 'vitest';
 import * as XLSX from 'xlsx';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
@@ -9,11 +9,18 @@ import type { TenantContext } from '../src/common/tenant.context';
 import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceExcelService } from '../src/modules/finance/finance-excel.service';
+import { OperationsService } from '../src/modules/operations/operations.service';
 
 const prefix = '测试-勿用-';
 const remark = `${prefix}已付20.00元`;
 const money = (n: number) => new Prisma.Decimal(n);
 const amounts = { shouldAmount: '20.00', platformFee: '0.00', channelFee: '0.00', finalNetAmount: '20.00' };
+const hiddenFour = { shouldAmount: hidden, platformFee: hidden, channelFee: hidden, finalNetAmount: hidden };
+const hiddenRow = { ...hiddenFour, payableAmount: hidden, actualAmount: hidden, serviceFee: hidden, billAmount: hidden, payeeServiceFee: hidden };
+const allTotals = (totalCount: number, value: string) => ({
+  totalCount, totalShouldAmount: value, totalPlatformFee: value, totalChannelFee: value, totalFinalNetAmount: value,
+  totalBillAmount: value, totalPayableAmount: value, totalPayeeServiceFee: value, totalServiceFee: value, totalActualAmount: value,
+});
 const account = '0000000000000000';
 // 按传入的查询逐层过滤，尤其区分「查备注原单」与「按当前范围查原单」。
 function matches(row: unknown, where: unknown): boolean {
@@ -29,6 +36,8 @@ function matches(row: unknown, where: unknown): boolean {
     if ('not' in value) return field !== value.not;
     if ('contains' in value) return typeof field === 'string' && field.includes(value.contains);
     if ('gt' in value) return field instanceof Prisma.Decimal && field.gt(value.gt);
+    if ('gte' in value || 'lte' in value) return field instanceof Date &&
+      (!value.gte || field >= value.gte) && (!value.lte || field <= value.lte);
     if ('some' in value || 'none' in value) return Array.isArray(field) &&
       (!value.some || field.some(r => matches(r, value.some))) && (!value.none || !field.some(r => matches(r, value.none)));
     if ('is' in value) return matches(field, value.is);
@@ -43,7 +52,7 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
   const tenant: TenantContext = {
     companyId, storeId, cityId, memberId, groupId, userId: randomUUID(), sessionId: randomUUID(), requestId: randomUUID(),
     positionId: randomUUID(), displayName: `${prefix}经办`, phoneMasked: '', dataRange: range, isSuperManager: false,
-    authCodes: ['finance:flow:view', 'finance:payout:manage'],
+    authCodes: ['finance:bill:view', 'finance:flow:view', 'finance:payout:manage'],
     fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: true },
     visibleRangePolicy: { ...DEFAULT_VISIBLE_RANGE, primaryScopeMode: range === 'STORE' ? 'SELF_RELATED' : 'ALL' },
     primaryVisibleStoreIds: [storeId, otherStore], workContextOptions: {
@@ -85,10 +94,11 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
     orders.filter(o => o.companyId === tenant.companyId && matches(o, where ?? {}));
   const rows = (where?: Prisma.FinanceFlowRecordWhereInput) =>
     payments.map(p => p.flow).filter(f => f.companyId === tenant.companyId && matches(f, where ?? {}));
+  const corePermissions = buildDefaultPositionCorePermissions(true);
   const tx = {
     $queryRaw: async (sql: Prisma.Sql) => rows().filter(f => sql.values.includes(f.companyId) && sql.values.includes(f.storeId))
       .map(f => ({ id: f.id, at: f.transactionAt.toISOString() })),
-    positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
+    positionRole: { findFirst: async () => ({ corePermissions }) },
     businessRuleConfig: { findFirst: async () => null },
     financeBill: { findMany: vi.fn(async ({ where }: Prisma.FinanceBillFindManyArgs) => payments.map(p => p.bill).filter(r => matches(r, where))) },
     financialAuditLog: { findMany: vi.fn(async ({ where }: Prisma.FinancialAuditLogFindManyArgs) => logs.filter(r => matches(r, where))), create: vi.fn() },
@@ -122,7 +132,7 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
     financeFlowId: p.flow.id, storeId: store, walletId: randomUUID(), publicTag: 'PRIVATE_PERSON', ...amounts,
     payeeName: `${prefix}收款人`, bankAccountNo: account, bankName: `${prefix}银行`,
   });
-  return { a, b, other, otherStore, orders, order, payments, logs, tenant, tx, service, excel, submit, withTenant };
+  return { a, b, other, otherStore, orders, order, payments, logs, tenant, tx, service, excel, submit, withTenant, corePermissions };
 }
 
 describe('无库：无明细房东分期代付范围', () => {
@@ -143,8 +153,25 @@ describe('无库：无明细房东分期代付范围', () => {
     expect(list.items[0]).toMatchObject({ ...amounts, bankAccountMasked: maskBankAccount(account), billAmount: '20.00',
       payableAmount: '20.00', actualAmount: '20.00', serviceFee: '0.00' });
     if (broad) expect(f.tx.financialAuditLog.findMany).not.toHaveBeenCalled();
+    f.tenant.fieldMaskingConfig.viewHouseJoePrice = false;
+    const masked = await f.service.listPayouts(f.tenant, {});
+    expect(masked.items.map(o => o.id)).toEqual(list.items.map(o => o.id));
+    for (const row of masked.items) expect(row).toMatchObject(hiddenRow);
     f.tenant.workContextOptions!.context.currentWorkStoreId = f.otherStore;
     expect(await f.service.listPayouts(f.tenant, {})).toEqual({ items: [], total: 0 });
+  });
+  it('有效核心权缺失：首次和同键重放按本次读取人返回；写库和审计仍为真值', async () => {
+    const f = setup(), key = randomUUID();
+    f.corePermissions.WHOLE.landlordFields.purchasePrice = false;
+    const created = await f.submit(f.a, key);
+    expect(created).toMatchObject({ ...hiddenFour, orderStatus: 'QUEUED' });
+    expect(f.orders.find(o => o.id === created.id)).toMatchObject(amounts);
+    expect(f.tx.financialAuditLog.create.mock.calls[0][0].data).toMatchObject({ deltaAmount: '20.00', afterState: amounts });
+    f.corePermissions.WHOLE.landlordFields.purchasePrice = true;
+    expect(await f.submit(f.a, key)).toMatchObject({ ...amounts, id: created.id });
+    f.tenant.fieldMaskingConfig.viewHouseJoePrice = false;
+    expect(await f.submit(f.a, key)).toMatchObject({ ...hiddenFour, id: created.id });
+    expect(f.tx.financialAuditLog.create).toHaveBeenCalledTimes(1);
   });
   it('导出的实际 XLSX 只有同事预建的可见单，四段为数值', async () => {
     const f = setup();
@@ -152,6 +179,11 @@ describe('无库：无明细房东分期代付范围', () => {
     expect(XLSX.utils.sheet_to_json(XLSX.read(buffer).Sheets['第1页'])).toMatchObject([{
       代付单号: f.orders[0].orderNo, 应代付金额: 20, 平台服务费: 0, 渠道手续费: 0, 最终实付净额: 20,
       收款账号: maskBankAccount(account),
+    }]);
+    f.tenant.fieldMaskingConfig.viewHouseJoePrice = false;
+    const masked = await f.excel.exportPayoutsExcel(f.tenant);
+    expect(XLSX.utils.sheet_to_json(XLSX.read(masked.buffer).Sheets['第1页'])).toMatchObject([{
+      代付单号: f.orders[0].orderNo, 应代付金额: hidden, 平台服务费: hidden, 渠道手续费: hidden, 最终实付净额: hidden,
     }]);
   });
   it.each(['SUCCESS', 'QUEUED', 'BANK_RETURNED_FAILED'])('%s：两种汇总不计他组', async status => {
@@ -164,6 +196,8 @@ describe('无库：无明细房东分期代付范围', () => {
         totalFinalNetAmount: value, totalBillAmount: value, totalPayableAmount: value, totalPayeeServiceFee: '0.00',
         totalServiceFee: '0.00', totalActualAmount: value,
       });
+      const limited = { ...f.tenant, fieldMaskingConfig: {} };
+      expect(await f.service.getPayoutSummary(limited, undefined, successOnly)).toEqual(allTotals(count, count ? hidden : '0.00'));
     }
   });
   it('重放按旧单自己的范围，不能借同店另一笔流取回订单', async () => {
@@ -262,5 +296,119 @@ describe('无库：无明细房东分期代付范围', () => {
     expect(await f.service.listPayouts(f.tenant, {})).toEqual({ total: 0, items: [] });
     expect(await f.service.getPayoutSummary(f.tenant)).toMatchObject({ totalCount: 0, totalActualAmount: '0.00' });
     expect(f.tx.financialAuditLog.create).not.toHaveBeenCalled();
+  });
+});
+
+const paymentAmounts = { shouldAmount: '30.00', platformFee: '1.20', channelFee: '0.80', finalNetAmount: '28.00' };
+const paymentTotal = { totalCount: 1, totalShouldAmount: '30.00', totalPlatformFee: '1.20', totalChannelFee: '0.80',
+  totalFinalNetAmount: '28.00', totalPayableAmount: '28.00', totalActualAmount: '30.00', totalServiceFee: '2.00',
+  totalBillAmount: '28.35', totalPayeeServiceFee: '0.35' };
+
+describe('既有代付订单按金额来源判权', () => {
+  it.each(['0.35', '0.00'])('同单仅撤流水查看码，原流手续费 %s 及依赖项遮蔽', async fee => {
+    const f = setup();
+    f.a.flow.auditorMemberId = f.tenant.memberId;
+    f.a.flow.payeeServiceFee = new Prisma.Decimal(fee);
+    Object.assign(f.orders[0], paymentAmounts, { orderStatus: 'SUCCESS' });
+    for (const flowView of [true, false]) {
+      if (!flowView) f.tenant.authCodes = f.tenant.authCodes.filter(code => code !== 'finance:flow:view');
+      const bill = fee === '0.35' ? '28.35' : '28.00';
+      const { items, total } = await f.service.listPayouts(f.tenant, {});
+      expect(total).toBe(1);
+      expect(items).toMatchObject([{ ...paymentAmounts, id: f.orders[0].id, payableAmount: '28.00', serviceFee: '2.00',
+        actualAmount: '30.00', payeeServiceFee: flowView ? fee : hidden, billAmount: flowView ? bill : hidden }]);
+      for (const only of [true, false]) expect(await f.service.getPayoutSummary(f.tenant, undefined, only)).toEqual({
+        ...paymentTotal, totalBillAmount: flowView ? bill : hidden, totalPayeeServiceFee: flowView ? fee : hidden,
+      });
+    }
+  });
+
+  it('迁店或冲正后仅靠分期凭据不授行，独立审级关系保留原店历史单及其金额权限', async () => {
+    const f = setup(), order = f.orders[0];
+    order.orderStatus = 'SUCCESS';
+    f.a.bill.storeId = f.otherStore;
+    f.a.bill.housing.storeId = f.otherStore;
+    expect(await f.service.listPayouts(f.tenant, {})).toEqual({ total: 0, items: [] });
+    f.a.flow.auditorMemberId = f.tenant.memberId;
+    f.a.flow.isReversed = true;
+    f.tenant.fieldMaskingConfig = {};
+    expect((await f.service.listPayouts(f.tenant, {})).items).toMatchObject([{ id: order.id, ...hiddenRow }]);
+    expect(await f.submit(f.a, order.idempotencyKey)).toMatchObject({ id: order.id, ...hiddenFour });
+    expect(await f.service.getPayoutSummary(f.tenant, undefined, true)).toEqual(allTotals(1, hidden));
+    f.tenant.workContextOptions!.context.currentWorkStoreId = f.otherStore;
+    expect(await f.service.listPayouts(f.tenant, {})).toEqual({ total: 0, items: [] });
+    expect(await f.service.getPayoutSummary(f.tenant)).toEqual(allTotals(0, '0.00'));
+  });
+
+  it('超管不受岗位操作码及字段开关限制', async () => {
+    const f = setup();
+    f.tenant.isSuperManager = true;
+    f.tenant.authCodes = [];
+    f.tenant.fieldMaskingConfig = {};
+    const { items, total } = await f.service.listPayouts(f.tenant, {});
+    expect(total).toBe(2);
+    for (const row of items) expect(row).toMatchObject({ ...amounts, payableAmount: '20.00', actualAmount: '20.00',
+      serviceFee: '0.00', payeeServiceFee: '0.00', billAmount: '20.00' });
+  });
+
+  it.each(['同批', '跨批收入在后', '跨批收入在前'])('%s：原流方向不同，九项合计逐项保留隐藏贡献', async mode => {
+    const f = setup();
+    for (const p of [f.a, f.b]) p.flow.auditorMemberId = f.tenant.memberId;
+    f.a.flow.payeeServiceFee = money(0.35);
+    f.b.flow.tradeDirection = 'RECEIVABLE';
+    const first = f.orders[0];
+    if (mode !== '同批') for (let i = 0; i < 198; i++) f.orders.push(f.order(f.other));
+    const last = f.order(f.b);
+    f.orders.push(last);
+    if (mode === '跨批收入在前') [first.id, last.id] = [last.id, first.id];
+    for (const o of f.orders) o.orderStatus = 'SUCCESS';
+    Object.assign(first, paymentAmounts);
+    const incomeAmounts = { shouldAmount: '40.00', platformFee: '2.40', channelFee: '0.60', finalNetAmount: '37.00' };
+    Object.assign(last, incomeAmounts);
+    const { items, total } = await f.service.listPayouts(f.tenant, {});
+    expect(total).toBe(2);
+    expect(items.find(o => o.id === first.id)).toMatchObject({ ...paymentAmounts, payableAmount: '28.00', actualAmount: '30.00',
+      serviceFee: '2.00', billAmount: '28.35', payeeServiceFee: '0.35' });
+    expect(items.find(o => o.id === last.id)).toMatchObject({ ...incomeAmounts, payableAmount: '37.00', actualAmount: '40.00',
+      serviceFee: '3.00', billAmount: hidden, payeeServiceFee: hidden });
+    expect(f.tx.entrustPayoutOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      include: expect.objectContaining({ financeFlow: { select: expect.objectContaining({ tradeDirection: true }) } }),
+    }));
+    const both = { totalCount: 2, totalShouldAmount: '70.00', totalPlatformFee: '3.60', totalChannelFee: '1.40',
+      totalFinalNetAmount: '65.00', totalPayableAmount: '65.00', totalActualAmount: '70.00', totalServiceFee: '5.00',
+      totalBillAmount: hidden, totalPayeeServiceFee: hidden };
+    for (const status of ['SUCCESS', 'QUEUED']) {
+      last.orderStatus = status;
+      expect(await f.service.getPayoutSummary(f.tenant)).toEqual(both);
+      expect(await f.service.getPayoutSummary(f.tenant, undefined, true)).toEqual(status === 'SUCCESS' ? both : paymentTotal);
+    }
+    expect(f.tx.entrustPayoutOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      select: expect.objectContaining({ financeFlow: { select: expect.objectContaining({ tradeDirection: true }) } }),
+    }));
+  });
+
+  it('财务报表：同一成功单的净额与两费按权贡献；期外、店外、范围外、非成功不计', async () => {
+    const f = setup();
+    f.a.flow.allocations.push({ bill: f.a.bill });
+    const [order, outsideGroup] = f.orders;
+    const date = new Date('2032-02-01T00:00:00Z');
+    Object.assign(order, { orderStatus: 'SUCCESS', finalNetAmount: '5158.40', platformFee: '26.00', channelFee: '15.60' });
+    outsideGroup.orderStatus = 'SUCCESS';
+    f.orders.push({ ...f.order(f.a), orderStatus: 'SUCCESS', createdAt: date },
+      { ...f.order(f.a), orderStatus: 'SUCCESS', storeId: f.otherStore }, f.order(f.a));
+    const empty = { findMany: () => [] };
+    const tx = { ...f.tx, storeFront: empty, room: empty, contractTreaty: empty, companyMember: empty };
+    const reports = new OperationsService({ withTenant: (_: string, read: (t: typeof tx) => unknown) => read(tx) } as unknown as TenantPrismaService);
+    const report = async (tenant: TenantContext, day = '2032-01-01') =>
+      (await reports.getReportsSummary(tenant, { storeId: tenant.storeId, startDate: day, endDate: day })).financeSummary;
+    const full = await report(f.tenant);
+    expect(full).toMatchObject({ payoutSuccessNetTotal: '5158.40', payoutFeeTotal: '41.60' });
+    for (const limited of [{ ...f.tenant, fieldMaskingConfig: {} },
+      { ...f.tenant, authCodes: ['finance:flow:view', 'finance:bill:view'] }]) {
+      expect(await report(limited)).toEqual({ ...full, payoutSuccessNetTotal: hidden, payoutFeeTotal: hidden });
+      expect(await report(limited, '2032-01-02')).toMatchObject({ payoutSuccessNetTotal: '0.00', payoutFeeTotal: '0.00' });
+    }
+    Object.assign(order, { platformFee: '0.00', channelFee: '0.00' });
+    expect(await report({ ...f.tenant, fieldMaskingConfig: {} })).toMatchObject({ payoutSuccessNetTotal: hidden, payoutFeeTotal: hidden });
   });
 });
