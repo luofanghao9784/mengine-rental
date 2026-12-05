@@ -16,7 +16,7 @@ import type { TenantContext } from '../../common/tenant.context';
 import { isUnrestrictedScope, resolveAllowedStoreIds, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { overdueBillWhere } from './bill-balance';
-import { FinanceService, type FinanceFlowListFilters } from './finance.service';
+import { FinanceService, resolvePayoutAmountVisible, type FinanceFlowListFilters } from './finance.service';
 import { stageFlowBatchSize, stageReceiptsByFlow, stageRemarkBillsByFlow, visibleStageFlowIds } from './landlord-stage-receipt';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { billItemSettlementColumns } from './finance-bill-item-export';
@@ -210,8 +210,9 @@ function flowMoneyCell(amount: Prisma.Decimal | string, amountVisible: boolean):
   return amountVisible ? Number(amount) : REDACTED_MONEY;
 }
 
-function flowPayoutNote(orders: Pick<EntrustPayoutOrder, 'orderNo' | 'finalNetAmount'>[], amountVisible: boolean): string {
-  return orders.map((p) => `${p.orderNo}(¥${amountVisible ? p.finalNetAmount : REDACTED_MONEY})`).join('; ');
+function flowPayoutNote(orders: Pick<EntrustPayoutOrder, 'orderNo' | 'finalNetAmount'>[], visible: boolean): string {
+  // 有权时沿用流水摘要的 Decimal 原格式（整数不补小数位）。
+  return orders.map(p => `${p.orderNo}(¥${visible ? p.finalNetAmount : redactMoney(p.finalNetAmount, visible)})`).join('; ');
 }
 
 function formatBillStatusQft(billStatus: string, tradeDirection: string, debtStr: string): string {
@@ -594,6 +595,7 @@ export class FinanceExcelService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const actor = await loadFinanceRedactionActor(tx, tenant);
       const { query: flowQuery } = await this.financeService.resolveFinanceFlowListPage(tx, tenant, query, actor, 0, 3000);
+      const payoutVisible = resolvePayoutAmountVisible(actor, tenant);
       const flows = await tx.financeFlowRecord.findMany({
         ...flowQuery,
         include: {
@@ -646,7 +648,7 @@ export class FinanceExcelService {
               : isRecv
                 ? '未收入'
                 : '未支出';
-          const payoutNote = flowPayoutNote(f.entrustPayoutOrders, amountVisible);
+          const payoutNote = flowPayoutNote(f.entrustPayoutOrders, payoutVisible);
           const allocs = f.allocations.length > 0 ? f.allocations : [null];
           const remark = exportRemark(f);
 
@@ -788,7 +790,7 @@ export class FinanceExcelService {
           fmtAudit(f.auditStatus, f.auditor?.displayName, '通过', '未审核'),
           fmtAudit(f.reviewStatus, f.reviewer?.displayName, '通过', '未复核'),
           cashierText,
-          flowPayoutNote(f.entrustPayoutOrders, amountVisible),
+          flowPayoutNote(f.entrustPayoutOrders, payoutVisible),
         ];
       });
 
@@ -852,10 +854,7 @@ export class FinanceExcelService {
       p.payeeName,
       p.bankName,
       p.bankAccountMasked,
-      Number(p.shouldAmount),
-      Number(p.platformFee),
-      Number(p.channelFee),
-      Number(p.finalNetAmount),
+      ...[p.shouldAmount, p.platformFee, p.channelFee, p.finalNetAmount].map(value => flowMoneyCell(value, value !== REDACTED_MONEY)),
       p.orderStatus,
       p.channelRetMsg || '',
     ]);

@@ -67,6 +67,7 @@ import {
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
+import { resolvePayoutAmountVisible } from '../finance/finance.service';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
 
@@ -4082,12 +4083,10 @@ export class OperationsService {
         }
       }
 
-      let payoutNetTotal = '0.00';
-      let payoutFeeTotal = '0.00';
-      for (const p of payouts) {
-        payoutNetTotal = addMoney(payoutNetTotal, p.finalNetAmount);
-        payoutFeeTotal = addMoney(payoutFeeTotal, addMoney(p.platformFee, p.channelFee));
-      }
+      const actor = await loadFinanceRedactionActor(tx, tenant);
+      const visible = resolvePayoutAmountVisible(actor, tenant);
+      const payoutNetTotal = redactAggregate(payouts.map(p => ({ amount: p.finalNetAmount, visible })));
+      const payoutFeeTotal = redactAggregate(payouts.map(p => ({ amount: addMoney(p.platformFee, p.channelFee), visible })));
 
       const checkouts = contracts
         .filter((c) => c.contractStatus === 'SETTLED_CLOSED' || c.checkoutAt !== null)
