@@ -16,6 +16,7 @@ import {
   QFT_FLOWS_ITEMS_HEADERS,
   QFT_FLOWS_SUMMARY_HEADERS,
 } from '../src/modules/finance/finance-excel.service';
+import { withHomeSettingsRestore } from './home-settings-restore';
 import { invalidPhoneWritebacks, unsupportedPhoneUpdates } from './phone-writeback-cases';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -2122,7 +2123,7 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
     expect(Array.isArray(hsGetBefore.json.data.positions)).toBe(true);
     const firstPosId = (hsGetBefore.json.data.positions as Array<{ id: string }>)[0]?.id;
 
-    try {
+    await withHomeSettingsRestore(async () => {
       const hsSave = await req('PUT', '/api/v1/workbench/home-settings', {
         token: adminAlphaToken,
         body: {
@@ -2146,7 +2147,7 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
       expect(hsGetAfter.json.data.settings.financeReminderEnabled).toBe(true);
       expect(hsGetAfter.json.data.settings.lockScreenCountdownSec).toBe(900);
       expect(hsGetAfter.json.data.settings.financeDataScope).toBe('VISIBLE_ROOMS');
-    } finally {
+    }, async () => {
       // 在切换企业前还原；未保存过时，GET 返回的快照就是完整产品默认值。
       const hsRestore = await req('PUT', '/api/v1/workbench/home-settings', {
         token: adminAlphaToken,
@@ -2157,7 +2158,7 @@ describe('mengine-rental Core 5-Domain NestJS Fastify E2E (Live PostgreSQL 16 FO
       const hsGetRestored = await req('GET', '/api/v1/workbench/home-settings', { token: adminAlphaToken });
       expect(hsGetRestored.status).toBe(200);
       expect(hsGetRestored.json.data.settings).toStrictEqual(hsGetBefore.json.data.settings);
-    }
+    });
 
     // 4. System Announcements CRUD + Cross-tenant RLS isolation
     const annCreate = await req('POST', '/api/v1/workbench/announcements', {
