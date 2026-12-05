@@ -37,6 +37,7 @@ import {
   buildInvoiceScopeWhere,
   isUnrestrictedScope,
   lockRoomForUpdate,
+  resolveAllowedStoreIds,
 } from '../../common/data-scope.helper';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
@@ -140,6 +141,45 @@ async function scopedAuditFlows(tx: Prisma.TransactionClient, tenant: TenantCont
 function needsStageFlowScope(tenant: TenantContext) {
   return !isUnrestrictedScope(tenant) && (tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP' ||
     tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED');
+}
+
+const payoutOrder = [{ createdAt: 'desc' }, { id: 'asc' }] satisfies Prisma.EntrustPayoutOrderOrderByWithRelationInput[];
+const payoutCandidateSelect = { id: true, storeId: true, financeFlowId: true } as const;
+type PayoutCandidate = Prisma.EntrustPayoutOrderGetPayload<{ select: typeof payoutCandidateSelect }>;
+
+// 顺着订单自己的流核权。旧授权命中的行不再查证，同流的不同订单仍各自核对门店。
+async function visiblePayoutIds(tx: Prisma.TransactionClient, tenant: TenantContext, orders: PayoutCandidate[]) {
+  const old = await tx.entrustPayoutOrder.findMany({
+    where: { AND: [buildEntrustPayoutScopeWhere(tenant), { companyId: tenant.companyId, id: { in: orders.map(o => o.id) } }] },
+    select: { id: true },
+  });
+  const visible = new Set(old.map(o => o.id));
+  if (needsStageFlowScope(tenant)) {
+    const missing = orders.filter(o => !visible.has(o.id));
+    const verified = await visibleStageFlowIds(tx, tenant, [...new Set(missing.map(o => o.financeFlowId))]);
+    if (verified.size) {
+      const flows = await tx.financeFlowRecord.findMany({
+        where: { companyId: tenant.companyId, id: { in: [...verified] } }, select: { id: true, storeId: true },
+      });
+      const stores = new Map(flows.map(f => [f.id, f.storeId]));
+      for (const o of missing) if (stores.get(o.financeFlowId) === o.storeId) visible.add(o.id);
+    }
+  }
+  return orders.filter(o => visible.has(o.id)).map(o => o.id);
+}
+
+async function* scopedPayoutBatches(tx: Prisma.TransactionClient, tenant: TenantContext, filter: Prisma.EntrustPayoutOrderWhereInput) {
+  const where = { AND: [filter, { companyId: tenant.companyId, storeId: { in: resolveAllowedStoreIds(tenant)! } }] };
+  let cursor: string | undefined;
+  for (;;) {
+    const rows: PayoutCandidate[] = await tx.entrustPayoutOrder.findMany({
+      where, select: payoutCandidateSelect, orderBy: payoutOrder, take: stageFlowBatchSize,
+      ...(cursor && { cursor: { id: cursor }, skip: 1 }),
+    });
+    if (rows.length) yield await visiblePayoutIds(tx, tenant, rows);
+    if (rows.length < stageFlowBatchSize) return;
+    cursor = rows[rows.length - 1].id;
+  }
 }
 
 async function* orderedFlowBatches(tx: Prisma.TransactionClient, where: Prisma.FinanceFlowRecordWhereInput) {
@@ -2867,16 +2907,26 @@ export class FinanceService {
   }
 
   async listPayouts(tenant: TenantContext, filters: { orderStatus?: string; batchNo?: string; storeId?: string }, page = 1, pageSize = 20) {
+    const restricted = needsStageFlowScope(tenant);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const scopeWhere = buildEntrustPayoutScopeWhere(tenant);
-      const where: Prisma.EntrustPayoutOrderWhereInput = {
+      const filter: Prisma.EntrustPayoutOrderWhereInput = {
         AND: [
           workStoreWhere(tenant, filters.storeId),
-          scopeWhere,
           ...(filters.orderStatus ? [{ orderStatus: filters.orderStatus as Prisma.EnumPayoutOrderStatusFilter }] : []),
           ...(filters.batchNo ? [{ batchNo: filters.batchNo }] : []),
         ],
       };
+      const offset = (page - 1) * pageSize;
+      let where: Prisma.EntrustPayoutOrderWhereInput = { AND: [filter, buildEntrustPayoutScopeWhere(tenant)] };
+      let matched = 0;
+      if (restricted) {
+        const pageIds: string[] = [];
+        for await (const ids of scopedPayoutBatches(tx, tenant, filter)) {
+          pageIds.push(...ids.slice(Math.max(0, offset - matched), Math.max(0, offset + pageSize - matched)));
+          matched += ids.length;
+        }
+        where = { companyId: tenant.companyId, id: { in: pageIds } };
+      }
       const [items, total] = await Promise.all([
         tx.entrustPayoutOrder.findMany({
           where,
@@ -2892,11 +2942,11 @@ export class FinanceService {
               },
             },
           },
-          orderBy: { createdAt: 'desc' },
-          skip: (page - 1) * pageSize,
+          orderBy: payoutOrder,
+          skip: restricted ? 0 : offset,
           take: pageSize,
         }),
-        tx.entrustPayoutOrder.count({ where }),
+        restricted ? matched : tx.entrustPayoutOrder.count({ where }),
       ]);
       return {
         items: items.map((p) => {
@@ -2937,7 +2987,7 @@ export class FinanceService {
         }),
         total,
       };
-    });
+    }, restricted ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async submitEntrustPayout(
@@ -2973,12 +3023,16 @@ export class FinanceService {
     }
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const payoutScopeWhere = buildEntrustPayoutScopeWhere(tenant);
       const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
-      const flow = await tx.financeFlowRecord.findFirst({
-        where: { AND: [flowScopeWhere, { id: input.financeFlowId }] },
-        include: { allocations: { select: { bill: { select: { storeId: true } } } } },
+      const selected = { companyId: tenant.companyId, id: input.financeFlowId.toLowerCase() };
+      const select = { id: true, storeId: true, allocations: { select: { bill: { select: { storeId: true } } } } } as const;
+      let flow = await tx.financeFlowRecord.findFirst({
+        where: { AND: [flowScopeWhere, selected] }, select,
       });
+      if (!flow && needsStageFlowScope(tenant)) {
+        const verified = await visibleStageFlowIds(tx, tenant, [selected.id]);
+        if (verified.has(selected.id)) flow = await tx.financeFlowRecord.findFirst({ where: selected, select });
+      }
       if (!flow) {
         throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '关联流水不存在或超出当前工作范围');
       }
@@ -2986,14 +3040,13 @@ export class FinanceService {
         throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '代付门店必须与关联流水及账单的门店一致');
       }
 
-      const existing = await tx.entrustPayoutOrder.findFirst({ where: { idempotencyKey } });
+      const existing = await tx.entrustPayoutOrder.findFirst({
+        where: { companyId: tenant.companyId, idempotencyKey },
+      });
       if (existing) {
         if (tenant.workContextOptions || !isUnrestrictedScope(tenant)) {
-          const inScope = await tx.entrustPayoutOrder.findFirst({
-            where: { AND: [payoutScopeWhere, { id: existing.id }] },
-            select: { id: true },
-          });
-          if (!inScope) {
+          const inScope = await visiblePayoutIds(tx, tenant, [existing]);
+          if (!inScope.length) {
             throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '代付单超出当前工作范围');
           }
         }
@@ -3063,19 +3116,15 @@ export class FinanceService {
         orderStatus: created.orderStatus,
         channelRetMsg: created.channelRetMsg,
       };
-    });
+    }, needsStageFlowScope(tenant) ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async getPayoutSummary(tenant: TenantContext, storeId?: string, successOnly = false) {
+    const restricted = needsStageFlowScope(tenant);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
-      const orders = await tx.entrustPayoutOrder.findMany({
-        where: {
-          AND: [
-            workStoreWhere(tenant, storeId),
-            buildEntrustPayoutScopeWhere(tenant),
-            ...(successOnly ? [{ orderStatus: 'SUCCESS' as const }] : []),
-          ],
-        },
+      const filter = { ...workStoreWhere(tenant, storeId), ...(successOnly && { orderStatus: 'SUCCESS' as const }) };
+      const readAmounts = (where: Prisma.EntrustPayoutOrderWhereInput) => tx.entrustPayoutOrder.findMany({
+        where,
         select: {
           shouldAmount: true,
           platformFee: true,
@@ -3093,22 +3142,33 @@ export class FinanceService {
       let payeeFee = '0.00';
       let serviceFee = '0.00';
       let actual = '0.00';
-      for (const o of orders) {
-        const rowPayeeFee = toMoneyStr(o.financeFlow.payeeServiceFee);
-        const rowPayable = toMoneyStr(o.finalNetAmount);
-        const rowServiceFee = addMoney(o.platformFee, o.channelFee);
-        s = addMoney(s, o.shouldAmount);
-        p = addMoney(p, o.platformFee);
-        c = addMoney(c, o.channelFee);
-        n = addMoney(n, o.finalNetAmount);
-        payeeFee = addMoney(payeeFee, rowPayeeFee);
-        payable = addMoney(payable, rowPayable);
-        serviceFee = addMoney(serviceFee, rowServiceFee);
-        actual = addMoney(actual, addMoney(rowPayable, rowServiceFee));
-        bill = addMoney(bill, addMoney(rowPayable, rowPayeeFee));
+      let totalCount = 0;
+      const accumulate = (orders: Awaited<ReturnType<typeof readAmounts>>) => {
+        totalCount += orders.length;
+        for (const o of orders) {
+          const rowPayeeFee = toMoneyStr(o.financeFlow.payeeServiceFee);
+          const rowPayable = toMoneyStr(o.finalNetAmount);
+          const rowServiceFee = addMoney(o.platformFee, o.channelFee);
+          s = addMoney(s, o.shouldAmount);
+          p = addMoney(p, o.platformFee);
+          c = addMoney(c, o.channelFee);
+          n = addMoney(n, o.finalNetAmount);
+          payeeFee = addMoney(payeeFee, rowPayeeFee);
+          payable = addMoney(payable, rowPayable);
+          serviceFee = addMoney(serviceFee, rowServiceFee);
+          actual = addMoney(actual, addMoney(rowPayable, rowServiceFee));
+          bill = addMoney(bill, addMoney(rowPayable, rowPayeeFee));
+        }
+      };
+      if (restricted) {
+        for await (const ids of scopedPayoutBatches(tx, tenant, filter)) {
+          if (ids.length) accumulate(await readAmounts({ companyId: tenant.companyId, id: { in: ids } }));
+        }
+      } else {
+        accumulate(await readAmounts({ AND: [filter, buildEntrustPayoutScopeWhere(tenant)] }));
       }
       return {
-        totalCount: orders.length,
+        totalCount,
         totalShouldAmount: s,
         totalPlatformFee: p,
         totalChannelFee: c,
@@ -3119,7 +3179,7 @@ export class FinanceService {
         totalServiceFee: serviceFee,
         totalActualAmount: actual,
       };
-    });
+    }, restricted ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async listWallets(companyId: string) {
