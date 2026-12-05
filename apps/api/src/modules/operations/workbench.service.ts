@@ -7,7 +7,7 @@ import {
   SaveWorkbenchViewSchema,
 } from '@mengine/contracts';
 import { Prisma, type TenantTxClient } from '@mengine/database';
-import { addMoney, buildRoomDataScopeWhere, redactMoney, redactText, subMoney, toDecimal, toMoneyStr } from '@mengine/domain-rules';
+import { addMoney, buildRoomDataScopeWhere, REDACTED_MONEY, redactAggregate, redactMoney, redactText, subMoney, toDecimal, toMoneyStr } from '@mengine/domain-rules';
 import {
   buildContractOperationalScopeWhere,
   buildFinanceBillScopeWhere,
@@ -29,6 +29,8 @@ import {
   resolveTenantNameVisible,
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
+import { FinanceService } from '../finance/finance.service';
+import { stageCandidateWindows, stageFlowBatchSize, stageReceiptsByFlow, visibleWorkbenchStageFlowIds } from '../finance/landlord-stage-receipt';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
 
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -146,7 +148,61 @@ const SOURCE_CHANNEL_LABELS: Record<string, string> = {
 
 @Injectable()
 export class WorkbenchService {
-  constructor(private readonly prisma: TenantPrismaService) {}
+  constructor(private readonly prisma: TenantPrismaService, private readonly finance: FinanceService) {}
+
+  private async readFlowTotals(tx: TenantTxClient, tenant: TenantContext) {
+    const { companyId } = tenant;
+    const scope = buildFinanceFlowScopeWhere(tenant);
+    const effective = { companyId, isReversed: false, natureCode: { not: 'REVERSAL' }, reversedFromFlowId: null };
+    const ordinary = await tx.financeFlowRecord.groupBy({
+      by: ['tradeDirection'], _sum: { tradeAmount: true }, _count: { _all: true },
+      where: { AND: [scope, effective, { OR: [
+        { tradeDirection: { not: 'PAYABLE' } }, { natureCode: { not: 'NORMAL' } }, { allocations: { some: {} } },
+      ] }] },
+    });
+    const totals = {
+      RECEIVABLE: { amount: '0.00', count: 0 },
+      PAYABLE: { amount: '0.00', count: 0 },
+    };
+    for (const side of ordinary) {
+      totals[side.tradeDirection] = { amount: toMoneyStr(side._sum.tradeAmount ?? 0), count: side._count._all };
+    }
+    const addPayments = (flows: { tradeAmount: Prisma.Decimal }[]) => {
+      for (const flow of flows) totals.PAYABLE.amount = addMoney(totals.PAYABLE.amount, flow.tradeAmount);
+      totals.PAYABLE.count += flows.length;
+    };
+    const select = { id: true, tradeAmount: true };
+    const candidates = { ...effective, tradeDirection: 'PAYABLE', natureCode: 'NORMAL', allocations: { none: {} } } as const;
+    let cursor: string | undefined;
+    for (;;) {
+      const batch = await tx.financeFlowRecord.findMany({
+        where: { AND: [scope, candidates] }, select, orderBy: { id: 'asc' }, take: stageFlowBatchSize,
+        ...(cursor && { cursor: { id: cursor }, skip: 1 }),
+      });
+      const receipts = await stageReceiptsByFlow(tx, companyId, batch.map(f => f.id));
+      const verified = await visibleWorkbenchStageFlowIds(tx, tenant, receipts);
+      // 无证旧流保留原范围；有证（含坏证）不能靠审级命中绕过原单查权。
+      addPayments(batch.filter(f => !receipts.has(f.id) || verified.has(f.id)));
+      if (batch.length < stageFlowBatchSize) break;
+      cursor = batch[batch.length - 1].id;
+    }
+    if (!isUnrestrictedScope(tenant) && (tenant.dataRange === 'SELF' || tenant.dataRange === 'GROUP' ||
+        tenant.visibleRangePolicy?.primaryScopeMode === 'SELF_RELATED')) {
+      for await (const { candidateFlowIds } of stageCandidateWindows(tx, tenant, {})) {
+        if (!candidateFlowIds.length) continue;
+        const previous = await tx.financeFlowRecord.findMany({
+          where: { AND: [scope, { companyId, id: { in: candidateFlowIds } }] }, select: { id: true },
+        });
+        const inOldScope = new Set(previous.map(f => f.id));
+        const receipts = await stageReceiptsByFlow(tx, companyId, candidateFlowIds.filter(id => !inOldScope.has(id)));
+        const verified = await visibleWorkbenchStageFlowIds(tx, tenant, receipts);
+        if (verified.size) addPayments(await tx.financeFlowRecord.findMany({
+          where: { companyId, id: { in: [...verified] } }, select,
+        }));
+      }
+    }
+    return totals;
+  }
 
   async getOverview(
     tenant: TenantContext,
@@ -202,7 +258,7 @@ export class WorkbenchService {
         housings,
         allContracts,
         allBills,
-        flows,
+        flowTotals,
         devices,
         workOrders,
         approvals,
@@ -241,10 +297,7 @@ export class WorkbenchService {
           include: financeBillNameRelations,
           orderBy: [{ tradeDate: 'asc' }, { createdAt: 'desc' }],
         }),
-        tx.financeFlowRecord.findMany({
-          where: { AND: [buildFinanceFlowScopeWhere(tenant), { isReversed: false }] },
-          select: { id: true, tradeDirection: true, tradeAmount: true, transactionAt: true, paymentMethodCode: true },
-        }),
+        this.readFlowTotals(tx, tenant),
         tx.smartDevice.findMany({
           where: unrestricted
             ? {}
@@ -943,12 +996,15 @@ export class WorkbenchService {
       // ----------------------------------------------------------------------
       // 5. Flows & Profit & WorkOrders & Approvals & Todos & Announcements
       // ----------------------------------------------------------------------
-      let flowIncomeAmount = '0.00';
-      let flowPayoutAmount = '0.00';
-      for (const f of flows) {
-        if (f.tradeDirection === 'RECEIVABLE') flowIncomeAmount = addMoney(flowIncomeAmount, toMoneyStr(f.tradeAmount));
-        else flowPayoutAmount = addMoney(flowPayoutAmount, toMoneyStr(f.tradeAmount));
-      }
+      const visibleSide = (tradeDirection: keyof typeof flowTotals) => {
+        const { amount, count } = flowTotals[tradeDirection];
+        const visible = this.finance.resolveFinanceFlowAmountVisible(billNameActor, { tradeDirection });
+        return redactAggregate(count ? [{ amount, visible }] : []);
+      };
+      const flowIncomeAmount = visibleSide('RECEIVABLE');
+      const flowPayoutAmount = visibleSide('PAYABLE');
+      const netFlowAmount = flowIncomeAmount === REDACTED_MONEY || flowPayoutAmount === REDACTED_MONEY
+        ? REDACTED_MONEY : subMoney(flowIncomeAmount, flowPayoutAmount);
 
       const repairOrders = workOrders.filter((w) => w.kind === 'REPAIR');
       const cleanOrders = workOrders.filter((w) => w.kind === 'CLEANING');
@@ -1253,15 +1309,15 @@ export class WorkbenchService {
             earnestBillCount,
           },
           flowStats: {
-            totalCount: flows.length,
+            totalCount: flowTotals.RECEIVABLE.count + flowTotals.PAYABLE.count,
             incomeAmount: flowIncomeAmount,
             payoutAmount: flowPayoutAmount,
-            netFlowAmount: subMoney(flowIncomeAmount, flowPayoutAmount),
+            netFlowAmount,
           },
           profitStats: {
             totalIncome: flowIncomeAmount,
             totalExpense: flowPayoutAmount,
-            netProfit: subMoney(flowIncomeAmount, flowPayoutAmount),
+            netProfit: netFlowAmount,
           },
           avgFreeRentDays: freeRentCount > 0 ? Number((freeRentSum / freeRentCount).toFixed(1)) : 0,
           reminderLists,
@@ -1324,7 +1380,7 @@ export class WorkbenchService {
         })),
         homeSettings,
       };
-    });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   async listViews(tenant: TenantContext) {
