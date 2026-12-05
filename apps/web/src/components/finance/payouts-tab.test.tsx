@@ -101,8 +101,8 @@ function successRow(overrides: Partial<PayoutFixture> = {}): PayoutFixture {
     bankAccountMasked: '6222****0001',
     bankName: '测试银行',
     orderStatus: 'SUCCESS',
-    actualPaidAt: '2026-11-28T09:15:00.000Z',
-    createdAt: '2026-11-27T08:10:00.000Z',
+    actualPaidAt: '2026-11-28 17:15',
+    createdAt: '2026-11-27 16:10',
     propertyAddress: '测试-勿用 小区A 1-101',
     operatorName: '测试-勿用 操作员甲',
     flowSerialNumber: 'FLOW-0001',
@@ -130,7 +130,7 @@ function failedRow(overrides: Partial<PayoutFixture> = {}): PayoutFixture {
     bankName: '测试农业银行',
     orderStatus: 'BANK_RETURNED_FAILED',
     actualPaidAt: null,
-    createdAt: '2026-11-26T07:30:00.000Z',
+    createdAt: '2026-11-26 15:30',
     propertyAddress: '测试-勿用 小区B 2-202',
     operatorName: '测试-勿用 操作员乙',
     flowSerialNumber: 'FLOW-0002',
@@ -456,8 +456,8 @@ describe('代付管理两个 tab', () => {
     expect(successCells[10]).toBe('对私');
     expect(successCells[11]).toBe('MCH-TEST-1');
     expect(successCells[12]).toBe('测试-勿用 操作员甲');
-    expect(successCells[13]).toBe('2026-11-27 08:10');
-    expect(successCells[14]).toBe('2026-11-28 09:15');
+    expect(successCells[13]).toBe('2026-11-27 16:10');
+    expect(successCells[14]).toBe('2026-11-28 17:15');
     expect(successCells[15]).toBe('成功');
     expect(successCells[16]).toBe('查看|刷新|下载确认单|查看银行回单');
     expect(Number(successCells[9].replace('元', ''))).toBe(
@@ -493,6 +493,32 @@ describe('代付管理两个 tab', () => {
 
     await clickText(rowByText(host, '测试-勿用 张三'), '刷新');
     expect(host.querySelector('[data-probe="notice"]')?.textContent).toBe('PO-SUCCESS 刷新结果待采集，未调用银行或渠道');
+  });
+
+  it('同一笔凌晨代付按上海创建日筛选，不按到账日筛选', async () => {
+    const order = successRow({ createdAt: '2026-12-05 01:00', actualPaidAt: '2026-12-06 01:12' });
+    rows = [order];
+    await mount(<Harness />);
+    await clickText(host, '更多');
+    for (const day of ['2026-12-05', '2026-12-04']) {
+      await act(async () => {
+        for (const label of ['操作日期开始', '操作日期结束']) {
+          setInputValue(host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!, day);
+        }
+      });
+      if (day === '2026-12-04') {
+        expect(host.textContent).toContain('暂无匹配的代付流水记录');
+      } else {
+        const row = rowByText(host, order.payeeName);
+        expect(cellTexts(row).slice(13, 15)).toEqual(['2026-12-05 01:00', '2026-12-06 01:12']);
+        await clickText(row, '查看');
+        const dialog = host.querySelector('[role="dialog"]')!;
+        expect(dialog.textContent).toContain(order.orderNo);
+        expect(dialog.textContent).toContain('支付时间2026-12-06 01:12');
+        expect(dialog.textContent).toContain('测试-勿用 操作员甲【2026-12-05 01:00】');
+        await clickText(dialog, '关闭');
+      }
+    }
   });
 
   it('文件批量代付：17 列、筛选、五个按钮、空底栏和导入只提示不落库', async () => {

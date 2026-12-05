@@ -20,6 +20,8 @@ import {
   redactText,
   resolveFieldVisible,
   resolveEffectiveRules,
+  shanghaiDayStartUtc,
+  shanghaiNextDayStartUtc,
   subMoney,
   toDecimal,
   toMoneyStr,
@@ -3898,6 +3900,11 @@ export class OperationsService {
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const startDt = filters?.startDate ? new Date(`${filters.startDate}T00:00:00.000Z`) : null;
       const endDt = filters?.endDate ? new Date(`${filters.endDate}T23:59:59.999Z`) : null;
+      // 账单、合同仍用原日历日；流水与代付用同一日序号换算上海零点，次日零点不含。
+      const timestampRange = startDt || endDt ? {
+        ...(startDt && { gte: shanghaiDayStartUtc(Math.floor(startDt.getTime() / 86_400_000)) }),
+        ...(endDt && { lt: shanghaiNextDayStartUtc(Math.floor(endDt.getTime() / 86_400_000)) }),
+      } : null;
       const unrestricted = isUnrestrictedScope(tenant);
       const allowedStores = resolveAllowedStoreIds(tenant);
       const storeFilter = allowedStores
@@ -3990,16 +3997,7 @@ export class OperationsService {
               buildFinanceFlowScopeWhere(tenant),
               { isReversed: false },
               ...(filters?.storeId ? [{ storeId: filters.storeId }] : []),
-              ...(startDt || endDt
-                ? [
-                    {
-                      transactionAt: {
-                        ...(startDt ? { gte: startDt } : {}),
-                        ...(endDt ? { lte: endDt } : {}),
-                      },
-                    },
-                  ]
-                : []),
+              ...(timestampRange ? [{ transactionAt: timestampRange }] : []),
             ],
           },
         }),
@@ -4009,16 +4007,7 @@ export class OperationsService {
               buildEntrustPayoutScopeWhere(tenant),
               { orderStatus: 'SUCCESS' },
               ...(filters?.storeId ? [{ storeId: filters.storeId }] : []),
-              ...(startDt || endDt
-                ? [
-                    {
-                      createdAt: {
-                        ...(startDt ? { gte: startDt } : {}),
-                        ...(endDt ? { lte: endDt } : {}),
-                      },
-                    },
-                  ]
-                : []),
+              ...(timestampRange ? [{ createdAt: timestampRange }] : []),
             ],
           },
           select: { finalNetAmount: true, platformFee: true, channelFee: true },

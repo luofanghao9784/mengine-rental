@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
-import { AUTH_CODES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, formatReserveCustomerShanghaiDateTime, type CoreBizType } from '@mengine/contracts';
 import { Prisma, type EntrustPayoutOrder, type Room } from '@mengine/database';
 import {
   addMoney,
@@ -3021,8 +3021,8 @@ export class FinanceService {
             bankName: p.bankName,
             orderStatus: p.orderStatus,
             channelRetMsg: p.channelRetMsg,
-            actualPaidAt: p.actualPaidAt ? p.actualPaidAt.toISOString().slice(0, 16).replace('T', ' ') : null,
-            createdAt: p.createdAt.toISOString().slice(0, 16).replace('T', ' '),
+            actualPaidAt: p.actualPaidAt ? formatReserveCustomerShanghaiDateTime(p.actualPaidAt) : null,
+            createdAt: formatReserveCustomerShanghaiDateTime(p.createdAt),
             propertyAddress:
               p.financeFlow.allocations.find((allocation) => allocation.bill.propertyAddressSnapshot)?.bill
                 .propertyAddressSnapshot ?? null,

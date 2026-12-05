@@ -36,8 +36,8 @@ function matches(row: unknown, where: unknown): boolean {
     if ('not' in value) return field !== value.not;
     if ('contains' in value) return typeof field === 'string' && field.includes(value.contains);
     if ('gt' in value) return field instanceof Prisma.Decimal && field.gt(value.gt);
-    if ('gte' in value || 'lte' in value) return field instanceof Date &&
-      (!value.gte || field >= value.gte) && (!value.lte || field <= value.lte);
+    if ('gte' in value || 'lte' in value || 'lt' in value) return field instanceof Date &&
+      (!value.gte || field >= value.gte) && (!value.lte || field <= value.lte) && (!value.lt || field < value.lt);
     if ('some' in value || 'none' in value) return Array.isArray(field) &&
       (!value.some || field.some(r => matches(r, value.some))) && (!value.none || !field.some(r => matches(r, value.none)));
     if ('is' in value) return matches(field, value.is);
@@ -87,7 +87,7 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
     return { id: `11111111-1111-4111-8111-${seq}`, orderNo: `${prefix}代付${seq}`, batchNo: `${prefix}批次`,
       companyId, storeId, createdAt: new Date('2032-01-01T00:00:00Z'), financeFlow: p.flow, financeFlowId: p.flow.id,
       ...amounts, payeeName: `${prefix}收款人`, bankAccountMasked: maskBankAccount(account),
-      bankName: `${prefix}银行`, orderStatus: 'QUEUED', idempotencyKey: randomUUID() };
+       bankName: `${prefix}银行`, orderStatus: 'QUEUED', actualPaidAt: null as Date | null, idempotencyKey: randomUUID() };
   }
   const orders = [order(a), order(other)];
   const scopedOrders = (where?: Prisma.EntrustPayoutOrderWhereInput) =>
@@ -105,7 +105,7 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
     financeFlowRecord: {
       findFirst: async ({ where }: Prisma.FinanceFlowRecordFindFirstArgs) => rows(where)[0] ?? null,
       findMany: async ({ where }: Prisma.FinanceFlowRecordFindManyArgs) => rows(where),
-      count: async ({ where }: Prisma.FinanceFlowRecordCountArgs) => rows(where).length,
+      count: vi.fn(async ({ where }: Prisma.FinanceFlowRecordCountArgs) => rows(where).length),
     },
     entrustPayoutOrder: {
       count: async ({ where }: Prisma.EntrustPayoutOrderCountArgs) => scopedOrders(where).length,
@@ -303,6 +303,95 @@ const paymentAmounts = { shouldAmount: '30.00', platformFee: '1.20', channelFee:
 const paymentTotal = { totalCount: 1, totalShouldAmount: '30.00', totalPlatformFee: '1.20', totalChannelFee: '0.80',
   totalFinalNetAmount: '28.00', totalPayableAmount: '28.00', totalActualAmount: '30.00', totalServiceFee: '2.00',
   totalBillAmount: '28.35', totalPayeeServiceFee: '0.35' };
+
+function reportFixture(at = '2026-12-04T17:00:00Z') {
+  const f = setup();
+  for (const [p, direction, amount] of [[f.a, 'PAYABLE', 30], [f.b, 'RECEIVABLE', 40]] as const) {
+    Object.assign(p.bill, { tradeDirection: direction, tradeDate: new Date('2026-12-05T00:00:00Z'),
+      receivableAmount: money(amount), realAmount: money(amount), debtAmount: money(0), billStatus: 'SETTLED' });
+    Object.assign(p.flow, { tradeDirection: direction, tradeAmount: money(amount), transactionAt: new Date(at) });
+    p.flow.allocations.push({ bill: p.bill });
+    p.flow._count.allocations = 1;
+  }
+  Object.assign(f.orders[0], paymentAmounts, { createdAt: new Date(at), orderStatus: 'SUCCESS',
+    actualPaidAt: new Date('2026-12-05T17:12:34Z') });
+  const empty = { findMany: () => [] };
+  const contractTreaty = { findMany: vi.fn((_args: Prisma.ContractTreatyFindManyArgs) => []) };
+  const tx = { ...f.tx, storeFront: empty, room: empty, contractTreaty, companyMember: empty };
+  const reports = new OperationsService({ withTenant: (_: string, read: (t: typeof tx) => unknown) => read(tx) } as unknown as TenantPrismaService);
+  const report = async (startDate?: string, endDate?: string) =>
+    (await reports.getReportsSummary(f.tenant, { startDate, endDate, storeId: f.tenant.storeId })).financeSummary;
+  return { ...f, report, contractTreaty };
+}
+
+describe('财务报表与代付列表的上海业务日', () => {
+  it('同一组凌晨 01:00 的收付及成功单分别查 4、5 日', async () => {
+    const f = reportFixture();
+    const prev = await f.report('2026-12-04', '2026-12-04');
+    const day = await f.report('2026-12-05', '2026-12-05');
+    expect([prev, day]).toEqual([
+      { receivableTotal: '0.00', receivableSettled: '0.00', receivableDebt: '0.00', payableTotal: '0.00',
+        payableSettled: '0.00', payableDebt: '0.00', validFlowCount: 0, payoutSuccessNetTotal: '0.00', payoutFeeTotal: '0.00' },
+      { receivableTotal: '40.00', receivableSettled: '40.00', receivableDebt: '0.00', payableTotal: '30.00',
+        payableSettled: '30.00', payableDebt: '0.00', validFlowCount: 2, payoutSuccessNetTotal: '28.00', payoutFeeTotal: '2.00' },
+    ]);
+  });
+
+  it.each([
+    ['2026-12-04T15:59:59Z', '2026-12-04 23:59', false], ['2026-12-04T16:00:00Z', '2026-12-05 00:00', true],
+    ['2026-12-04T23:59:59Z', '2026-12-05 07:59', true], ['2026-12-05T00:00:00Z', '2026-12-05 08:00', true],
+    ['2026-12-05T15:59:59.999Z', '2026-12-05 23:59', true], ['2026-12-05T16:00:00Z', '2026-12-06 00:00', false],
+  ] as const)('%s：同一时刻的流水和成功单仅按上海创建日贡献', async (at, minute, included) => {
+    const f = reportFixture(at);
+    expect(await f.report('2026-12-05', '2026-12-05')).toMatchObject({
+      validFlowCount: included ? 2 : 0, payoutSuccessNetTotal: included ? '28.00' : '0.00',
+      payoutFeeTotal: included ? '2.00' : '0.00', receivableSettled: '40.00', payableSettled: '30.00',
+    });
+    expect((await f.service.listPayouts(f.tenant, {})).items).toMatchObject([{ id: f.orders[0].id, createdAt: minute }]);
+  });
+
+  it.each([
+    [undefined, undefined, undefined, undefined, true], ['', '', undefined, undefined, true],
+    ['2026-12-05', '', '2026-12-04T16:00Z', undefined, true],
+    ['2026-12-06', '', '2026-12-05T16:00Z', undefined, false],
+    ['', '2026-12-04', undefined, '2026-12-04T16:00Z', false],
+    ['', '2026-12-05', undefined, '2026-12-05T16:00Z', true],
+    ['2026-12-04', '2026-12-06', '2026-12-03T16:00Z', '2026-12-06T16:00Z', true],
+    ['2026-12-05', '2026-12-04', '2026-12-04T16:00Z', '2026-12-04T16:00Z', false],
+    ['2026-02-30', '2026-02-30', '2026-03-01T16:00Z', '2026-03-02T16:00Z', false],
+  ] as const)('%s 至 %s：核实际查询界值与命中', async (start, end, lower, upper, included) => {
+    const f = reportFixture();
+    const summary = await f.report(start, end);
+    const bounds = { ...(lower && { gte: new Date(lower) }), ...(upper && { lt: new Date(upper) }) };
+    for (const [clauses, field] of [
+      [f.tx.financeFlowRecord.count.mock.calls[0][0].where?.AND, 'transactionAt'],
+      [f.tx.entrustPayoutOrder.findMany.mock.calls[0][0].where?.AND, 'createdAt'],
+    ] as const) {
+      expect([clauses].flat().filter(clause => clause && field in clause)).toEqual(lower || upper ? [{ [field]: bounds }] : []);
+    }
+    expect(summary).toMatchObject({ validFlowCount: included ? 2 : 0, payoutSuccessNetTotal: included ? '28.00' : '0.00',
+      payoutFeeTotal: included ? '2.00' : '0.00' });
+  });
+
+  it('账单日和合同交集保留原 DATE 比较', async () => {
+    const f = reportFixture();
+    await f.report('2026-12-04', '2026-12-05');
+    const gte = new Date('2026-12-04T00:00:00.000Z'), lte = new Date('2026-12-05T23:59:59.999Z');
+    expect(f.tx.financeBill.findMany.mock.calls[0][0].where?.AND).toContainEqual({ tradeDate: { gte, lte } });
+    const contracts = f.contractTreaty.findMany.mock.calls[0][0].where?.AND;
+    expect(contracts).toContainEqual({ contractEnd: { gte } });
+    expect(contracts).toContainEqual({ contractStart: { lte } });
+  });
+
+  it('代付创建和次日到账分别显示上海分钟；未到账保留 null', async () => {
+    const f = reportFixture();
+    const order = f.orders[0];
+    const row = async () => (await f.service.listPayouts(f.tenant, {})).items.find(r => r.id === order.id);
+    expect(await row()).toMatchObject({ orderNo: order.orderNo, createdAt: '2026-12-05 01:00', actualPaidAt: '2026-12-06 01:12' });
+    order.actualPaidAt = null;
+    expect((await row())?.actualPaidAt).toBeNull();
+  });
+});
 
 describe('既有代付订单按金额来源判权', () => {
   it.each(['0.35', '0.00'])('同单仅撤流水查看码，原流手续费 %s 及依赖项遮蔽', async fee => {

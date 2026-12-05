@@ -6,11 +6,12 @@ import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fa
 import { AUTH_CODES, buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, REDACTED_MONEY as hidden } from '@mengine/domain-rules';
+import { addMoney, encryptPii, hashPassword, hmacBlindIndex, maskPhone, REDACTED_MONEY as hidden } from '@mengine/domain-rules';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+import type { OperationsService } from '../src/modules/operations/operations.service';
 
 const companyId = DEMO_IDS.companyAlpha, storeId = DEMO_IDS.storePudong, groupId = randomUUID();
 const prefix = `测试-勿用-${randomUUID().replaceAll('-', '').slice(0, 16)}-`;
@@ -135,7 +136,7 @@ describe('无明细房东分期立即代付 HTTP', () => {
       realAmount: flow ? '20.00' : '0.00', debtAmount: flow ? '80.00' : '100.00', billStatus: flow ? 'PARTIAL' : 'PENDING',
       items: [], flows: flow ? [{ id: flow.id, allocatedAmount: '-20.00', billItemId: null }] : [] });
   }
-  async function prepare(otherGroup = false) {
+  async function registerHouse(otherGroup = false) {
     const label = `${prefix}${++nextHouse}`;
     const house = await request<{ id: string; landlordContractId: string }>(admin, 'POST', '/api/v1/housings/register', 201, {
       storeId, groupId: otherGroup ? DEMO_IDS.groupPudongB : groupId, communityId: DEMO_IDS.communityAlpha1,
@@ -145,6 +146,10 @@ describe('无明细房东分期立即代付 HTTP', () => {
       joePrice: '100.00', depositMoney: '0.00', paymentMethod: 1,
     });
     housingIds.push(house.id);
+    return { house, label };
+  }
+  async function prepare(otherGroup = false) {
+    const { house, label } = await registerHouse(otherGroup);
     const approvals = await inTx(tx => tx.approvalInstance.findMany({ where: { companyId, bizEntityId: house.landlordContractId, auditStatus: 'PENDING' } }));
     for (const a of approvals) await request(admin, 'POST', `/api/v1/approvals/${a.id}/decision`, 200, { decision: 'APPROVE', version: a.version });
     const rows = await request<Bill[]>(admin, 'GET', `${bills}?keyword=${encodeURIComponent(label)}&tradeDirection=PAYABLE`, 200);
@@ -290,6 +295,62 @@ describe('无明细房东分期立即代付 HTTP', () => {
       expect(data).toMatchObject({ financeSummary: { payoutSuccessNetTotal: actor === full ? '5158.40' : hidden,
         payoutFeeTotal: actor === full ? '41.60' : hidden } });
     }
+  });
+  it('同店凌晨收付和成功代付只贡献给上海 5 日：按原流水号、代付单号对账', async () => {
+    type Report = Awaited<ReturnType<OperationsService['getReportsSummary']>>;
+    const day = '2026-12-05', prev = '2026-12-04', at = '2026-12-04T17:00:00Z';
+    const report = async (token: string, start: string, end = start) =>
+      (await request<Report>(token, 'GET', `${reportUrl}?storeId=${storeId}&startDate=${start}&endDate=${end}`, 200)).financeSummary;
+    const { house } = await registerHouse();
+    const before = { prev: await report(admin, prev), day: await report(admin, day), limitedPrev: await report(writer.token, prev),
+      limitedDay: await report(writer.token, day) };
+    async function settle(tradeDirection: 'RECEIVABLE' | 'PAYABLE', amount: string) {
+      const subject = await inTx(tx => tx.feeSubject.findFirstOrThrow({ where: { tradeDirection, isActive: true } }));
+      const party = tradeDirection === 'PAYABLE' ? 'LANDLORD' : 'TENANT';
+      const bill = await request<Bill>(admin, 'POST', bills, 201, { storeId, housingId: house.id,
+        tradeDirection, sourceType: 'MANUAL_ENTRY', counterpartyType: party, counterpartyName: `${prefix}报表${party}`,
+        tradeDate: day, items: [{ feeSubjectId: subject.id, itemTradeDate: day, amount, costBearingParty: party }] });
+      const key = randomUUID();
+      keys.push(key);
+      const flow = await request<Flow>(admin, 'POST', `${bills}/${bill.id}/settle`, 200, {
+        version: bill.version, tradeAmount: amount, paymentMethodCode: 'cash', transactionAt: at,
+        evidencePictureUrls: ['https://example.invalid/测试-勿用-凭证.png'],
+      }, key);
+      expect(await lookup(full.token, flow)).toMatchObject([{ id: flow.id, serialNumber: flow.serialNumber }]);
+      return flow;
+    }
+    await settle('RECEIVABLE', '40.00');
+    const paid = await settle('PAYABLE', '30.00');
+    const fees = { shouldAmount: '30.00', platformFee: '1.20', channelFee: '0.80' };
+    const order = await request<Order>(full.token, 'POST', payouts, 201, {
+      storeId, walletId: DEMO_IDS.walletAlpha, publicTag: 'PRIVATE_PERSON', financeFlowId: paid.id, ...fees,
+      payeeName: `${prefix}收款`, bankName: `${prefix}银行`, bankAccountNo: '0000000000000000',
+    });
+    const batchNo = `${prefix}凌晨`;
+    await inTx(tx => tx.entrustPayoutOrder.update({ where: { companyId, id: order.id }, data: {
+      batchNo, orderStatus: 'SUCCESS', createdAt: new Date(at), actualPaidAt: new Date('2026-12-05T17:12:34Z'),
+    } }));
+    for (const token of [admin, writer.token]) {
+      const listed = await request<Order[]>(token, 'GET', `${payouts}?storeId=${storeId}&batchNo=${encodeURIComponent(batchNo)}`, 200);
+      expect(listed).toMatchObject([{ ...(token === admin ? { ...fees, finalNetAmount: '28.00' } : hiddenFour), id: order.id, orderNo: order.orderNo,
+        financeFlowId: paid.id, flowSerialNumber: paid.serialNumber, orderStatus: 'SUCCESS',
+        createdAt: '2026-12-05 01:00', actualPaidAt: '2026-12-06 01:12' }]);
+    }
+    expect(await report(admin, prev)).toEqual(before.prev);
+    expect(await report(writer.token, prev)).toEqual(before.limitedPrev);
+    const expectedDay = (base: Report['financeSummary'], limited: boolean) => ({
+      ...base, receivableTotal: addMoney(base.receivableTotal, '40.00'), receivableSettled: addMoney(base.receivableSettled, '40.00'),
+      payableTotal: addMoney(base.payableTotal, '30.00'), payableSettled: addMoney(base.payableSettled, '30.00'),
+      validFlowCount: base.validFlowCount + 2,
+      payoutSuccessNetTotal: limited ? hidden : addMoney(base.payoutSuccessNetTotal, '28.00'),
+      payoutFeeTotal: limited ? hidden : addMoney(base.payoutFeeTotal, '2.00'),
+    });
+    expect(await report(admin, day)).toEqual(expectedDay(before.day, false));
+    expect(await report(writer.token, day)).toEqual(expectedDay(before.limitedDay, true));
+    expect(await report(admin, day, prev)).toEqual({ receivableTotal: '0.00', receivableSettled: '0.00', receivableDebt: '0.00',
+      payableTotal: '0.00', payableSettled: '0.00', payableDebt: '0.00', validFlowCount: 0, payoutSuccessNetTotal: '0.00', payoutFeeTotal: '0.00' });
+    expect(await report(admin, '2026-02-30')).toEqual(await report(admin, '2026-03-02'));
+    await request(admin, 'GET', `${reportUrl}?storeId=${storeId}&startDate=bad`, 500, undefined, undefined, 'INTERNAL_ERROR');
   });
   it('只读、撤协助仅留本人日志、切店和异企业均不能新增或重放；可见的另一流返回 400', async () => {
     const own = await prepare(), second = await prepare(), other = await prepare(true);
