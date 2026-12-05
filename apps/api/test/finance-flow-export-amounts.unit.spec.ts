@@ -1,5 +1,6 @@
 import { AUTH_CODES, buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules';
+import { Prisma } from '@mengine/database';
 import { describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
@@ -13,7 +14,7 @@ const staff: TenantContext = {
   positionId: '测试-勿用-岗位', companyId: '测试-勿用-公司', storeId: '测试-勿用-门店',
   cityId: '测试-勿用-城市', sessionId: '测试-勿用-会话', requestId: '测试-勿用-请求',
   groupId: null, phoneMasked: '', dataRange: 'STORE', visibleRangePolicy: DEFAULT_VISIBLE_RANGE,
-  authCodes: [AUTH_CODES.FINANCE_FLOW_VIEW], isSuperManager: false, fieldMaskingConfig: {},
+  authCodes: [AUTH_CODES.FINANCE_FLOW_VIEW, AUTH_CODES.FINANCE_PAYOUT_MANAGE], isSuperManager: false, fieldMaskingConfig: {},
 };
 const store = { storeName: staff.storeId };
 const bill = {
@@ -28,7 +29,7 @@ const pendingPayment = {
     { bill, billItem: { tradeDirection: 'PAYABLE', amount: '110.75', lateMoney: '3.75' }, allocatedAmount: '85.50' },
     { bill, billItem: { tradeDirection: 'RECEIVABLE', amount: '5.00', lateMoney: '0' }, allocatedAmount: '5.00' },
   ],
-  entrustPayoutOrders: [{ orderNo, finalNetAmount: '79.25' }],
+  entrustPayoutOrders: [{ orderNo, finalNetAmount: new Prisma.Decimal('79.25') }],
 };
 const reversal = {
   serialNumber: '测试-勿用-收入冲正', tradeDirection: 'RECEIVABLE', store, cashierStatus: 'APPROVED',
@@ -39,6 +40,7 @@ const reversal = {
 async function exportMoneyCells(
   viewMode: 'summary' | 'items', filters: FinanceFlowListFilters, flows: Array<typeof pendingPayment | typeof reversal>,
   fieldMaskingConfig: TenantContext['fieldMaskingConfig'],
+  authCodes = staff.authCodes,
 ) {
   const tx = {
     businessRuleConfig: { findFirst: () => null },
@@ -49,7 +51,7 @@ async function exportMoneyCells(
     withTenant: (_companyId: string, read: (client: typeof tx) => unknown) => read(tx),
   } as unknown as TenantPrismaService;
   const service = new FinanceExcelService(prisma, new FinanceService(prisma));
-  const { buffer } = await service.exportFlowsExcel({ ...staff, fieldMaskingConfig }, { ...filters, viewMode });
+  const { buffer } = await service.exportFlowsExcel({ ...staff, authCodes, fieldMaskingConfig }, { ...filters, viewMode });
   const workbook = XLSX.read(buffer, { type: 'buffer' });
   const [headers, ...rows] = XLSX.utils.sheet_to_json<Array<string | number>>(workbook.Sheets['第1页'], { header: 1 });
   const start = viewMode === 'summary' ? 18 : 23;
@@ -84,6 +86,23 @@ describe.each(['summary', 'items'] as const)('#291 流水 Excel 金额权限（%
     const filters = { natureCode: 'REVERSAL' };
     expect(await exportMoneyCells(viewMode, filters, [reversal], {})).toEqual([hiddenReceipt]);
     expect(await exportMoneyCells(viewMode, filters, [reversal], { viewLeasePrice: true })).toEqual([visibleReceipt]);
+  });
+
+  it.each([{}, { natureCode: 'NORMAL', cashierStatus: 'PENDING' }])('仅缺代付码：同号净额遮蔽，原流水及分摊不变 %j', async filters => {
+    const fields = { viewHouseJoePrice: true };
+    expect(await exportMoneyCells(viewMode, filters, [pendingPayment], fields)).toEqual(visiblePayment);
+    expect(await exportMoneyCells(viewMode, filters, [pendingPayment], fields, [AUTH_CODES.FINANCE_FLOW_VIEW]))
+      .toEqual(visiblePayment.map(row => [...row.slice(0, -1), hiddenNote]));
+  });
+
+  it('历史收入流挂单：原流按收入权，订单按支出权，整数净额保留原格式', async () => {
+    const flow = { ...reversal, natureCode: 'NORMAL', entrustPayoutOrders: [{ orderNo, finalNetAmount: new Prisma.Decimal(20) }] };
+    const [expenseOnly] = await exportMoneyCells(viewMode, {}, [flow], { viewHouseJoePrice: true });
+    expect(expenseOnly.slice(0, -1)).toEqual(hiddenReceipt.slice(0, -1));
+    expect(expenseOnly.at(-1)).toBe(`${orderNo}(¥20)`);
+    const [incomeOnly] = await exportMoneyCells(viewMode, {}, [flow], { viewLeasePrice: true });
+    expect(incomeOnly.slice(0, -1)).toEqual(visibleReceipt.slice(0, -1));
+    expect(incomeOnly.at(-1)).toBe(hiddenNote);
   });
 
   it('未出纳：有支出金额权限才可见账单、正负分摊及代付净额', async () => {

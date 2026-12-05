@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { assertNoContactDisplayPlaceholder } from '../../common/zod-validation.pipe';
 import { AUTH_CODES, ERROR_CODES, type CoreBizType } from '@mengine/contracts';
-import { Prisma, type Room } from '@mengine/database';
+import { Prisma, type EntrustPayoutOrder, type Room } from '@mengine/database';
 import {
   addMoney,
   computeAndValidateFourStagePayout,
@@ -146,6 +146,54 @@ function needsStageFlowScope(tenant: TenantContext) {
 const payoutOrder = [{ createdAt: 'desc' }, { id: 'asc' }] satisfies Prisma.EntrustPayoutOrderOrderByWithRelationInput[];
 const payoutCandidateSelect = { id: true, storeId: true, financeFlowId: true } as const;
 type PayoutCandidate = Prisma.EntrustPayoutOrderGetPayload<{ select: typeof payoutCandidateSelect }>;
+
+function resolveFinanceFlowAmountVisible(actor: FieldRedactionActor, flow: { tradeDirection: string }): boolean {
+  if (actor.isSuperManager) return true;
+  const party = flow.tradeDirection === 'PAYABLE' ? 'LANDLORD' : 'TENANT';
+  return resolveFieldVisible(actor, { party, businessType: 'WHOLE', field: 'rent' });
+}
+
+export function resolvePayoutAmountVisible(actor: FieldRedactionActor, tenant: TenantContext): boolean {
+  return actor.isSuperManager || (Array.isArray(tenant.authCodes) && tenant.authCodes.includes(AUTH_CODES.FINANCE_PAYOUT_MANAGE) &&
+    resolveFinanceFlowAmountVisible(actor, { tradeDirection: 'PAYABLE' }));
+}
+
+// 原流水手续费既影响自身列，又进入账单额；两列必须同时满足这两个来源的权限。
+function payoutFlowAmountVisible(actor: FieldRedactionActor, tenant: TenantContext, payoutVisible: boolean, flow: { tradeDirection: string }) {
+  return actor.isSuperManager || (payoutVisible && tenant.authCodes.includes(AUTH_CODES.FINANCE_FLOW_VIEW) &&
+    resolveFinanceFlowAmountVisible(actor, flow));
+}
+
+type PayoutFourStages = Pick<EntrustPayoutOrder, 'shouldAmount' | 'platformFee' | 'channelFee' | 'finalNetAmount'>;
+
+function projectPayoutFourStages(order: PayoutFourStages, visible: boolean) {
+  return {
+    shouldAmount: redactBillAmount(order.shouldAmount.toString(), visible),
+    platformFee: redactBillAmount(order.platformFee.toString(), visible),
+    channelFee: redactBillAmount(order.channelFee.toString(), visible),
+    finalNetAmount: redactBillAmount(order.finalNetAmount.toString(), visible),
+  };
+}
+
+function payoutDisplayAmounts(order: PayoutFourStages & { financeFlow: { payeeServiceFee: Prisma.Decimal } }) {
+  const payableAmount = toMoneyStr(order.finalNetAmount);
+  const serviceFee = addMoney(order.platformFee, order.channelFee);
+  const payeeServiceFee = toMoneyStr(order.financeFlow.payeeServiceFee);
+  return {
+    payableAmount, serviceFee, payeeServiceFee,
+    actualAmount: addMoney(payableAmount, serviceFee),
+    billAmount: addMoney(payableAmount, payeeServiceFee),
+  };
+}
+
+function payoutSubmissionResponse(order: EntrustPayoutOrder, visible: boolean) {
+  return {
+    id: order.id, orderNo: order.orderNo, batchNo: order.batchNo, financeFlowId: order.financeFlowId,
+    ...projectPayoutFourStages(order, visible),
+    payeeName: order.payeeName, bankAccountMasked: order.bankAccountMasked,
+    orderStatus: order.orderStatus, channelRetMsg: order.channelRetMsg,
+  };
+}
 
 // 顺着订单自己的流核权。旧授权命中的行不再查证，同流的不同订单仍各自核对门店。
 async function visiblePayoutIds(tx: Prisma.TransactionClient, tenant: TenantContext, orders: PayoutCandidate[]) {
@@ -418,11 +466,7 @@ export class FinanceService {
     actor: FieldRedactionActor,
     flow: { tradeDirection: string },
   ): boolean {
-    if (actor.isSuperManager) return true;
-    if (flow.tradeDirection === 'PAYABLE') {
-      return resolveFieldVisible(actor, { party: 'LANDLORD', businessType: 'WHOLE', field: 'rent' });
-    }
-    return resolveFieldVisible(actor, { party: 'TENANT', businessType: 'WHOLE', field: 'rent' });
+    return resolveFinanceFlowAmountVisible(actor, flow);
   }
 
   resolveFlowRemarkAmountVisible(
@@ -2917,6 +2961,8 @@ export class FinanceService {
   async listPayouts(tenant: TenantContext, filters: { orderStatus?: string; batchNo?: string; storeId?: string }, page = 1, pageSize = 20) {
     const restricted = needsStageFlowScope(tenant);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const actor = await loadFinanceRedactionActor(tx, tenant);
+      const visible = resolvePayoutAmountVisible(actor, tenant);
       const filter: Prisma.EntrustPayoutOrderWhereInput = {
         AND: [
           workStoreWhere(tenant, filters.storeId),
@@ -2945,6 +2991,7 @@ export class FinanceService {
               select: {
                 serialNumber: true,
                 payeeServiceFee: true,
+                tradeDirection: true,
                 cashier: { select: { displayName: true } },
                 allocations: { select: { bill: { select: { propertyAddressSnapshot: true } } } },
               },
@@ -2958,10 +3005,8 @@ export class FinanceService {
       ]);
       return {
         items: items.map((p) => {
-          const payeeServiceFee = toMoneyStr(p.financeFlow.payeeServiceFee);
-          const payableAmount = toMoneyStr(p.finalNetAmount);
-          const serviceFee = addMoney(p.platformFee, p.channelFee);
-          const actualAmount = addMoney(payableAmount, serviceFee);
+          const amounts = payoutDisplayAmounts(p);
+          const flowVisible = payoutFlowAmountVisible(actor, tenant, visible, p.financeFlow);
           return {
             id: p.id,
             orderNo: p.orderNo,
@@ -2970,10 +3015,7 @@ export class FinanceService {
             storeName: p.store?.storeName ?? null,
             publicTag: p.publicTag,
             merchantNo: p.wallet?.sonMerchantNo || p.wallet?.motherMerchantNo || p.wallet?.walletName || null,
-            shouldAmount: toMoneyStr(p.shouldAmount),
-            platformFee: toMoneyStr(p.platformFee),
-            channelFee: toMoneyStr(p.channelFee),
-            finalNetAmount: toMoneyStr(p.finalNetAmount),
+            ...projectPayoutFourStages(p, visible),
             payeeName: p.payeeName,
             bankAccountMasked: p.bankAccountMasked,
             bankName: p.bankName,
@@ -2986,11 +3028,11 @@ export class FinanceService {
                 .propertyAddressSnapshot ?? null,
             operatorName: p.financeFlow.cashier?.displayName ?? null,
             flowSerialNumber: p.financeFlow.serialNumber,
-            payeeServiceFee,
-            billAmount: addMoney(payableAmount, payeeServiceFee),
-            payableAmount,
-            serviceFee,
-            actualAmount,
+            payeeServiceFee: redactBillAmount(amounts.payeeServiceFee, flowVisible),
+            billAmount: redactBillAmount(amounts.billAmount, flowVisible),
+            payableAmount: redactBillAmount(amounts.payableAmount, visible),
+            serviceFee: redactBillAmount(amounts.serviceFee, visible),
+            actualAmount: redactBillAmount(amounts.actualAmount, visible),
           };
         }),
         total,
@@ -3051,6 +3093,8 @@ export class FinanceService {
       const existing = await tx.entrustPayoutOrder.findFirst({
         where: { companyId: tenant.companyId, idempotencyKey },
       });
+      const actor = await loadFinanceRedactionActor(tx, tenant);
+      const visible = resolvePayoutAmountVisible(actor, tenant);
       if (existing) {
         if (tenant.workContextOptions || !isUnrestrictedScope(tenant)) {
           const inScope = await visiblePayoutIds(tx, tenant, [existing]);
@@ -3061,20 +3105,7 @@ export class FinanceService {
         if (existing.storeId !== storeId || existing.financeFlowId !== flow.id) {
           throw new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '重复提交的代付门店或关联流水不一致');
         }
-        return {
-          id: existing.id,
-          orderNo: existing.orderNo,
-          batchNo: existing.batchNo,
-          financeFlowId: existing.financeFlowId,
-          shouldAmount: toMoneyStr(existing.shouldAmount),
-          platformFee: toMoneyStr(existing.platformFee),
-          channelFee: toMoneyStr(existing.channelFee),
-          finalNetAmount: toMoneyStr(existing.finalNetAmount),
-          payeeName: existing.payeeName,
-          bankAccountMasked: existing.bankAccountMasked,
-          orderStatus: existing.orderStatus,
-          channelRetMsg: existing.channelRetMsg,
-        };
+        return payoutSubmissionResponse(existing, visible);
       }
 
       const created = await tx.entrustPayoutOrder.create({
@@ -3110,26 +3141,15 @@ export class FinanceService {
         afterState: fourStage,
       });
 
-      return {
-        id: created.id,
-        orderNo: created.orderNo,
-        batchNo: created.batchNo,
-        financeFlowId: created.financeFlowId,
-        shouldAmount: toMoneyStr(created.shouldAmount),
-        platformFee: toMoneyStr(created.platformFee),
-        channelFee: toMoneyStr(created.channelFee),
-        finalNetAmount: toMoneyStr(created.finalNetAmount),
-        payeeName: created.payeeName,
-        bankAccountMasked: created.bankAccountMasked,
-        orderStatus: created.orderStatus,
-        channelRetMsg: created.channelRetMsg,
-      };
+      return payoutSubmissionResponse(created, visible);
     }, needsStageFlowScope(tenant) ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 
   async getPayoutSummary(tenant: TenantContext, storeId?: string, successOnly = false) {
     const restricted = needsStageFlowScope(tenant);
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const actor = await loadFinanceRedactionActor(tx, tenant);
+      const visible = resolvePayoutAmountVisible(actor, tenant);
       const filter = { ...workStoreWhere(tenant, storeId), ...(successOnly && { orderStatus: 'SUCCESS' as const }) };
       const readAmounts = (where: Prisma.EntrustPayoutOrderWhereInput) => tx.entrustPayoutOrder.findMany({
         where,
@@ -3138,35 +3158,39 @@ export class FinanceService {
           platformFee: true,
           channelFee: true,
           finalNetAmount: true,
-          financeFlow: { select: { payeeServiceFee: true } },
+          financeFlow: { select: { payeeServiceFee: true, tradeDirection: true } },
         },
       });
-      let s = '0.00';
-      let p = '0.00';
-      let c = '0.00';
-      let n = '0.00';
-      let bill = '0.00';
-      let payable = '0.00';
-      let payeeFee = '0.00';
-      let serviceFee = '0.00';
-      let actual = '0.00';
-      let totalCount = 0;
+      const totals = {
+        totalCount: 0,
+        totalShouldAmount: '0.00', totalPlatformFee: '0.00', totalChannelFee: '0.00', totalFinalNetAmount: '0.00',
+        totalBillAmount: '0.00', totalPayableAmount: '0.00', totalPayeeServiceFee: '0.00', totalServiceFee: '0.00', totalActualAmount: '0.00',
+      };
       const accumulate = (orders: Awaited<ReturnType<typeof readAmounts>>) => {
-        totalCount += orders.length;
-        for (const o of orders) {
-          const rowPayeeFee = toMoneyStr(o.financeFlow.payeeServiceFee);
-          const rowPayable = toMoneyStr(o.finalNetAmount);
-          const rowServiceFee = addMoney(o.platformFee, o.channelFee);
-          s = addMoney(s, o.shouldAmount);
-          p = addMoney(p, o.platformFee);
-          c = addMoney(c, o.channelFee);
-          n = addMoney(n, o.finalNetAmount);
-          payeeFee = addMoney(payeeFee, rowPayeeFee);
-          payable = addMoney(payable, rowPayable);
-          serviceFee = addMoney(serviceFee, rowServiceFee);
-          actual = addMoney(actual, addMoney(rowPayable, rowServiceFee));
-          bill = addMoney(bill, addMoney(rowPayable, rowPayeeFee));
+        totals.totalCount += orders.length;
+        const rows = orders.map(order => ({
+          ...order, ...payoutDisplayAmounts(order),
+          flowVisible: payoutFlowAmountVisible(actor, tenant, visible, order.financeFlow),
+        }));
+        type AmountKey = keyof PayoutFourStages | keyof ReturnType<typeof payoutDisplayAmounts>;
+        function aggregate(previous: string, key: AmountKey) {
+          // 前批有隐藏贡献时保留遮蔽，不让占位参与本批加法。
+          if (previous === REDACTED_MONEY) return previous;
+          const fromFlow = key === 'billAmount' || key === 'payeeServiceFee';
+          return redactAggregate([
+            { amount: previous, visible: true },
+            ...rows.map(row => ({ amount: row[key], visible: fromFlow ? row.flowVisible : visible })),
+          ]);
         }
+        totals.totalShouldAmount = aggregate(totals.totalShouldAmount, 'shouldAmount');
+        totals.totalPlatformFee = aggregate(totals.totalPlatformFee, 'platformFee');
+        totals.totalChannelFee = aggregate(totals.totalChannelFee, 'channelFee');
+        totals.totalFinalNetAmount = aggregate(totals.totalFinalNetAmount, 'finalNetAmount');
+        totals.totalPayableAmount = aggregate(totals.totalPayableAmount, 'payableAmount');
+        totals.totalServiceFee = aggregate(totals.totalServiceFee, 'serviceFee');
+        totals.totalActualAmount = aggregate(totals.totalActualAmount, 'actualAmount');
+        totals.totalPayeeServiceFee = aggregate(totals.totalPayeeServiceFee, 'payeeServiceFee');
+        totals.totalBillAmount = aggregate(totals.totalBillAmount, 'billAmount');
       };
       if (restricted) {
         for await (const ids of scopedPayoutBatches(tx, tenant, filter)) {
@@ -3175,18 +3199,7 @@ export class FinanceService {
       } else {
         accumulate(await readAmounts({ AND: [filter, buildEntrustPayoutScopeWhere(tenant)] }));
       }
-      return {
-        totalCount,
-        totalShouldAmount: s,
-        totalPlatformFee: p,
-        totalChannelFee: c,
-        totalFinalNetAmount: n,
-        totalBillAmount: bill,
-        totalPayableAmount: payable,
-        totalPayeeServiceFee: payeeFee,
-        totalServiceFee: serviceFee,
-        totalActualAmount: actual,
-      };
+      return totals;
     }, restricted ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : undefined);
   }
 

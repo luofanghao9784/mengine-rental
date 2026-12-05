@@ -3,16 +3,16 @@ import { randomInt, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { AUTH_CODES } from '@mengine/contracts';
+import { AUTH_CODES, buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import type { Prisma } from '@mengine/database';
 import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
-import { addMoney, encryptPii, hashPassword, hmacBlindIndex, maskPhone } from '@mengine/domain-rules';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { encryptPii, hashPassword, hmacBlindIndex, maskPhone, REDACTED_MONEY as hidden } from '@mengine/domain-rules';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
-const companyId = DEMO_IDS.companyAlpha, storeId = DEMO_IDS.storePudong, groupId = DEMO_IDS.groupPudongA;
+const companyId = DEMO_IDS.companyAlpha, storeId = DEMO_IDS.storePudong, groupId = randomUUID();
 const prefix = `测试-勿用-${randomUUID().replaceAll('-', '').slice(0, 16)}-`;
 const flows = '/api/v1/finance/flows', bills = '/api/v1/finance/bills';
 type Flow = { id: string; serialNumber: string; version: number };
@@ -22,12 +22,20 @@ type Order = { id: string; orderNo: string; financeFlowId: string; orderStatus: 
 type Summary = { totalCount: number; totalActualAmount: string };
 const payouts = '/api/v1/finance/payouts';
 const amounts = { shouldAmount: '20.00', platformFee: '0.00', channelFee: '0.00', finalNetAmount: '20.00' };
+const hiddenFour = { shouldAmount: hidden, platformFee: hidden, channelFee: hidden, finalNetAmount: hidden };
+const reportUrl = '/api/v1/reports/summary';
+function totals(count: number, principal: string, fee: string) {
+  return { totalCount: count, totalShouldAmount: principal, totalPlatformFee: fee, totalChannelFee: fee,
+    totalFinalNetAmount: principal, totalPayableAmount: principal, totalActualAmount: principal,
+    totalBillAmount: principal, totalPayeeServiceFee: fee, totalServiceFee: fee };
+}
 const view = [AUTH_CODES.FINANCE_FLOW_VIEW, AUTH_CODES.FINANCE_BILL_VIEW];
 
 describe('无明细房东分期立即代付 HTTP', () => {
   let app: NestFastifyApplication, db: TenantPrismaService, admin: string;
-  let writer: Actor, colleague: Actor, reader: Actor;
+  let writer: Actor, full: Actor, noFlow: Actor, noBill: Actor, colleague: Actor, reader: Actor;
   const housingIds: string[] = [], keys: string[] = [], users: string[] = [], roles: string[] = [];
+  let nextHouse = 0;
   const inTx = <T>(fn: (tx: Prisma.TransactionClient) => Promise<T>) => db.withTenant(companyId, fn);
   async function request<T>(token: string | null, method: 'GET' | 'PUT' | 'POST', url: string, status: number,
     body?: object, key: string = randomUUID(), code?: string) {
@@ -43,7 +51,7 @@ describe('无明细房东分期立即代付 HTTP', () => {
       { account, companyId: company, password: process.env.E2E_SEED_PASSWORD });
     return data.tokens.accessToken;
   }
-  async function employee(label: string, codes: string[]) {
+  async function employee(label: string, codes: string[], viewHouseJoePrice = false) {
     const name = `${prefix}${label}`, username = `${name}@example.invalid`, phone = `000${randomInt(10000000, 100000000)}`;
     const user = await db.runtime.userAccount.create({ data: { username, realName: name,
       passwordHash: hashPassword(process.env.E2E_SEED_PASSWORD!), phoneEncrypted: encryptPii(phone),
@@ -51,6 +59,8 @@ describe('无明细房东分期立即代付 HTTP', () => {
     users.push(user.id);
     const member = await inTx(async tx => {
       const role = await tx.positionRole.create({ data: { companyId, roleCode: name, roleName: name, dataRange: 'GROUP',
+        fieldMaskingConfig: { viewHouseJoePrice, viewHouseDepositMoney: true },
+        corePermissions: buildDefaultPositionCorePermissions(true) as unknown as Prisma.InputJsonValue,
         visibleRangePolicy: { create: { companyId, canSeeStoreIds: [DEMO_IDS.storeXuhui] } } } });
       roles.push(role.id);
       const permissions = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: codes } } });
@@ -62,7 +72,8 @@ describe('无明细房东分期立即代付 HTTP', () => {
     });
     const token = await login(username);
     const me = await request<{ authCodes: string[] }>(token, 'GET', '/api/v1/auth/me', 200);
-    expect(me).toMatchObject({ isSuperManager: false, memberId: member.id, groupId, dataRange: 'GROUP' });
+    expect(me).toMatchObject({ isSuperManager: false, memberId: member.id, groupId, storeId, dataRange: 'GROUP',
+      fieldMaskingConfig: { viewHouseJoePrice, viewHouseDepositMoney: true } });
     expect(me.authCodes.sort()).toEqual([...codes].sort());
     return { token, memberId: member.id };
   }
@@ -74,27 +85,46 @@ describe('无明细房东分期立即代付 HTTP', () => {
     db = app.get(TenantPrismaService);
     admin = await login('admin@demo.local');
     await switchStore(admin, storeId);
-    writer = await employee('代付', [...view, AUTH_CODES.FINANCE_PAYOUT_MANAGE, AUTH_CODES.FINANCE_BILL_SETTLE]);
-    colleague = await employee('核销', [...view, AUTH_CODES.FINANCE_BILL_SETTLE]);
-    reader = await employee('只读', view);
+    await inTx(tx => tx.storeGroup.create({ data: { id: groupId, companyId, storeId, groupName: `${prefix}代付组` } }));
+    const codes = [...view, AUTH_CODES.FINANCE_PAYOUT_MANAGE, AUTH_CODES.FINANCE_BILL_SETTLE];
+    writer = await employee('代付', codes);
+    full = await employee('金额', codes, true);
+    noFlow = await employee('无流水查看', codes.filter(c => c !== AUTH_CODES.FINANCE_FLOW_VIEW), true);
+    noBill = await employee('无账单查看', codes.filter(c => c !== AUTH_CODES.FINANCE_BILL_VIEW), true);
+    colleague = await employee('核销', [...view, AUTH_CODES.FINANCE_BILL_SETTLE], true);
+    reader = await employee('只读', view, true);
+  });
+  afterEach(async () => {
+    if (!db) return;
+    const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
+    await inTx(async tx => {
+      const original = await tx.financeFlowRecord.findMany({ where: { companyId, idempotencyKey: { in: keys } }, select: { id: true } });
+      const ids = original.map(f => f.id);
+      const children = { companyId, reversedFromFlowId: { in: ids } };
+      const all = [...ids, ...(await tx.financeFlowRecord.findMany({ where: children, select: { id: true } })).map(f => f.id)];
+      const orders = { companyId, financeFlowId: { in: all }, payeeName: `${prefix}收款` };
+      const outbox = { companyId, aggregateId: { in: all } };
+      await tx.entrustPayoutOrder.deleteMany({ where: orders });
+      await tx.auditTodoAlert.deleteMany({ where: { companyId, entityId: { in: all }, alertType: 'FLOW_REVERSED' } });
+      await tx.domainOutboxEvent.deleteMany({ where: outbox });
+      await tx.financeFlowAllocation.deleteMany({ where: { companyId, flowId: { in: ids } } });
+      await tx.financeFlowRecord.deleteMany({ where: children });
+      await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: ids } } });
+      expect(await cleanup(tx, { prefix, housingIds })).toBeTruthy();
+      expect(await tx.entrustPayoutOrder.count({ where: orders })).toBe(0);
+      expect(await tx.financeFlowRecord.count({ where: { companyId, id: { in: all } } })).toBe(0);
+      expect(await tx.domainOutboxEvent.count({ where: outbox })).toBe(0);
+    });
+    keys.length = 0;
+    housingIds.length = 0;
   });
   afterAll(async () => {
     try {
       if (db) {
-        const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
         await inTx(async tx => {
-          const original = await tx.financeFlowRecord.findMany({ where: { companyId, idempotencyKey: { in: keys } }, select: { id: true } });
-          const ids = original.map(f => f.id);
-          const children = { companyId, reversedFromFlowId: { in: ids } };
-          const all = [...ids, ...(await tx.financeFlowRecord.findMany({ where: children, select: { id: true } })).map(f => f.id)];
-          await tx.entrustPayoutOrder.deleteMany({ where: { companyId, financeFlowId: { in: all }, payeeName: `${prefix}收款` } });
-          await tx.auditTodoAlert.deleteMany({ where: { companyId, entityId: { in: all }, alertType: 'FLOW_REVERSED' } });
-          await tx.domainOutboxEvent.deleteMany({ where: { companyId, aggregateId: { in: all } } });
-          await tx.financeFlowRecord.deleteMany({ where: children });
-          await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: ids } } });
-          expect(await cleanup(tx, { prefix, housingIds })).toBeTruthy();
           await tx.companyMember.deleteMany({ where: { companyId, userId: { in: users } } });
           await tx.positionRole.deleteMany({ where: { companyId, id: { in: roles } } });
+          await tx.storeGroup.deleteMany({ where: { companyId, id: groupId } });
         });
         await db.runtime.userAccount.deleteMany({ where: { id: { in: users } } });
       }
@@ -106,7 +136,7 @@ describe('无明细房东分期立即代付 HTTP', () => {
       items: [], flows: flow ? [{ id: flow.id, allocatedAmount: '-20.00', billItemId: null }] : [] });
   }
   async function prepare(otherGroup = false) {
-    const label = `${prefix}${housingIds.length}`;
+    const label = `${prefix}${++nextHouse}`;
     const house = await request<{ id: string; landlordContractId: string }>(admin, 'POST', '/api/v1/housings/register', 201, {
       storeId, groupId: otherGroup ? DEMO_IDS.groupPudongB : groupId, communityId: DEMO_IDS.communityAlpha1,
       businessType: 'WHOLE', trustType: 'LEASED_FROM_LANDLORD', houseCode: label, doorNumber: label, roomCount: 1,
@@ -138,7 +168,7 @@ describe('无明细房东分期立即代付 HTTP', () => {
     expect(await inTx(tx => tx.financialAuditLog.count({ where: { companyId, entityId: flow.id, actionCode: 'LANDLORD_STAGE_SETTLED',
       actorMemberId: otherGroup ? writer.memberId : colleague.memberId } }))).toBe(1);
     await head(bill, flow);
-    return { bill, flow, setHelper };
+    return { bill, flow, housingId: house.id, setHelper };
   }
   const lookup = (token: string, f: Flow) => request<Flow[]>(token, 'GET', `${flows}?cashierStatus=PENDING&keyword=${encodeURIComponent(f.serialNumber)}`, 200);
   const submit = (token: string, f: Flow, status: number, key: string = randomUUID(), store: string = storeId) =>
@@ -147,35 +177,63 @@ describe('无明细房东分期立即代付 HTTP', () => {
       shouldAmount: '20.00', platformFee: '0.00', channelFee: '0.00',
       payeeName: `${prefix}收款`, bankName: `${prefix}银行`, bankAccountNo: '0000000000000000',
     }, key);
-  const list = (token: string) => request<Order[]>(token, 'GET', `${payouts}?pageSize=100`, 200);
+  async function list(token: string) {
+    const res = await app.inject({ method: 'GET', url: `${payouts}?pageSize=100`, headers: { authorization: `Bearer ${token}` } });
+    expect(res.statusCode).toBe(200);
+    const { data, meta } = res.json();
+    expect(data).toHaveLength(Math.min(meta.pagination.total, 100));
+    return data as Order[];
+  }
   const summary = (token: string, successOnly: boolean) => request<Summary>(token, 'GET', `${payouts}/summary${successOnly ? '?successOnly=true' : ''}`, 200);
+  async function workbook(token: string, url: string) {
+    const response = await app.inject({ method: 'GET', url, headers: { authorization: `Bearer ${token}` } });
+    expect(response.statusCode).toBe(200);
+    return XLSX.utils.sheet_to_json<Record<string, unknown>>(XLSX.read(response.rawPayload).Sheets['第1页']);
+  }
   const counts = (company: string = companyId) => db.withTenant(company, async tx => ({
     orders: await tx.entrustPayoutOrder.count(), audits: await tx.financialAuditLog.count({ where: { actionCode: 'ENTRUST_PAYOUT_SUBMITTED' } }),
   }));
-  it('受限员工为所选原流入队，合法重放只记一次；逐态查同单、导出、核汇总和账头', async () => {
+  it.each(['无支出字段权', '有支出字段权'])('%s 员工首次入队，合法重放只记一次；逐态查同单、导出、核汇总和账头', async permission => {
     const { bill, flow } = await prepare(), key = randomUUID();
-    expect(await lookup(writer.token, flow)).toMatchObject([{ id: flow.id }]);
+    for (const actor of [writer, full]) expect(await lookup(actor.token, flow)).toMatchObject([{
+      id: flow.id, serialNumber: flow.serialNumber, tradeAmount: actor === writer ? hidden : '20.00',
+    }]);
     const before = await counts();
-    const [all, success] = await Promise.all([summary(writer.token, false), summary(writer.token, true)]);
-    const order = await submit(writer.token, flow, 201, key);
-    expect(order).toMatchObject({ ...amounts, financeFlowId: flow.id, orderStatus: 'QUEUED' });
+    for (const actor of [writer, full]) for (const only of [true, false]) {
+      expect(await summary(actor.token, only)).toEqual(totals(0, '0.00', '0.00'));
+    }
+    const creator = permission === '无支出字段权' ? writer : full;
+    const order = await submit(creator.token, flow, 201, key);
+    expect(order).toMatchObject({ ...(creator === writer ? hiddenFour : amounts), financeFlowId: flow.id, orderStatus: 'QUEUED' });
+    await request(noBill.token, 'GET', `${bills}/${bill.id}`, 403);
+    await request(noBill.token, 'GET', reportUrl, 403);
     for (const status of ['QUEUED', 'SUCCESS', 'BANK_RETURNED_FAILED'] as const) {
       if (status !== 'QUEUED') await inTx(tx => tx.entrustPayoutOrder.update({ where: { id: order.id }, data: { orderStatus: status } }));
-      expect(await submit(writer.token, flow, 201, key)).toMatchObject({ id: order.id, orderNo: order.orderNo, orderStatus: status });
-      expect((await list(writer.token)).filter(o => o.id === order.id)).toMatchObject([{
-        ...amounts, orderNo: order.orderNo, financeFlowId: flow.id, orderStatus: status, actualAmount: '20.00',
-      }]);
-      for (const [only, baseline] of [[true, success], [false, all]] as const) {
-        const delta = Number(!only || status === 'SUCCESS');
-        expect(await summary(writer.token, only)).toMatchObject({ totalCount: baseline.totalCount + delta,
-          totalActualAmount: addMoney(baseline.totalActualAmount, delta ? '20.00' : '0.00') });
+      for (const actor of [writer, full, noBill]) {
+        const four = actor === writer ? hiddenFour : amounts;
+        expect(await submit(actor.token, flow, 201, key)).toMatchObject({ ...four, id: order.id, orderNo: order.orderNo, orderStatus: status });
+        expect((await list(actor.token)).filter(o => o.id === order.id)).toMatchObject([{
+          ...four, orderNo: order.orderNo, financeFlowId: flow.id, orderStatus: status, actualAmount: four.shouldAmount,
+          payableAmount: four.finalNetAmount, serviceFee: four.platformFee, payeeServiceFee: four.platformFee, billAmount: four.finalNetAmount,
+        }]);
+        for (const only of [true, false]) {
+          const counted = !only || status === 'SUCCESS';
+          expect(await summary(actor.token, only)).toEqual(counted ? totals(1, four.shouldAmount, four.platformFee) : totals(0, '0.00', '0.00'));
+        }
       }
       await head(bill, flow);
     }
-    const exportFile = await app.inject({ method: 'GET', url: `${payouts}/export`, headers: { authorization: `Bearer ${writer.token}` } });
-    expect(exportFile.statusCode).toBe(200);
-    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(XLSX.read(exportFile.rawPayload).Sheets['第1页']);
-    expect(rows.filter(row => row['代付单号'] === order.orderNo)).toMatchObject([{ 应代付金额: 20, 最终实付净额: 20 }]);
+    for (const actor of [writer, full, noBill]) {
+      const rows = await workbook(actor.token, `${payouts}/export`);
+      const [sum, fee] = actor === writer ? [hidden, hidden] : [20, 0];
+      expect(rows.filter(row => row['代付单号'] === order.orderNo)).toMatchObject([{ 应代付金额: sum, 平台服务费: fee, 渠道手续费: fee, 最终实付净额: sum }]);
+    }
+    for (const actor of [reader, full, writer, noBill]) for (const mode of ['summary', 'items']) {
+      const rows = await workbook(actor.token, `${flows}/export?viewMode=${mode}&cashierStatus=PENDING&keyword=${encodeURIComponent(flow.serialNumber)}`);
+      expect(rows).toMatchObject([{ 财务流水号: flow.serialNumber, 实付金额: actor === writer ? hidden : 20,
+        代付摘要: `${order.orderNo}(¥${actor === reader || actor === writer ? hidden : '20'})` }]);
+      if (mode === 'summary' && actor === noBill) expect(rows[0]['应收付金额']).toBe(hidden);
+    }
     expect(await counts()).toEqual({ orders: before.orders + 1, audits: before.audits + 1 });
     expect(await inTx(tx => tx.financialAuditLog.count({ where: { entityId: order.id, actionCode: 'ENTRUST_PAYOUT_SUBMITTED' } }))).toBe(1);
     const reversed = await request<Flow>(admin, 'POST', `${flows}/${flow.id}/reverse`, 200, { version: flow.version, reverseReason: `${prefix}冲回首期` });
@@ -183,17 +241,69 @@ describe('无明细房东分期立即代付 HTTP', () => {
     for (const originalOrReversal of [flow, reversed]) await submit(writer.token, originalOrReversal, 403);
     expect(await counts()).toEqual({ orders: before.orders + 1, audits: before.audits + 1 });
   });
+  it('有普通分摊的成功单：仅撤流水查看码仍可查订单；报表两项独立验管理码和支出权', async () => {
+    const { housingId } = await prepare();
+    // 用本组普通分摊授予行权，避免把报表未计入的分期单误作金额遮蔽。
+    async function allocatedOrder(label: string, shouldAmount: string, platformFee: string, channelFee: string, day: string) {
+      const name = `${prefix}${label}`, date = new Date(`${day}T12:00:00Z`), payKey = randomUUID();
+      keys.push(payKey);
+      const flow = await inTx(async tx => {
+        const subject = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'PAYABLE', isActive: true } });
+        const bill = await tx.financeBill.create({ data: { companyId, storeId, housingId, billCode: name, sourceType: 'MANUAL_ENTRY',
+          tradeDirection: 'PAYABLE', counterpartyType: 'LANDLORD', counterpartyName: name, tradeDate: date,
+          receivableAmount: shouldAmount, realAmount: shouldAmount, billStatus: 'SETTLED' } });
+        const item = await tx.financeBillItem.create({ data: { companyId, billId: bill.id, billItemCode: name, feeSubjectId: subject.id,
+          level1Code: subject.groupCode, level2Code: subject.subjectCode, tradeDirection: 'PAYABLE', itemTradeDate: date,
+          amount: shouldAmount, realAmount: shouldAmount } });
+        const flow = await tx.financeFlowRecord.create({ data: { companyId, storeId, serialNumber: name, tradeDirection: 'PAYABLE',
+          tradeAmount: shouldAmount, payeeServiceFee: '0.35', paymentMethodCode: 'cash', transactionAt: date, idempotencyKey: payKey } });
+        await tx.financeFlowAllocation.create({ data: { companyId, flowId: flow.id, billId: bill.id, billItemId: item.id, allocatedAmount: shouldAmount } });
+        return flow;
+      });
+      const order = await request<Order>(noBill.token, 'POST', payouts, 201, {
+        financeFlowId: flow.id, walletId: DEMO_IDS.walletAlpha, storeId, publicTag: 'PRIVATE_PERSON', shouldAmount, platformFee, channelFee,
+        payeeName: `${prefix}收款`, bankName: `${prefix}银行`, bankAccountNo: '0000000000000000',
+      });
+      expect(order).toMatchObject({ shouldAmount, platformFee, channelFee, financeFlowId: flow.id, orderStatus: 'QUEUED' });
+      await inTx(tx => tx.entrustPayoutOrder.update({ where: { id: order.id }, data: { orderStatus: 'SUCCESS', createdAt: date } }));
+      return { order, flow };
+    }
+    const { order, flow } = await allocatedOrder('流水费', '30.00', '1.20', '0.80', '2032-01-01');
+    expect(order).toMatchObject({ finalNetAmount: '28.00' });
+    await request(noFlow.token, 'GET', flows, 403);
+    for (const fee of ['0.35', '0.00']) {
+      if (fee === '0.00') await inTx(tx => tx.financeFlowRecord.update({ where: { id: flow.id }, data: { payeeServiceFee: fee } }));
+      for (const actor of [full, noFlow]) {
+        const payeeServiceFee = actor === full ? fee : hidden;
+        const billAmount = actor === noFlow ? hidden : fee === '0.35' ? '28.35' : '28.00';
+        expect(await list(actor.token)).toMatchObject([{ id: order.id, orderNo: order.orderNo, payableAmount: '28.00', payeeServiceFee, billAmount }]);
+        for (const only of [true, false]) expect(await summary(actor.token, only)).toEqual({
+          totalCount: 1, totalShouldAmount: '30.00', totalPlatformFee: '1.20', totalChannelFee: '0.80', totalFinalNetAmount: '28.00',
+          totalPayableAmount: '28.00', totalServiceFee: '2.00', totalActualAmount: '30.00', totalPayeeServiceFee: payeeServiceFee, totalBillAmount: billAmount,
+        });
+      }
+    }
+    const { order: reportOrder } = await allocatedOrder('报表', '5200.00', '26.00', '15.60', '2032-02-01');
+    expect(reportOrder).toMatchObject({ finalNetAmount: '5158.40' });
+    for (const actor of [full, writer, colleague]) {
+      const data = await request(actor.token, 'GET', `${reportUrl}?storeId=${storeId}&startDate=2032-02-01&endDate=2032-02-01`, 200);
+      expect(data).toMatchObject({ financeSummary: { payoutSuccessNetTotal: actor === full ? '5158.40' : hidden,
+        payoutFeeTotal: actor === full ? '41.60' : hidden } });
+    }
+  });
   it('只读、撤协助仅留本人日志、切店和异企业均不能新增或重放；可见的另一流返回 400', async () => {
     const own = await prepare(), second = await prepare(), other = await prepare(true);
     const key = randomUUID(), hiddenKey = randomUUID();
     const order = await submit(admin, own.flow, 201, key);
     const hidden = await submit(writer.token, other.flow, 201, hiddenKey);
+    expect(hidden).toMatchObject({ ...hiddenFour, financeFlowId: other.flow.id, orderStatus: 'QUEUED' });
     await other.setHelper(null);
     // 以真实原单范围复查，确认没有同组、管家、房间或房源等候补授权。
     await request(writer.token, 'GET', `${bills}/${other.bill.id}`, 404);
     const before = await counts();
     expect(await lookup(reader.token, own.flow)).toMatchObject([{ id: own.flow.id }]);
     await submit(reader.token, own.flow, 403);
+    await submit(reader.token, own.flow, 403, key);
     for (const url of [payouts, `${payouts}/summary`, `${payouts}/export`]) await request(reader.token, 'GET', url, 403);
     expect(await lookup(writer.token, other.flow)).toEqual([]);
     expect((await list(writer.token)).map(o => o.id)).not.toContain(hidden.id);
