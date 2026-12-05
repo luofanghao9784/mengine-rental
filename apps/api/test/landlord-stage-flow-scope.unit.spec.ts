@@ -53,7 +53,17 @@ function matches(row: unknown, where: unknown): boolean {
   });
 }
 
-function setup(range: 'SELF' | 'GROUP' | 'STORE' = 'SELF') {
+// 模拟 Prisma 的 select，包括嵌套关系；不让漏选的票面或判权字段混进结果。
+function project(row: unknown, select: unknown): unknown {
+  if (!select || !row || typeof row !== 'object') return row;
+  if (Array.isArray(row)) return row.map(value => project(value, select));
+  return Object.fromEntries(Object.entries(select).filter(([, field]) => field).map(([key, field]) => {
+    const value = (row as Record<string, unknown>)[key];
+    return [key, field === true ? value : project(value, field.select)];
+  }));
+}
+
+function setup(range: 'SELF' | 'GROUP' | 'STORE' | 'COMPANY' = 'SELF') {
   const companyId = randomUUID(), memberId = randomUUID(), groupId = randomUUID();
   const storeId = randomUUID(), otherStore = randomUUID(), cityId = randomUUID();
   const tenant: TenantContext = {
@@ -70,7 +80,7 @@ function setup(range: 'SELF' | 'GROUP' | 'STORE' = 'SELF') {
     companyId, storeId, id: randomUUID(), billCode: `${prefix}首期`, billTerm: '第1期', billStatus: 'PARTIAL',
     deletedAt: null as Date | null, isInvalid: false, items: [] as object[], contractId: randomUUID(),
     contract: { rentType: 'LANDLORD_PAYABLE' }, counterpartyType: 'LANDLORD', tradeDirection: 'PAYABLE', sourceType: 'CONTRACT_CYCLE',
-    salesmanMemberId: range === 'GROUP' ? randomUUID() : memberId, housing: { groupId, storeId, businessType: 'WHOLE', deletedAt: null },
+    salesmanMemberId: range === 'GROUP' ? randomUUID() : tenant.memberId, housing: { groupId, storeId, businessType: 'WHOLE', deletedAt: null },
     realAmount: money('20.00'), receivableAmount: money('100.00'), debtAmount: money('80.00'), version: 2,
     tradeDate: date, serviceFeeAmount: money('0'), lateFeeAmount: money('0'), flowAllocations: [], collectionRecords: [],
   };
@@ -110,8 +120,8 @@ function setup(range: 'SELF' | 'GROUP' | 'STORE' = 'SELF') {
     businessRuleConfig: { findFirst: async () => null },
     positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
     financeBill: {
-      findMany: vi.fn(async ({ where }: Prisma.FinanceBillFindManyArgs) => bills.filter(b => matches(b, where))),
-      findFirst: async ({ where }: Prisma.FinanceBillFindFirstArgs) => bills.find(b => matches(b, where)),
+      findMany: vi.fn(async ({ where, select }: Prisma.FinanceBillFindManyArgs) => bills.filter(b => matches(b, where)).map(b => project(b, select))),
+      findFirst: async ({ where, select }: Prisma.FinanceBillFindFirstArgs) => project(bills.find(b => matches(b, where)), select),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     financialAuditLog: {
@@ -130,7 +140,8 @@ function setup(range: 'SELF' | 'GROUP' | 'STORE' = 'SELF') {
     },
     companyMember: { findFirst: async () => null }, auditTodoAlert: { create: vi.fn() }, domainOutboxEvent: { create: vi.fn() },
   };
-  const prisma = { withTenant: (_: string, fn: (t: typeof tx) => unknown) => fn(tx) } as unknown as TenantPrismaService;
+  const withTenant = vi.fn((_: string, fn: (t: typeof tx) => unknown) => fn(tx));
+  const prisma = { withTenant } as unknown as TenantPrismaService;
   const service = new FinanceService(prisma), excel = new FinanceExcelService(prisma, service);
   const reverse = (f: typeof first) => service.reverseFlow(tenant, f.id, randomUUID(), { version: f.version, reverseReason: `${prefix}核账` });
   async function check(keyword: string, expected: typeof first[], expectedRemark = masked) {
@@ -149,7 +160,7 @@ function setup(range: 'SELF' | 'GROUP' | 'STORE' = 'SELF') {
       }
     }
   }
-  return { bill, bills, first, flows, logs, payment, voucher, unrelated, other, otherStore, tenant, service, tx, reverse, check };
+  return { bill, bills, first, flows, logs, payment, voucher, unrelated, other, otherStore, tenant, service, tx, reverse, check, excel, withTenant };
 }
 
 describe('分期原流按可见原单查权', () => {
@@ -287,5 +298,209 @@ describe('分期原流按可见原单查权', () => {
     expect(valid.tx.financeBill.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ id: valid.bill.id }), data: expect.objectContaining({ realAmount: '0.00', debtAmount: '100.00' }),
     }));
+  });
+});
+
+type Fixture = ReturnType<typeof setup>;
+type ExpectedRow = [Fixture['first'], number | string, number | string, number | string];
+function summarySetup(range: Parameters<typeof setup>[0] = 'GROUP') {
+  const f = setup(range);
+  f.tenant.fieldMaskingConfig.viewHouseDepositMoney = true;
+  return f;
+}
+async function checkExport(f: Fixture, query: Parameters<Fixture['excel']['exportFlowsExcel']>[1], expected: ExpectedRow[]) {
+  const { buffer } = await f.excel.exportFlowsExcel(f.tenant, query);
+  const sheet = XLSX.read(buffer).Sheets['第1页'];
+  const columns = ['财务流水号', '应收付金额', '实付金额', '实收金额'];
+  const [headers] = XLSX.utils.sheet_to_json<string[]>(sheet, { header: 1 });
+  expect(headers).toEqual(expect.arrayContaining(columns));
+  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
+  expect(rows.map(r => r['财务流水号']).sort()).toEqual(expected.map(([flow]) => flow.serialNumber).sort());
+  for (const [flow, due, paid, received] of expected) {
+    expect(rows.filter(r => r['财务流水号'] === flow.serialNumber).map(r => columns.map(key => r[key])))
+      .toEqual([[flow.serialNumber, due, paid, received]]);
+  }
+}
+const faceQueries = (f: Fixture) => f.tx.financeBill.findMany.mock.calls.map(([q]) => q).filter(q => q.select?.receivableAmount);
+
+describe('无库：分期流水汇总导出', () => {
+  it('迁出原单与无凭据普通支出同批、单独导出；普通收入按本流方向', async () => {
+    const f = summarySetup('STORE');
+    f.tenant.visibleRangePolicy.primaryScopeMode = 'ALL';
+    f.bill.storeId = f.otherStore;
+    f.logs.pop();
+    const income = f.payment();
+    income.tradeDirection = 'RECEIVABLE';
+    f.tenant.fieldMaskingConfig.viewLeasePrice = true;
+    f.flows.push(income);
+    const expected: ExpectedRow[] = [[f.first, REDACTED_MONEY, 20, ''], [f.other, 20, 20, ''], [income, 20, '', 20]];
+    await checkExport(f, {}, expected);
+    for (const row of expected) await checkExport(f, { keyword: row[0].serialNumber }, [row]);
+    expect(faceQueries(f)).toHaveLength(0);
+  });
+
+  it('同单首付及续付，出纳前后取原单票面，首笔明细仍取交易额', async () => {
+    const f = summarySetup();
+    await checkExport(f, { viewMode: 'items', keyword: f.first.serialNumber }, [[f.first, 20, 20, '']]);
+    expect(faceQueries(f)).toHaveLength(0);
+    await checkExport(f, { cashierStatus: 'PENDING' }, [[f.first, 100, 20, '']]);
+    f.first.cashierStatus = 'APPROVED';
+    await checkExport(f, { cashierStatus: 'APPROVED' }, [[f.first, 100, 20, '']]);
+    f.other.tradeAmount = money('80.00');
+    f.logs[1] = f.voucher(f.other, f.bill);
+    Object.assign(f.bill, { billStatus: 'SETTLED', realAmount: money('100.00'), debtAmount: money('0.00') });
+    await checkExport(f, {}, [[f.first, 100, 20, ''], [f.other, 100, 80, '']]);
+    const query = faceQueries(f).at(-1)!;
+    expect(matches(f.bill, query.where)).toBe(true);
+    for (const change of [{ id: f.unrelated.id }, { storeId: f.otherStore }, { housing: f.unrelated.housing }]) {
+      expect(matches({ ...f.bill, ...change }, query.where)).toBe(false);
+    }
+  });
+
+  it('同一完整号的两道字段权、操作权限及旧上下文；超管免账单查看码', async () => {
+    const f = summarySetup(), query = { keyword: f.first.serialNumber };
+    await checkExport(f, query, [[f.first, 100, 20, '']]);
+    f.tenant.fieldMaskingConfig.viewHouseDepositMoney = false;
+    await checkExport(f, query, [[f.first, REDACTED_MONEY, 20, '']]);
+    f.tenant.fieldMaskingConfig.viewHouseDepositMoney = true;
+    f.tenant.fieldMaskingConfig.viewHouseJoePrice = false;
+    await checkExport(f, query, [[f.first, REDACTED_MONEY, REDACTED_MONEY, '']]);
+    f.tenant.fieldMaskingConfig.viewHouseJoePrice = true;
+    f.tenant.authCodes = ['finance:flow:view'];
+    f.tx.financeBill.findMany.mockClear();
+    await checkExport(f, query, [[f.first, REDACTED_MONEY, 20, '']]);
+    Reflect.deleteProperty(f.tenant, 'authCodes');
+    await checkExport(f, query, [[f.first, REDACTED_MONEY, 20, '']]);
+    expect(faceQueries(f)).toHaveLength(0);
+    f.tenant.isSuperManager = true;
+    await checkExport(f, query, [[f.first, 100, 20, '']]);
+  });
+
+  it.each(['auditorMemberId', 'reviewerMemberId', 'cashierMemberId', 'finalAuditorMemberId'])(
+    '同店他组本人记日志无行；凭 %s 有行仍无票面', async stage => {
+      const f = summarySetup();
+      await checkExport(f, {}, [[f.first, 100, 20, '']]);
+      Object.assign(f.other, { [stage]: f.tenant.memberId });
+      await checkExport(f, {}, [[f.first, 100, 20, ''], [f.other, REDACTED_MONEY, 20, '']]);
+    });
+
+  it.each([
+    ['坏 UUID', f => { f.logs[0].afterState.billId = `${prefix}坏单号`; }],
+    ['凭据错向', f => { f.logs[0].afterState.tradeDirection = 'RECEIVABLE'; }],
+    ['非正毛额', f => { f.logs[0].deltaAmount = money('0'); }],
+    ['含公司服务费差一分', f => { f.first.companyServiceFee = money('0.01'); }],
+    ['同单重证', f => f.logs.push(f.voucher(f.first, f.bill))],
+    ['重证另指他组', f => f.logs.push(f.voucher(f.first, f.unrelated))],
+    ['重证另指他店', f => { f.unrelated.storeId = f.otherStore; f.logs.push(f.voucher(f.first, f.unrelated)); }],
+    ['原单作废', f => { f.bill.billStatus = 'CANCELLED'; }],
+    ['原单无效', f => { f.bill.isInvalid = true; }],
+    ['原单软删', f => { f.bill.deletedAt = date; }],
+    ['原单有费用行', f => f.bill.items.push({})],
+    ['实付归零', f => { f.bill.realAmount = money('0'); }],
+  ] satisfies [string, (f: Fixture) => void][])('%s：整店有行但遮票面，仅靠原单则无行', async (_, change) => {
+    const f = summarySetup();
+    change(f);
+    const query = { keyword: f.first.serialNumber };
+    await checkExport(f, query, []);
+    f.tenant.dataRange = 'STORE';
+    await checkExport(f, query, [[f.first, REDACTED_MONEY, 20, '']]);
+    expect(faceQueries(f)).toHaveLength(0);
+  });
+
+  it('只冲续付、再冲首付：有效与冲红报表按各自完整号逐行核对', async () => {
+    const f = summarySetup('STORE');
+    f.tenant.visibleRangePolicy.primaryScopeMode = 'ALL';
+    f.other.tradeAmount = money('80.00');
+    f.logs[1] = f.voucher(f.other, f.bill);
+    function reverse(original: Fixture['first']) {
+      original.isReversed = true;
+      const child = { ...f.payment(), tradeAmount: original.tradeAmount, natureCode: 'REVERSAL',
+        reversedFromFlowId: original.id, serialNumber: `${original.serialNumber}-REV-001` };
+      f.flows.push(child);
+      return child;
+    }
+    const lastChild = reverse(f.other);
+    const history: ExpectedRow[] = [[f.other, 80, 80, ''], [lastChild, 80, 80, '']];
+    await checkExport(f, { natureCode: 'NORMAL' }, [[f.first, 100, 20, '']]);
+    await checkExport(f, { natureCode: 'REVERSAL' }, history);
+    const firstChild = reverse(f.first);
+    f.bill.realAmount = money('0');
+    await checkExport(f, { natureCode: 'NORMAL' }, []);
+    await checkExport(f, { natureCode: 'REVERSAL' }, [...history, [f.first, 20, 20, ''], [firstChild, 20, 20, '']]);
+  });
+
+  it('同文件有分摊及无分摊：首张票面与分摊明细保留各自口径', async () => {
+    const f = summarySetup();
+    f.other.allocations.push({ id: randomUUID(), bill: { ...f.bill, receivableAmount: money('105.75') },
+      billItem: { tradeDirection: 'PAYABLE', amount: money('100.00') }, allocatedAmount: money('80.50') });
+    f.other._count.allocations = 1;
+    f.other.tradeAmount = money('80.50');
+    await checkExport(f, {}, [[f.first, 100, 20, ''], [f.other, 105.75, 80.5, '']]);
+    await checkExport(f, { viewMode: 'items', keyword: f.other.serialNumber }, [[f.other, 100, 80.5, '']]);
+  });
+
+  it.each(['SELF', 'GROUP', 'STORE'] as const)('%s 本人或组内原单可见，切工作店后不可见', async range => {
+    const f = summarySetup(range);
+    await checkExport(f, {}, [[f.first, 100, 20, '']]);
+    if (range === 'GROUP') {
+      f.tenant.visibleRangePolicy.canSeeStoreGroupIds = [f.unrelated.housing.groupId];
+      await checkExport(f, {}, [[f.first, 100, 20, ''], [f.other, 100, 20, '']]);
+      f.tenant.groupId = null;
+      f.tenant.visibleRangePolicy.canSeeStoreGroupIds = [];
+      f.bill.salesmanMemberId = f.tenant.memberId;
+      await checkExport(f, {}, [[f.first, 100, 20, '']]);
+    }
+    f.tenant.workContextOptions!.context.currentWorkStoreId = f.otherStore;
+    await checkExport(f, {}, []);
+  });
+  it('公司视图跨店，切城市或门店只取各自工作范围', async () => {
+    const f = summarySetup('COMPANY'), options = f.tenant.workContextOptions!;
+    const otherCity = randomUUID();
+    f.other.storeId = f.unrelated.storeId = f.otherStore;
+    options.stores[1].cityId = otherCity;
+    options.context = { workScopeMode: 'COMPANY', currentWorkStoreId: null, currentWorkCityId: null };
+    await checkExport(f, {}, [[f.first, 100, 20, ''], [f.other, 100, 20, '']]);
+    const [query] = faceQueries(f);
+    for (const bill of [f.bill, f.unrelated]) {
+      expect(matches(bill, query.where)).toBe(true);
+      expect(matches({ ...bill, companyId: randomUUID() }, query.where)).toBe(false);
+      expect(matches({ ...bill, storeId: bill.storeId === f.otherStore ? f.first.storeId : f.otherStore }, query.where)).toBe(false);
+    }
+    options.context = { workScopeMode: 'CITY', currentWorkStoreId: null, currentWorkCityId: otherCity };
+    await checkExport(f, {}, [[f.other, 100, 20, '']]);
+    options.context = { workScopeMode: 'STORE', currentWorkStoreId: f.first.storeId, currentWorkCityId: f.tenant.cityId };
+    await checkExport(f, {}, [[f.first, 100, 20, '']]);
+  });
+
+  it.each(['', `${prefix}原流`])('关键词「%s」：一次可重复读，实际选入 201 笔，分批去重取获准票面', async keyword => {
+    const f = summarySetup('STORE');
+    f.tenant.visibleRangePolicy.primaryScopeMode = 'ALL';
+    f.logs.length = 0;
+    while (f.flows.length < 201) f.flows.push(f.payment());
+    Object.assign(f.bill, { realAmount: money('100.00'), debtAmount: money('0.00'), billStatus: 'SETTLED' });
+    f.flows[199].tradeAmount = money('80.00');
+    f.unrelated.receivableAmount = money('80.00');
+    f.unrelated.debtAmount = f.unrelated.receivableAmount.minus(f.unrelated.realAmount);
+    for (const flow of f.flows.slice(198, 200)) f.logs.push(f.voucher(flow, f.bill));
+    f.logs.push(f.voucher(f.flows[200], f.unrelated));
+    const expected: ExpectedRow[] = f.flows.slice(0, 198).map(flow => [flow, 20, 20, '']);
+    expected.push([f.flows[198], 100, 20, ''], [f.flows[199], 100, 80, ''], [f.flows[200], 80, 20, '']);
+    await checkExport(f, { keyword }, expected);
+    expect(f.withTenant).toHaveBeenCalledTimes(1);
+    expect(f.withTenant).toHaveBeenCalledWith(f.tenant.companyId, expect.any(Function), { isolationLevel: 'RepeatableRead' });
+    const batches = f.tx.financialAuditLog.findMany.mock.calls.map(([q]) => q.where?.entityId);
+    // 备注投影仍按全页读取。新增查询不能用全页替代 200 与 1 的两个候选批次。
+    expect(batches[0]).toEqual({ in: f.flows.map(flow => flow.id) });
+    const amountReads = batches.slice(1);
+    expect(amountReads).toContainEqual({ in: f.flows.slice(0, 200).map(flow => flow.id) });
+    expect(amountReads).toContainEqual({ in: [f.flows[200].id] });
+    expect(amountReads.every(ids => typeof ids === 'object' && Array.isArray(ids.in) && ids.in.length <= 200)).toBe(true);
+    const queries = faceQueries(f);
+    expect(queries).toHaveLength(2);
+    for (const [i, bill] of [f.bill, f.unrelated].entries()) {
+      expect(matches(bill, queries[i].where)).toBe(true);
+      expect(matches({ ...bill, id: randomUUID() }, queries[i].where)).toBe(false);
+      expect(JSON.stringify(queries[i].where).split(bill.id)).toHaveLength(2);
+    }
   });
 });
