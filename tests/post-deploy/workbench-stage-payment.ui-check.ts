@@ -128,15 +128,21 @@ async function screen({ browser, viewName }: Session): Promise<Values> {
   })) as Values, labels);
 }
 
-function expected(base: Values, amount: string, count: number): Values {
+function expected(base: Values, amount: string, count: number, incomeVisible: boolean): Values {
   const money = (key: keyof Values) => {
     expect(base[key]).toMatch(/^¥-?\d+\.\d{2}$/);
     return base[key].slice(1);
   };
+  const netAfterPayment = (key: '净现金结余' | '经营净现金流') => {
+    if (incomeVisible) return `¥${subMoney(money(key), amount)}`;
+    const masked = `¥${REDACTED_MONEY}`;
+    expect(base[key]).toBe(masked);
+    return masked;
+  };
   expect(base.有效流水总数).toMatch(/^\d+ 笔$/);
   return { ...base, 有效流水总数: `${parseInt(base.有效流水总数, 10) + count} 笔`,
     实付现金支出: `¥${addMoney(money('实付现金支出'), amount)}`, 营业实付成本: `¥${addMoney(money('营业实付成本'), amount)}`,
-    净现金结余: `¥${subMoney(money('净现金结余'), amount)}`, 经营净现金流: `¥${subMoney(money('经营净现金流'), amount)}` };
+    净现金结余: netAfterPayment('净现金结余'), 经营净现金流: netAfterPayment('经营净现金流') };
 }
 
 async function switchStore(s: Session, id: string) {
@@ -214,8 +220,8 @@ let adminBase: Values, groupBase: Values, readerBase: Values, otherBase: Values,
 let a: Bill, first: Awaited<ReturnType<typeof pay>>;
 async function both(amount: string, count: number) {
   const [all, scoped] = await Promise.all([screen(admin), screen(group)]);
-  expect(all).toEqual(expected(adminBase, amount, count));
-  expect(scoped).toEqual(expected(groupBase, amount, count));
+  expect(all).toEqual(expected(adminBase, amount, count, true));
+  expect(scoped).toEqual(expected(groupBase, amount, count, false));
 }
 
 it('按账号、工作店及个人视图取基线；登记单不增加现金，首付仅增 20.00 和一笔', async () => {
@@ -263,11 +269,12 @@ it('浦东他组仅全范围账号增加；两端切徐汇重新选卡后浦东�
   for (const [s, base, amount, count, xuhui] of [
     [admin, adminBase, '40.00', 2, adminOtherBase], [group, groupBase, '20.00', 1, otherBase],
   ] as const) {
-    expect(await screen(s)).toEqual(expected(base, amount, count));
+    const pudong = expected(base, amount, count, s === admin);
+    expect(await screen(s)).toEqual(pudong);
     await switchStore(s, DEMO_IDS.storeXuhui);
     expect(await screen(s)).toEqual(xuhui);
     await switchStore(s, storeId);
-    expect(await screen(s)).toEqual(expected(base, amount, count));
+    expect(await screen(s)).toEqual(pudong);
   }
 });
 
