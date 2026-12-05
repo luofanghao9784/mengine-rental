@@ -65,6 +65,7 @@ import {
   isFinanceBillNameVisible,
   loadFinanceRedactionActor,
   redactFinanceBillName,
+  resolveFinanceBillAmountVisible,
   resolveTenantNameVisible,
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
@@ -3983,7 +3984,14 @@ export class OperationsService {
             ],
           },
           select: {
+            id: true,
             tradeDirection: true,
+            sourceType: true,
+            billTerm: true,
+            salesmanMemberId: true,
+            butlerMemberId: true,
+            housing: { select: { businessType: true } },
+            items: { select: { level2Code: true, remark: true, feeSubject: { select: { subjectName: true } } } },
             receivableAmount: true,
             realAmount: true,
             debtAmount: true,
@@ -4054,25 +4062,18 @@ export class OperationsService {
         perfMap.set(c.salesmanMemberId, cur);
       }
 
-      let recTotal = '0.00';
-      let recSettled = '0.00';
-      let recDebt = '0.00';
-      let payTotal = '0.00';
-      let paySettled = '0.00';
-      let payDebt = '0.00';
-      for (const b of bills) {
-        if (b.tradeDirection === 'RECEIVABLE') {
-          recTotal = addMoney(recTotal, b.receivableAmount);
-          recSettled = addMoney(recSettled, b.realAmount);
-          recDebt = addMoney(recDebt, b.debtAmount);
-        } else {
-          payTotal = addMoney(payTotal, b.receivableAmount);
-          paySettled = addMoney(paySettled, b.realAmount);
-          payDebt = addMoney(payDebt, b.debtAmount);
-        }
-      }
-
       const actor = await loadFinanceRedactionActor(tx, tenant);
+      type BillAmounts = Pick<(typeof bills)[number], 'receivableAmount' | 'realAmount' | 'debtAmount'>;
+      type BillContribution = { bill: BillAmounts; visible: boolean };
+      const receivable: BillContribution[] = [];
+      const payable: BillContribution[] = [];
+      for (const bill of bills) {
+        const side = bill.tradeDirection === 'RECEIVABLE' ? receivable : payable;
+        side.push({ bill, visible: resolveFinanceBillAmountVisible(actor, tenant, bill) });
+      }
+      const sum = (side: BillContribution[], field: keyof BillAmounts) =>
+        redactAggregate(side.map(({ bill, visible }) => ({ amount: bill[field], visible })));
+
       const visible = resolvePayoutAmountVisible(actor, tenant);
       const payoutNetTotal = redactAggregate(payouts.map(p => ({ amount: p.finalNetAmount, visible })));
       const payoutFeeTotal = redactAggregate(payouts.map(p => ({ amount: addMoney(p.platformFee, p.channelFee), visible })));
@@ -4114,12 +4115,12 @@ export class OperationsService {
         })),
         performanceBySalesman: Array.from(perfMap.values()),
         financeSummary: {
-          receivableTotal: recTotal,
-          receivableSettled: recSettled,
-          receivableDebt: recDebt,
-          payableTotal: payTotal,
-          payableSettled: paySettled,
-          payableDebt: payDebt,
+          receivableTotal: sum(receivable, 'receivableAmount'),
+          receivableSettled: sum(receivable, 'realAmount'),
+          receivableDebt: sum(receivable, 'debtAmount'),
+          payableTotal: sum(payable, 'receivableAmount'),
+          payableSettled: sum(payable, 'realAmount'),
+          payableDebt: sum(payable, 'debtAmount'),
           validFlowCount: flows,
           payoutSuccessNetTotal: payoutNetTotal,
           payoutFeeTotal,

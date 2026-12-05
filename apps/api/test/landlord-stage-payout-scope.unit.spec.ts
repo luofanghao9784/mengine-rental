@@ -306,6 +306,7 @@ const paymentTotal = { totalCount: 1, totalShouldAmount: '30.00', totalPlatformF
 
 function reportFixture(at = '2026-12-04T17:00:00Z') {
   const f = setup();
+  f.tenant.fieldMaskingConfig = { ...f.tenant.fieldMaskingConfig, viewLeasePrice: true, viewTenantsDepositMoney: true };
   for (const [p, direction, amount] of [[f.a, 'PAYABLE', 30], [f.b, 'RECEIVABLE', 40]] as const) {
     Object.assign(p.bill, { tradeDirection: direction, tradeDate: new Date('2026-12-05T00:00:00Z'),
       receivableAmount: money(amount), realAmount: money(amount), debtAmount: money(0), billStatus: 'SETTLED' });
@@ -474,6 +475,50 @@ describe('既有代付订单按金额来源判权', () => {
     expect(f.tx.entrustPayoutOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({ financeFlow: { select: expect.objectContaining({ tradeDirection: true }) } }),
     }));
+  });
+
+  it('财务报表：隐藏零值也遮蔽所在方向，业务类型、本人、押金和范围沿用账单规则', async () => {
+    const f = setup();
+    const tradeDate = new Date('2032-01-01T00:00:00Z');
+    const payableBill = { ...f.a.bill, tradeDate };
+    const receivableBill = {
+      ...f.b.bill, tradeDate, tradeDirection: 'RECEIVABLE', sourceType: 'MANUAL_ENTRY',
+      salesmanMemberId: f.tenant.memberId,
+      housing: { ...f.b.bill.housing, businessType: 'JOINT' },
+      items: [{ level2Code: 'deposit' }],
+      receivableAmount: money(0), realAmount: money(0), debtAmount: money(0),
+    };
+    const outsideGroup = { ...f.other.bill, tradeDate };
+    const empty = { findMany: () => [] };
+    const tx = {
+      ...f.tx, storeFront: empty, room: empty, contractTreaty: empty, companyMember: empty,
+      financeBill: {
+        findMany: async ({ where }: Prisma.FinanceBillFindManyArgs) =>
+          [payableBill, receivableBill, outsideGroup].filter(bill => matches(bill, where)),
+      },
+    };
+    const reports = new OperationsService({ withTenant: (_: string, read: (t: typeof tx) => unknown) => read(tx) } as unknown as TenantPrismaService);
+    const tenant = { ...f.tenant, fieldMaskingConfig: {
+      viewLeasePrice: true, viewHouseJoePrice: true, viewTenantsDepositMoney: true,
+    } };
+    const report = async (day = '2032-01-01') =>
+      (await reports.getReportsSummary(tenant, { storeId: tenant.storeId, startDate: day, endDate: day })).financeSummary;
+    const recZero = { receivableTotal: '0.00', receivableSettled: '0.00', receivableDebt: '0.00' };
+    const recHidden = { receivableTotal: hidden, receivableSettled: hidden, receivableDebt: hidden };
+    const payHidden = { payableTotal: hidden, payableSettled: hidden, payableDebt: hidden };
+    const payVisible = { payableTotal: '100.00', payableSettled: '20.00', payableDebt: '80.00' };
+    f.corePermissions.JOINT.tenantFields.leasePrice = false;
+    f.corePermissions.JOINT.salesmanSelfBypass = true;
+    expect(await report()).toMatchObject({ ...recZero, ...payHidden });
+    receivableBill.salesmanMemberId = randomUUID();
+    expect(await report()).toMatchObject({ ...recHidden, ...payHidden });
+    receivableBill.salesmanMemberId = f.tenant.memberId;
+    tenant.fieldMaskingConfig.viewTenantsDepositMoney = false;
+    payableBill.billTerm = '第2期';
+    expect(await report()).toMatchObject({ ...recHidden, ...payVisible });
+    expect(await report('2032-01-02')).toMatchObject({ ...recZero,
+      payableTotal: '0.00', payableSettled: '0.00', payableDebt: '0.00',
+    });
   });
 
   it('财务报表：同一成功单的净额与两费按权贡献；期外、店外、范围外、非成功不计', async () => {

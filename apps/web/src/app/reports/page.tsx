@@ -3,6 +3,7 @@
 import React, { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
   BarChart3,
   Building2,
@@ -19,6 +20,10 @@ import { MwSelect } from '@/components/mw-select';
 import { apiRequest } from '@/lib/api';
 import { exportToCsv } from '@/lib/csv-export';
 import { BUSINESS_TYPE_LABELS, CHECKOUT_TYPE_LABELS, RENT_TYPE_LABELS } from '@/lib/labels';
+
+function formatReportAmount(amount = '0.00'): string {
+  return amount === REDACTED_MONEY ? amount : `¥${amount}`;
+}
 
 interface ReportsSummaryPayload {
   filters: {
@@ -829,15 +834,15 @@ function ReportsContent() {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             <div className="mw-card space-y-2 p-5">
               <div className="text-[13px] font-semibold text-[#191b2e]">应收总额与回款情况</div>
-              <div className="flex justify-between text-[12px] text-[#4f5368]"><span>应收合计</span><span className="font-mono font-semibold">¥{report?.financeSummary.receivableTotal ?? '0.00'}</span></div>
-              <div className="flex justify-between text-[12px] text-[#216c54]"><span>已收核销</span><span className="font-mono font-semibold">¥{report?.financeSummary.receivableSettled ?? '0.00'}</span></div>
-              <div className="flex justify-between text-[12px] text-[#a43e42]"><span>待收净欠</span><span className="font-mono font-semibold">¥{report?.financeSummary.receivableDebt ?? '0.00'}</span></div>
+              <div className="flex justify-between text-[12px] text-[#4f5368]"><span>应收合计</span><span className="font-mono font-semibold">{formatReportAmount(report?.financeSummary.receivableTotal)}</span></div>
+              <div className="flex justify-between text-[12px] text-[#216c54]"><span>已收核销</span><span className="font-mono font-semibold">{formatReportAmount(report?.financeSummary.receivableSettled)}</span></div>
+              <div className="flex justify-between text-[12px] text-[#a43e42]"><span>待收净欠</span><span className="font-mono font-semibold">{formatReportAmount(report?.financeSummary.receivableDebt)}</span></div>
             </div>
             <div className="mw-card space-y-2 p-5">
               <div className="text-[13px] font-semibold text-[#191b2e]">应付总额与出款情况</div>
-              <div className="flex justify-between text-[12px] text-[#4f5368]"><span>应付合计</span><span className="font-mono font-semibold">¥{report?.financeSummary.payableTotal ?? '0.00'}</span></div>
-              <div className="flex justify-between text-[12px] text-[#216c54]"><span>已付实出</span><span className="font-mono font-semibold">¥{report?.financeSummary.payableSettled ?? '0.00'}</span></div>
-              <div className="flex justify-between text-[12px] text-[#9a5b10]"><span>待付净额</span><span className="font-mono font-semibold">¥{report?.financeSummary.payableDebt ?? '0.00'}</span></div>
+              <div className="flex justify-between text-[12px] text-[#4f5368]"><span>应付合计</span><span className="font-mono font-semibold">{formatReportAmount(report?.financeSummary.payableTotal)}</span></div>
+              <div className="flex justify-between text-[12px] text-[#216c54]"><span>已付实出</span><span className="font-mono font-semibold">{formatReportAmount(report?.financeSummary.payableSettled)}</span></div>
+              <div className="flex justify-between text-[12px] text-[#9a5b10]"><span>待付净额</span><span className="font-mono font-semibold">{formatReportAmount(report?.financeSummary.payableDebt)}</span></div>
             </div>
             <div className="mw-card space-y-2 p-5">
               <div className="text-[13px] font-semibold text-[#191b2e]">资金流水与四段代付</div>
