@@ -118,6 +118,64 @@ describe('含止日的租客合同期限', () => {
     expect(openLeaseTermEdit({ start: storedStart, end: storedEnd, extras: storedTerm }).term).toEqual(expectedTerm);
   });
 
+  it.each([
+    ['手勾', '2027-01-28', '2027-01-31', '2027-02-27'],
+    ['预检回填', '2027-01-28', '2027-01-31', '2027-02-27'],
+    ['闰年手勾', '2028-01-29', '2028-01-31', '2028-02-28'],
+  ] as const)('SKU-222 同止日保留手填后联动的一个月：%s', (path, initialStart, monthEndStart, end) => {
+    const opening = openLeaseTermEdit({ start: initialStart });
+    const filled = reduceLeaseTermEdit(opening, { type: 'setEnd', end });
+    const before = reduceLeaseTermEdit(filled, { type: 'setStart', start: monthEndStart });
+    expect(before).toMatchObject({ start: monthEndStart, end, term: oneMonth, source: 'linked', selected: null, saved: null });
+    const aligned = path === '预检回填'
+      ? reduceLeaseTermEdit(reduceLeaseTermEdit(before, { type: 'alignLandlord', landlordEnd: '' }),
+        { type: 'landlordEndChanged', landlordEnd: end })
+      : reduceLeaseTermEdit(before, { type: 'alignLandlord', landlordEnd: end });
+    expect(aligned).toEqual({ ...before, landlordEnd: end });
+    const unaligned = reduceLeaseTermEdit(aligned, { type: 'alignLandlord', landlordEnd: null });
+    expect(unaligned).toEqual(before);
+    expect(reduceLeaseTermEdit(unaligned, { type: 'setStart', start: initialStart }))
+      .toMatchObject({ start: initialStart, end, term: oneMonth });
+  });
+
+  it('SKU-222 真改止日仍反推，取消后晚到的预检不能重新联动', () => {
+    const opening = openLeaseTermEdit({ start: '2027-01-28' });
+    const filled = reduceLeaseTermEdit(opening, { type: 'setEnd', end: '2027-02-27' });
+    const before = reduceLeaseTermEdit(filled, { type: 'setStart', start: '2027-01-31' });
+    const aligned = reduceLeaseTermEdit(before, { type: 'alignLandlord', landlordEnd: '2027-02-26' });
+    expect(aligned).toMatchObject({ end: '2027-02-26', term: { limitYear: 0, limitMonth: 0, limitDay: 27 }, source: 'derived' });
+    const unaligned = reduceLeaseTermEdit(aligned, { type: 'alignLandlord', landlordEnd: null });
+    expect(reduceLeaseTermEdit(unaligned, { type: 'landlordEndChanged', landlordEnd: '2027-02-27' })).toEqual(unaligned);
+  });
+
+  it('SKU-222 一日合同保持一天；全零中间态不是可保留的一日快照', () => {
+    const date = '2027-01-31';
+    const day = { ...zero, limitDay: 1 };
+    const opening = openLeaseTermEdit({ start: date, end: date, extras: day });
+    const align = { type: 'alignLandlord', landlordEnd: date } satisfies LeaseTermEditEvent;
+    expect(reduceLeaseTermEdit(opening, align)).toEqual({ ...opening, landlordEnd: date });
+    const cleared = reduceLeaseTermEdit(opening, { type: 'setTerm', parts: zero });
+    expect(cleared).toMatchObject({ start: date, end: date, term: zero });
+    expect(reduceLeaseTermEdit(cleared, align)).toMatchObject({ end: date, term: day, source: 'saved' });
+  });
+
+  it('SKU-222 同止但不能正算吻合时沿用原解释；受限端不可联动', () => {
+    const start = '2027-01-31';
+    const end = '2027-02-28';
+    const opening = openLeaseTermEdit({ start, end });
+    const mismatch = { ...opening, term: oneMonth };
+    expect(matchSavedLeaseTerm(mismatch.term, start, end)).toBeNull();
+    expect(reduceLeaseTermEdit(mismatch, { type: 'alignLandlord', landlordEnd: end }))
+      .toEqual({ ...opening, landlordEnd: end });
+    const invalid = reduceLeaseTermEdit(opening, { type: 'setStart', start: '2027-02-30' });
+    expect(reduceLeaseTermEdit(invalid, { type: 'alignLandlord', landlordEnd: invalid.end }))
+      .toMatchObject({ end: invalid.end, term: zero, source: 'derived' });
+    const restricted = openLeaseTermEdit({ start: '', end });
+    const aligned = reduceLeaseTermEdit(restricted, { type: 'alignLandlord', landlordEnd: '2027-02-26' });
+    expect(aligned).toEqual({ ...restricted, landlordEnd: '2027-02-26' });
+    expect(leaseTermDatePatch(aligned)).toEqual({});
+  });
+
   it.each([threeMonths, { limitMonth: '3' }, { limitMonth: 3, limitDay: 0 },
     { limitYear: null, limitMonth: 3, limitDay: 0 }])('核实已存三个月 %#', (extras) => {
     expect(matchSavedLeaseTerm(extras, start, end)).toEqual(threeMonths);
