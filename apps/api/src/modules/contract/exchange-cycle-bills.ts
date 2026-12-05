@@ -17,7 +17,7 @@ const billInclude = {
   invoiceRecords: { where: { invoiceStatus: { in: ['APPLIED', 'ISSUING', 'ISSUED'] } }, select: { id: true }, take: 1 },
 } satisfies Prisma.FinanceBillInclude;
 type CycleBill = Prisma.FinanceBillGetPayload<{ include: typeof billInclude }>;
-type BillStage = Pick<ContractRentStage, 'startDate' | 'stageAmount' | 'freeRentDays'>;
+type BillStage = Pick<ContractRentStage, 'companyId' | 'startDate' | 'endDate' | 'stageAmount' | 'freeRentDays'>;
 const utcDay = (date: Date) => date.toISOString().slice(0, 10);
 
 function inspectBill(bill: CycleBill, stages: BillStage[]) {
@@ -37,7 +37,7 @@ function inspectBill(bill: CycleBill, stages: BillStage[]) {
 }
 
 function unadjustedReceivable(bill: CycleBill) {
-  return !bill.isFrozen && !bill.isInvalid && !bill.isBadDebt && !bill.isOverdue && bill.overdueDays === 0 &&
+  return !bill.isInvalid && !bill.isBadDebt && !bill.isOverdue && bill.overdueDays === 0 &&
     bill.lateFeeAmount.isZero() && !bill.invoiceRecords.length &&
     bill.items.every((i) => [i.couponMoney, i.earnestMoney, i.arrearsCarryMoney, i.discountMoney,
       i.rentFreeMoney, i.unfinanceMoney, i.lateMoney, i.reductionLateMoney].every((n) => n.isZero()));
@@ -45,7 +45,7 @@ function unadjustedReceivable(bill: CycleBill) {
 
 function untouchedReceivable(bill: CycleBill) {
   return bill.billStatus === 'PENDING' && bill.realAmount.isZero() && bill.debtAmount.eq(bill.receivableAmount) &&
-    unadjustedReceivable(bill) && bill.serviceFeeAmount.isZero() && !bill.flowAllocations.length &&
+    !bill.isFrozen && unadjustedReceivable(bill) && bill.serviceFeeAmount.isZero() && !bill.flowAllocations.length &&
     bill.items.every(i => i.realAmount.isZero());
 }
 
@@ -54,7 +54,7 @@ async function canRetainZeroRentBill(tx: Prisma.TransactionClient, inspected: Re
   if (!complete || !rent.length || rent.length === bill.items.length || dates.length !== 1 || dates[0] !== exchangeDay ||
       stages.length !== 1 || !stages[0].stageAmount.isZero() || stages[0].freeRentDays !== 0 ||
       rent.some(i => !i.amount.isZero() || !i.realAmount.isZero()) ||
-      !unadjustedReceivable(bill)) return false;
+      bill.isFrozen || !unadjustedReceivable(bill)) return false;
 
   const net = billItemAmountsAlreadyNet(bill);
   const nonRentIds = new Set<string>();
@@ -72,16 +72,17 @@ async function canRetainZeroRentBill(tx: Prisma.TransactionClient, inspected: Re
   if (!received.eq(bill.realAmount) || !nonRentDebt.eq(bill.debtAmount) || !received.plus(nonRentDebt).eq(bill.receivableAmount)) return false;
   if (bill.billStatus === 'SETTLED' && (!received.gt(0) || !nonRentDebt.isZero())) return false;
 
-  // 改回原价也不是未动账，不能仅凭当前三数为整单豁免验源与欠款检查。
+  return receiptsMatchItems(tx, bill, nonRentIds);
+}
+
+async function receiptsMatchItems(tx: Prisma.TransactionClient, bill: CycleBill, allowedItemIds: ReadonlySet<string>) {
+  // 改回原价也不是未动账，不能只看当前余额。
   const otherChange = await tx.financialAuditLog.findFirst({
     where: { companyId: bill.companyId, entityType: 'FinanceBill', entityId: bill.id,
       actionCode: { in: ['BILL_AMOUNT_MODIFIED', 'BILL_RECEIVED_WITHOUT_FLOW', 'BILL_DEBT_MERGED_INTO_CHECKOUT'] } },
     select: { id: true },
   });
-  return !otherChange && receiptsMatchNonRentItems(tx, bill, nonRentIds);
-}
-
-async function receiptsMatchNonRentItems(tx: Prisma.TransactionClient, bill: CycleBill, nonRentIds: ReadonlySet<string>) {
+  if (otherChange) return false;
   // 两个外键分别指向单头和明细；任一侧关联本单的分摊都要核实，包括已冲原流。
   const allocations = await tx.financeFlowAllocation.findMany({
     where: { OR: [{ billId: bill.id }, { billItemId: { in: bill.items.map(i => i.id) } }] },
@@ -94,7 +95,7 @@ async function receiptsMatchNonRentItems(tx: Prisma.TransactionClient, bill: Cyc
   const byItem = new Map<string, Prisma.Decimal>();
   const byFlow = new Map<string, { flow: typeof allocations[number]['flow']; count: number; amount: Prisma.Decimal }>();
   for (const { companyId, billId, billItemId, flowId, allocatedAmount, flow } of allocations) {
-    if (companyId !== bill.companyId || billId !== bill.id || !nonRentIds.has(billItemId) || !allocatedAmount.gt(0) ||
+    if (companyId !== bill.companyId || billId !== bill.id || !allowedItemIds.has(billItemId) || !allocatedAmount.gt(0) ||
         flow.companyId !== companyId || flow.tradeDirection !== 'RECEIVABLE' || flow.natureCode !== 'NORMAL' || flow.isReversed ||
         flow.reversedFromFlowId !== null || !flow.couponApplied.isZero() || !flow.earnestApplied.isZero()) return false;
     byItem.set(billItemId, (byItem.get(billItemId) ?? toDecimal(0)).plus(allocatedAmount));
@@ -114,6 +115,46 @@ async function receiptsMatchNonRentItems(tx: Prisma.TransactionClient, bill: Cyc
 
 function overlapsNewRent(start: string, end: string, stages: RentStagePreview[]) {
   return stages.some((s) => s.endDate >= start && s.startDate <= end && toDecimal(s.stageAmount).gt(0));
+}
+
+async function canRetainFutureNonRentDebt(
+  tx: Prisma.TransactionClient, contract: ContractTreaty, inspected: ReturnType<typeof inspectBill>,
+  exchangeDay: string, newStages: RentStagePreview[],
+) {
+  const { bill, rent, stages, complete } = inspected;
+  const [stage] = stages;
+  if (!complete || stages.length !== 1 || stage.companyId !== contract.companyId ||
+      bill.companyId !== contract.companyId || bill.contractId !== contract.id ||
+      !bill.billPeriodStart || !bill.billPeriodEnd || !unadjustedReceivable(bill)) return false;
+
+  const start = utcDay(stage.startDate);
+  const end = utcDay(stage.endDate);
+  if (start <= exchangeDay || start > end || utcDay(bill.billPeriodStart) !== start || utcDay(bill.billPeriodEnd) !== end ||
+      rent.some(i => !i.periodStart || !i.periodEnd || utcDay(i.periodStart) !== start || utcDay(i.periodEnd) !== end)) return false;
+
+  const rentIds = new Set(rent.map(i => i.id));
+  const net = billItemAmountsAlreadyNet(bill);
+  let received = toDecimal(0);
+  let remaining = toDecimal(0);
+  let rentAmount = toDecimal(0);
+  for (const item of bill.items) {
+    const amount = billItemSettlementAmount(item, net);
+    const debt = amount.minus(item.realAmount);
+    if (item.billId !== bill.id || item.companyId !== bill.companyId || item.realAmount.lt(0) || debt.lt(0)) return false;
+    if (rentIds.has(item.id)) {
+      if (!debt.isZero()) return false;
+      rentAmount = rentAmount.plus(amount);
+    }
+    remaining = remaining.plus(debt);
+    received = received.plus(item.realAmount);
+  }
+  if (!rentAmount.eq(stage.stageAmount) || !remaining.gt(0) || !remaining.eq(bill.debtAmount) ||
+      !received.eq(bill.realAmount) || !received.plus(remaining).eq(bill.receivableAmount) ||
+      bill.billStatus !== (received.isZero() ? 'PENDING' : 'PARTIAL')) return false;
+
+  const zeroRent = stage.stageAmount.isZero() && stage.freeRentDays === 0 && rent.every(i => i.amount.isZero() && i.realAmount.isZero());
+  if (!zeroRent && overlapsNewRent(start, end, newStages)) return false;
+  return receiptsMatchItems(tx, bill, new Set(bill.items.map(i => i.id)));
 }
 
 async function assertBillInScope(tx: Prisma.TransactionClient, tenant: TenantContext, id: string) {
@@ -174,12 +215,13 @@ export async function reconcileExchangeCycleBills(
      ORDER BY id FOR UPDATE`;
   const changedBills: Awaited<ReturnType<typeof applyChange>>[] = [];
   const retainedMixedBillIds = new Set<string>();
-  if (!locked.length) return { changedBills, retainedMixedBillIds };
+  const verifiedFutureNonRentDebtBillIds = new Set<string>();
+  if (!locked.length) return { changedBills, retainedMixedBillIds, verifiedFutureNonRentDebtBillIds };
   const bills = await tx.financeBill.findMany({
     where: { id: { in: locked.map((b) => b.id) } }, include: billInclude, orderBy: { id: 'asc' },
   });
   const stages = await tx.contractRentStage.findMany({
-    where: { contractId: contract.id }, select: { generatedBillId: true, startDate: true, stageAmount: true, freeRentDays: true },
+    where: { contractId: contract.id }, select: { generatedBillId: true, companyId: true, startDate: true, endDate: true, stageAmount: true, freeRentDays: true },
   });
   const stagesByBill = new Map<string, BillStage[]>();
   for (const s of stages) {
@@ -198,6 +240,15 @@ export async function reconcileExchangeCycleBills(
     const { bill, rent, dates, nonRent, complete } = candidate;
     const start = dates.at(0);
     const lastStart = dates.at(-1);
+    if (ordinary && lastStart && lastStart > exchangeDay && rent.length > 0 && rent.length < bill.items.length &&
+        (!bill.debtAmount.isZero() || bill.items.some(i => i.amount.gt(i.realAmount)))) {
+      await assertBillInScope(tx, tenant, bill.id);
+      if (await canRetainFutureNonRentDebt(tx, contract, candidate, exchangeDay, newStages)) {
+        verifiedFutureNonRentDebtBillIds.add(bill.id);
+        continue;
+      }
+      throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.CONFLICT, `换房涉及原账，请财务复核账单 ${bill.billCode}`);
+    }
     if (lastStart && lastStart < exchangeDay) continue;
     if (!start && bill.billPeriodEnd && utcDay(bill.billPeriodEnd) < exchangeDay &&
         bill.items.every((i) => !i.periodEnd || utcDay(i.periodEnd) < exchangeDay)) continue;
@@ -243,5 +294,5 @@ export async function reconcileExchangeCycleBills(
     changedBills.push(await applyChange(tx, change));
     if (change.removeRent.length) retainedMixedBillIds.add(change.bill.id);
   }
-  return { changedBills, retainedMixedBillIds };
+  return { changedBills, retainedMixedBillIds, verifiedFutureNonRentDebtBillIds };
 }

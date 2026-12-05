@@ -158,11 +158,20 @@ async function verifySources(tx: Tx, c: ContractTreaty, prior: Exchange | null, 
 }
 
 export async function prepareExchange(tx: Tx, c: ContractTreaty, nextDeposit: string, targetRoomId: string,
-  retainedMixedBillIds: ReadonlySet<string>) {
+  retainedMixedBillIds: ReadonlySet<string>, verifiedFutureNonRentDebtBillIds: ReadonlySet<string>) {
   const prior = await readExchange(tx, c);
-  // 本次期首去租后保留的杂费仍在原单核销。独立主押金、已转权或首单补差的来源仍须完整核账。
-  const bills = (await sourceBills(tx, c, prior)).filter(b => !retainedMixedBillIds.has(b.id) ||
-    b.billTerm === '押金' || b.items.some(i => i.currentRefundContractId !== null || i.id === prior?.openedItemId));
+  const bills = (await sourceBills(tx, c, prior)).filter(b => {
+    const refundOrTopUp = b.items.filter(i => i.currentRefundContractId !== null || i.id === prior?.openedItemId);
+    if (!verifiedFutureNonRentDebtBillIds.has(b.id)) {
+      // 保留期首去租的既有处理。
+      return !retainedMixedBillIds.has(b.id) || b.billTerm === '押金' || refundOrTopUp.length > 0;
+    }
+    const inherited = prior?.sources.filter(s => s.billId === b.id || b.items.some(i => i.id === s.itemId)) ?? [];
+    if (inherited.some(s => s.billId !== b.id || !b.items.some(i => i.id === s.itemId && isDeposit(i))) ||
+        refundOrTopUp.some(i => !isDeposit(i))) exchangeReview();
+    // 保留周期单不等于豁免押金验源；只有确认无来源关联的本约杂费单可排除。
+    return b.contractId !== c.id || b.billTerm === '押金' || refundOrTopUp.length > 0 || inherited.length > 0;
+  });
   const sources = await verifySources(tx, c, prior, bills, true);
   const contractIds = [...new Set([...(prior?.contractIds ?? []), c.id])];
   const roomIds = [...new Set([...(prior?.roomIds ?? []), ...(c.roomId ? [c.roomId] : []), targetRoomId])];

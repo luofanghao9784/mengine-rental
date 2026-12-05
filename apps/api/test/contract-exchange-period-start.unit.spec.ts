@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AUTH_CODES } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { toMoneyStr } from '@mengine/domain-rules';
+import { reconcileExchangeCycleBills } from '../src/modules/contract/exchange-cycle-bills';
 import { ContractService } from '../src/modules/contract/contract.service';
 import type { TenantContext } from '../src/common/tenant.context';
 import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -21,7 +22,7 @@ const storeBOperator = {
 
 function line(code: string, amount: number, periodStart: Date | null) {
   return {
-    id: `测试-勿用-${code}`, level1Code: '121', level2Code: code, tradeDirection: 'RECEIVABLE', periodStart,
+    id: `测试-勿用-${code}`, level1Code: '121', level2Code: code, tradeDirection: 'RECEIVABLE', periodStart, periodEnd: null as Date | null,
     companyId: '测试-勿用-企业', billId: '测试-勿用-账单', currentRefundContractId: null as string | null,
     feeSubject: { groupCode: '121', subjectCode: code, subjectName: code },
     amount: money(amount), realAmount: money(0), couponMoney: money(0), earnestMoney: money(0), discountMoney: money(0),
@@ -41,7 +42,7 @@ function oldBill(items = [line('rent', 3000, same)], billPeriodStart: Date | nul
   };
 }
 type Bill = ReturnType<typeof oldBill>;
-type Stage = { generatedBillId: string | null; startDate: Date; stageAmount?: Prisma.Decimal };
+type Stage = { generatedBillId: string | null; startDate: Date; endDate?: Date; stageAmount?: Prisma.Decimal };
 
 function receipt(bill: Bill, itemId: string, amount: number) {
   const id = `测试-勿用-收款-${amount}`;
@@ -106,7 +107,7 @@ function fixture(bills: Bill[], stages: Stage[] = [], { actor, staleId }: { acto
   const oldRoom = { id: '测试-勿用-原房', storeId: storeB, deletedAt: null, leaseState: 'LEASED' };
   const targetRoom = { id: '测试-勿用-新房', storeId: storeB, deletedAt: null, leaseState: 'VACANT', housing: { community: {} } };
   const parent = { id: '测试-勿用-旧约', companyId, storeId: storeB, deletedAt: null, lifecycleVersion: 2, roomId: oldRoom.id, contractStatus: 'ACTIVE', rentType: 'TENANT_RECEIVABLE',
-    contractEnd: day('2026-12-31'), contractStart: earlier, rentPrice: money(3000), priceUnit: 'PER_MONTH', depositMoney: money(0), version: 3 };
+    contractEnd: day('2026-12-31'), contractStart: earlier, rentPrice: money(3000), priceUnit: 'PER_MONTH', depositMoney: money(0), version: 3, contractNature: null as string | null };
   const tx = {
     $queryRaw: vi.fn().mockResolvedValue(bills.filter(b => b.contractId === parent.id).map(({ id }) => ({ id }))),
     $executeRaw: vi.fn().mockResolvedValue(1),
@@ -174,6 +175,138 @@ function fixture(bills: Bill[], stages: Stage[] = [], { actor, staleId }: { acto
   });
   return { run, tx, tenant, parent, generateBills };
 }
+
+describe('普通重签的后期混单', () => {
+  function futureMixed({ rent = 0, received = 0, frozen = true } = {}) {
+    const end = day('2026-11-30');
+    const bill = oldBill([line('rent', rent, later), line('deposit', 80, null)], later);
+    Object.assign(bill, { isFrozen: frozen, billPeriodEnd: end, realAmount: money(received), debtAmount: money(rent).minus(received).plus(80),
+      billStatus: received ? 'PARTIAL' : 'PENDING' });
+    Object.assign(bill.items[0], { periodEnd: end, realAmount: money(received) });
+    if (received) bill.flowAllocations.push(receipt(bill, bill.items[0].id, received));
+    const stage = { companyId: bill.companyId, generatedBillId: bill.id, startDate: later, endDate: end, stageAmount: money(rent), freeRentDays: 0 };
+    return { bill, stage };
+  }
+
+  function expectNoWrites({ tx, generateBills }: ReturnType<typeof fixture>) {
+    expect(tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(tx.financeBillItem.updateMany).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.update).not.toHaveBeenCalled();
+    expect(tx.contractTreaty.create).not.toHaveBeenCalled();
+    expect(tx.room.updateMany).not.toHaveBeenCalled();
+    expect(tx.room.update).not.toHaveBeenCalled();
+    expect(tx.contractRentStage.create).not.toHaveBeenCalled();
+    expect(tx.financialAuditLog.create).not.toHaveBeenCalled();
+    expect(generateBills).not.toHaveBeenCalled();
+  }
+
+  it.each([true, false])('后期零租混单冻结=%s：只转独立主押，原单不变', async frozen => {
+    const { bill, stage } = futureMixed({ frozen });
+    const main = settledMainDeposit(3000, true);
+    const f = fixture([bill, main], [stage], { actor: storeBOperator });
+    f.parent.depositMoney = money(3000);
+    const before = JSON.stringify(bill);
+    await f.run();
+    expect(JSON.stringify(bill)).toBe(before);
+    expect(main.items[0].currentRefundContractId).toBe('测试-勿用-新约');
+    expect(f.tx.financeBill.updateMany).not.toHaveBeenCalled();
+    expect(f.generateBills).toHaveBeenCalledOnce();
+    expect(f.tx.financialAuditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      actionCode: 'CONTRACT_ROOM_EXCHANGED', beforeState: expect.objectContaining({ bills: [] }),
+      afterState: expect.objectContaining({ bills: [], exchangeDeposit: expect.objectContaining({
+        openedAmount: '0.00', sources: [expect.objectContaining({ billId: main.id, amount: '3000.00' })],
+      }) }),
+    }) });
+  });
+
+  it('同一冻结混单按原条件换房仍转复核、不落账', async () => {
+    const { bill, stage } = futureMixed();
+    const f = fixture([bill, settledMainDeposit(3000, true)], [stage]);
+    f.parent.depositMoney = money(3000);
+    const before = JSON.stringify(bill);
+    await expect(f.run(exchangeDate, '3000.00', 'ORIGINAL_TERMS')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('原账') });
+    expect(JSON.stringify(bill)).toBe(before);
+    expectNoWrites(f);
+  });
+
+  it.each([
+    { rent: 0.01, received: 0, frozen: false, newRent: '0.00' },
+    { rent: 100, received: 99.99, frozen: true, newRent: '3600.00' },
+    { rent: 100, received: 100, frozen: true, newRent: '3600.00' },
+  ])('后期房租的待收或收款冲突仍转复核：%j', async ({ newRent, ...options }) => {
+    const { bill, stage } = futureMixed(options);
+    const f = fixture([bill], [stage]);
+    await expect(f.run(exchangeDate, newRent)).rejects.toMatchObject({ status: 409, message: expect.stringContaining('原账') });
+    expectNoWrites(f);
+  });
+
+  it.each(['账头缺止日', '房租缺止日', '止日冲突', '首尾同日', '提前交叠', '互不重叠'] as const)('后期已收租混单区间：%s', async relation => {
+    const { bill, stage } = futureMixed({ rent: 100, received: 100 });
+    const [rent] = bill.items;
+    if (relation === '账头缺止日') bill.billPeriodEnd = null;
+    if (relation === '房租缺止日') rent.periodEnd = null;
+    if (relation === '止日冲突') bill.billPeriodEnd = day('2026-11-20');
+    const startDate = relation === '互不重叠' ? '2026-12-01' : relation === '首尾同日' ? '2026-11-30' : '2026-11-25';
+    const f = fixture([bill], [stage]);
+    const newStages = [{ payCount: 1, startDate, endDate: '2026-12-31', dueDate: startDate, stageAmount: '3600.00', freeRentDays: 0 }];
+    const before = JSON.stringify(bill);
+    const result = reconcileExchangeCycleBills(f.tx as unknown as Prisma.TransactionClient, f.tenant,
+      f.parent as Parameters<typeof reconcileExchangeCycleBills>[2], exchangeDate, newStages, true);
+    if (relation === '互不重叠') {
+      await expect(result).resolves.toMatchObject({ changedBills: [] });
+    } else {
+      await expect(result).rejects.toMatchObject({ status: 409, message: expect.stringContaining('原账') });
+    }
+    expect(JSON.stringify(bill)).toBe(before);
+    expectNoWrites(f);
+  });
+
+  it.each(['单头误标已核销', '房租行超收', '旧分期止日冲突', '没有关联分期', '缺少原流水', '有折抵'] as const)('后期混单证据不足：%s', async reason => {
+    const { bill, stage } = futureMixed({ rent: 100, received: 100 });
+    const [rent] = bill.items;
+    if (reason === '单头误标已核销') bill.billStatus = 'SETTLED';
+    if (reason === '房租行超收') rent.realAmount = money(100.01);
+    if (reason === '旧分期止日冲突') stage.endDate = day('2026-11-29');
+    if (reason === '缺少原流水') bill.flowAllocations = [];
+    if (reason === '有折抵') rent.earnestMoney = money(0.01);
+    const stages = reason === '没有关联分期' ? [] : [stage];
+    const f = fixture([bill], stages);
+    // 新租为零；拒绝必须来自原账证据，而非新旧租期的正额重叠。
+    await expect(f.run(exchangeDate, '0.00')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('原账') });
+    expectNoWrites(f);
+  });
+
+  it('后期零租混单不扩大原单范围', async () => {
+    const { bill, stage } = futureMixed();
+    bill.storeId = '测试-勿用-其他门店';
+    const f = fixture([bill], [stage], { actor: storeBOperator });
+    await expect(f.run()).rejects.toMatchObject({ status: 404, message: 'Finance bill not found' });
+    expectNoWrites(f);
+  });
+
+  it.each(['已转权', '历史来源', '首期补差'] as const)('后期混单和押金证据冲突：%s', async reference => {
+    const { bill, stage } = futureMixed();
+    const deposit = bill.items[1];
+    deposit.realAmount = money(80);
+    bill.items.push(line('tenant_service', 80, null));
+    Object.assign(bill, { receivableAmount: money(160), realAmount: money(80), billStatus: 'PARTIAL' });
+    bill.flowAllocations.push(receipt(bill, deposit.id, 80));
+    const f = fixture([bill], [stage]);
+    f.parent.depositMoney = money(80);
+    if (reference !== '首期补差') deposit.currentRefundContractId = f.parent.id;
+    if (reference !== '已转权') {
+      f.parent.contractNature = 'ROOM_EXCHANGE';
+      f.tx.financialAuditLog.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ afterState: { exchangeDeposit: {
+        version: 1, sources: reference === '历史来源' ? [{ billId: bill.id, itemId: deposit.id, contractId: f.parent.id, amount: '79.00', receipts: [] }] : [],
+        openedItemId: reference === '首期补差' ? deposit.id : null, openedAmount: '79.00', contractIds: [f.parent.id], roomIds: [],
+      } } });
+    }
+    const before = JSON.stringify(bill);
+    await expect(f.run()).rejects.toMatchObject({ status: 409, message: '押金无法承接，请转财务复核' });
+    expect(JSON.stringify(bill)).toBe(before);
+    expectNoWrites(f);
+  });
+});
 
 describe('换房作废原账单的财务数据范围', () => {
   const periods = [
