@@ -1265,14 +1265,15 @@ export class FinanceService {
     tx: Prisma.TransactionClient,
     tenant: TenantContext,
     flow: FlowRemark & { id: string },
+    actor?: FieldRedactionActor,
   ) {
     if (tenant.isSuperManager || flow.remarkTenantName === null) return flow.remark;
     const allocations = await tx.financeFlowAllocation.findMany({
       where: { flowId: flow.id },
       select: { bill: { select: financeBillNameSelect } },
     });
-    const actor = await loadFinanceRedactionActor(tx, tenant);
-    return projectFlowRemark(flow, canViewFlowRemarkName(actor, tenant, allocations.map(({ bill }) => bill)));
+    const nameVisible = canViewFlowRemarkName(actor ?? await loadFinanceRedactionActor(tx, tenant), tenant, allocations.map(({ bill }) => bill));
+    return projectFlowRemark(flow, nameVisible);
   }
 
   /** 账单明细里可作为分摊基数的金额字段；amount 可能已是扣券净额，也可能仍是未扣券原额。 */
@@ -2367,6 +2368,12 @@ export class FinanceService {
         ...item, allocatedAmount: redactBillAmount(item.allocatedAmount, amountVisible),
         remark: !remarkVisible && item.remark ? redactSettlementCommentNumbers(item.remark) : item.remark,
       })),
+      ...this.redactFlowAmountFields(base, amountVisible),
+    };
+  }
+
+  private redactFlowAmountFields(base: ReturnType<FinanceService['serializeFlow']>, amountVisible: boolean) {
+    return {
       tradeAmount: redactBillAmount(base.tradeAmount, amountVisible),
       companyServiceFee: redactBillAmount(base.companyServiceFee, amountVisible),
       tenantServiceFee: redactBillAmount(base.tenantServiceFee, amountVisible),
@@ -2635,16 +2642,17 @@ export class FinanceService {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
       }
       const updated = await this.advanceFlowAudit(tx, tenant, flow, input);
+      const actor = await loadFinanceRedactionActor(tx, tenant);
       if (!flow.allocations.length && updated.tradeDirection === 'PAYABLE' && updated.natureCode === 'NORMAL') {
         const payment = { ...updated, allocations: [] };
         const remarkBill = (await stageRemarkBillsByFlow(tx, tenant.companyId, [payment])).get(flow.id);
         if (remarkBill) {
-          const actor = await loadFinanceRedactionActor(tx, tenant);
           return this.redactFlowAmounts(this.serializeFlow(payment, tenant, actor), actor, tenant, payment, remarkBill);
         }
       }
-      const remark = await this.redactStoredFlowRemark(tx, tenant, updated);
-      return this.serializeFlow({ ...updated, remark }, tenant);
+      const remark = await this.redactStoredFlowRemark(tx, tenant, updated, actor);
+      const base = this.serializeFlow({ ...updated, remark }, tenant);
+      return { ...base, ...this.redactFlowAmountFields(base, this.resolveFinanceFlowAmountVisible(actor, updated)) };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 

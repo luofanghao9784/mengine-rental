@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
-import { REDACTED_MONEY } from '@mengine/domain-rules';
+import { maskPersonName, REDACTED_MONEY } from '@mengine/domain-rules';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
 import type { TenantContext } from '../src/common/tenant.context';
@@ -34,6 +34,15 @@ function matches(row: unknown, where: unknown): boolean {
     if ('isNot' in value) return !matches(field, value.isNot);
     return matches(field, value);
   });
+}
+
+function project(row: unknown, select?: object | null): unknown {
+  if (!select || !row || typeof row !== 'object') return row;
+  if (Array.isArray(row)) return row.map(r => project(r, select));
+  return Object.fromEntries(Object.entries(select).map(([key, field]) => {
+    const value = (row as Record<string, unknown>)[key];
+    return [key, field === true ? value : project(value, field.select)];
+  }));
 }
 
 function setup(range: TenantContext['dataRange'] = 'GROUP') {
@@ -72,25 +81,32 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
   const logs = payments.map(p => p.receipt);
   const rows = (where?: Prisma.FinanceFlowRecordWhereInput) =>
     payments.map(p => p.flow).filter(f => f.companyId === tenant.companyId && matches(f, where ?? {}));
+  const corePermissions = buildDefaultPositionCorePermissions(true);
   const tx = {
     $executeRaw: vi.fn(),
     $queryRaw: async (sql: Prisma.Sql) => payments.map(p => p.flow).filter(f => sql.values.includes(f.companyId) &&
       sql.values.includes(f.storeId) && !f.allocations.length && !f.isReversed && !f.reversedFromFlowId &&
       f.natureCode === 'NORMAL' && f.tradeDirection === 'PAYABLE' && logs.some(l => l.entityId === f.id))
       .map(f => ({ id: f.id, at: f.transactionAt.toISOString() })),
-    positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
+    positionRole: { findFirst: async () => ({ corePermissions }) },
     businessRuleConfig: { findFirst: async () => null },
-    financeBill: { findMany: async ({ where }: Prisma.FinanceBillFindManyArgs) => payments.map(p => p.bill).filter(r => matches(r, where)),
+    financeBill: { findMany: async ({ where, select }: Prisma.FinanceBillFindManyArgs) =>
+      payments.map(p => p.bill).filter(r => matches(r, where)).map(r => project(r, select)),
       updateMany: vi.fn() },
+    financeFlowAllocation: { findMany: async ({ where, select }: Prisma.FinanceFlowAllocationFindManyArgs) =>
+      payments.flatMap(p => p.flow.allocations.map(a => ({ ...a, flowId: p.flow.id })))
+        .filter(r => matches(r, where)).map(r => project(r, select)) },
     financialAuditLog: { findMany: vi.fn(async ({ where }: Prisma.FinancialAuditLogFindManyArgs) => logs.filter(r => matches(r, where))), create: vi.fn() },
     financeFlowRecord: {
       count: async ({ where }: Prisma.FinanceFlowRecordCountArgs) => rows(where).length,
       findFirst: async ({ where }: Prisma.FinanceFlowRecordFindFirstArgs) => rows(where)[0] ?? null,
-      findMany: async ({ where }: Prisma.FinanceFlowRecordFindManyArgs) => rows(where),
+      findMany: async ({ where, select }: Prisma.FinanceFlowRecordFindManyArgs) => rows(where).map(r => project(r, select)),
       update: vi.fn(async ({ where, data }: Prisma.FinanceFlowRecordUpdateArgs) => {
         const flow = rows(where)[0];
         if (!flow) throw new Error('更新目标不符');
-        return Object.assign(flow, data, { version: flow.version + 1 });
+        Object.assign(flow, data, { version: flow.version + 1 });
+        // 实际 UPDATE 没有 include，只返回标量。分摊仍保留在下一次查权的数据中。
+        return Object.fromEntries(Object.entries(flow).filter(([key]) => key !== 'allocations' && key !== '_count'));
       }),
     },
   };
@@ -99,10 +115,56 @@ function setup(range: TenantContext['dataRange'] = 'GROUP') {
     service.transitionFlowAuditStage(tenant, p.flow.id, { stage, version, decision: 'APPROVED' });
   const batch = (ids: string[], stage: Stage = 'AUDIT') =>
     service.batchTransitionFlowAudit(tenant, { flowIds: ids, targetStage: stage, decision: 'APPROVED' });
-  return { a, b, other, payments, payment, logs, tenant, service, tx, single, batch, otherStore };
+  return { a, b, other, payments, payment, logs, tenant, service, tx, single, batch, otherStore, corePermissions };
 }
 
 describe('无库：分期单审与批审原流范围', () => {
+  const hidden = { tradeAmount: REDACTED_MONEY, companyServiceFee: REDACTED_MONEY,
+    tenantServiceFee: REDACTED_MONEY, payeeServiceFee: REDACTED_MONEY };
+  it.each(['分摊应收', '分摊应付', '无证', '坏证', '重证', '原单迁出'])('%s：同号双岗单审的四个金额逐键对照列表', async path => {
+    const allocated = path.startsWith('分摊');
+    const { a, service, tenant, logs, otherStore } = setup(allocated ? 'GROUP' : 'STORE');
+    tenant.visibleRangePolicy.primaryScopeMode = 'ALL';
+    const income = path === '分摊应收';
+    const flag = income ? 'viewLeasePrice' : 'viewHouseJoePrice';
+    tenant.fieldMaskingConfig = { viewLeasePrice: income, viewHouseJoePrice: !income, viewTenantsName: false };
+    const limited: TenantContext = { ...tenant, userId: randomUUID(), memberId: randomUUID(), positionId: randomUUID(),
+      fieldMaskingConfig: { ...tenant.fieldMaskingConfig, [flag]: false } };
+    const name = `${prefix}租客`;
+    if (allocated) {
+      a.bill.tradeDirection = a.flow.tradeDirection = income ? 'RECEIVABLE' : 'PAYABLE';
+      a.bill.counterpartyType = income ? 'TENANT' : 'LANDLORD';
+      a.flow.allocations.push({ bill: a.bill, billId: a.bill.id });
+      a.flow._count.allocations = 1;
+      logs.shift();
+      if (income) Object.assign(a.flow, { remark: `${name}收款`, remarkTemplate: '%n收款', remarkTenantName: name });
+    } else if (path === '无证') logs.shift();
+    else if (path === '坏证') a.receipt.afterState.billId = `${prefix}非凭据单号`;
+    else if (path === '重证') logs.push(a.receipt);
+    else a.bill.storeId = otherStore;
+
+    // 单列非零手续费，确保有权回包不会互换三项费用。
+    if (allocated) Object.assign(a.flow, { companyServiceFee: money(1.25), tenantServiceFee: money(2.50), payeeServiceFee: money(3.75) });
+    const visible = { tradeAmount: '20.00', companyServiceFee: allocated ? '1.25' : '0.00',
+      tenantServiceFee: allocated ? '2.50' : '0.00', payeeServiceFee: allocated ? '3.75' : '0.00' };
+    let version = a.flow.version;
+    for (const [actor, stage, amounts] of [[tenant, 'AUDIT', visible], [limited, 'REVIEW', hidden]] as const) {
+      const identity = { id: a.flow.id, serialNumber: a.flow.serialNumber };
+      expect((await service.listFlows(actor, { keyword: a.flow.serialNumber })).items).toMatchObject([{ ...identity, ...amounts, version }]);
+      const reply = await service.transitionFlowAuditStage(actor, a.flow.id, { stage, decision: 'APPROVED', version });
+      expect(reply).toMatchObject({ ...identity, version: version + 1, linkedBills: [], itemDetails: [],
+        houseCode: null, counterpartyName: null, remark: income ? `${maskPersonName(name)}收款` : remark });
+      expect(reply).toMatchObject(amounts);
+      version = reply.version;
+    }
+  });
+  it('岗位支出开关开、受保护收房价核心权关闭：无证旧流单审仍遮四项', async () => {
+    const { a, tenant, logs, corePermissions, single } = setup();
+    logs.shift();
+    a.flow.auditorMemberId = tenant.memberId;
+    corePermissions.WHOLE.landlordFields.purchasePrice = false;
+    expect(await single()).toMatchObject(hidden);
+  });
   it.each(['SELF', 'GROUP', 'STORE'] as const)('%s：未出纳按号可见，首次及经办人再次单审均按原单遮备注', async range => {
     const { a, service, tenant, single } = setup(range);
     expect((await service.listFlows(tenant, { keyword: a.flow.serialNumber, natureCode: 'NORMAL', cashierStatus: 'PENDING' })).items)
