@@ -52,7 +52,9 @@ describe('无明细房东分期立即代付 HTTP', () => {
       { account, companyId: company, password: process.env.E2E_SEED_PASSWORD });
     return data.tokens.accessToken;
   }
-  async function employee(label: string, codes: string[], viewHouseJoePrice = false) {
+  async function employee(label: string, codes: string[], viewHouseJoePrice = false,
+    tenantAmounts?: { viewLeasePrice: boolean; viewTenantsDepositMoney: boolean }) {
+    const fieldMaskingConfig = { viewHouseJoePrice, viewHouseDepositMoney: true, ...tenantAmounts };
     const name = `${prefix}${label}`, username = `${name}@example.invalid`, phone = `000${randomInt(10000000, 100000000)}`;
     const user = await db.runtime.userAccount.create({ data: { username, realName: name,
       passwordHash: hashPassword(process.env.E2E_SEED_PASSWORD!), phoneEncrypted: encryptPii(phone),
@@ -60,7 +62,7 @@ describe('无明细房东分期立即代付 HTTP', () => {
     users.push(user.id);
     const member = await inTx(async tx => {
       const role = await tx.positionRole.create({ data: { companyId, roleCode: name, roleName: name, dataRange: 'GROUP',
-        fieldMaskingConfig: { viewHouseJoePrice, viewHouseDepositMoney: true },
+        fieldMaskingConfig,
         corePermissions: buildDefaultPositionCorePermissions(true) as unknown as Prisma.InputJsonValue,
         visibleRangePolicy: { create: { companyId, canSeeStoreIds: [DEMO_IDS.storeXuhui] } } } });
       roles.push(role.id);
@@ -74,7 +76,7 @@ describe('无明细房东分期立即代付 HTTP', () => {
     const token = await login(username);
     const me = await request<{ authCodes: string[] }>(token, 'GET', '/api/v1/auth/me', 200);
     expect(me).toMatchObject({ isSuperManager: false, memberId: member.id, groupId, storeId, dataRange: 'GROUP',
-      fieldMaskingConfig: { viewHouseJoePrice, viewHouseDepositMoney: true } });
+      fieldMaskingConfig });
     expect(me.authCodes.sort()).toEqual([...codes].sort());
     return { token, memberId: member.id };
   }
@@ -317,6 +319,8 @@ describe('无明细房东分期立即代付 HTTP', () => {
         evidencePictureUrls: ['https://example.invalid/测试-勿用-凭证.png'],
       }, key);
       expect(await lookup(full.token, flow)).toMatchObject([{ id: flow.id, serialNumber: flow.serialNumber }]);
+      expect(await request(writer.token, 'GET', `${bills}/${bill.id}`, 200))
+        .toMatchObject({ receivableAmount: hidden, realAmount: hidden, debtAmount: hidden });
       return flow;
     }
     await settle('RECEIVABLE', '40.00');
@@ -339,8 +343,13 @@ describe('无明细房东分期立即代付 HTTP', () => {
     expect(await report(admin, prev)).toEqual(before.prev);
     expect(await report(writer.token, prev)).toEqual(before.limitedPrev);
     const expectedDay = (base: Report['financeSummary'], limited: boolean) => ({
-      ...base, receivableTotal: addMoney(base.receivableTotal, '40.00'), receivableSettled: addMoney(base.receivableSettled, '40.00'),
-      payableTotal: addMoney(base.payableTotal, '30.00'), payableSettled: addMoney(base.payableSettled, '30.00'),
+      ...base,
+      receivableTotal: limited ? hidden : addMoney(base.receivableTotal, '40.00'),
+      receivableSettled: limited ? hidden : addMoney(base.receivableSettled, '40.00'),
+      receivableDebt: limited ? hidden : base.receivableDebt,
+      payableTotal: limited ? hidden : addMoney(base.payableTotal, '30.00'),
+      payableSettled: limited ? hidden : addMoney(base.payableSettled, '30.00'),
+      payableDebt: limited ? hidden : base.payableDebt,
       validFlowCount: base.validFlowCount + 2,
       payoutSuccessNetTotal: limited ? hidden : addMoney(base.payoutSuccessNetTotal, '28.00'),
       payoutFeeTotal: limited ? hidden : addMoney(base.payoutFeeTotal, '2.00'),
@@ -352,6 +361,69 @@ describe('无明细房东分期立即代付 HTTP', () => {
     expect(await report(admin, '2026-02-30')).toEqual(await report(admin, '2026-03-02'));
     await request(admin, 'GET', `${reportUrl}?storeId=${storeId}&startDate=bad`, 500, undefined, undefined, 'INTERNAL_ERROR');
   });
+  it('财务报表部分核销：同组按账单字段权分侧汇总，混有隐藏贡献时不返回金额', async () => {
+    type Report = Awaited<ReturnType<OperationsService['getReportsSummary']>>;
+    const both = await employee('报表收付', view, true, { viewLeasePrice: true, viewTenantsDepositMoney: true });
+    const recOnly = await employee('报表租金', view, false, { viewLeasePrice: true, viewTenantsDepositMoney: false });
+    const payOnly = await employee('报表房东', view, true, { viewLeasePrice: false, viewTenantsDepositMoney: false });
+    const neither = await employee('报表唯读', view, false, { viewLeasePrice: false, viewTenantsDepositMoney: false });
+    const { house } = await registerHouse();
+    const outside = await registerHouse(true);
+    const day = '2032-01-19', mixed = '2032-01-20', empty = '2032-01-21';
+    const report = async (token: string, startDate: string, endDate = startDate) =>
+      (await request<Report>(token, 'GET', `${reportUrl}?storeId=${storeId}&startDate=${startDate}&endDate=${endDate}`, 200)).financeSummary;
+    const detail = (actor: Actor, id: string) => request(actor.token, 'GET', `${bills}/${id}`, 200);
+    const billAmounts = (receivableAmount: string, realAmount: string, debtAmount: string) => ({ receivableAmount, realAmount, debtAmount });
+    async function partial(housingId: string, tradeDirection: 'RECEIVABLE' | 'PAYABLE', tradeDate: string,
+      amount: string, settled: string, remark?: string) {
+      const subjectKey = tradeDirection === 'RECEIVABLE'
+        ? { groupCode: '121', subjectCode: 'rent' }
+        : { groupCode: '102', subjectCode: 'landlord_rent' };
+      const subject = await inTx(tx => tx.feeSubject.findUniqueOrThrow({
+        where: { companyId_groupCode_subjectCode: { companyId, ...subjectKey } },
+      }));
+      const party = tradeDirection === 'PAYABLE' ? 'LANDLORD' : 'TENANT';
+      const bill = await request<Bill>(admin, 'POST', bills, 201, { storeId, housingId, tradeDirection,
+        sourceType: 'MANUAL_ENTRY', counterpartyType: party, counterpartyName: `${prefix}报表${party}`, tradeDate,
+        items: [{ feeSubjectId: subject.id, itemTradeDate: tradeDate, amount, costBearingParty: party, remark }],
+      });
+      const key = randomUUID();
+      keys.push(key);
+      await request<Flow>(admin, 'POST', `${bills}/${bill.id}/settle`, 200, {
+        version: bill.version, tradeAmount: settled, paymentMethodCode: 'cash', transactionAt: `${tradeDate}T04:00:00Z`,
+        evidencePictureUrls: ['https://example.invalid/测试-勿用-凭证.png'],
+      }, key);
+      return bill.id;
+    }
+    const rec = await partial(house.id, 'RECEIVABLE', day, '96.00', '25.00');
+    const pay = await partial(house.id, 'PAYABLE', day, '82.00', '23.00');
+    const deposit = await partial(house.id, 'RECEIVABLE', mixed, '57.00', '19.00', `${prefix}押金`);
+    const other = await partial(outside.house.id, 'PAYABLE', day, '44.00', '13.00');
+    await request(both.token, 'GET', `${bills}/${other}`, 404);
+    const hiddenBill = billAmounts(hidden, hidden, hidden);
+    const recVisible = { receivableTotal: '96.00', receivableSettled: '25.00', receivableDebt: '71.00' };
+    const payVisible = { payableTotal: '82.00', payableSettled: '23.00', payableDebt: '59.00' };
+    const recHidden = { receivableTotal: hidden, receivableSettled: hidden, receivableDebt: hidden };
+    const payHidden = { payableTotal: hidden, payableSettled: hidden, payableDebt: hidden };
+    for (const [actor, canRecv, canPay] of [[both, true, true], [recOnly, true, false],
+      [payOnly, false, true], [neither, false, false]] as const) {
+      expect(await detail(actor, rec)).toMatchObject(canRecv ? billAmounts('96.00', '25.00', '71.00') : hiddenBill);
+      expect(await detail(actor, pay)).toMatchObject(canPay ? billAmounts('82.00', '23.00', '59.00') : hiddenBill);
+      expect(await report(actor.token, day)).toMatchObject({ ...(canRecv ? recVisible : recHidden), ...(canPay ? payVisible : payHidden) });
+    }
+    expect(await detail(both, deposit)).toMatchObject(billAmounts('57.00', '19.00', '38.00'));
+    expect(await detail(recOnly, deposit)).toMatchObject(hiddenBill);
+    expect(await report(both.token, day, mixed)).toMatchObject({ ...payVisible,
+      receivableTotal: '153.00', receivableSettled: '44.00', receivableDebt: '109.00',
+    });
+    expect(await report(recOnly.token, day, mixed)).toMatchObject({ ...recHidden, ...payHidden });
+    const payZero = { payableTotal: '0.00', payableSettled: '0.00', payableDebt: '0.00' };
+    expect(await report(recOnly.token, mixed)).toMatchObject({ ...recHidden, ...payZero });
+    expect(await report(neither.token, empty)).toMatchObject({ ...payZero,
+      receivableTotal: '0.00', receivableSettled: '0.00', receivableDebt: '0.00',
+    });
+  });
+
   it('只读、撤协助仅留本人日志、切店和异企业均不能新增或重放；可见的另一流返回 400', async () => {
     const own = await prepare(), second = await prepare(), other = await prepare(true);
     const key = randomUUID(), hiddenKey = randomUUID();
