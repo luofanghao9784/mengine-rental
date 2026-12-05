@@ -52,7 +52,8 @@ async function employee(label: string, missing?: string) {
   const member = await inTx(async tx => {
     const role = await tx.positionRole.create({ data: { companyId, roleCode: name, roleName: name, dataRange: 'GROUP',
       corePermissions: buildDefaultPositionCorePermissions(true) as unknown as Prisma.InputJsonValue, fieldMaskingConfig,
-      visibleRangePolicy: { create: { companyId, primaryScopeMode: 'ALL' } } } });
+      // 首页按可见房间统计时，各岗位须同样能看本组他人的已定房，才能单独对比金额权限。
+      visibleRangePolicy: { create: { companyId, primaryScopeMode: 'ALL', canSeeOtherDepositStatus: true } } } });
     positions.push(role.id);
     const perms = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: authCodes } } });
     await tx.positionPermission.createMany({ data: perms.map(p => ({ companyId, positionId: role.id, authCode: p.authCode, permissionId: p.id })) });
@@ -61,6 +62,7 @@ async function employee(label: string, missing?: string) {
   const token = await login(username);
   const me = await request<{ authCodes: string[] }>(token, 'GET', '/api/v1/auth/me');
   expect(me).toMatchObject({ ...scope, memberId: member.id, groupId, dataRange: 'GROUP', isSuperManager: false, fieldMaskingConfig,
+    visibleRangePolicy: { canSeeOtherDepositStatus: true },
     workContext: { workScopeMode: 'STORE', currentWorkStoreId: storeId } });
   expect(me.authCodes.sort()).toEqual(authCodes.sort());
   return { token, memberId: member.id };
@@ -177,15 +179,27 @@ it('A2：同张租金账单、同笔分摊收款，缺租客租金的月卡和�
 it.each([false, true])('A3：退款审批开关 %s，同张定金从应收作废到应付，累计格仍只有一笔', async approve => {
   const original = await inTx(tx => tx.businessRuleConfig.findUniqueOrThrow({ where: gate }));
   try {
-    const earnest = await inTx(async tx => {
-      await tx.businessRuleConfig.update({ where: gate, data: { rulePayload: { ...original.rulePayload as Prisma.JsonObject, earnestRefund: approve } } });
-      await tx.room.update({ where: { id: roomId }, data: { leaseState: 'RESERVED' } });
-      return tx.financeBill.create({ data: { ...scope, roomId, housingId, billCode: `${prefix}定金`,
-        sourceType: 'DEPOSIT_EARNEST', tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT', counterpartyName: prefix,
-        tradeDate: txnDate, receivableAmount: '80', realAmount: '80', debtAmount: '0', billStatus: 'SETTLED' } });
+    await inTx(tx => tx.businessRuleConfig.update({ where: gate, data: {
+      rulePayload: { ...original.rulePayload as Prisma.JsonObject, earnestRegister: false, earnestRefund: approve },
+    } }));
+    const registration = await request<{ billId: string }>(admin, 'POST', `/api/v1/rooms/${roomId}/register-deposit`, {
+      counterpartyName: `${prefix}定金租客`, counterpartyPhone: phone(), depositAmount: '80.00', expectedMoveInDate: today,
     });
-    for (const token of [admin, full, noDeposit]) expect((await overview(token)).financeAnalytics.depositStats)
-      .toMatchObject({ earnestTotal: token === noDeposit ? mask : '80.00', earnestBillCount: 1 });
+    expect(registration).toMatchObject({ room: { id: roomId, leaseState: 'RESERVED' }, billId: expect.any(String) });
+    const earnest = await inTx(tx => tx.financeBill.findUniqueOrThrow({ where: { id: registration.billId } }));
+    expect(earnest).toMatchObject({ ...scope, roomId, sourceType: 'DEPOSIT_EARNEST', tradeDirection: 'RECEIVABLE',
+      billStatus: 'PENDING', deletedAt: null, isInvalid: false });
+    expect(earnest.receivableAmount.toFixed(2)).toBe('80.00');
+    const receipt = await settle(earnest, '80.00');
+    expect(await request(admin, 'GET', `${bills}/${earnest.id}`)).toMatchObject({ id: earnest.id, storeId,
+      sourceType: 'DEPOSIT_EARNEST', tradeDirection: 'RECEIVABLE', billStatus: 'SETTLED',
+      receivableAmount: '80.00', realAmount: '80.00', debtAmount: '0.00', flows: [{ id: receipt.id }] });
+    for (const [role, token] of [['超管', admin], ['全权', full], ['缺租押', noDeposit]]) {
+      const { monthReceivable, depositStats } = (await overview(token)).financeAnalytics;
+      const amount = token === noDeposit ? mask : '80.00';
+      expect(monthReceivable.total, role).toBe(amount);
+      expect(depositStats, role).toMatchObject({ earnestTotal: amount, earnestBillCount: 1 });
+    }
     const r = await request<{ mode: string; earnestBillId: string; approvalId: string; refundBillId: string }>(admin, 'POST',
       `/api/v1/rooms/${roomId}/refund-deposit`, { earnestBillId: earnest.id, refundAmount: '80.00', reason: `${prefix}退还`, refundAccountName: prefix });
     expect(r).toMatchObject({ mode: approve ? 'PENDING_APPROVAL' : 'DIRECT_REFUNDED', earnestBillId: earnest.id });
@@ -279,6 +293,8 @@ afterEach(async () => {
     await tx.contractRentStage.deleteMany({ where: { companyId, contractId: { in: contractIds } } });
     await tx.financeBill.deleteMany({ where: { ...scope, housingId } });
     await tx.contractTreaty.deleteMany({ where: { ...scope, housingId } });
+    // 登记后若断言失败，下一种退款路径仍从空房开始。
+    await tx.room.updateMany({ where: { ...scope, id: roomId, leaseState: 'RESERVED' }, data: { leaseState: 'VACANT' } });
   });
 });
 afterAll(async () => {
