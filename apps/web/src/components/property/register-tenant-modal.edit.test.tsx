@@ -329,6 +329,32 @@ describe('修改／完善租客弹窗', () => {
       selectedLeaseTerm: { limitYear: 0, limitMonth: 1, limitDay: 0 } });
   });
 
+  it.each([
+    ['2027-01-28', {}],
+    ['2027-01-29', { selectedLeaseTerm: { limitYear: 0, limitMonth: 1, limitDay: 0 } }],
+  ] as const)('SKU-222 取消同止日对齐后改起日到 %s，PUT 不改短合同', async (date, selection) => {
+    queryClient.setQueryData(['room-sign-precheck', contractDetail.roomId], { landlordEndTime: '2027-02-27' });
+    vi.mocked(apiRequest).mockResolvedValueOnce(ok({ id: contractId, version: 2 }));
+    renderModal('edit', {
+      contractStart: '2027-01-27', contractEnd: '2027-02-25',
+      contractExtrasJson: { limitYear: 0, limitMonth: 0, limitDay: 30 },
+    });
+    setNativeValue(start(), '2027-01-28');
+    setNativeValue(end(), '2027-02-27');
+    setNativeValue(start(), '2027-01-31');
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
+    const align = element<HTMLInputElement>('input[type="checkbox"]', fieldGroup('对齐房东到期日 (2027-02-27)'));
+    act(() => align.click());
+    expect(align.checked).toBe(true);
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
+    act(() => align.click());
+    expect(align.checked).toBe(false);
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
+    setNativeValue(start(), date);
+    expectEndAndTerm('2027-02-27', 0, 1, 0);
+    await save({ mode: 'UPDATE', leaseStarttime: date, leaseEndtime: '2027-02-27', ...selection });
+  });
+
   it('先改起日，再手改止日往返，恢复原起日后 PUT 只有模式和版本', async () => {
     vi.mocked(apiRequest).mockResolvedValueOnce(ok({ ...threeMonths, version: 2 }));
     renderModal('edit', threeMonths);

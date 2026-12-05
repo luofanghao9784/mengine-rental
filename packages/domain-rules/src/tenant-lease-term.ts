@@ -137,9 +137,11 @@ export function reduceLeaseTermEdit(state: LeaseTermEditState, event: LeaseTermE
     case 'landlordEndChanged':
     case 'alignLandlord': {
       if (event.type === 'landlordEndChanged' && state.landlordEnd === null) return state;
-      const next = { ...state, landlordEnd: event.landlordEnd };
-      return canLink && event.landlordEnd && state.start && event.landlordEnd >= state.start
-        ? termAtDates(next, state.start, event.landlordEnd) : next;
+      const target = event.landlordEnd;
+      const next = { ...state, landlordEnd: target };
+      if (!canLink || !target || !state.start || target < state.start) return next;
+      if (target === state.end && matchSavedLeaseTerm(state.term, state.start, target)) return next;
+      return termAtDates(next, state.start, target);
     }
     case 'setStart': {
       const { start } = event;

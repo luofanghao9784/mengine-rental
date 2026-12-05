@@ -3,7 +3,8 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { IdentityTypeCodeSchema } from '@mengine/contracts';
+import { IdentityTypeCodeSchema, RegisterTenantSchema } from '@mengine/contracts';
+import { previewTenantReceivableBillsQft, validatePaymentMethodAgainstLeaseTerm } from '@mengine/domain-rules';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { apiRequest } from '@/lib/api';
 import { RegisterTenantModal } from './register-tenant-modal';
@@ -166,13 +167,13 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  function renderModal() {
+  function renderModal(roomId = 'room-1') {
     act(() => {
       root.render(
         <RegisterTenantModal
           open
           mode="create"
-          roomId="room-1"
+          roomId={roomId}
           onClose={() => undefined}
           onSuccess={() => undefined}
         />,
@@ -389,6 +390,10 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
   async function fillManagementFee(value: string, method = '1') {
     renderModal();
     fillBasicIdentity({ idCard: '11010519491231002X' });
+    return addManagementFee(value, method);
+  }
+
+  async function addManagementFee(value: string, method: string) {
     await clickButton(container, '添加租客其他付费项目');
     const chooser = container.querySelector<HTMLElement>('[aria-label="租客付费信息设置（勾选显示）"]')!;
     act(() => chooser.querySelector('input')!.click());
@@ -406,6 +411,113 @@ describe('第 5 批 6.5：登记租客表单（D02/D03/D04/D05）', () => {
     const call = vi.mocked(apiRequest).mock.calls.find(([url]) => url === `/api/v1/contracts/${endpoint}`);
     return call?.[1]?.body;
   }
+
+  it.each([
+    { path: '手勾', late: false, fee: false, total: '4100.00' },
+    { path: '默认对齐后预检补回止日', late: true, fee: true, total: '4180.00' },
+  ])('SKU-222 $path：登记和账单保留一个月', async ({ late, fee, total }) => {
+    const roomId = '00000000-0000-4000-8000-000000000221';
+    const housingId = '00000000-0000-4000-8000-000000000222';
+    const end = '2027-02-27';
+    const precheck = { ...precheckFixture(), roomId, housingId, pricingAmount: '3100.00' };
+    queryState.precheckOverride = { ...precheck, landlordEndTime: late ? null : end };
+    if (late) queryState.defaultSets = { alignLandlordExpireDate: true };
+    renderModal(roomId);
+    fillBasicIdentity({ idCard: '11010519491231002X' });
+
+    const dateInput = (label: string) => {
+      const field = [...container.querySelectorAll('label')].find((item) => item.textContent?.trim().endsWith(label));
+      const input = field?.parentElement?.querySelector<HTMLInputElement>('input[type="date"]');
+      if (!input) throw new Error(`未找到日期：${label}`);
+      return input;
+    };
+    const startInput = dateInput('起租日期');
+    const endInput = dateInput('到期日期');
+    const termPanel = buttonByText(container, '3月').parentElement?.parentElement?.parentElement;
+    const term = () => [...(termPanel?.querySelectorAll<HTMLInputElement>('input[type="number"]') ?? [])].map((el) => el.value);
+    setNativeValue(startInput, '2027-01-28');
+    setNativeValue(endInput, end);
+    setNativeValue(startInput, '2027-01-31');
+    expect(term()).toEqual(['0', '1', '0']);
+    if (late) {
+      queryState.precheckOverride = { ...precheck, landlordEndTime: end };
+      renderModal(roomId);
+    }
+    const alignment = [...container.querySelectorAll('label')].find((el) => el.textContent?.includes(`对齐房东到期日 (${end})`))
+      ?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (!alignment) throw new Error('未找到房东对齐复选框');
+    if (!late) act(() => alignment.click());
+    expect(alignment.checked).toBe(true);
+    expect(endInput.value).toBe(end);
+    const alignedTerm = term();
+    act(() => alignment.click());
+    expect(alignment.checked).toBe(false);
+    const unalignedTerm = term();
+    setNativeValue(startInput, '2027-01-28');
+
+    await clickButton(container, '押一付一');
+    const depositLabel = [...container.querySelectorAll('span')].find((el) => el.textContent === '押金 (元)');
+    const depositInput = depositLabel?.parentElement?.parentElement?.querySelector<HTMLInputElement>('input');
+    if (!depositInput) throw new Error('未找到押金输入框');
+    setNativeValue(depositInput, '1000.00');
+    if (fee) await addManagementFee('80.00', '4');
+
+    vi.mocked(apiRequest).mockImplementation(async (path, options) => {
+      if (!path.endsWith('/preview-bills')) return ok({ id: 'contract-1' });
+      // 只替换 HTTP；试算使用弹窗实际发出的请求和生产账期规则。
+      const result = previewTenantReceivableBillsQft(RegisterTenantSchema.parse(options?.body), true);
+      return ok({
+        totalStages: result.stages.length,
+        totalAmount: result.totalReceivable,
+        totalRentAmount: result.totalRent,
+        depositAmount: result.totalDeposit,
+        earnestDeduction: result.appliedEarnestDeduction,
+        couponDeduction: result.appliedCouponAmount,
+        depositBill: result.depositBill,
+        stages: result.stages.map((stage) => ({
+          ...stage,
+          grossRentAmount: stage.grossRent,
+          netRentAmount: stage.grossRent,
+          earnestDeducted: stage.earnestDeduction,
+          couponDeducted: stage.couponDeduction,
+          otherFeesAmount: stage.otherFeeAdd,
+          stageTotalAmount: stage.netPayableOrReceivable,
+        })),
+      });
+    });
+    await clickButton(container, '核对账单');
+    const preview = container.querySelector('[role="dialog"][aria-label="生成账单"]');
+    const feeErrors = [...container.querySelectorAll('span')].map((el) => el.textContent)
+      .filter((text) => text?.startsWith('其他付费「物管费」的收费周期'));
+    expect(feeErrors).toEqual([]);
+    const expected = {
+      leaseStarttime: '2027-01-28', leaseEndtime: end, limitYear: 0, limitMonth: 1, limitDay: 0,
+      alignLandlord: false, leasePrice: '3100.00', depositMoney: '1000.00', paymentMethod: 1, advanceDay: 15,
+      otherFees: fee ? [{ costName: '物管费', costMethod: 4, costMoney: '80.00' }] : [],
+    };
+    expect(requestBody('register-tenant/check')).toMatchObject(expected);
+    expect(requestBody('preview-bills')).toMatchObject(expected);
+    if (fee) {
+      const { otherFees, limitYear, limitMonth, limitDay } = RegisterTenantSchema.parse(requestBody('preview-bills'));
+      expect(validatePaymentMethodAgainstLeaseTerm({ ...otherFees[0], limitYear, limitMonth, limitDay }))
+        .toEqual({ valid: true, leaseMonths: 1, requiredMonths: 1 });
+    }
+    const totalText = [...(preview?.querySelectorAll('span') ?? [])]
+      .find((el) => el.textContent?.startsWith('应收合计：'))?.textContent;
+    expect(totalText).toBe(`应收合计：¥${total}`);
+    const rows = [...(preview?.querySelectorAll('tbody tr') ?? [])].map((row) =>
+      [...row.querySelectorAll('td')].map((cell) => cell.textContent?.trim()));
+    expect(rows).toEqual([
+      ['缴纳押金', `2027-01-28 ~ ${end}`, '2027-01-28', '—', '¥1000.00', '—', '¥1000.00'],
+      ['第 1 期', `2027-01-28 ~ ${end}`, '2027-01-28', '¥3100.00', fee ? '¥80.00' : '¥0.00', '-¥0.00', fee ? '¥3180.00' : '¥3100.00'],
+    ]);
+    await clickButton(container, '保存租客');
+    expect(requestBody('register-tenant')).toMatchObject({
+      ...expected, incomeList: [{ payCount: 1, startDate: '2027-01-28', endDate: end, dueDate: '2027-01-28', stageAmount: '3100.00' }],
+    });
+    expect(alignedTerm).toEqual(['0', '1', '0']);
+    expect(unalignedTerm).toEqual(['0', '1', '0']);
+  });
 
   it('#278 非法金额保留在勾选行，修正后核对与登记同收 86 元，分期仍传租金', async () => {
     const row = await fillManagementFee('86元');
