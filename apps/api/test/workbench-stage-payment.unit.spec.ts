@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { buildDefaultPositionCorePermissions } from '@mengine/contracts';
-import { Prisma } from '@mengine/database';
+import { Prisma, type AuditTodoAlert } from '@mengine/database';
 import { REDACTED_MONEY } from '@mengine/domain-rules';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
 import type { TenantContext } from '../src/common/tenant.context';
 import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
+import { GovernanceService } from '../src/modules/governance/governance.service';
 import { WorkbenchService } from '../src/modules/operations/workbench.service';
 
 const money = (value: string) => new Prisma.Decimal(value);
@@ -67,7 +68,8 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
   function flow(amount: string) {
     return { id: `11111111-1111-4111-8111-${String(++sequence).padStart(12, '0')}`, companyId, storeId,
       transactionAt: at, tradeDirection: 'PAYABLE', natureCode: 'NORMAL', isReversed: false, reversedFromFlowId: null as string | null,
-      allocations: [] as { bill: typeof bill }[], _count: { allocations: 0 }, tradeAmount: money(amount), companyServiceFee: money('0'),
+      allocations: [] as { bill: typeof bill; billId?: string; billItem?: { billId: string } }[], _count: { allocations: 0 },
+      tradeAmount: money(amount), companyServiceFee: money('0'),
       auditorMemberId: null as string | null, reviewerMemberId: null, cashierMemberId: null, finalAuditorMemberId: null };
   }
   function voucher(f: ReturnType<typeof flow>, b: typeof bill) {
@@ -118,9 +120,15 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
   const bills = [bill, unrelated];
   const corePermissions = buildDefaultPositionCorePermissions(true);
   const empty = { findMany: async () => [] };
+  const alerts: AuditTodoAlert[] = [];
   const tx = {
     room: empty, housing: empty, contractTreaty: empty, smartDevice: empty, repairWorkOrder: empty, approvalInstance: empty,
-    auditTodoAlert: empty, roomMemoReminder: empty, reserveHousing: empty, reserveCustomer: empty, weChatComplain: empty,
+    auditTodoAlert: {
+      findMany: async ({ where }: Prisma.AuditTodoAlertFindManyArgs) => alerts.filter(a => matches(a, where)),
+      findUnique: async ({ where }: Prisma.AuditTodoAlertFindUniqueArgs) => alerts.find(a => matches(a, where)),
+      update: async ({ where, data }: Prisma.AuditTodoAlertUpdateArgs) => Object.assign(alerts.find(a => matches(a, where))!, data),
+    },
+    roomMemoReminder: empty, reserveHousing: empty, reserveCustomer: empty, weChatComplain: empty,
     wechatHouseListing: empty, systemAnnouncement: empty, companyMember: empty, roomDeliveryAsset: empty,
     userViewPreference: { findFirst: async () => null }, businessRuleConfig: { findFirst: async () => null },
     positionRole: { findFirst: async () => ({ corePermissions }) },
@@ -156,7 +164,9 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
     return read(tx);
   });
   const prisma = { withTenant } as unknown as TenantPrismaService;
-  const service = new WorkbenchService(prisma, new FinanceService(prisma));
+  const finance = new FinanceService(prisma);
+  const service = new WorkbenchService(prisma, finance);
+  const governance = new GovernanceService(prisma, finance);
   async function check(expense: string, count: number, income = '0.00') {
     const { flowStats, profitStats } = (await service.getOverview(tenant)).financeAnalytics;
     const net = [expense, income].includes(REDACTED_MONEY) ? REDACTED_MONEY : money(income).minus(expense).toFixed(2);
@@ -166,9 +176,110 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
     });
   }
   return { check, tenant, otherStore, bill, unrelated, flow, flows, pay, reverse, logs, voucher, tx, withTenant,
-    transfer, transfers, transferLogs, transactionPairs, view, bills, corePermissions,
+    transfer, transfers, transferLogs, transactionPairs, view, bills, corePermissions, alerts, governance,
     overview: (opts?: Parameters<typeof service.getOverview>[1]) => service.getOverview(tenant, opts) };
 }
+
+const reason = '测试-勿用：票面100.00，已付20.00，付款方式录错';
+const originalTitle = `资金流水 ${prefix}首付 发生反平账冲正 (20.00 元)，原因：${reason}`;
+const paidTitle = '资金流水已红冲（实付 20.00 元）';
+const safeTitle = '资金流水已红冲';
+
+function reversalFixture() {
+  const f = fixture('COMPANY'), flow = f.pay();
+  f.reverse(flow);
+  f.bill.realAmount = money('0');
+  f.bill.debtAmount = money('100');
+  f.tenant.fieldMaskingConfig.viewHouseDepositMoney = true;
+  const alert = { id: randomUUID(), companyId: f.tenant.companyId, alertType: 'FLOW_REVERSED', severity: 'CRITICAL',
+    entityType: 'FinanceFlowRecord', entityId: String(flow.id), summaryText: originalTitle, amountInvolved: money('20'),
+    targetMemberId: f.tenant.memberId, isAcknowledged: false, acknowledgedById: null, acknowledgedAt: null, createdAt: at };
+  f.alerts.push(alert);
+  async function checkTodo(title: string, amount: string, hasReason: boolean) {
+    const { todos } = await f.overview();
+    const row = (alert.isAcknowledged ? todos.read : todos.unread).find(t => t.id === alert.id);
+    expect(row?.title).toBe(title);
+    expect(row?.amount).toBe(amount);
+    expect(row?.title.includes(reason)).toBe(hasReason);
+    const list = await f.governance.listAuditAlerts(f.tenant, alert.isAcknowledged);
+    const item = list.find(a => a.id === alert.id);
+    expect(item?.summaryText).toBe(title);
+    expect(item?.amountInvolved).toBe(amount);
+    expect(item?.summaryText.includes(reason)).toBe(hasReason);
+    expect(alert.summaryText).toBe(originalTitle);
+  }
+  return { ...f, flow, alert, checkTodo };
+}
+
+describe('无库：红冲待办按原流与全部原单分别授权', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(at); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([
+    ['超管', originalTitle, '20.00', true], ['全权普通人', originalTitle, '20.00', true],
+    ['finance:flow:view', safeTitle, REDACTED_MONEY, false], ['finance:bill:view', paidTitle, '20.00', false],
+    ['viewLeasePrice', originalTitle, '20.00', true], ['viewTenantsDepositMoney', originalTitle, '20.00', true],
+    ['viewHouseDepositMoney', paidTitle, '20.00', false], ['viewHouseJoePrice', safeTitle, REDACTED_MONEY, false],
+    ['两码齐、字段全关', safeTitle, REDACTED_MONEY, false],
+  ] as const)('同一房东首期：%s 的未读／已读标题、结构化实付、原因', async (mode, title, amount, hasReason) => {
+    const { tenant, alert, checkTodo, governance } = reversalFixture();
+    tenant.authCodes = tenant.authCodes.filter(code => code !== mode);
+    if (mode === '超管' || mode === '两码齐、字段全关') {
+      tenant.isSuperManager = mode === '超管';
+      tenant.fieldMaskingConfig = {};
+      if (tenant.isSuperManager) tenant.authCodes = [];
+    } else if (mode in tenant.fieldMaskingConfig) tenant.fieldMaskingConfig = { ...tenant.fieldMaskingConfig, [mode]: false };
+    await checkTodo(title, amount, hasReason);
+    const acknowledged = await governance.acknowledgeAuditAlert(tenant, alert.id);
+    expect(acknowledged).toMatchObject({ id: alert.id, isAcknowledged: true, summaryText: title, amountInvolved: amount });
+    expect(acknowledged.summaryText.includes(reason)).toBe(hasReason);
+    await checkTodo(title, amount, hasReason);
+  });
+
+  it.each(['切店', '跨企业原流', '错实体', '缺原流', '未红冲', '冲正子流', '快照冲突', '空快照'])(
+    '%s：即使超管也不能核实该笔实付', async mode => {
+      const f = reversalFixture();
+      f.tenant.isSuperManager = true;
+      if (mode === '切店') f.view(f.otherStore);
+      if (mode === '跨企业原流') f.flow.companyId = randomUUID();
+      if (mode === '错实体') f.alert.entityType = 'FinanceBill';
+      if (mode === '缺原流') f.alert.entityId = randomUUID();
+      if (mode === '未红冲') f.flow.isReversed = false;
+      if (mode === '冲正子流') { f.flow.natureCode = 'REVERSAL'; f.flow.reversedFromFlowId = randomUUID(); }
+      if (mode === '快照冲突') f.alert.amountInvolved = money('100');
+      if (mode === '空快照') f.alerts[0].amountInvolved = null;
+      await f.checkTodo(safeTitle, REDACTED_MONEY, false);
+    });
+
+  it.each(['缺证', '重证', '毛额冲突', '原单迁出', '缺原单', '分摊与凭据并存'])(
+    '%s：已核实原流仍保留实付', async mode => {
+      const f = reversalFixture();
+      if (mode === '缺证') f.logs.length = 0;
+      if (mode === '重证') f.logs.push(f.logs[0]);
+      if (mode === '毛额冲突') f.flow.companyServiceFee = money('1');
+      if (mode === '原单迁出') f.transfer();
+      if (mode === '缺原单') f.bills.shift();
+      if (mode === '分摊与凭据并存') f.flow.allocations.push({ bill: f.bill, billId: f.bill.id });
+      await f.checkTodo(paidTitle, '20.00', false);
+    });
+
+  it('同笔实收跨两张分摊原单，只有两单均可见才回显原因', async () => {
+    const f = reversalFixture();
+    f.logs.length = 0;
+    f.flow.tradeDirection = 'RECEIVABLE';
+    for (const bill of f.bills) {
+      Object.assign(bill, { sourceType: 'MANUAL_ENTRY', tradeDirection: 'RECEIVABLE', billTerm: null });
+      f.flow.allocations.push({ billId: bill.id, bill, billItem: { billId: bill.id } });
+    }
+    f.unrelated.items.push({ level2Code: 'deposit' });
+    await f.checkTodo(originalTitle, '20.00', true);
+    f.tenant.fieldMaskingConfig.viewTenantsDepositMoney = false;
+    await f.checkTodo('资金流水已红冲（实收 20.00 元）', '20.00', false);
+    f.tenant.fieldMaskingConfig.viewTenantsDepositMoney = true;
+    f.unrelated.storeId = f.otherStore;
+    await f.checkTodo('资金流水已红冲（实收 20.00 元）', '20.00', false);
+  });
+});
 
 describe('无库：工作台同号按金额来源投影', () => {
   const mask = REDACTED_MONEY;

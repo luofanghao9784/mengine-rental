@@ -24,7 +24,6 @@ import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import {
   financeBillNameRelations,
   flowRemarkBillSelect,
-  loadFinanceBillAlertTitles,
   loadFinanceRedactionActor,
   redactBillAmount,
   redactFinanceBillName,
@@ -32,6 +31,7 @@ import {
   resolveTenantNameVisible,
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
+import { projectFinanceAuditAlerts } from '../finance/finance-flow-alert-projection';
 import { FinanceService } from '../finance/finance.service';
 import { stageCandidateWindows, stageFlowBatchSize, stageReceiptsByFlow, visibleWorkbenchStageFlowIds } from '../finance/landlord-stage-receipt';
 import { deriveRoomVacantDays, loadRoomVacantSinceMap, loadVacancyLossVisibility } from '../property/vacant-days.helper';
@@ -1022,15 +1022,15 @@ export class WorkbenchService {
         return Array.from(m.entries()).map(([label, count]) => ({ label, count }));
       };
 
-      const alertTitles = await loadFinanceBillAlertTitles(tx, tenant, alerts, financeActor);
+      const projectedAlerts = await projectFinanceAuditAlerts(tx, tenant, alerts, this.finance, financeActor);
       const todoItems = [
-        ...alerts.map((a) => ({
+        ...projectedAlerts.map((a) => ({
           id: a.id,
           source: 'ALERT' as const,
           typeLabel: a.alertType,
-          title: alertTitles.get(a.id) ?? a.summaryText,
-          amount: a.amountInvolved ? toMoneyStr(a.amountInvolved) : null,
-          createdAt: a.createdAt.toISOString(),
+          title: a.summaryText,
+          amount: a.amountInvolved,
+          createdAt: a.createdAt,
           isRead: a.isAcknowledged,
           roomId: null as string | null,
         })),
