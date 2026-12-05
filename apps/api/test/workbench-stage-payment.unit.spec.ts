@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { buildDefaultPositionCorePermissions } from '@mengine/contracts';
 import { Prisma } from '@mengine/database';
 import { REDACTED_MONEY } from '@mengine/domain-rules';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VISIBLE_RANGE } from '../src/common/auth.guards';
 import type { TenantContext } from '../src/common/tenant.context';
 import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
@@ -43,8 +43,8 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
   const tenant: TenantContext = {
     companyId, storeId, cityId, memberId: randomUUID(), groupId: randomUUID(), positionId: randomUUID(),
     userId: randomUUID(), sessionId: randomUUID(), requestId: randomUUID(), displayName: `${prefix}员工`, phoneMasked: '',
-    isSuperManager: false, dataRange: range, authCodes: [], primaryVisibleStoreIds: [storeId, otherStore],
-    fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: false, viewLeasePrice: true },
+    isSuperManager: false, dataRange: range, authCodes: ['finance:bill:view', 'finance:flow:view'], primaryVisibleStoreIds: [storeId, otherStore],
+    fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: false, viewLeasePrice: true, viewTenantsDepositMoney: true },
     visibleRangePolicy: { ...DEFAULT_VISIBLE_RANGE, primaryScopeMode: 'ALL' },
     workContextOptions: { canSelectCompany: range === 'COMPANY', canSelectCity: false,
       context: { workScopeMode: 'STORE', currentWorkStoreId: storeId, currentWorkCityId: cityId },
@@ -53,7 +53,9 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
   const housingId = randomUUID();
   const bill = {
     id: randomUUID(), companyId, storeId, billTerm: '第1期', billStatus: 'PARTIAL', isInvalid: false, deletedAt: null,
-    sourceType: 'CONTRACT_CYCLE', tradeDirection: 'PAYABLE', counterpartyType: 'LANDLORD', items: [], tradeDate: at,
+    sourceType: 'CONTRACT_CYCLE', tradeDirection: 'PAYABLE', counterpartyType: 'LANDLORD',
+    items: [] as { level2Code: string }[], tradeDate: at, createdAt: at, billCode: `${prefix}首期`,
+    billPeriodStart: null as Date | null, isBadDebt: false,
     realAmount: money('20.00'), receivableAmount: money('100.00'), debtAmount: money('80.00'),
     housingId, roomId: null, room: null,
     salesmanMemberId: String(randomUUID()), housing: { id: housingId, companyId, storeId: String(storeId), groupId: tenant.groupId,
@@ -113,14 +115,16 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
     flows.push({ ...flow(f.tradeAmount.toFixed(2)), natureCode: 'REVERSAL', reversedFromFlowId: f.id });
   }
   const rows = (where: unknown) => flows.filter(f => matches(f, where));
+  const bills = [bill, unrelated];
+  const corePermissions = buildDefaultPositionCorePermissions(true);
   const empty = { findMany: async () => [] };
   const tx = {
     room: empty, housing: empty, contractTreaty: empty, smartDevice: empty, repairWorkOrder: empty, approvalInstance: empty,
     auditTodoAlert: empty, roomMemoReminder: empty, reserveHousing: empty, reserveCustomer: empty, weChatComplain: empty,
     wechatHouseListing: empty, systemAnnouncement: empty, companyMember: empty, roomDeliveryAsset: empty,
     userViewPreference: { findFirst: async () => null }, businessRuleConfig: { findFirst: async () => null },
-    positionRole: { findFirst: async () => ({ corePermissions: buildDefaultPositionCorePermissions(true) }) },
-    financeBill: { findMany: async ({ where }: Prisma.FinanceBillFindManyArgs) => [bill, unrelated].filter(b => matches(b, where)) },
+    positionRole: { findFirst: async () => ({ corePermissions }) },
+    financeBill: { findMany: async ({ where }: Prisma.FinanceBillFindManyArgs) => bills.filter(b => matches(b, where)) },
     financialAuditLog: { findMany: async ({ where }: Prisma.FinancialAuditLogFindManyArgs) =>
       [...logs, ...settlements, ...transferLogs].filter(l => matches(l, where)) },
     domainOutboxEvent: { findMany: async ({ where }: Prisma.DomainOutboxEventFindManyArgs) => transfers.filter(e => matches(e, where)) },
@@ -162,8 +166,169 @@ function fixture(range: TenantContext['dataRange'] = 'GROUP') {
     });
   }
   return { check, tenant, otherStore, bill, unrelated, flow, flows, pay, reverse, logs, voucher, tx, withTenant,
-    transfer, transfers, transferLogs, transactionPairs, view };
+    transfer, transfers, transferLogs, transactionPairs, view, bills, corePermissions,
+    overview: (opts?: Parameters<typeof service.getOverview>[1]) => service.getOverview(tenant, opts) };
 }
+
+describe('无库：工作台同号按金额来源投影', () => {
+  const mask = REDACTED_MONEY;
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(at); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  for (const sample of ['房东首期', '租客租金', '退定金', '定金应收'] as const) {
+    it.each(['全权普通人', '超管', '缺流水码', '缺账单码', '缺租金', '缺租押', '缺首押', '缺收购价', '企业无字段权'])(
+      `${sample}：%s 的两卡、月卡、到期金额、命中桶、明细和累计定金`, async mode => {
+        const f = fixture(), { tenant, bill } = f;
+        const recv = sample === '租客租金' || sample === '定金应收';
+        const earnest = sample === '退定金' || sample === '定金应收';
+        tenant.fieldMaskingConfig = { viewHouseJoePrice: mode !== '缺收购价', viewHouseDepositMoney: mode !== '缺首押',
+          viewLeasePrice: mode !== '缺租金', viewTenantsDepositMoney: mode !== '缺租押' };
+        if (mode === '缺流水码') tenant.authCodes = ['finance:bill:view'];
+        if (mode === '缺账单码') tenant.authCodes = ['finance:flow:view'];
+        if (mode === '企业无字段权' || mode === '超管') {
+          tenant.isSuperManager = mode === '超管';
+          tenant.dataRange = 'COMPANY';
+          tenant.fieldMaskingConfig = {};
+          if (tenant.isSuperManager) tenant.authCodes = [];
+        }
+        f.unrelated.storeId = f.otherStore;
+        if (recv || earnest) Object.assign(bill, { sourceType: earnest ? 'DEPOSIT_EARNEST' : 'MANUAL_ENTRY',
+          billTerm: sample, tradeDirection: recv ? 'RECEIVABLE' : 'PAYABLE', counterpartyType: 'TENANT' });
+        if (earnest) Object.assign(bill, { receivableAmount: money('80'), realAmount: money('0') });
+        else if (recv) {
+          const flow = f.flow('20');
+          flow.tradeDirection = 'RECEIVABLE';
+          flow.allocations.push({ bill });
+          flow._count.allocations = 1;
+          f.flows.push(flow);
+        } else f.pay();
+        const hideFlow = ['缺流水码', '企业无字段权', recv ? '缺租金' : '缺收购价'].includes(mode);
+        const hideBill = ['缺账单码', '企业无字段权', recv || earnest ? '缺租金' : '缺收购价',
+          earnest ? '缺租押' : sample === '房东首期' ? '缺首押' : ''].includes(mode);
+        const actual = earnest ? '0.00' : hideFlow ? mask : '20.00';
+        await f.check(recv ? '0.00' : actual, earnest ? 0 : 1, recv ? actual : '0.00');
+        const { kpis, financeAnalytics: a } = await f.overview();
+        const debt = hideBill ? mask : '80.00';
+        expect(recv ? a.monthReceivable : a.monthPayable).toEqual({
+          total: hideBill ? mask : earnest ? '80.00' : '100.00', settled: hideBill ? mask : earnest ? '0.00' : '20.00',
+          unsettled: debt, badDebt: '0.00',
+        });
+        expect(recv ? kpis.dueReceivableAmount : kpis.duePayableAmount).toBe(debt);
+        expect(recv ? a.dueReceivableAging : a.duePayableAging).toEqual({
+          totalAmount: debt, todayAmount: debt, d1_3Amount: '0.00', d4_10Amount: '0.00', d10plusAmount: '0.00',
+        });
+        expect(recv ? a.reminderLists.dueRecv : a.reminderLists.duePay).toMatchObject([{ id: bill.id, amount: debt }]);
+        expect(a.depositStats).toMatchObject({ earnestTotal: earnest ? debt : '0.00', earnestBillCount: earnest ? 1 : 0 });
+      });
+  }
+
+  it('去掉流水查看码，收入80与支出20分属两侧，两个非空侧和净额均遮', async () => {
+    const f = fixture();
+    const income = f.flow('80.00');
+    Object.assign(income, { tradeDirection: 'RECEIVABLE', auditorMemberId: f.tenant.memberId });
+    f.flows.push(income);
+    f.pay();
+    await f.check('20.00', 2, '80.00');
+    f.tenant.authCodes = ['finance:bill:view'];
+    await f.check(mask, 2, mask);
+  });
+
+  it.each(['RECEIVABLE', 'PAYABLE'])('%s：逐桶混合、坏账、未来窗口和交易／有效月分开', async direction => {
+    const f = fixture(), recv = direction === 'RECEIVABLE';
+    f.bills.length = 0;
+    f.tenant.fieldMaskingConfig.viewTenantsDepositMoney = false;
+    const date = (offset: number) => new Date(at.getTime() + offset * 86400000);
+    function add(day: number, hidden: boolean, overrides: Partial<typeof f.bill> = {}) {
+      const bill = { ...f.bill, id: randomUUID(), tradeDirection: direction, tradeDate: date(day),
+        sourceType: recv ? 'MANUAL_ENTRY' : 'CONTRACT_CYCLE', billTerm: !recv && hidden ? '第1期' : '第2期',
+        items: hidden && recv ? [{ level2Code: 'deposit' }] : [],
+        counterpartyType: recv ? 'TENANT' : 'LANDLORD', ...overrides };
+      f.bills.push(bill);
+      return bill.id;
+    }
+    const visible = add(0, false), hidden = add(0, true, { isBadDebt: true });
+    for (const day of [-1, -3, -4, -10, -11]) add(day, day === -3 || day === -11);
+    add(1, false); add(4, true); add(7, false); add(8, true);
+    add(31, true, { billPeriodStart: date(61) }); // 交易月 2 月，有效月 3 月
+    add(91, false); // 4 月，无有效日，回退交易月
+    add(151, false, { billPeriodStart: date(152) }); // 交易月末日 5 月 31 日，有效月越过窗口
+    add(160, true, { billPeriodStart: date(91) }); // 交易月不在窗内
+    const { financeAnalytics: a, kpis } = await f.overview({ futureRecvDays: 7, futurePayDays: 7 });
+    expect((recv ? a.monthReceivable : a.monthPayable).badDebt).toBe(mask);
+    const aging = { totalAmount: mask, d1_3Amount: mask, d4_10Amount: '160.00', d10plusAmount: mask };
+    expect(recv ? a.dueReceivableAging : a.duePayableAging).toEqual({ ...aging, todayAmount: mask });
+    expect(recv ? a.overdueTenantAging : a.overdueLandlordAging).toEqual({ ...aging, todayAmount: '0.00' });
+    expect(recv ? kpis.overdueTenantDebtAmount : kpis.overdueLandlordDebtAmount).toBe(mask);
+    if (recv) expect(a.reminderLists.overdueTenant.map(b => b.amount)).toEqual(['80.00', mask, '80.00', '80.00', mask]);
+    const due = recv ? a.reminderLists.dueRecv : a.reminderLists.duePay;
+    expect(due.find(r => r.id === visible)?.amount).toBe('80.00');
+    expect(due.find(r => r.id === hidden)?.amount).toBe(mask);
+    expect(recv ? kpis.futureReceivableAmount : kpis.futurePayableAmount).toBe(mask);
+    expect((recv ? a.reminderLists.futureRecv : a.reminderLists.futurePay).map(r => r.amount)).toEqual(['80.00', mask, '80.00']);
+    const days = recv ? a.future4DaysRecv : a.future4DaysPay;
+    expect(days.total).toBe(mask);
+    expect(days.days.map(d => d.amount)).toEqual(['80.00', '0.00', '0.00', mask]);
+    expect((recv ? a.future4MonthsRecv : a.future4MonthsPay).map(m => [m.byTradeDate, m.byValidDate]))
+      .toEqual([[mask, 0], [0, mask], [80, 80], [80, 0]]);
+  });
+  it.each([4, 7, 15, 30])('未来 %i 天：可选窗口末日的受限行污染汇总，次日不贡献', async limit => {
+    const f = fixture();
+    f.tenant.fieldMaskingConfig.viewTenantsDepositMoney = false;
+    const day = (offset: number) => new Date(at.getTime() + offset * 86400000);
+    f.bill.tradeDate = day(limit);
+    const recv = { ...f.bill, id: randomUUID(), tradeDirection: 'RECEIVABLE', sourceType: 'MANUAL_ENTRY', items: [{ level2Code: 'deposit' }] };
+    f.bills.push(recv);
+    const opts = { futureRecvDays: limit, futurePayDays: limit };
+    const within = await f.overview(opts);
+    expect([within.kpis.futureReceivableAmount, within.kpis.futurePayableAmount]).toEqual([mask, mask]);
+    expect(within.financeAnalytics.reminderLists.futureRecv).toMatchObject([{ id: recv.id, amount: mask }]);
+    expect(within.financeAnalytics.reminderLists.futurePay).toMatchObject([{ id: f.bill.id, amount: mask }]);
+    recv.tradeDate = f.bill.tradeDate = day(limit + 1);
+    const outside = await f.overview(opts);
+    expect([outside.kpis.futureReceivableAmount, outside.kpis.futurePayableAmount]).toEqual(['0.00', '0.00']);
+    expect(outside.financeAnalytics.reminderLists).toMatchObject({ futureRecv: [], futurePay: [] });
+  });
+  it('仅明细有押金信号：随原查询带出科目和备注，各桶复用，不按行另查', async () => {
+    const f = fixture();
+    Object.assign(f.bill, { tradeDirection: 'RECEIVABLE', counterpartyType: 'TENANT', sourceType: 'MANUAL_ENTRY', billTerm: null });
+    f.tenant.fieldMaskingConfig.viewTenantsDepositMoney = false;
+    const read = vi.spyOn(f.tx.financeBill, 'findMany');
+    for (const item of [{ remark: `${prefix}押金` }, { feeSubject: { subjectName: `${prefix}押金` } }]) {
+      Object.assign(f.bill, { items: [item] });
+      const { financeAnalytics: a } = await f.overview();
+      expect(a.monthReceivable.total).toBe(mask);
+      expect(a.reminderLists.dueRecv).toMatchObject([{ id: f.bill.id, amount: mask }]);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledWith(expect.objectContaining({ include: expect.objectContaining({
+        items: { select: { level2Code: true, remark: true, feeSubject: { select: { subjectName: true } } } },
+      }) }));
+      read.mockClear();
+    }
+  });
+
+  it('房东逾期应收计入两个欠款 KPI，仅进入房东账龄；首页排除的单不污染统计', async () => {
+    const f = fixture();
+    Object.assign(f.bill, { tradeDirection: 'RECEIVABLE', tradeDate: new Date(at.getTime() - 86400000) });
+    f.tenant.fieldMaskingConfig.viewLeasePrice = false;
+    const { kpis, financeAnalytics: a } = await f.overview();
+    expect([kpis.overdueTenantDebtAmount, kpis.overdueLandlordDebtAmount, a.overdueLandlordAging.d1_3Amount]).toEqual([mask, mask, mask]);
+    expect(a.overdueTenantAging.totalAmount).toBe('0.00');
+    expect(a.reminderLists.overdueTenant).toEqual([]);
+    expect((await f.overview({ role: 'sales' })).kpis.overdueTenantDebtAmount).toBe('0.00');
+  });
+  it('字段开但核心未授：本人匹配仅影响该单，不给流水授予方向权', async () => {
+    const f = fixture();
+    f.corePermissions.WHOLE.landlordFields.purchasePrice = false;
+    f.tenant.fieldMaskingConfig.viewHouseDepositMoney = true;
+    const flow = f.pay();
+    await f.check(mask, 1);
+    flow.auditorMemberId = f.tenant.memberId;
+    await f.check(mask, 1);
+    expect((await f.overview()).financeAnalytics.monthPayable.total).toBe(mask);
+    f.bill.salesmanMemberId = f.tenant.memberId;
+    expect((await f.overview()).financeAnalytics.monthPayable.total).toBe('100.00');
+  });
+});
 
 describe('无库：工作台的有效原付款', () => {
   it('部分付 20 后转店：原店与公司保留一笔，转入店不增加', async () => {

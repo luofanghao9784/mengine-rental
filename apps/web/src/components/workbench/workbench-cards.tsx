@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import {
   ChevronLeft,
   ChevronRight,
@@ -96,6 +97,10 @@ function CardShell({
   );
 }
 
+function compactBillMoney(value: string | number) {
+  return value === REDACTED_MONEY ? REDACTED_MONEY : formatQftCompactMoney(value);
+}
+
 function KpiCardContent({
   title,
   moneyRaw,
@@ -109,7 +114,8 @@ function KpiCardContent({
   onDetail: () => void;
   titleExtra?: React.ReactNode;
 }) {
-  const money = moneyRaw !== undefined ? formatQftMoneyParts(moneyRaw) : null;
+  const money = moneyRaw === undefined ? null : moneyRaw === REDACTED_MONEY
+    ? { symbol: '¥', value: REDACTED_MONEY, unit: '' } : formatQftMoneyParts(moneyRaw);
   return (
     <div className="flex h-full flex-col justify-between">
       <div className="flex items-center gap-1 text-[12px] text-[#647189]">
@@ -189,7 +195,7 @@ function Aging4GridCard({
     <div className="flex flex-1 flex-col justify-between gap-2.5">
       <div className="flex flex-col items-center justify-center rounded-[10px] bg-[#edf3ff] px-3 py-3 text-center">
         <div className="text-[20px] font-semibold text-[#245ce5] tabular-nums">
-          {formatQftCompactMoney(aging.totalAmount)}
+          {compactBillMoney(aging.totalAmount)}
         </div>
         <span className="mt-1 inline-block rounded-full bg-[#3b70f6] px-3 py-0.5 text-[10.5px] font-medium text-white">
           {heroLabel}
@@ -208,7 +214,7 @@ function Aging4GridCard({
           >
             <span className="text-[11px] text-[#7a8699]">{item.label}</span>
             <span className={`mt-1 text-[14px] font-semibold tabular-nums ${item.color}`}>
-              {formatQftCompactMoney(item.val)}
+              {compactBillMoney(item.val)}
             </span>
           </div>
         ))}
@@ -1210,9 +1216,13 @@ export function WorkbenchCardRenderer({
   // Finance Default View Specific Cards
   if (cardId === 'month_recv_pay') {
     const m = monthFinTab === 'recv' ? data.financeAnalytics.monthReceivable : data.financeAnalytics.monthPayable;
-    const settledN = Number(m.settled || 0);
-    const unsettledN = Number(m.unsettled || 0);
-    const badN = Number(m.badDebt || 0);
+    const segments = [
+      { label: monthFinTab === 'recv' ? '已收' : '已支', amount: m.settled, color: '#5ad8a6' },
+      { label: monthFinTab === 'recv' ? '未收' : '未支', amount: m.unsettled, color: '#f5a623' },
+      { label: '坏账', amount: m.badDebt, color: '#ea5455' },
+    ];
+    const totalLabel = `总: ${compactBillMoney(m.total)}`;
+    const debtLabel = `未结: ${compactBillMoney(m.unsettled)}`;
     return wrap(
       <div className="flex h-full flex-col justify-between">
         <SplitCardTabs
@@ -1228,15 +1238,20 @@ export function WorkbenchCardRenderer({
             </Link>
           }
         />
-        <QftDonutRing
-          segments={[
-            { label: monthFinTab === 'recv' ? '已收' : '已支', count: Math.round(settledN), color: '#5ad8a6' },
-            { label: monthFinTab === 'recv' ? '未收' : '未支', count: Math.round(unsettledN), color: '#f5a623' },
-            { label: '坏账', count: Math.round(badN), color: '#ea5455' },
-          ]}
-          centerTopLabel={`总: ${formatQftCompactMoney(m.total)}`}
-          centerBottomLabel={`未结: ${formatQftCompactMoney(m.unsettled)}`}
-        />
+        {Object.values(m).includes(REDACTED_MONEY) ? (
+          <div className="text-center tabular-nums">
+            <div className="flex h-[156px] flex-col justify-center text-sm"><span>{totalLabel}</span><span>{debtLabel}</span></div>
+            <dl className="grid grid-cols-3 rounded-[10px] bg-[#f7f9fc] p-2">
+              {segments.map(s => <div key={s.label}><dt>{s.label}</dt><dd>{compactBillMoney(s.amount)}</dd></div>)}
+            </dl>
+          </div>
+        ) : (
+          <QftDonutRing
+            segments={segments.map(s => ({ label: s.label, color: s.color, count: Math.round(Number(s.amount)) }))}
+            centerTopLabel={totalLabel}
+            centerBottomLabel={debtLabel}
+          />
+        )}
       </div>,
     );
   }
@@ -1310,7 +1325,7 @@ export function WorkbenchCardRenderer({
         />
         <div className="flex flex-col items-center justify-center rounded-[10px] bg-[#edf3ff] px-3 py-3 text-center">
           <div className="text-[20px] font-semibold text-[#245ce5] tabular-nums">
-            {formatQftCompactMoney(fd.total)}
+            {compactBillMoney(fd.total)}
           </div>
           <span className="mt-1 inline-block rounded-full bg-[#3b70f6] px-3 py-0.5 text-[10.5px] font-medium text-white">
             {f4dTab === 'recv' ? '未来4天总应收' : '未来4天总应付'}
@@ -1324,7 +1339,7 @@ export function WorkbenchCardRenderer({
             >
               <span className="text-[11px] text-[#7a8699]">{d.label}</span>
               <span className="mt-1 text-[13px] font-semibold text-[#245ce5] tabular-nums">
-                {formatQftCompactMoney(d.amount)}
+                {compactBillMoney(d.amount)}
               </span>
             </div>
           ))}
@@ -1357,6 +1372,7 @@ export function WorkbenchCardRenderer({
 
   if (cardId === 'future_4m_finance') {
     const list = f4mFinTab === 'recv' ? data.financeAnalytics.future4MonthsRecv : data.financeAnalytics.future4MonthsPay;
+    const amounts = list.map(m => m[f4mDateMode]);
     return wrap(
       <div className="flex h-full flex-col justify-between">
         <SplitCardTabs
@@ -1388,13 +1404,24 @@ export function WorkbenchCardRenderer({
           </button>
         </div>
         <div className="flex-1">
-          <QftBarChart
-            data={list.map((m) => ({
-              label: m.label,
-              primary: Number((m[f4mDateMode] / 10000).toFixed(2)),
-            }))}
-            unitLabel="单位: 万"
-          />
+          {amounts.every(value => typeof value === 'number') ? (
+            <QftBarChart
+              data={amounts.map((amount, i) => ({ label: list[i].label, primary: Number((amount / 10000).toFixed(2)) }))}
+              unitLabel="单位: 万"
+            />
+          ) : (
+            <dl className="space-y-2 text-sm tabular-nums">
+              {list.map(m => {
+                const value = m[f4mDateMode];
+                return (
+                  <div className="flex justify-between" key={m.month}>
+                    <dt>{m.label}</dt>
+                    <dd>{value === REDACTED_MONEY ? value : `${value.toFixed(2)}元`}</dd>
+                  </div>
+                );
+              })}
+            </dl>
+          )}
         </div>
       </div>,
     );

@@ -23,9 +23,12 @@ import type { TenantContext } from '../../common/tenant.context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import {
   financeBillNameRelations,
+  flowRemarkBillSelect,
   loadFinanceBillAlertTitles,
   loadFinanceRedactionActor,
+  redactBillAmount,
   redactFinanceBillName,
+  resolveFinanceBillAmountVisible,
   resolveTenantNameVisible,
   roomTenantNameSelect,
 } from '../finance/finance-bill-redaction';
@@ -107,22 +110,34 @@ export interface AgingBucketAccumulator {
   d10plusAmount: string;
 }
 
-function createAgingAccumulator(): AgingBucketAccumulator {
-  return {
-    totalAmount: '0.00',
-    todayAmount: '0.00',
-    d1_3Amount: '0.00',
-    d4_10Amount: '0.00',
-    d10plusAmount: '0.00',
-  };
+type Contribution = { amount: string; visible: boolean };
+type AmountBuckets<K extends string> = Record<K, Contribution[]>;
+
+function sumBuckets<K extends string>(buckets: AmountBuckets<K>): Record<K, string> {
+  const totals = {} as Record<K, string>;
+  for (const key in buckets) totals[key] = redactAggregate(buckets[key]);
+  return totals;
 }
 
-function pushToAging(acc: AgingBucketAccumulator, amountStr: string, overdueDays: number) {
-  acc.totalAmount = addMoney(acc.totalAmount, amountStr);
-  if (overdueDays <= 0) acc.todayAmount = addMoney(acc.todayAmount, amountStr);
-  else if (overdueDays <= 3) acc.d1_3Amount = addMoney(acc.d1_3Amount, amountStr);
-  else if (overdueDays <= 10) acc.d4_10Amount = addMoney(acc.d4_10Amount, amountStr);
-  else acc.d10plusAmount = addMoney(acc.d10plusAmount, amountStr);
+function createAgingAccumulator(): AmountBuckets<keyof AgingBucketAccumulator> {
+  return { totalAmount: [], todayAmount: [], d1_3Amount: [], d4_10Amount: [], d10plusAmount: [] };
+}
+
+function pushToAging(acc: ReturnType<typeof createAgingAccumulator>, debt: Contribution, overdueDays: number) {
+  acc.totalAmount.push(debt);
+  if (overdueDays <= 0) acc.todayAmount.push(debt);
+  else if (overdueDays <= 3) acc.d1_3Amount.push(debt);
+  else if (overdueDays <= 10) acc.d4_10Amount.push(debt);
+  else acc.d10plusAmount.push(debt);
+}
+
+function createMonthAccumulator(): AmountBuckets<'total' | 'settled' | 'unsettled' | 'badDebt'> {
+  return { total: [], settled: [], unsettled: [], badDebt: [] };
+}
+
+function forecastAmount(items: Contribution[]): number | typeof REDACTED_MONEY {
+  const total = redactAggregate(items);
+  return total === REDACTED_MONEY ? REDACTED_MONEY : Number(total);
 }
 
 type BizKey = 'WHOLE' | 'JOINT' | 'CENTRALIZED';
@@ -271,7 +286,7 @@ export class WorkbenchService {
         announcements,
         members,
         deliveries,
-        billNameActor,
+        financeActor,
       ] = await Promise.all([
         tx.room.findMany({
           where: roomScopeWhere,
@@ -294,7 +309,7 @@ export class WorkbenchService {
         }),
         tx.financeBill.findMany({
           where: { AND: [buildFinanceBillScopeWhere(tenant), { billStatus: { not: 'CANCELLED' } }] },
-          include: financeBillNameRelations,
+          include: { ...financeBillNameRelations, items: flowRemarkBillSelect.items },
           orderBy: [{ tradeDate: 'asc' }, { createdAt: 'desc' }],
         }),
         this.readFlowTotals(tx, tenant),
@@ -561,15 +576,12 @@ export class WorkbenchService {
       // ----------------------------------------------------------------------
       // 2. Finance KPIs, Aging, Future Cashflow & 8-Tab Reminder Details
       // ----------------------------------------------------------------------
-      let dueReceivableAmount = '0.00';
-      let duePayableAmount = '0.00';
-      let futureReceivableAmount = '0.00';
-      let futurePayableAmount = '0.00';
-      let overdueTenantDebtAmount = '0.00';
-      let overdueLandlordDebtAmount = '0.00';
-
-      const monthReceivable = { total: '0.00', settled: '0.00', unsettled: '0.00', badDebt: '0.00' };
-      const monthPayable = { total: '0.00', settled: '0.00', unsettled: '0.00', badDebt: '0.00' };
+      const futureReceivable: Contribution[] = [];
+      const futurePayable: Contribution[] = [];
+      // 现有“租客欠款”KPI 统计全部逾期应收，而租客账龄仅统计非房东的应收。
+      const overdueReceivable: Contribution[] = [];
+      const monthReceivable = createMonthAccumulator();
+      const monthPayable = createMonthAccumulator();
       const dueReceivableAging = createAgingAccumulator();
       const duePayableAging = createAgingAccumulator();
       const overdueTenantAging = createAgingAccumulator();
@@ -578,12 +590,15 @@ export class WorkbenchService {
       const future4DaysArr = [1, 2, 3, 4].map((offset) => ({
         dayLabel: `第${offset}天`,
         date: addDaysDateStr(todayStr, offset),
-        recvAmount: '0.00',
-        payAmount: '0.00',
+        recv: [] as Contribution[],
+        pay: [] as Contribution[],
       }));
       const next4Months = getNextNMonths(todayStr, 4);
-      const future4MonthsRecvMap = new Map(next4Months.map((m) => [m.key, { trade: '0.00', valid: '0.00' }]));
-      const future4MonthsPayMap = new Map(next4Months.map((m) => [m.key, { trade: '0.00', valid: '0.00' }]));
+      const monthForecast = () => new Map<string, AmountBuckets<'trade' | 'valid'>>(
+        next4Months.map(m => [m.key, { trade: [], valid: [] }]),
+      );
+      const future4MonthsRecvMap = monthForecast();
+      const future4MonthsPayMap = monthForecast();
 
       const reminderLists: {
         dueRecv: Array<Record<string, unknown>>;
@@ -607,95 +622,82 @@ export class WorkbenchService {
 
       let tenantDepositHeld = '0.00';
       let landlordDepositPaid = '0.00';
-      let earnestTotal = '0.00';
-      let earnestBillCount = 0;
+      const earnest: Contribution[] = [];
+      const canViewBills = tenant.isSuperManager || tenant.authCodes.includes(AUTH_CODES.FINANCE_BILL_VIEW);
 
       for (const b of bills) {
         const tradeStr = toShanghaiDateStr(b.tradeDate);
-        const debtStr = toMoneyStr(b.debtAmount);
-        const recvStr = toMoneyStr(b.receivableAmount);
-        const realStr = toMoneyStr(b.realAmount);
+        const visible = canViewBills && resolveFinanceBillAmountVisible(financeActor, tenant, b);
+        const debt = { amount: toMoneyStr(b.debtAmount), visible };
+        const face = { amount: toMoneyStr(b.receivableAmount), visible };
         const isOpen = Number(b.debtAmount) > 0 && b.billStatus !== 'SETTLED';
         const isRecv = b.tradeDirection === 'RECEIVABLE';
         const daysPastDue = Math.max(0, diffDaysStr(todayStr, tradeStr));
 
         if (b.sourceType === 'DEPOSIT_EARNEST') {
-          earnestTotal = addMoney(earnestTotal, recvStr);
-          earnestBillCount += 1;
+          earnest.push(face);
         }
 
         if (tradeStr.slice(0, 7) === monthKey) {
           const target = isRecv ? monthReceivable : monthPayable;
-          target.total = addMoney(target.total, recvStr);
-          target.settled = addMoney(target.settled, realStr);
-          target.unsettled = addMoney(target.unsettled, debtStr);
-          if (b.isBadDebt) target.badDebt = addMoney(target.badDebt, debtStr);
+          target.total.push(face);
+          target.settled.push({ amount: toMoneyStr(b.realAmount), visible });
+          target.unsettled.push(debt);
+          if (b.isBadDebt) target.badDebt.push(debt);
         }
 
         const billRowSummary = {
           id: b.id,
           billCode: b.billCode,
-          counterpartyName: redactFinanceBillName(billNameActor, tenant, b),
+          counterpartyName: redactFinanceBillName(financeActor, tenant, b),
           counterpartyType: b.counterpartyType,
           propertyAddress: b.propertyAddressSnapshot || '手工记账',
           tradeDate: tradeStr,
-          amount: debtStr,
+          amount: redactBillAmount(debt.amount, visible),
           overdueDays: b.overdueDays > 0 ? b.overdueDays : daysPastDue,
         };
 
         if (isOpen && tradeStr <= todayStr) {
           if (isRecv) {
-            dueReceivableAmount = addMoney(dueReceivableAmount, debtStr);
-            pushToAging(dueReceivableAging, debtStr, daysPastDue);
+            pushToAging(dueReceivableAging, debt, daysPastDue);
             reminderLists.dueRecv.push(billRowSummary);
             if (daysPastDue > 0 || b.isOverdue) {
-              overdueTenantDebtAmount = addMoney(overdueTenantDebtAmount, debtStr);
+              overdueReceivable.push(debt);
               if (b.counterpartyType === 'LANDLORD') {
-                overdueLandlordDebtAmount = addMoney(overdueLandlordDebtAmount, debtStr);
-                pushToAging(overdueLandlordAging, debtStr, daysPastDue);
+                pushToAging(overdueLandlordAging, debt, daysPastDue);
               } else {
-                pushToAging(overdueTenantAging, debtStr, daysPastDue);
+                pushToAging(overdueTenantAging, debt, daysPastDue);
                 reminderLists.overdueTenant.push(billRowSummary);
               }
             }
           } else {
-            duePayableAmount = addMoney(duePayableAmount, debtStr);
-            pushToAging(duePayableAging, debtStr, daysPastDue);
+            pushToAging(duePayableAging, debt, daysPastDue);
             reminderLists.duePay.push(billRowSummary);
             if ((daysPastDue > 0 || b.isOverdue) && b.counterpartyType === 'LANDLORD') {
-              overdueLandlordDebtAmount = addMoney(overdueLandlordDebtAmount, debtStr);
-              pushToAging(overdueLandlordAging, debtStr, daysPastDue);
+              pushToAging(overdueLandlordAging, debt, daysPastDue);
             }
           }
         }
 
         if (isOpen && tradeStr > todayStr) {
           if (isRecv && tradeStr <= futureRecvLimitStr) {
-            futureReceivableAmount = addMoney(futureReceivableAmount, debtStr);
+            futureReceivable.push(debt);
             reminderLists.futureRecv.push(billRowSummary);
           }
           if (!isRecv && tradeStr <= futurePayLimitStr) {
-            futurePayableAmount = addMoney(futurePayableAmount, debtStr);
+            futurePayable.push(debt);
             reminderLists.futurePay.push(billRowSummary);
           }
           const daySlot = future4DaysArr.find((d) => d.date === tradeStr);
           if (daySlot) {
-            if (isRecv) daySlot.recvAmount = addMoney(daySlot.recvAmount, debtStr);
-            else daySlot.payAmount = addMoney(daySlot.payAmount, debtStr);
+            (isRecv ? daySlot.recv : daySlot.pay).push(debt);
           }
-          const mSlotRecv = future4MonthsRecvMap.get(tradeStr.slice(0, 7));
-          const mSlotPay = future4MonthsPayMap.get(tradeStr.slice(0, 7));
-          if (isRecv && mSlotRecv) {
-            mSlotRecv.trade = addMoney(mSlotRecv.trade, debtStr);
+          const months = isRecv ? future4MonthsRecvMap : future4MonthsPayMap;
+          const tradeMonth = months.get(tradeStr.slice(0, 7));
+          if (tradeMonth) {
+            tradeMonth.trade.push(debt);
             const validKey = b.billPeriodStart ? toShanghaiDateStr(b.billPeriodStart).slice(0, 7) : tradeStr.slice(0, 7);
-            const vSlot = future4MonthsRecvMap.get(validKey);
-            if (vSlot) vSlot.valid = addMoney(vSlot.valid, debtStr);
-          }
-          if (!isRecv && mSlotPay) {
-            mSlotPay.trade = addMoney(mSlotPay.trade, debtStr);
-            const validKey = b.billPeriodStart ? toShanghaiDateStr(b.billPeriodStart).slice(0, 7) : tradeStr.slice(0, 7);
-            const vSlot = future4MonthsPayMap.get(validKey);
-            if (vSlot) vSlot.valid = addMoney(vSlot.valid, debtStr);
+            months.get(validKey)?.valid.push(debt);
           }
         }
       }
@@ -775,7 +777,7 @@ export class WorkbenchService {
         contractNo: c.contractNo,
         counterpartyName: redactText(
           c.counterpartyNameSnapshot,
-          resolveTenantNameVisible(billNameActor, tenant, c.room, c.businessType),
+          resolveTenantNameVisible(financeActor, tenant, c.room, c.businessType),
           'name',
         ) ?? c.counterpartyNameSnapshot,
         propertyAddress: c.propertyAddressSnapshot,
@@ -996,9 +998,10 @@ export class WorkbenchService {
       // ----------------------------------------------------------------------
       // 5. Flows & Profit & WorkOrders & Approvals & Todos & Announcements
       // ----------------------------------------------------------------------
+      const canViewFlows = tenant.isSuperManager || tenant.authCodes.includes(AUTH_CODES.FINANCE_FLOW_VIEW);
       const visibleSide = (tradeDirection: keyof typeof flowTotals) => {
         const { amount, count } = flowTotals[tradeDirection];
-        const visible = this.finance.resolveFinanceFlowAmountVisible(billNameActor, { tradeDirection });
+        const visible = canViewFlows && this.finance.resolveFinanceFlowAmountVisible(financeActor, { tradeDirection });
         return redactAggregate(count ? [{ amount, visible }] : []);
       };
       const flowIncomeAmount = visibleSide('RECEIVABLE');
@@ -1019,7 +1022,7 @@ export class WorkbenchService {
         return Array.from(m.entries()).map(([label, count]) => ({ label, count }));
       };
 
-      const alertTitles = await loadFinanceBillAlertTitles(tx, tenant, alerts, billNameActor);
+      const alertTitles = await loadFinanceBillAlertTitles(tx, tenant, alerts, financeActor);
       const todoItems = [
         ...alerts.map((a) => ({
           id: a.id,
@@ -1073,15 +1076,27 @@ export class WorkbenchService {
         },
       };
 
+      const dueRecvTotals = sumBuckets(dueReceivableAging);
+      const duePayTotals = sumBuckets(duePayableAging);
+      const overdueLandlordTotals = sumBuckets(overdueLandlordAging);
+      const fourDays = (side: 'recv' | 'pay') => ({
+        total: redactAggregate(future4DaysArr.flatMap(d => d[side])),
+        days: future4DaysArr.map(d => ({ label: d.dayLabel, date: d.date, amount: redactAggregate(d[side]) })),
+      });
+      const fourMonths = (months: ReturnType<typeof monthForecast>) => next4Months.map(m => {
+        const bucket = months.get(m.key)!;
+        return { month: m.key, label: m.label, byTradeDate: forecastAmount(bucket.trade), byValidDate: forecastAmount(bucket.valid) };
+      });
+
       return {
         meta: { role, todayStr, futureRecvDays, futurePayDays },
         kpis: {
-          dueReceivableAmount,
-          duePayableAmount,
-          futureReceivableAmount,
-          futurePayableAmount,
-          overdueTenantDebtAmount,
-          overdueLandlordDebtAmount,
+          dueReceivableAmount: dueRecvTotals.totalAmount,
+          duePayableAmount: duePayTotals.totalAmount,
+          futureReceivableAmount: redactAggregate(futureReceivable),
+          futurePayableAmount: redactAggregate(futurePayable),
+          overdueTenantDebtAmount: redactAggregate(overdueReceivable),
+          overdueLandlordDebtAmount: overdueLandlordTotals.totalAmount,
           expiredTenantCount: expiredTenantList.length,
           expiredLandlordCount: landlordSummary.expired,
           todayExpireTenantCount: todayExpireTenantList.length,
@@ -1276,37 +1291,21 @@ export class WorkbenchService {
           vacantRoomsList: vacantRoomsList.slice(0, 60),
         },
         financeAnalytics: {
-          monthReceivable,
-          monthPayable,
-          dueReceivableAging,
-          duePayableAging,
-          overdueTenantAging,
-          overdueLandlordAging,
-          future4DaysRecv: {
-            total: future4DaysArr.reduce((acc, d) => addMoney(acc, d.recvAmount), '0.00'),
-            days: future4DaysArr.map((d) => ({ label: d.dayLabel, date: d.date, amount: d.recvAmount })),
-          },
-          future4DaysPay: {
-            total: future4DaysArr.reduce((acc, d) => addMoney(acc, d.payAmount), '0.00'),
-            days: future4DaysArr.map((d) => ({ label: d.dayLabel, date: d.date, amount: d.payAmount })),
-          },
-          future4MonthsRecv: next4Months.map((m) => ({
-            month: m.key,
-            label: m.label,
-            byTradeDate: Number(future4MonthsRecvMap.get(m.key)?.trade || 0),
-            byValidDate: Number(future4MonthsRecvMap.get(m.key)?.valid || 0),
-          })),
-          future4MonthsPay: next4Months.map((m) => ({
-            month: m.key,
-            label: m.label,
-            byTradeDate: Number(future4MonthsPayMap.get(m.key)?.trade || 0),
-            byValidDate: Number(future4MonthsPayMap.get(m.key)?.valid || 0),
-          })),
+          monthReceivable: sumBuckets(monthReceivable),
+          monthPayable: sumBuckets(monthPayable),
+          dueReceivableAging: dueRecvTotals,
+          duePayableAging: duePayTotals,
+          overdueTenantAging: sumBuckets(overdueTenantAging),
+          overdueLandlordAging: overdueLandlordTotals,
+          future4DaysRecv: fourDays('recv'),
+          future4DaysPay: fourDays('pay'),
+          future4MonthsRecv: fourMonths(future4MonthsRecvMap),
+          future4MonthsPay: fourMonths(future4MonthsPayMap),
           depositStats: {
             tenantDepositHeld,
             landlordDepositPaid,
-            earnestTotal,
-            earnestBillCount,
+            earnestTotal: redactAggregate(earnest),
+            earnestBillCount: earnest.length,
           },
           flowStats: {
             totalCount: flowTotals.RECEIVABLE.count + flowTotals.PAYABLE.count,
