@@ -92,7 +92,8 @@ BEGIN
     IF ARRAY(
       SELECT format('%s %s%s%s', a.attname, format_type(a.atttypid, a.atttypmod),
         CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END,
-        COALESCE(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), ''))
+        CASE WHEN a.attgenerated <> '' THEN ' GENERATED'
+          ELSE COALESCE(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '') END)
       FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
       WHERE a.attrelid = target_oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum
     ) <> (CASE target WHEN 'contract_housing_filings' THEN ARRAY[

@@ -297,6 +297,8 @@ describe('住建备案结构迁移（真实 PostgreSQL）', () => {
       VALUES ($1, $2, 'FINAL_REVIEW', 'FILED', '测试-勿用-重放', $3)`, [...key, instant]);
     const snapshot = async () => ({
       old: await oldRows(),
+      versionColumn: (await db.query(`SELECT column_default, is_generated, generation_expression
+        FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${filings}' AND column_name = 'version'`)).rows,
       filings: (await db.query(`SELECT tableoid::text, to_jsonb(t)::text AS row FROM ${filings} t`)).rows,
       events: (await db.query(`SELECT tableoid::text, to_jsonb(t)::text AS row FROM ${events} t`)).rows,
       acl: (await db.query(`SELECT relname, relacl::text FROM pg_class
@@ -315,6 +317,11 @@ describe('住建备案结构迁移（真实 PostgreSQL）', () => {
     const sql = readFileSync(path.join(migrations, candidate, 'migration.sql'), 'utf8');
     await db.query(sql);
     expect(await snapshot()).toEqual(before);
+    await inTransaction(async () => {
+      await asCompany(a.companyId);
+      expect((await db.query(`UPDATE ${filings} SET version = 2
+        WHERE company_id = $1 AND contract_id = $2 RETURNING version`, key)).rows).toEqual([{ version: 2 }]);
+    });
 
     async function refusesDrift(change: string, observe: string, repair: string, message: string) {
       await db.query(change);
@@ -341,5 +348,20 @@ describe('住建备案结构迁移（真实 PostgreSQL）', () => {
     await refusesDrift(`ALTER TABLE ${events} RENAME TO hidden_filing_events`,
       `SELECT to_regclass('${events}')::text AS missing, 'hidden_filing_events'::regclass::oid AS renamed`,
       `ALTER TABLE hidden_filing_events RENAME TO ${events}`, 'structure drift');
+
+    // PostgreSQL 16 needs a replacement column for this fixture. Keep both tables and their rows.
+    await db.query(`ALTER TABLE ${filings} DROP COLUMN version;
+      ALTER TABLE ${filings} ADD COLUMN version integer GENERATED ALWAYS AS (1) STORED NOT NULL,
+        ADD CONSTRAINT housing_filings_version_check CHECK (version > 0)`);
+    const generated = await snapshot();
+    expect(generated.versionColumn).toEqual([{ column_default: null, is_generated: 'ALWAYS', generation_expression: '1' }]);
+    try {
+      await expect(db.query(sql)).rejects.toMatchObject({
+        code: 'P0001', message: `housing filing structure drift: columns on ${filings}`,
+      });
+    } finally {
+      await db.query('ROLLBACK');
+    }
+    expect(await snapshot()).toEqual(generated);
   });
 });
