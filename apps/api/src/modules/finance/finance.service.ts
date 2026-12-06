@@ -972,7 +972,7 @@ export class FinanceService {
         tx.financeBill.count({ where }),
       ]);
 
-      const payments = await activeStagePayments(tx, tenant.companyId, items.filter(isStagePaymentCandidate));
+      const payments = await activeStagePayments(tx, tenant.companyId, items.filter(isStagePaymentCandidate), false);
       const paidIds = new Set(Array.from(payments.values(), p => p.billId));
       return {
         items: items.map((b) => this.serializeBillWithRedaction(b, actor, tenant, paidIds.has(b.id))),
@@ -1019,7 +1019,7 @@ export class FinanceService {
       }
       const actor = await loadFinanceRedactionActor(tx, tenant);
       const amountVisible = options.redactAmounts === false || resolveFinanceBillAmountVisible(actor, tenant, bill);
-      const stagePayments = await activeStagePayments(tx, tenant.companyId, isStagePaymentCandidate(bill) ? [bill] : []);
+      const stagePayments = await activeStagePayments(tx, tenant.companyId, isStagePaymentCandidate(bill) ? [bill] : [], false);
       const serializedBill = this.serializeBill(bill, {
         includeCounterpartyPhone: true,
         includeReceivedWithoutFlow: true,
@@ -2770,15 +2770,19 @@ export class FinanceService {
             throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
           }
         }
-        if (existingReversal.reversedFromFlowId === flowId) {
-          const receipt = (await stageReceiptsByFlow(tx, tenant.companyId, [flowId])).get(flowId);
+        const originalId = existingReversal.reversedFromFlowId;
+        if (originalId) {
+          const receipt = (await stageReceiptsByFlow(tx, tenant.companyId, [originalId])).get(originalId);
           if (receipt) {
-            const bill = await tx.financeBill.findFirst({
+            const bill = originalId === flowId && await tx.financeBill.findFirst({
               where: { companyId: tenant.companyId, id: receipt.billId, deletedAt: null,
                 OR: [{ storeId: existingReversal.storeId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] },
-              select: { id: true },
+              select: { storeId: true },
             });
-            if (!bill) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+            const canReplay = bill && (bill.storeId === existingReversal.storeId || await tx.financeFlowRecord.findFirst({
+              where: { AND: [flowScopeWhere, { id: originalId }] }, select: { id: true },
+            }));
+            if (!canReplay) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
           }
         }
         const remark = await this.redactStoredFlowRemark(tx, tenant, existingReversal);

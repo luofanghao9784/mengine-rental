@@ -20,7 +20,7 @@ type Bill = { id: string; version: number; billTerm: string; contractId: string 
 type Flow = { id: string; version: number; serialNumber: string };
 
 describe('房东分期转店后红冲 HTTP', () => {
-  let app: NestFastifyApplication, db: TenantPrismaService, admin: string, operator: string, reader: string;
+  let app: NestFastifyApplication, db: TenantPrismaService, admin: string, otherCompanyAdmin: string, operator: string, reader: string;
   const housingIds: string[] = [], payKeys: string[] = [], userIds: string[] = [], positionIds: string[] = [];
   async function send(actor: string, method: 'GET' | 'POST' | 'PUT', url: string, body?: object, key: string = randomUUID()) {
     return app.inject({ method, url, headers: { ...(actor && { authorization: `Bearer ${actor}` }), 'idempotency-key': key,
@@ -31,9 +31,9 @@ describe('房东分期转店后红冲 HTTP', () => {
     expect(response.statusCode, `${method} ${url}`).toBe(status);
     return response.json().data as T;
   }
-  async function login(account: string) {
+  async function login(account: string, company: string = companyId) {
     const { tokens } = await request<{ tokens: { accessToken: string } }>('', 'POST', '/api/v1/auth/login',
-      { account, companyId, password: process.env.E2E_SEED_PASSWORD });
+      { account, companyId: company, password: process.env.E2E_SEED_PASSWORD });
     return tokens.accessToken;
   }
   const scope = (actor: string, storeId?: string) => request(actor, 'PUT', '/api/v1/auth/work-context',
@@ -75,6 +75,7 @@ describe('房东分期转店后红冲 HTTP', () => {
     await app.getHttpAdapter().getInstance().ready();
     db = app.get(TenantPrismaService);
     admin = await login('admin@demo.local');
+    otherCompanyAdmin = await login('admin@demo.local', ids.companyBeta);
     await db.withTenant(companyId, tx => tx.storeFront.create({ data: {
       id: newStore, companyId, cityId: ids.cityShanghai, storeCode: `${prefix}乙`, storeName: `${prefix}迁入店`, houseCodePrefix: '测试-勿用-乙',
     } }));
@@ -143,7 +144,7 @@ describe('房东分期转店后红冲 HTTP', () => {
     await billDetail(operator, bill.id, 404);
     const originalOnly = await reverse(operator, flow);
     expect(originalOnly.statusCode).toBe(404);
-    expect(originalOnly.body).not.toContain(bill.id);
+    expect(originalOnly.json().error).toEqual({ code: 'NOT_FOUND', message: 'Finance flow not found' });
     expect(await read(bill.id, flow.id)).toEqual(before);
 
     await scope(operator, newStore);
@@ -155,6 +156,11 @@ describe('房东分期转店后红冲 HTTP', () => {
     expect(await readFlows(reader, flow.serialNumber)).toContainEqual(expect.objectContaining({ id: flow.id }));
     expect(await billDetail(reader, bill.id)).toMatchObject({ id: bill.id });
     expect((await reverse(reader, flow)).statusCode).toBe(403);
+    expect(await read(bill.id, flow.id)).toEqual(before);
+
+    expect(await readFlows(otherCompanyAdmin, flow.serialNumber)).toEqual([]);
+    await billDetail(otherCompanyAdmin, bill.id, 404);
+    expect((await reverse(otherCompanyAdmin, flow)).statusCode).toBe(404);
     expect(await read(bill.id, flow.id)).toEqual(before);
 
     await scope(operator);
@@ -172,8 +178,9 @@ describe('房东分期转店后红冲 HTTP', () => {
     await scope(operator, originalStore);
     const deniedReplay = await reverse(operator, flow, keys[index]);
     expect(deniedReplay.statusCode).toBe(404);
-    expect(deniedReplay.body).not.toContain(bill.id);
+    expect(deniedReplay.json().error).toEqual({ code: 'NOT_FOUND', message: 'Finance flow not found' });
     await scope(operator);
+    expect((await reverse(operator, { ...flow, id: randomUUID() }, keys[index])).statusCode).toBe(404);
     expect((await reverse(operator, { id: flow.id, version: flow.version + 1 })).statusCode).toBe(409);
     expect(await read(bill.id, flow.id)).toEqual({
       bill: { ...before.bill, realAmount: money('0.00'), debtAmount: money('100.00'), billStatus: 'PENDING', version: before.bill.version + 1 },
@@ -231,12 +238,14 @@ describe('房东分期转店后红冲 HTTP', () => {
       version: before.bill.version + 1 }, reversals: [{ storeId: originalStore, natureCode: 'REVERSAL' }] });
   });
 
-  it('真实迁移后的账单缺本次资产转移事件时拒绝，账、流与副作用不变', async () => {
-    const bill = await register('缺事件'), flow = await pay(bill.id, '20.00');
+  it.each(['资产转移事件缺失', '资产转移事件无法和审计证明同事务'] as const)('%s 则拒绝，账、流与副作用不变', async (failure) => {
+    const bill = await register(failure), flow = await pay(bill.id, '20.00');
     await move(bill.housingId);
-    const removed = await db.withTenant(companyId, tx => tx.domainOutboxEvent.deleteMany({ where: { companyId,
-      aggregateId: newStore, eventType: 'housing.store_transferred', payload: { path: ['housingIds'], equals: [bill.housingId] } } }));
-    expect(removed.count).toBe(1);
+    const where = { companyId, aggregateId: newStore, eventType: 'housing.store_transferred', payload: { path: ['housingIds'], equals: [bill.housingId] } };
+    const changed = await db.withTenant(companyId, tx => failure === '资产转移事件缺失'
+      ? tx.domainOutboxEvent.deleteMany({ where })
+      : tx.domainOutboxEvent.updateMany({ where, data: { retryCount: { increment: 1 } } }));
+    expect(changed.count).toBe(1);
     const before = await read(bill.id, flow.id);
     expect(before.bill).toMatchObject({ storeId: newStore, realAmount: money('20.00'), debtAmount: money('80.00') });
     await scope(operator);
@@ -247,7 +256,7 @@ describe('房东分期转店后红冲 HTTP', () => {
   afterAll(async () => {
     try {
       if (!db) return;
-      for (const actor of [operator, reader, admin].filter(Boolean)) {
+      for (const actor of [operator, reader, admin, otherCompanyAdmin].filter(Boolean)) {
         expect((await send(actor, 'POST', '/api/v1/auth/logout')).statusCode).toBe(204);
       }
       await db.withTenant(companyId, async tx => {
@@ -263,7 +272,7 @@ describe('房东分期转店后红冲 HTTP', () => {
         }
         await tx.housing.updateMany({ where: { companyId, storeId: { in: [newStore, ids.storeXuhui] }, id: { in: housingIds }, houseCode: { startsWith: prefix } }, data: { storeId: originalStore } });
         const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
-        expect(await cleanup(tx, { prefix, housingIds })).toBeTruthy();
+        expect(await cleanup(tx, { prefix, housingIds })).toMatchObject({ released: expect.any(Number) });
         await tx.companyMember.deleteMany({ where: { companyId, userId: { in: userIds } } });
         await tx.positionRole.deleteMany({ where: { companyId, id: { in: positionIds } } });
         await tx.storeFront.deleteMany({ where: { companyId, id: newStore, storeCode: `${prefix}乙` } });

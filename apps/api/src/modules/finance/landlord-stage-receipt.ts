@@ -116,9 +116,10 @@ async function stagePaymentCandidates(tx: Tx, companyId: string, bills: { id: st
   return { ids, receipts, flows };
 }
 
-export async function activeStagePayments(tx: Tx, companyId: string, bills: { id: string; storeId: string }[]) {
-  const { receipts, flows } = await stagePaymentCandidates(tx, companyId, bills);
-  return verifiedPayments(flows, receipts, bills, false);
+export async function activeStagePayments(tx: Tx, companyId: string, bills: { id: string; storeId: string }[], strict: boolean) {
+  const { ids, receipts, flows } = await stagePaymentCandidates(tx, companyId, bills);
+  if (strict && flows.length !== ids.length) invalidStageSettlement();
+  return verifiedPayments(flows, receipts, bills, strict);
 }
 
 // 列表和单笔查权只读本批候选凭据。单号仅是查找线索，须按当前原单范围重新取单。
