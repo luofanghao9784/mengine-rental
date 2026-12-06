@@ -155,6 +155,19 @@ enum ContractStatus {
   TERMINATED
 }
 
+enum ContractHousingFilingStatus {
+  PENDING_ENTRY
+  ENTERED
+  FINAL_REVIEW
+  FILED
+  FINAL_REJECTED
+}
+
+enum ContractHousingFilingResult {
+  TERMINATE_CONTRACT
+  RESUBMIT_MATERIALS
+}
+
 enum AuditGateStatus {
   NOT_REQUIRED
   PENDING
@@ -871,6 +884,7 @@ model CompanyMember {
   assignedLandlordJoins  WechatLandlordJoin[]       @relation("LandlordJoinAssignee")
   createdIncomePlans     IncomeExpenditurePlan[]    @relation("PlanCreator")
   registeredCollectionRecords FinanceCollectionRecord[] @relation("CollectionRegistrar")
+  housingFilingEvents        ContractHousingFilingEvent[]
 
   @@unique([companyId, userId])
   @@unique([companyId, userNumber])
@@ -1567,6 +1581,7 @@ model ContractTreaty {
   financeBills             FinanceBill[]
   refundableBillItems      FinanceBillItem[]
   checkoutSubleaseRequests CheckoutSubleaseRequest[]
+  housingFiling            ContractHousingFiling?
 
   @@unique([companyId, contractNo])
   @@unique([companyId, id])
@@ -1576,6 +1591,43 @@ model ContractTreaty {
   @@index([companyId, salesmanMemberId])
   @@index([companyId, helperMemberId])
   @@map("contract_treaties")
+}
+
+model ContractHousingFiling {
+  id                String                        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId         String                        @map("company_id") @db.Uuid
+  contractId        String                        @map("contract_id") @db.Uuid
+  status            ContractHousingFilingStatus  @default(PENDING_ENTRY)
+  filedAt           DateTime?                     @map("filed_at") @db.Timestamptz(6)
+  finalReviewResult ContractHousingFilingResult?  @map("final_review_result")
+  finalReviewReason String?                      @map("final_review_reason")
+  version           Int                           @default(1)
+
+  contract ContractTreaty               @relation(fields: [companyId, contractId], references: [companyId, id], onDelete: Cascade, onUpdate: Restrict, map: "housing_filings_contract_fkey")
+  events   ContractHousingFilingEvent[]
+
+  @@unique([companyId, contractId])
+  @@map("contract_housing_filings")
+}
+
+model ContractHousingFilingEvent {
+  id                String                        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId         String                        @map("company_id") @db.Uuid
+  contractId        String                        @map("contract_id") @db.Uuid
+  fromStatus        ContractHousingFilingStatus  @map("from_status")
+  toStatus          ContractHousingFilingStatus  @map("to_status")
+  finalReviewResult ContractHousingFilingResult?  @map("final_review_result")
+  note              String?
+  operatorCompanyId String?                      @map("operator_company_id") @db.Uuid
+  operatorUserId    String?                      @map("operator_user_id") @db.Uuid
+  occurredAt        DateTime                      @default(now()) @map("occurred_at") @db.Timestamptz(6)
+
+  filing   ContractHousingFiling @relation(fields: [companyId, contractId], references: [companyId, contractId], onDelete: Cascade, onUpdate: Restrict, map: "housing_filing_events_filing_fkey")
+  operator CompanyMember?        @relation(fields: [operatorCompanyId, operatorUserId], references: [companyId, userId], onDelete: SetNull, onUpdate: Restrict, map: "housing_filing_events_operator_fkey")
+
+  @@index([companyId, contractId, occurredAt, id], map: "housing_filing_events_contract_time_idx")
+  @@index([operatorCompanyId, operatorUserId], map: "housing_filing_events_operator_idx")
+  @@map("contract_housing_filing_events")
 }
 
 model ContractRentStage {
