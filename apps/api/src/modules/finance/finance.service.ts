@@ -52,7 +52,7 @@ import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { summarizeFinanceFlows } from './finance-flow-summary';
 import {
-  activeStagePayments, invalidStageSettlement, stageBillWhere, stageReceiptsByFlow, stageRemarkBillsByFlow,
+  activeStagePayments, activeStageReversalPayments, invalidStageSettlement, stageBillWhere, stageReceiptsByFlow, stageRemarkBillsByFlow,
   stageCandidateWindows, stageFlowBatchSize, stageSettlementAudit, visibleStageFlowIds, type BillDetailFlow,
 } from './landlord-stage-receipt';
 export { stageRemarkBillsByFlow } from './landlord-stage-receipt';
@@ -972,7 +972,7 @@ export class FinanceService {
         tx.financeBill.count({ where }),
       ]);
 
-      const payments = await activeStagePayments(tx, tenant.companyId, items.filter(isStagePaymentCandidate), false);
+      const payments = await activeStagePayments(tx, tenant.companyId, items.filter(isStagePaymentCandidate));
       const paidIds = new Set(Array.from(payments.values(), p => p.billId));
       return {
         items: items.map((b) => this.serializeBillWithRedaction(b, actor, tenant, paidIds.has(b.id))),
@@ -1019,7 +1019,7 @@ export class FinanceService {
       }
       const actor = await loadFinanceRedactionActor(tx, tenant);
       const amountVisible = options.redactAmounts === false || resolveFinanceBillAmountVisible(actor, tenant, bill);
-      const stagePayments = await activeStagePayments(tx, tenant.companyId, isStagePaymentCandidate(bill) ? [bill] : [], false);
+      const stagePayments = await activeStagePayments(tx, tenant.companyId, isStagePaymentCandidate(bill) ? [bill] : []);
       const serializedBill = this.serializeBill(bill, {
         includeCounterpartyPhone: true,
         includeReceivedWithoutFlow: true,
@@ -2770,6 +2770,17 @@ export class FinanceService {
             throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
           }
         }
+        if (existingReversal.reversedFromFlowId === flowId) {
+          const receipt = (await stageReceiptsByFlow(tx, tenant.companyId, [flowId])).get(flowId);
+          if (receipt) {
+            const bill = await tx.financeBill.findFirst({
+              where: { companyId: tenant.companyId, id: receipt.billId, deletedAt: null,
+                OR: [{ storeId: existingReversal.storeId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] },
+              select: { id: true },
+            });
+            if (!bill) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+          }
+        }
         const remark = await this.redactStoredFlowRemark(tx, tenant, existingReversal);
         return this.serializeFlow({ ...existingReversal, remark }, tenant);
       }
@@ -2814,15 +2825,17 @@ export class FinanceService {
       }
       if (receipt) {
         const bill = await tx.financeBill.findFirst({
-          where: { companyId: tenant.companyId, id: receipt.billId, storeId: flow.storeId, deletedAt: null,
-            ...(needsBillScope && { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere, { realAmount: { gt: 0 } }] }) },
+          where: { companyId: tenant.companyId, id: receipt.billId, deletedAt: null,
+            ...(needsBillScope
+              ? { storeId: flow.storeId, AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere, { realAmount: { gt: 0 } }] }
+              : { OR: [{ storeId: flow.storeId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] }) },
           include: { items: true, contract: { select: contractAuditSelect } },
         });
-        if (!bill && needsBillScope) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
-        if (!bill || bill.isInvalid || bill.billStatus === 'CANCELLED') invalidStageSettlement();
+        if (!bill) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+        if (bill.isInvalid || bill.billStatus === 'CANCELLED') invalidStageSettlement();
         await assertHeadOnlyStage(tx, bill);
         const debt = settlementDebt(bill);
-        const payments = await activeStagePayments(tx, tenant.companyId, [bill], true);
+        const payments = await activeStageReversalPayments(tx, tenant, bill, !needsBillScope);
         const current = payments.get(flow.id);
         if (!current || current.version !== flow.version || !current.gross.eq(receipt.gross)) invalidStageSettlement();
         const total = Array.from(payments.values()).reduce((sum, p) => sum.plus(p.gross), toDecimal(0));

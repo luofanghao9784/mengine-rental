@@ -108,11 +108,11 @@ describe('房东分期转店后红冲 HTTP', () => {
     return request<Flow>(admin, 'POST', `${finance}/bills/${bill.id}/settle`, { version: bill.version, tradeAmount: amount,
       transactionAt, paymentMethodCode: 'cash', evidencePictureUrls: ['https://example.invalid/测试-勿用-凭证.png'] }, 200, key);
   }
-  async function move(housingId: string) {
+  async function move(housingId: string, from = String(originalStore), to = newStore) {
     expect(await request(admin, 'POST', '/api/v1/housings/transfer-store', {
-      transferType: 1, businessType: 'WHOLE', beforeStoreId: originalStore, afterStoreId: newStore, housingIds: [housingId],
+      transferType: 1, businessType: 'WHOLE', beforeStoreId: from, afterStoreId: to, housingIds: [housingId],
     })).toMatchObject({ transferredHousingCount: 1 });
-    await scope(admin, newStore);
+    await scope(admin, to);
   }
   function read(billId: string, flowId: string) {
     return db.withTenant(companyId, async tx => {
@@ -169,6 +169,11 @@ describe('房东分期转店后红冲 HTTP', () => {
     const replay = await reverse(operator, flow, keys[index]);
     expect(replay.statusCode).toBe(200);
     expect(replay.json().data.id).toBe(reversalId);
+    await scope(operator, originalStore);
+    const deniedReplay = await reverse(operator, flow, keys[index]);
+    expect(deniedReplay.statusCode).toBe(404);
+    expect(deniedReplay.body).not.toContain(bill.id);
+    await scope(operator);
     expect((await reverse(operator, { id: flow.id, version: flow.version + 1 })).statusCode).toBe(409);
     expect(await read(bill.id, flow.id)).toEqual({
       bill: { ...before.bill, realAmount: money('0.00'), debtAmount: money('100.00'), billStatus: 'PENDING', version: before.bill.version + 1 },
@@ -186,6 +191,7 @@ describe('房东分期转店后红冲 HTTP', () => {
       const newFlow = await pay(bill.id, paid);
       const before = await read(bill.id, newFlow.id);
       expect(before).toMatchObject({ bill: { debtAmount: money(beforeDebt), billStatus: beforeStatus }, flow: { storeId: newStore } });
+      await scope(operator);
       expect((await reverse(operator, oldFlow)).statusCode).toBe(200);
       const after = await read(bill.id, newFlow.id);
       expect(after).toEqual({ ...before, bill: { ...before.bill, realAmount: money(paid), debtAmount: money(afterDebt),
@@ -206,9 +212,36 @@ describe('房东分期转店后红冲 HTTP', () => {
     const before = await read(bill.id, local.id), batchBefore = await read(bill.id, batchId);
     expect(before).toMatchObject({ bill: { storeId: newStore, realAmount: money('90.00'), debtAmount: money('10.00') }, flow: { storeId: newStore } });
     expect(batchBefore.flow).toMatchObject({ storeId: originalStore, isReversed: false, tradeAmount: money('80.00') });
+    await scope(operator);
     expect((await reverse(operator, local)).statusCode).toBe(409);
     expect(await read(bill.id, local.id)).toEqual(before);
     expect(await read(bill.id, batchId)).toEqual(batchBefore);
+  });
+
+
+  it('连续跨两次店也只冲原店流水，恢复末店原单', async () => {
+    const bill = await register('连续转店'), flow = await pay(bill.id, '20.00');
+    await move(bill.housingId);
+    await move(bill.housingId, newStore, ids.storeXuhui);
+    const before = await read(bill.id, flow.id);
+    expect(before).toMatchObject({ bill: { storeId: ids.storeXuhui, realAmount: money('20.00') }, flow: { storeId: originalStore } });
+    await scope(operator);
+    expect((await reverse(operator, flow)).statusCode).toBe(200);
+    expect(await read(bill.id, flow.id)).toMatchObject({ bill: { storeId: ids.storeXuhui, realAmount: money('0.00'), debtAmount: money('100.00'),
+      version: before.bill.version + 1 }, reversals: [{ storeId: originalStore, natureCode: 'REVERSAL' }] });
+  });
+
+  it('真实迁移后的账单缺本次资产转移事件时拒绝，账、流与副作用不变', async () => {
+    const bill = await register('缺事件'), flow = await pay(bill.id, '20.00');
+    await move(bill.housingId);
+    const removed = await db.withTenant(companyId, tx => tx.domainOutboxEvent.deleteMany({ where: { companyId,
+      aggregateId: newStore, eventType: 'housing.store_transferred', payload: { path: ['housingIds'], equals: [bill.housingId] } } }));
+    expect(removed.count).toBe(1);
+    const before = await read(bill.id, flow.id);
+    expect(before.bill).toMatchObject({ storeId: newStore, realAmount: money('20.00'), debtAmount: money('80.00') });
+    await scope(operator);
+    expect((await reverse(operator, flow)).statusCode).toBe(409);
+    expect(await read(bill.id, flow.id)).toEqual(before);
   });
 
   afterAll(async () => {
@@ -225,10 +258,10 @@ describe('房东分期转店后红冲 HTTP', () => {
         await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: reversals } } });
         await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: originals } } });
         for (const housingId of housingIds) {
-          await tx.domainOutboxEvent.deleteMany({ where: { companyId, eventType: 'housing.store_transferred', aggregateId: newStore,
+          await tx.domainOutboxEvent.deleteMany({ where: { companyId, eventType: 'housing.store_transferred', aggregateId: { in: [newStore, ids.storeXuhui] },
             payload: { path: ['housingIds'], equals: [housingId] } } });
         }
-        await tx.housing.updateMany({ where: { companyId, storeId: newStore, id: { in: housingIds }, houseCode: { startsWith: prefix } }, data: { storeId: originalStore } });
+        await tx.housing.updateMany({ where: { companyId, storeId: { in: [newStore, ids.storeXuhui] }, id: { in: housingIds }, houseCode: { startsWith: prefix } }, data: { storeId: originalStore } });
         const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
         expect(await cleanup(tx, { prefix, housingIds })).toBeTruthy();
         await tx.companyMember.deleteMany({ where: { companyId, userId: { in: userIds } } });
