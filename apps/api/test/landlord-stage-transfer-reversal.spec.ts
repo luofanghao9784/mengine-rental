@@ -228,7 +228,7 @@ describe('房东分期转店后红冲 HTTP', () => {
     });
   });
 
-  it('分期原单凭据重复，同键重放拒绝且不泄露资料或写入', async () => {
+  it('分期原单凭据重复，拒绝无范围证明的红冲且不返回资料或写入', async () => {
     const bill = await register('重放凭据重复'), flow = await pay(bill.id, '20.00');
     const key = randomUUID();
     await move(bill.housingId);
@@ -252,6 +252,10 @@ describe('房东分期转店后红冲 HTTP', () => {
     await scope(operator, originalStore);
     await billDetail(operator, bill.id, 404);
     expectNotFound(await reverse(operator, flow, key));
+    expect(await read(bill.id, flow.id)).toEqual(after);
+    expectNotFound(await reverse(operator, { id: flow.id, version: flow.version }, randomUUID()));
+    expect(await read(bill.id, flow.id)).toEqual(after);
+    expectNotFound(await reverse(operator, { id: flow.id, version: after.flow.version }, randomUUID()));
     expect(await read(bill.id, flow.id)).toEqual(after);
   });
 

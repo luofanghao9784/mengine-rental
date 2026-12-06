@@ -2817,6 +2817,21 @@ export class FinanceService {
       const receipts = await stageReceiptsByFlow(tx, companyId, [flow.id]);
       const receipt = receipts.get(flow.id);
       const allocationBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
+      if (!allocationBillIds.length && !receipt && flow.natureCode === 'NORMAL' && flow.tradeDirection === 'PAYABLE' &&
+          resolveAllowedStoreIds(tenant) !== null) {
+        // 仅用独立账单侧证据保留可见同店原单的核账失败；不据此授权入账。
+        const settlements = await tx.financialAuditLog.findMany({
+          where: { companyId, entityType: 'FinanceBill', actionCode: 'BILL_SETTLED', afterState: { path: ['flowId'], equals: flow.id } },
+          select: { entityId: true, deltaAmount: true }, take: 2,
+        });
+        const sameStoreBill = settlements.length === 1 && settlements[0].deltaAmount?.eq(flow.tradeAmount.plus(flow.companyServiceFee)) &&
+          await tx.financeBill.findFirst({
+            where: { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere], companyId, id: settlements[0].entityId, storeId: flow.storeId },
+            select: { id: true },
+          });
+        if (sameStoreBill) invalidStageSettlement();
+        throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+      }
       // 迁店可能改变账单版本与数据范围；在余额锁后先查现店范围，再返回流水冲突。
       const stageBill = !allocationBillIds.length && receipt && flow.natureCode !== 'REVERSAL'
         ? await this.lockStageReversalBill(tx, tenant, flow.storeId, receipt.billId, needsBillScope)
