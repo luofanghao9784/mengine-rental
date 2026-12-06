@@ -60,6 +60,16 @@ function matchesStagePayment(flow: PaymentAmounts, receipt: StageReceipt) {
     receipt.gross.eq(flow.tradeAmount.plus(flow.companyServiceFee));
 }
 
+type StageReversalReplayEvidence = { kind: 'allocated' } | { kind: 'stage'; billId: string } | { kind: 'unproven' };
+
+export function stageReversalReplayEvidence(
+  flow: PaymentAmounts, allocations: number, receipt: StageReceipt | null | undefined,
+): StageReversalReplayEvidence {
+  if (allocations) return receipt === undefined ? { kind: 'allocated' } : { kind: 'unproven' };
+  if (receipt && matchesStagePayment(flow, receipt)) return { kind: 'stage', billId: receipt.billId };
+  return { kind: 'unproven' };
+}
+
 function receiptBillIds(receipts: Map<string, StageReceipt | null>) {
   return [...new Set(Array.from(receipts.values()).flatMap(r => r ? [r.billId] : []))];
 }

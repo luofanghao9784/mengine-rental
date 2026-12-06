@@ -1,5 +1,6 @@
+import { Prisma } from '@mengine/database';
 import { describe, expect, it } from 'vitest';
-import { stageReversalTransferProvesCurrentStore } from '../src/modules/finance/landlord-stage-receipt';
+import { stageReversalReplayEvidence, stageReversalTransferProvesCurrentStore } from '../src/modules/finance/landlord-stage-receipt';
 
 const at = (second: number) => new Date(Date.UTC(2032, 0, 1, 0, 0, second));
 const step = (fromStore: string | null, toStore: string, second: number) => ({ fromStore, toStore, at: at(second) });
@@ -32,5 +33,27 @@ describe('分期红冲只接受付款后的唯一连续迁店链', () => {
     { label: '到过账单店后记录断裂', steps: [step('甲店', '乙店', 1), step(null, '丙店', 2)] },
   ])('$label，不靠门店和金额猜配', ({ steps }) => {
     expect(stageReversalTransferProvesCurrentStore('甲店', at(0), '丙店', steps)).toBe(false);
+  });
+});
+
+describe('红冲重放核验原笔的分摊和账单凭据', () => {
+  const payment = { tradeDirection: 'PAYABLE', natureCode: 'NORMAL', reversedFromFlowId: null,
+    tradeAmount: new Prisma.Decimal('19.70'), companyServiceFee: new Prisma.Decimal('0.30') } as const;
+  const receipt = { billId: '测试-勿用-原单', gross: new Prisma.Decimal('20.00') };
+
+  it.each([undefined, null])('无分摊且原单凭据 %s 时没有可授权的原单', evidence => {
+    expect(stageReversalReplayEvidence(payment, 0, evidence)).toEqual({ kind: 'unproven' });
+  });
+
+  it('仅接受与原付款毛额相符的分期凭据', () => {
+    expect(stageReversalReplayEvidence(payment, 0, receipt)).toEqual({ kind: 'stage', billId: receipt.billId });
+    const otherGross = { ...receipt, gross: new Prisma.Decimal('19.70') };
+    expect(stageReversalReplayEvidence(payment, 0, otherGross)).toEqual({ kind: 'unproven' });
+  });
+
+  it('实际有分摊且无分期凭据仍走普通红冲', () => {
+    expect(stageReversalReplayEvidence(payment, 1, undefined)).toEqual({ kind: 'allocated' });
+    expect(stageReversalReplayEvidence(payment, 1, receipt)).toEqual({ kind: 'unproven' });
+    expect(stageReversalReplayEvidence(payment, 1, null)).toEqual({ kind: 'unproven' });
   });
 });

@@ -53,7 +53,7 @@ import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
 import { summarizeFinanceFlows } from './finance-flow-summary';
 import {
   activeStagePayments, activeStageReversalPayments, invalidStageSettlement, stageBillWhere, stageReceiptsByFlow, stageRemarkBillsByFlow,
-  stageCandidateWindows, stageFlowBatchSize, stageSettlementAudit, visibleStageFlowIds, type BillDetailFlow,
+  stageCandidateWindows, stageFlowBatchSize, stageReversalReplayEvidence, stageSettlementAudit, visibleStageFlowIds, type BillDetailFlow,
 } from './landlord-stage-receipt';
 export { stageRemarkBillsByFlow } from './landlord-stage-receipt';
 import { isReceivedWithoutFlow } from './finance-receipt-display';
@@ -2759,8 +2759,12 @@ export class FinanceService {
 
     return this.prisma.withTenant(tenant.companyId, async (tx) => {
       const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
-      const existingReversal = await tx.financeFlowRecord.findFirst({ where: { idempotencyKey } });
+      const { companyId } = tenant;
+      const existingReversal = await tx.financeFlowRecord.findFirst({ where: { companyId, idempotencyKey } });
       if (existingReversal) {
+        if (existingReversal.natureCode !== 'REVERSAL' || existingReversal.reversedFromFlowId !== flowId) {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+        }
         if (tenant.workContextOptions || !isUnrestrictedScope(tenant)) {
           const inScope = await tx.financeFlowRecord.findFirst({
             where: { AND: [flowScopeWhere, { id: existingReversal.id }] },
@@ -2770,20 +2774,27 @@ export class FinanceService {
             throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
           }
         }
-        const originalId = existingReversal.reversedFromFlowId;
-        if (originalId) {
-          const receipt = (await stageReceiptsByFlow(tx, tenant.companyId, [originalId])).get(originalId);
-          if (receipt) {
-            const bill = originalId === flowId && await tx.financeBill.findFirst({
-              where: { companyId: tenant.companyId, id: receipt.billId, deletedAt: null,
-                OR: [{ storeId: existingReversal.storeId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] },
-              select: { storeId: true },
-            });
-            const canReplay = bill && (bill.storeId === existingReversal.storeId || await tx.financeFlowRecord.findFirst({
-              where: { AND: [flowScopeWhere, { id: originalId }] }, select: { id: true },
-            }));
-            if (!canReplay) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
-          }
+        const original = await tx.financeFlowRecord.findFirst({
+          where: { companyId, id: flowId, isReversed: true, storeId: existingReversal.storeId },
+          select: { tradeDirection: true, natureCode: true, reversedFromFlowId: true, tradeAmount: true, companyServiceFee: true,
+            _count: { select: { allocations: true } } },
+        });
+        if (!original) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+        const receipt = (await stageReceiptsByFlow(tx, companyId, [flowId])).get(flowId);
+        const evidence = stageReversalReplayEvidence(original, original._count.allocations, receipt);
+        if (evidence.kind === 'unproven') {
+          throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+        }
+        if (evidence.kind === 'stage') {
+          const bill = await tx.financeBill.findFirst({
+            where: { companyId, id: evidence.billId, deletedAt: null,
+              OR: [{ storeId: existingReversal.storeId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] },
+            select: { storeId: true },
+          });
+          const canReplay = bill && (bill.storeId === existingReversal.storeId || await tx.financeFlowRecord.findFirst({
+            where: { AND: [flowScopeWhere, { id: flowId }] }, select: { id: true },
+          }));
+          if (!canReplay) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
         }
         const remark = await this.redactStoredFlowRemark(tx, tenant, existingReversal);
         return this.serializeFlow({ ...existingReversal, remark }, tenant);
@@ -2803,6 +2814,13 @@ export class FinanceService {
       if (!flow) {
         throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
       }
+      const receipts = await stageReceiptsByFlow(tx, companyId, [flow.id]);
+      const receipt = receipts.get(flow.id);
+      const allocationBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
+      // 迁店可能改变账单版本与数据范围；在余额锁后先查现店范围，再返回流水冲突。
+      const stageBill = !allocationBillIds.length && receipt && flow.natureCode !== 'REVERSAL'
+        ? await this.lockStageReversalBill(tx, tenant, flow.storeId, receipt.billId, needsBillScope)
+        : null;
       if (flow.version !== input.version) {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.VERSION_CONFLICT, 'Flow version mismatch');
       }
@@ -2810,32 +2828,22 @@ export class FinanceService {
         throw new DomainHttpException(HttpStatus.CONFLICT, ERROR_CODES.STATE_TRANSITION_INVALID, 'Flow is already reversed');
       }
 
-      // 退房结转与红冲共用余额锁，避免按旧账单状态写回欠款。
-      const receipts = await stageReceiptsByFlow(tx, tenant.companyId, [flow.id]);
-      const receipt = receipts.get(flow.id);
       if (needsBillScope && (!receipt || flow.allocations.length)) invalidStageSettlement();
-      const allocationBillIds = [...new Set(flow.allocations.map((alloc) => alloc.billId))].sort();
       if (!allocationBillIds.length && !receipt) invalidStageSettlement();
       if (allocationBillIds.length && receipts.size) invalidStageSettlement();
       const affectedBillIds = receipt ? [receipt.billId] : allocationBillIds;
-      for (const billId of affectedBillIds) {
+      // 退房结转与红冲共用余额锁，避免按旧账单状态写回欠款。
+      for (const billId of allocationBillIds) {
         await lockBillBalance(tx, billId);
       }
       if (allocationBillIds.length) {
         const items = await tx.financeBillItem.findMany({ where: {
-          companyId: tenant.companyId, id: { in: flow.allocations.map(a => a.billItemId) }, level1Code: '121', level2Code: 'deposit',
+          companyId, id: { in: flow.allocations.map(a => a.billItemId) }, level1Code: '121', level2Code: 'deposit',
         } });
-        await assertExchangeItemsMutable(tx, tenant.companyId, items);
+        await assertExchangeItemsMutable(tx, companyId, items);
       }
-      if (receipt) {
-        const bill = await tx.financeBill.findFirst({
-          where: { companyId: tenant.companyId, id: receipt.billId, deletedAt: null,
-            ...(needsBillScope
-              ? { storeId: flow.storeId, AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere, { realAmount: { gt: 0 } }] }
-              : { OR: [{ storeId: flow.storeId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] }) },
-          include: { items: true, contract: { select: contractAuditSelect } },
-        });
-        if (!bill) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+      if (stageBill && receipt) {
+        const bill = stageBill;
         if (bill.isInvalid || bill.billStatus === 'CANCELLED') invalidStageSettlement();
         await assertHeadOnlyStage(tx, bill);
         const debt = settlementDebt(bill);
@@ -2973,6 +2981,19 @@ export class FinanceService {
 
       return this.serializeFlow(reversalFlow, tenant);
     });
+  }
+
+  private async lockStageReversalBill(tx: Prisma.TransactionClient, tenant: TenantContext, flowStoreId: string, billId: string, needsBillScope: boolean) {
+    await lockBillBalance(tx, billId);
+    const bill = await tx.financeBill.findFirst({
+      where: { companyId: tenant.companyId, id: billId, deletedAt: null,
+        ...(needsBillScope
+          ? { storeId: flowStoreId, AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere, { realAmount: { gt: 0 } }] }
+          : { OR: [{ storeId: flowStoreId }, { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere] }] }) },
+      include: { items: true, contract: { select: contractAuditSelect } },
+    });
+    if (!bill) throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+    return bill;
   }
 
   async listPayouts(tenant: TenantContext, filters: { orderStatus?: string; batchNo?: string; storeId?: string }, page = 1, pageSize = 20) {
