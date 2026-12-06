@@ -1,0 +1,241 @@
+import 'reflect-metadata';
+import { randomInt, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { AUTH_CODES } from '@mengine/contracts';
+import { Prisma } from '@mengine/database';
+import { DEMO_IDS as ids } from '@mengine/database/scripts/seed-demo';
+import { encryptPii, hashPassword, hmacBlindIndex, maskPhone } from '@mengine/domain-rules';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { AppModule } from '../src/app.module';
+import { TenantPrismaService } from '../src/common/tenant-prisma.service';
+
+const companyId = ids.companyAlpha, originalStore = ids.storePudong, newStore = randomUUID();
+const prefix = `测试-勿用-${randomUUID().replaceAll('-', '').slice(0, 16)}-`;
+const finance = '/api/v1/finance';
+const phone = () => `138${randomInt(10000000, 100000000)}`;
+const transactionAt = '2032-01-01T12:00:00Z';
+type Bill = { id: string; version: number; billTerm: string; contractId: string };
+type Flow = { id: string; version: number; serialNumber: string };
+
+describe('房东分期转店后红冲 HTTP', () => {
+  let app: NestFastifyApplication, db: TenantPrismaService, admin: string, operator: string, reader: string;
+  const housingIds: string[] = [], payKeys: string[] = [], userIds: string[] = [], positionIds: string[] = [];
+  async function send(actor: string, method: 'GET' | 'POST' | 'PUT', url: string, body?: object, key: string = randomUUID()) {
+    return app.inject({ method, url, headers: { ...(actor && { authorization: `Bearer ${actor}` }), 'idempotency-key': key,
+      ...(body && { 'content-type': 'application/json' }) }, payload: body && JSON.stringify(body) });
+  }
+  async function request<T>(actor: string, method: 'GET' | 'POST' | 'PUT', url: string, body?: object, status = 200, key?: string) {
+    const response = await send(actor, method, url, body, key);
+    expect(response.statusCode, `${method} ${url}`).toBe(status);
+    return response.json().data as T;
+  }
+  async function login(account: string) {
+    const { tokens } = await request<{ tokens: { accessToken: string } }>('', 'POST', '/api/v1/auth/login',
+      { account, companyId, password: process.env.E2E_SEED_PASSWORD });
+    return tokens.accessToken;
+  }
+  const scope = (actor: string, storeId?: string) => request(actor, 'PUT', '/api/v1/auth/work-context',
+    storeId ? { mode: 'STORE', storeId } : { mode: 'COMPANY' });
+  const billDetail = (actor: string, billId: string, status = 200) => request<Bill>(actor, 'GET', `${finance}/bills/${billId}`, undefined, status);
+  const readFlows = (actor: string, serial: string) => request<Flow[]>(actor, 'GET', `${finance}/flows?keyword=${encodeURIComponent(serial)}`);
+  const reverse = (actor: string, flow: Pick<Flow, 'id' | 'version'>, key = randomUUID()) =>
+    send(actor, 'POST', `${finance}/flows/${flow.id}/reverse`, { version: flow.version, reverseReason: `${prefix}测试冲回` }, key);
+
+  async function employee(canReverse: boolean) {
+    const label = `${prefix}${canReverse ? '经办' : '只读'}`, account = `${label}@example.invalid`, number = phone();
+    const user = await db.runtime.userAccount.create({ data: { username: account, realName: label,
+      passwordHash: hashPassword(process.env.E2E_SEED_PASSWORD!), phoneHash: hmacBlindIndex(number),
+      phoneEncrypted: encryptPii(number), phoneMasked: maskPhone(number) } });
+    userIds.push(user.id);
+    await db.withTenant(companyId, async tx => {
+      const codes = [AUTH_CODES.FINANCE_BILL_VIEW, AUTH_CODES.FINANCE_FLOW_VIEW, ...(canReverse ? [AUTH_CODES.FINANCE_FLOW_REVERSE] : [])];
+      const role = await tx.positionRole.create({ data: { companyId, roleCode: label, roleName: label, dataRange: 'COMPANY',
+        fieldMaskingConfig: { viewHouseJoePrice: true, viewHouseDepositMoney: true, viewLeasePrice: true, viewTenantsDepositMoney: true },
+        visibleRangePolicy: { create: { companyId, primaryScopeMode: 'ALL' } } } });
+      positionIds.push(role.id);
+      const perms = await tx.platformPermissionCatalog.findMany({ where: { authCode: { in: codes } } });
+      expect(perms).toHaveLength(codes.length);
+      await tx.positionPermission.createMany({ data: perms.map(p => ({ companyId, positionId: role.id, permissionId: p.id, authCode: p.authCode })) });
+      await tx.companyMember.create({ data: { companyId, storeId: originalStore, userId: user.id, positionId: role.id,
+        groupId: ids.groupPudongA, userNumber: label, displayName: label } });
+    });
+    const session = await login(account);
+    await scope(session);
+    const me = await request<{ isSuperManager: boolean; dataRange: string; authCodes: string[]; workContext: { workScopeMode: string } }>(
+      session, 'GET', '/api/v1/auth/me');
+    expect(me).toMatchObject({ isSuperManager: false, dataRange: 'COMPANY', workContext: { workScopeMode: 'COMPANY' } });
+    expect(me.authCodes.includes(AUTH_CODES.FINANCE_FLOW_REVERSE)).toBe(canReverse);
+    return session;
+  }
+  beforeAll(async () => {
+    app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter(), { logger: false });
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+    db = app.get(TenantPrismaService);
+    admin = await login('admin@demo.local');
+    await db.withTenant(companyId, tx => tx.storeFront.create({ data: {
+      id: newStore, companyId, cityId: ids.cityShanghai, storeCode: `${prefix}乙`, storeName: `${prefix}迁入店`, houseCodePrefix: '测试-勿用-乙',
+    } }));
+    await scope(admin);
+    operator = await employee(true);
+    reader = await employee(false);
+  });
+  async function register(label: string) {
+    const name = prefix + label;
+    await scope(admin, originalStore);
+    const house = await request<{ id: string; landlordContractId: string }>(admin, 'POST', '/api/v1/housings/register', {
+      storeId: originalStore, groupId: ids.groupPudongA, communityId: ids.communityAlpha1, businessType: 'WHOLE', trustType: 'LEASED_FROM_LANDLORD',
+      houseCode: name, doorNumber: name, roomCount: 1, defaultPricingAmount: '100.00', landlordNature: 'PERSONAL',
+      landlordName: name, landlordPhone: phone(), hostingStartTime: '2032-01-01', hostingEndTime: '2032-01-31',
+      joePrice: '100.00', depositMoney: '0.00', paymentMethod: 1,
+    }, 201);
+    housingIds.push(house.id);
+    for (const scene of ['LANDLORD_BEFORE_SIGN', 'LANDLORD_AFTER_SIGN'] as const) {
+      const pending = await db.withTenant(companyId, tx => tx.approvalInstance.findMany({ where: { companyId,
+        bizEntityId: house.landlordContractId, auditStatus: 'PENDING', bizScene: scene } }));
+      for (const p of pending) await request(admin, 'POST', `/api/v1/approvals/${p.id}/decision`, { decision: 'APPROVE', version: p.version });
+    }
+    const rows = await request<Bill[]>(admin, 'GET', `${finance}/bills?keyword=${encodeURIComponent(name)}`);
+    const matches = rows.filter(b => b.contractId === house.landlordContractId && b.billTerm === '第1期');
+    expect(matches).toHaveLength(1);
+    return { ...matches[0], housingId: house.id };
+  }
+  async function pay(billId: string, amount: string) {
+    const bill = await billDetail(admin, billId), key = randomUUID();
+    payKeys.push(key);
+    return request<Flow>(admin, 'POST', `${finance}/bills/${bill.id}/settle`, { version: bill.version, tradeAmount: amount,
+      transactionAt, paymentMethodCode: 'cash', evidencePictureUrls: ['https://example.invalid/测试-勿用-凭证.png'] }, 200, key);
+  }
+  async function move(housingId: string) {
+    expect(await request(admin, 'POST', '/api/v1/housings/transfer-store', {
+      transferType: 1, businessType: 'WHOLE', beforeStoreId: originalStore, afterStoreId: newStore, housingIds: [housingId],
+    })).toMatchObject({ transferredHousingCount: 1 });
+    await scope(admin, newStore);
+  }
+  function read(billId: string, flowId: string) {
+    return db.withTenant(companyId, async tx => {
+      const bill = await tx.financeBill.findUniqueOrThrow({ where: { id: billId }, select: { storeId: true, receivableAmount: true,
+        realAmount: true, debtAmount: true, billStatus: true, version: true, billPeriodStart: true, billPeriodEnd: true, tradeDate: true } });
+      const flow = await tx.financeFlowRecord.findUniqueOrThrow({ where: { id: flowId }, select: { storeId: true, isReversed: true,
+        tradeAmount: true, version: true } });
+      const reversals = await tx.financeFlowRecord.findMany({ where: { companyId, reversedFromFlowId: flowId },
+        select: { id: true, storeId: true, natureCode: true, tradeAmount: true } });
+      const audit = await tx.financialAuditLog.count({ where: { companyId, entityType: 'FinanceFlowRecord', entityId: flowId, actionCode: 'FLOW_REVERSED' } });
+      const todo = await tx.auditTodoAlert.count({ where: { companyId, entityType: 'FinanceFlowRecord', entityId: flowId, alertType: 'FLOW_REVERSED' } });
+      const outbox = await tx.domainOutboxEvent.findMany({ where: { companyId, aggregateType: 'FinanceFlowRecord', aggregateId: flowId,
+        eventType: 'flow.reversed' }, select: { payload: true } });
+      return { bill, flow, reversals, audit, todo, outbox };
+    });
+  }
+  const money = (s: string) => new Prisma.Decimal(s);
+
+  it('非超管在同一工作上下文可读两端才可冲回；范围、权限和版本拒绝不写，竞争只写一次', async () => {
+    const bill = await register('单付'), flow = await pay(bill.id, '20.00');
+    await move(bill.housingId);
+    const before = await read(bill.id, flow.id);
+    expect(before).toMatchObject({ bill: { storeId: newStore, receivableAmount: money('100.00'), realAmount: money('20.00'),
+      debtAmount: money('80.00'), billStatus: 'PARTIAL' }, flow: { storeId: originalStore, isReversed: false, version: flow.version },
+      audit: 0, todo: 0, outbox: [], reversals: [] });
+    await scope(operator, originalStore);
+    expect(await readFlows(operator, flow.serialNumber)).toContainEqual(expect.objectContaining({ id: flow.id }));
+    await billDetail(operator, bill.id, 404);
+    const originalOnly = await reverse(operator, flow);
+    expect(originalOnly.statusCode).toBe(404);
+    expect(originalOnly.body).not.toContain(bill.id);
+    expect(await read(bill.id, flow.id)).toEqual(before);
+
+    await scope(operator, newStore);
+    expect(await billDetail(operator, bill.id)).toMatchObject({ id: bill.id });
+    expect(await readFlows(operator, flow.serialNumber)).toEqual([]);
+    expect((await reverse(operator, flow)).statusCode).toBe(404);
+    expect(await read(bill.id, flow.id)).toEqual(before);
+
+    expect(await readFlows(reader, flow.serialNumber)).toContainEqual(expect.objectContaining({ id: flow.id }));
+    expect(await billDetail(reader, bill.id)).toMatchObject({ id: bill.id });
+    expect((await reverse(reader, flow)).statusCode).toBe(403);
+    expect(await read(bill.id, flow.id)).toEqual(before);
+
+    await scope(operator);
+    const stale = await reverse(operator, { id: flow.id, version: flow.version + 1 });
+    expect(stale.statusCode).toBe(409);
+    expect(await read(bill.id, flow.id)).toEqual(before);
+    const keys = [randomUUID(), randomUUID()];
+    const responses = await Promise.all(keys.map(key => reverse(operator, flow, key)));
+    expect(responses.map(res => res.statusCode).sort()).toEqual([200, 409]);
+    const index = responses.findIndex(res => res.statusCode === 200);
+    const reversalId: string = responses[index].json().data.id;
+    const replay = await reverse(operator, flow, keys[index]);
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data.id).toBe(reversalId);
+    expect((await reverse(operator, { id: flow.id, version: flow.version + 1 })).statusCode).toBe(409);
+    expect(await read(bill.id, flow.id)).toEqual({
+      bill: { ...before.bill, realAmount: money('0.00'), debtAmount: money('100.00'), billStatus: 'PENDING', version: before.bill.version + 1 },
+      flow: { ...before.flow, isReversed: true, version: before.flow.version + 1 },
+      reversals: [{ id: reversalId, storeId: originalStore, natureCode: 'REVERSAL', tradeAmount: money('20.00') }],
+      audit: 1, todo: 1, outbox: [{ payload: { reversalFlowId: reversalId, affectedBillIds: [bill.id] } }],
+    });
+  });
+
+  it.each([{ paid: '30.00', beforeDebt: '50.00', afterDebt: '70.00', beforeStatus: 'PARTIAL' },
+    { paid: '80.00', beforeDebt: '0.00', afterDebt: '20.00', beforeStatus: 'SETTLED' }])(
+    '转店后再付 $paid，红冲原店 20.00 不动现店有效付款', async ({ paid, beforeDebt, afterDebt, beforeStatus }) => {
+      const bill = await register(`补付${paid}`), oldFlow = await pay(bill.id, '20.00');
+      await move(bill.housingId);
+      const newFlow = await pay(bill.id, paid);
+      const before = await read(bill.id, newFlow.id);
+      expect(before).toMatchObject({ bill: { debtAmount: money(beforeDebt), billStatus: beforeStatus }, flow: { storeId: newStore } });
+      expect((await reverse(operator, oldFlow)).statusCode).toBe(200);
+      const after = await read(bill.id, newFlow.id);
+      expect(after).toEqual({ ...before, bill: { ...before.bill, realAmount: money(paid), debtAmount: money(afterDebt),
+        billStatus: 'PARTIAL', version: before.bill.version + 1 } });
+      expect((await read(bill.id, oldFlow.id)).reversals).toEqual([expect.objectContaining({ storeId: originalStore, natureCode: 'REVERSAL' })]);
+    });
+
+  it('即使目标流在现店，整单另一笔异店批付缺账单侧反证也拒绝且不写', async () => {
+    const bill = await register('异店批付'), first = await pay(bill.id, '20.00'), key = randomUUID();
+    payKeys.push(`${key}:${bill.id}`);
+    const batch = await request<{ generatedFlowIds: string[] }>(admin, 'POST', `${finance}/bills/batch-settle`,
+      { billIds: [bill.id], paymentMethodCode: 'cash', transactionAt }, 200, key);
+    expect(batch.generatedFlowIds).toHaveLength(1);
+    const batchId = batch.generatedFlowIds[0];
+    expect((await reverse(admin, first)).statusCode).toBe(200);
+    await move(bill.housingId);
+    const local = await pay(bill.id, '10.00');
+    const before = await read(bill.id, local.id), batchBefore = await read(bill.id, batchId);
+    expect(before).toMatchObject({ bill: { storeId: newStore, realAmount: money('90.00'), debtAmount: money('10.00') }, flow: { storeId: newStore } });
+    expect(batchBefore.flow).toMatchObject({ storeId: originalStore, isReversed: false, tradeAmount: money('80.00') });
+    expect((await reverse(operator, local)).statusCode).toBe(409);
+    expect(await read(bill.id, local.id)).toEqual(before);
+    expect(await read(bill.id, batchId)).toEqual(batchBefore);
+  });
+
+  afterAll(async () => {
+    try {
+      if (!db) return;
+      for (const actor of [operator, reader, admin].filter(Boolean)) {
+        expect((await send(actor, 'POST', '/api/v1/auth/logout')).statusCode).toBe(204);
+      }
+      await db.withTenant(companyId, async tx => {
+        const originals = (await tx.financeFlowRecord.findMany({ where: { companyId, idempotencyKey: { in: payKeys } }, select: { id: true } })).map(f => f.id);
+        const reversals = (await tx.financeFlowRecord.findMany({ where: { companyId, reversedFromFlowId: { in: originals } }, select: { id: true } })).map(f => f.id);
+        await tx.auditTodoAlert.deleteMany({ where: { companyId, alertType: 'FLOW_REVERSED', entityId: { in: originals } } });
+        await tx.domainOutboxEvent.deleteMany({ where: { companyId, aggregateId: { in: [...originals, ...reversals] } } });
+        await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: reversals } } });
+        await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: originals } } });
+        for (const housingId of housingIds) {
+          await tx.domainOutboxEvent.deleteMany({ where: { companyId, eventType: 'housing.store_transferred', aggregateId: newStore,
+            payload: { path: ['housingIds'], equals: [housingId] } } });
+        }
+        await tx.housing.updateMany({ where: { companyId, storeId: newStore, id: { in: housingIds }, houseCode: { startsWith: prefix } }, data: { storeId: originalStore } });
+        const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
+        expect(await cleanup(tx, { prefix, housingIds })).toBeTruthy();
+        await tx.companyMember.deleteMany({ where: { companyId, userId: { in: userIds } } });
+        await tx.positionRole.deleteMany({ where: { companyId, id: { in: positionIds } } });
+        await tx.storeFront.deleteMany({ where: { companyId, id: newStore, storeCode: `${prefix}乙` } });
+      });
+      await db.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
+    } finally { await app?.close(); }
+  });
+});
