@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AppModule } from '../src/app.module';
 import { TenantPrismaService } from '../src/common/tenant-prisma.service';
 
-const companyId = ids.companyAlpha, originalStore = ids.storePudong, newStore = randomUUID();
+const companyId = ids.companyAlpha, originalStore = ids.storePudong, newStore = randomUUID(), lastStore = randomUUID();
 const prefix = `测试-勿用-${randomUUID().replaceAll('-', '').slice(0, 16)}-`;
 const finance = '/api/v1/finance';
 const phone = () => `138${randomInt(10000000, 100000000)}`;
@@ -28,7 +28,7 @@ describe('房东分期转店后红冲 HTTP', () => {
   }
   async function request<T>(actor: string, method: 'GET' | 'POST' | 'PUT', url: string, body?: object, status = 200, key?: string) {
     const response = await send(actor, method, url, body, key);
-    expect(response.statusCode, `${method} ${url}`).toBe(status);
+    expect(response.statusCode, `${method} ${url} ${response.statusCode === status ? '' : JSON.stringify(response.json().error)}`).toBe(status);
     return response.json().data as T;
   }
   async function login(account: string, company: string = companyId) {
@@ -76,9 +76,9 @@ describe('房东分期转店后红冲 HTTP', () => {
     db = app.get(TenantPrismaService);
     admin = await login('admin@demo.local');
     otherCompanyAdmin = await login('admin@demo.local', ids.companyBeta);
-    await db.withTenant(companyId, tx => tx.storeFront.create({ data: {
-      id: newStore, companyId, cityId: ids.cityShanghai, storeCode: `${prefix}乙`, storeName: `${prefix}迁入店`, houseCodePrefix: '测试-勿用-乙',
-    } }));
+    await db.withTenant(companyId, tx => tx.storeFront.createMany({ data: [[newStore, '乙'], [lastStore, '丙']].map(([id, label]) => ({
+      id, companyId, cityId: ids.cityShanghai, storeCode: `${prefix}${label}`, storeName: `${prefix}${label}迁入店`, houseCodePrefix: `测试-勿用-${label}`,
+    })) }));
     await scope(admin);
     operator = await employee(true);
     reader = await employee(false);
@@ -132,9 +132,28 @@ describe('房东分期转店后红冲 HTTP', () => {
   }
   const money = (s: string) => new Prisma.Decimal(s);
 
+  async function checkMoveEvidence(bill: { id: string; housingId: string }, flow: Flow) {
+    const proof = await db.withTenant(companyId, tx => tx.$queryRaw(Prisma.sql`
+      SELECT a.xmin = e.xmin AS "sameTransaction", a.created_at = e.created_at AS "sameTime",
+        a.after_state->>'beforeStoreId' AS "fromStore", a.after_state->>'afterStoreId' AS "toStore",
+        a.after_state->'afterGroupId' = e.payload->'newGroupId' AS "sameGroup",
+        a.after_state->'transferredHousingCount' = to_jsonb(jsonb_array_length(e.payload->'housingIds')) AS "sameHousingCount",
+        a.after_state->'transferredRoomCount' = to_jsonb(jsonb_array_length(e.payload->'roomIds')) AS "sameRoomCount",
+        e.created_at > p.created_at AS "paymentBeforeMove", e.payload->>'newStoreId' = e.aggregate_id::text AS "eventStoreMatches"
+      FROM domain_outbox_events e
+      JOIN financial_audit_logs a ON a.company_id = e.company_id AND a.entity_id = e.aggregate_id AND a.action_code = 'HOUSING_TRANSFER_STORE'
+      JOIN financial_audit_logs p ON p.company_id = e.company_id AND p.entity_id = ${bill.id}::uuid AND p.action_code = 'BILL_SETTLED'
+        AND p.after_state->>'flowId' = ${flow.id}
+      WHERE e.company_id = ${companyId}::uuid AND e.aggregate_id = ${newStore}::uuid AND e.event_type = 'housing.store_transferred'
+        AND e.payload->'housingIds' = jsonb_build_array(${bill.housingId}::text)`));
+    expect(proof).toEqual([{ fromStore: originalStore, toStore: newStore, sameTransaction: true, sameTime: true,
+      sameGroup: true, sameHousingCount: true, sameRoomCount: true, paymentBeforeMove: true, eventStoreMatches: true }]);
+  }
+
   it('非超管在同一工作上下文可读两端才可冲回；范围、权限和版本拒绝不写，竞争只写一次', async () => {
     const bill = await register('单付'), flow = await pay(bill.id, '20.00');
     await move(bill.housingId);
+    await checkMoveEvidence(bill, flow);
     const before = await read(bill.id, flow.id);
     expect(before).toMatchObject({ bill: { storeId: newStore, receivableAmount: money('100.00'), realAmount: money('20.00'),
       debtAmount: money('80.00'), billStatus: 'PARTIAL' }, flow: { storeId: originalStore, isReversed: false, version: flow.version },
@@ -169,7 +188,7 @@ describe('房东分期转店后红冲 HTTP', () => {
     expect(await read(bill.id, flow.id)).toEqual(before);
     const keys = [randomUUID(), randomUUID()];
     const responses = await Promise.all(keys.map(key => reverse(operator, flow, key)));
-    expect(responses.map(res => res.statusCode).sort()).toEqual([200, 409]);
+    expect(responses.map(res => res.statusCode).sort(), JSON.stringify(responses.map(res => res.json().error?.code))).toEqual([200, 409]);
     const index = responses.findIndex(res => res.statusCode === 200);
     const reversalId: string = responses[index].json().data.id;
     const replay = await reverse(operator, flow, keys[index]);
@@ -229,12 +248,12 @@ describe('房东分期转店后红冲 HTTP', () => {
   it('连续跨两次店也只冲原店流水，恢复末店原单', async () => {
     const bill = await register('连续转店'), flow = await pay(bill.id, '20.00');
     await move(bill.housingId);
-    await move(bill.housingId, newStore, ids.storeXuhui);
+    await move(bill.housingId, newStore, lastStore);
     const before = await read(bill.id, flow.id);
-    expect(before).toMatchObject({ bill: { storeId: ids.storeXuhui, realAmount: money('20.00') }, flow: { storeId: originalStore } });
+    expect(before).toMatchObject({ bill: { storeId: lastStore, realAmount: money('20.00') }, flow: { storeId: originalStore } });
     await scope(operator);
     expect((await reverse(operator, flow)).statusCode).toBe(200);
-    expect(await read(bill.id, flow.id)).toMatchObject({ bill: { storeId: ids.storeXuhui, realAmount: money('0.00'), debtAmount: money('100.00'),
+    expect(await read(bill.id, flow.id)).toMatchObject({ bill: { storeId: lastStore, realAmount: money('0.00'), debtAmount: money('100.00'),
       version: before.bill.version + 1 }, reversals: [{ storeId: originalStore, natureCode: 'REVERSAL' }] });
   });
 
@@ -267,15 +286,15 @@ describe('房东分期转店后红冲 HTTP', () => {
         await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: reversals } } });
         await tx.financeFlowRecord.deleteMany({ where: { companyId, id: { in: originals } } });
         for (const housingId of housingIds) {
-          await tx.domainOutboxEvent.deleteMany({ where: { companyId, eventType: 'housing.store_transferred', aggregateId: { in: [newStore, ids.storeXuhui] },
+          await tx.domainOutboxEvent.deleteMany({ where: { companyId, eventType: 'housing.store_transferred', aggregateId: { in: [newStore, lastStore] },
             payload: { path: ['housingIds'], equals: [housingId] } } });
         }
-        await tx.housing.updateMany({ where: { companyId, storeId: { in: [newStore, ids.storeXuhui] }, id: { in: housingIds }, houseCode: { startsWith: prefix } }, data: { storeId: originalStore } });
+        await tx.housing.updateMany({ where: { companyId, storeId: { in: [newStore, lastStore] }, id: { in: housingIds }, houseCode: { startsWith: prefix } }, data: { storeId: originalStore } });
         const { cleanup } = await import(path.resolve(__dirname, '../../../scripts/post-deploy/cleanup-fixtures.mjs'));
         expect(await cleanup(tx, { prefix, housingIds })).toMatchObject({ released: expect.any(Number) });
         await tx.companyMember.deleteMany({ where: { companyId, userId: { in: userIds } } });
         await tx.positionRole.deleteMany({ where: { companyId, id: { in: positionIds } } });
-        await tx.storeFront.deleteMany({ where: { companyId, id: newStore, storeCode: `${prefix}乙` } });
+        await tx.storeFront.deleteMany({ where: { companyId, id: { in: [newStore, lastStore] }, storeCode: { in: [`${prefix}乙`, `${prefix}丙`] } } });
       });
       await db.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
     } finally { await app?.close(); }
