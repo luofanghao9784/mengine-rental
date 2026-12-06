@@ -60,6 +60,16 @@ function matchesStagePayment(flow: PaymentAmounts, receipt: StageReceipt) {
     receipt.gross.eq(flow.tradeAmount.plus(flow.companyServiceFee));
 }
 
+type StageReversalReplayEvidence = { kind: 'allocated' } | { kind: 'stage'; billId: string } | { kind: 'unproven' };
+
+export function stageReversalReplayEvidence(
+  flow: PaymentAmounts, allocations: number, receipt: StageReceipt | null | undefined,
+): StageReversalReplayEvidence {
+  if (allocations) return receipt === undefined ? { kind: 'allocated' } : { kind: 'unproven' };
+  if (receipt && matchesStagePayment(flow, receipt)) return { kind: 'stage', billId: receipt.billId };
+  return { kind: 'unproven' };
+}
+
 function receiptBillIds(receipts: Map<string, StageReceipt | null>) {
   return [...new Set(Array.from(receipts.values()).flatMap(r => r ? [r.billId] : []))];
 }
@@ -86,6 +96,7 @@ export async function stageRemarkBillsByFlow(
 
 function verifiedPayments<B extends { id: string; storeId: string }>(
   flows: Payment[], receipts: Map<string, StageReceipt | null>, bills: B[], strict: boolean,
+  provenMovedPayments?: ReadonlySet<string>,
 ) {
   const valid = new Map<string, StageReceipt & Payment & { bill: B }>();
   const byId = new Map(bills.map(b => [b.id, b]));
@@ -93,7 +104,7 @@ function verifiedPayments<B extends { id: string; storeId: string }>(
     if (flow.isReversed || flow.natureCode === 'REVERSAL') continue;
     const receipt = receipts.get(flow.id);
     const bill = receipt && byId.get(receipt.billId);
-    if (receipt && bill && bill.storeId === flow.storeId && !flow._count.allocations && matchesStagePayment(flow, receipt)) {
+    if (receipt && bill && (bill.storeId === flow.storeId || provenMovedPayments?.has(flow.id)) && !flow._count.allocations && matchesStagePayment(flow, receipt)) {
       valid.set(flow.id, { ...flow, ...receipt, bill });
     } else if (strict) invalidStageSettlement();
   }
@@ -104,7 +115,7 @@ function readPayments(tx: Tx, companyId: string, ids: string[]) {
   return tx.financeFlowRecord.findMany({ where: { companyId, id: { in: ids } }, select: paymentSelect });
 }
 
-export async function activeStagePayments(tx: Tx, companyId: string, bills: { id: string; storeId: string }[], strict: boolean) {
+async function stagePaymentCandidates(tx: Tx, companyId: string, bills: { id: string }[]) {
   const candidates = bills.length ? await tx.financialAuditLog.findMany({
     where: { companyId, ...stageSettlementAudit, OR: bills.map(b => ({ afterState: { path: ['billId'], equals: b.id } })) },
     select: { entityId: true }, distinct: ['entityId'],
@@ -112,6 +123,11 @@ export async function activeStagePayments(tx: Tx, companyId: string, bills: { id
   // 详情和严格核账均按整单反查，再按原流复核所有凭据，包括另指范围外单的重证。
   const ids = candidates.map(l => l.entityId);
   const [receipts, flows] = await Promise.all([stageReceiptsByFlow(tx, companyId, ids), ids.length ? readPayments(tx, companyId, ids) : []]);
+  return { ids, receipts, flows };
+}
+
+export async function activeStagePayments(tx: Tx, companyId: string, bills: { id: string; storeId: string }[], strict: boolean) {
+  const { ids, receipts, flows } = await stagePaymentCandidates(tx, companyId, bills);
   if (strict && flows.length !== ids.length) invalidStageSettlement();
   return verifiedPayments(flows, receipts, bills, strict);
 }
@@ -134,6 +150,92 @@ export async function visibleStageFlowIds(
     if (!matchesFilter || matchesFilter(flow, flow.bill)) ids.add(flow.id);
   }
   return ids;
+}
+
+type StageTransferStep = { fromStore: string | null; toStore: string; at: Date };
+
+export function stageReversalTransferProvesCurrentStore(
+  fromStore: string, paidAt: Date, currentStore: string, steps: readonly StageTransferStep[],
+) {
+  let store = fromStore;
+  let since = paidAt;
+  for (const step of steps) {
+    if (step.at < paidAt) continue;
+    if (step.at <= since || step.fromStore !== store || step.toStore === store) return false;
+    store = step.toStore;
+    since = step.at;
+  }
+  return since > paidAt && store === currentStore;
+}
+
+// 红冲要求同事务唯一配对。两条记录分别写入，时间用于排序，不用于证明同事务。
+async function stageReversalTransferSteps(tx: Tx, companyId: string, key: 'housingIds' | 'roomIds', assetId: string, since: Date) {
+  const events = await tx.$queryRaw<StageTransferStep[]>(Prisma.sql`
+    SELECT e.aggregate_id AS "toStore", e.created_at AS at, audit."fromStore"
+    FROM domain_outbox_events e
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN count(*) = 1 THEN min(CASE
+        WHEN a.after_state->'transferType' = '1'::jsonb AND a.after_state->>'afterStoreId' = e.aggregate_id::text
+          AND a.after_state->'afterGroupId' = e.payload->'newGroupId'
+          AND a.after_state->'transferredHousingCount' = CASE WHEN jsonb_typeof(e.payload->'housingIds') = 'array'
+            THEN to_jsonb(jsonb_array_length(e.payload->'housingIds')) END
+          AND a.after_state->'transferredRoomCount' = CASE WHEN jsonb_typeof(e.payload->'roomIds') = 'array'
+            THEN to_jsonb(jsonb_array_length(e.payload->'roomIds')) END
+        THEN a.after_state->>'beforeStoreId' END) END AS "fromStore"
+      FROM financial_audit_logs a
+      WHERE a.company_id = e.company_id AND a.entity_id = e.aggregate_id
+        AND a.entity_type = 'StoreFront' AND a.action_code = 'HOUSING_TRANSFER_STORE'
+        AND a.xmin = e.xmin AND e.xmin::text::bigint > 2
+    ) audit ON e.payload->>'newStoreId' = e.aggregate_id::text AND NOT EXISTS (
+      SELECT 1 FROM domain_outbox_events sibling
+      WHERE sibling.company_id = e.company_id AND sibling.aggregate_type = e.aggregate_type
+        AND sibling.aggregate_id = e.aggregate_id AND sibling.event_type = e.event_type
+        AND sibling.xmin = e.xmin AND sibling.id <> e.id
+    )
+    WHERE e.company_id = ${companyId}::uuid AND e.aggregate_type = 'StoreFront' AND e.event_type = 'housing.store_transferred'
+      AND (e.payload -> ${key}::text) @> jsonb_build_array(${assetId}::text) AND e.created_at >= ${since}
+    ORDER BY e.created_at ASC`);
+  return events;
+}
+
+export async function activeStageReversalPayments(
+  tx: Tx, tenant: TenantContext, bill: { id: string; storeId: string }, originalInScope: boolean,
+) {
+  const { companyId } = tenant;
+  const { ids, receipts, flows } = await stagePaymentCandidates(tx, companyId, [bill]);
+  if (flows.length !== ids.length) invalidStageSettlement();
+  const moved = flows.filter(flow => !flow.isReversed && flow.natureCode !== 'REVERSAL' && flow.storeId !== bill.storeId);
+  if (!moved.length) return verifiedPayments(flows, receipts, [bill], true);
+
+  const assetSelect = { id: true, companyId: true, storeId: true } as const;
+  const scopedBill = originalInScope && await tx.financeBill.findFirst({
+    where: { AND: [buildFinanceBillScopeWhere(tenant), stageBillWhere, { companyId, id: bill.id }] },
+    select: { housingId: true, housing: { select: assetSelect }, room: { select: assetSelect } },
+  });
+  if (!scopedBill) {
+    throw new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, 'Finance flow not found');
+  }
+  const asset = scopedBill.housingId ? scopedBill.housing : scopedBill.room;
+  if (!asset || asset.companyId !== companyId || asset.storeId !== bill.storeId) invalidStageSettlement();
+
+  const settlements = await tx.financialAuditLog.findMany({
+    where: { companyId, entityType: 'FinanceBill', entityId: bill.id, actionCode: 'BILL_SETTLED',
+      OR: moved.map(flow => ({ afterState: { path: ['flowId'], equals: flow.id } })) },
+    select: { afterState: true, deltaAmount: true, createdAt: true },
+  });
+  const payments = moved.map(flow => {
+    const receipt = receipts.get(flow.id);
+    const matching = settlements.filter(log => log.afterState && typeof log.afterState === 'object' &&
+      !Array.isArray(log.afterState) && log.afterState.flowId === flow.id);
+    if (!receipt || receipt.billId !== bill.id || matching.length !== 1 || !matching[0].deltaAmount?.eq(receipt.gross)) {
+      invalidStageSettlement();
+    }
+    return { id: flow.id, storeId: flow.storeId, paidAt: matching[0].createdAt };
+  });
+  const since = new Date(Math.min(...payments.map(p => +p.paidAt)));
+  const steps = await stageReversalTransferSteps(tx, companyId, scopedBill.housingId ? 'housingIds' : 'roomIds', asset.id, since);
+  const proven = new Set(payments.filter(p => stageReversalTransferProvesCurrentStore(p.storeId, p.paidAt, bill.storeId, steps)).map(p => p.id));
+  return verifiedPayments(flows, receipts, [bill], true, proven);
 }
 
 type AssetPayment = { flowId: string; fromStore: string; bill: { id: string; storeId: string };
