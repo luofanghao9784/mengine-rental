@@ -140,14 +140,15 @@ export function financeBillNameSearchScope(
 }
 
 type FinanceBillAlert = Pick<AuditTodoAlert, 'id' | 'entityType' | 'entityId' | 'alertType' | 'summaryText'>;
+type FinanceBillAlertProjection = { summaryText: string; amountVisible: boolean };
 
-/** 告警可在账单软删除后继续读取，按当前读取人的字段权限投影历史标题。 */
-export async function loadFinanceBillAlertTitles(
+/** 告警可在账单软删除后继续读取，按当前读取人的字段权限投影历史快照。 */
+export async function loadFinanceBillAlertProjections(
   tx: Prisma.TransactionClient,
   tenant: TenantContext,
   alerts: readonly FinanceBillAlert[],
   redactionActor?: FieldRedactionActor,
-): Promise<Map<string, string>> {
+): Promise<Map<string, FinanceBillAlertProjection>> {
   const billAlerts = alerts.filter((a) => a.entityType === 'FinanceBill' &&
     (a.alertType === 'BILL_AMOUNT_MODIFIED' || a.alertType === 'BILL_DELETED'));
   if (tenant.isSuperManager || billAlerts.length === 0) return new Map();
@@ -155,15 +156,16 @@ export async function loadFinanceBillAlertTitles(
   const [actor, bills] = await Promise.all([
     redactionActor ?? loadFinanceRedactionActor(tx, tenant),
     tx.financeBill.findMany({
-      where: { id: { in: billAlerts.map((a) => a.entityId) } },
-      select: { id: true, billCode: true, ...financeBillNameSelect },
+      where: { companyId: tenant.companyId, id: { in: [...new Set(billAlerts.map((a) => a.entityId))] } },
+      select: { ...flowRemarkBillSelect, billCode: true },
     }),
   ]);
   const billsById = new Map(bills.map((bill) => [bill.id, bill]));
-  return new Map(billAlerts.map((alert) => [
-    alert.id,
-    redactFinanceBillAlertTitle(actor, tenant, alert, billsById.get(alert.entityId)),
-  ]));
+  return new Map(billAlerts.map((alert) => {
+    const bill = billsById.get(alert.entityId);
+    const amountVisible = bill !== undefined && resolveFinanceBillAmountVisible(actor, tenant, bill);
+    return [alert.id, { summaryText: redactFinanceBillAlertTitle(actor, tenant, alert, bill, amountVisible), amountVisible }];
+  }));
 }
 
 function redactFinanceBillAlertTitle(
@@ -171,10 +173,12 @@ function redactFinanceBillAlertTitle(
   tenant: Pick<TenantContext, 'memberId'>,
   alert: FinanceBillAlert,
   bill: (FinanceBillNameShape & { billCode: string }) | undefined,
+  amountVisible: boolean,
 ): string {
   const isDelete = alert.alertType === 'BILL_DELETED';
   const action = isDelete ? '高敏操作：账单已被删除作废' : '账单应收金额已修改';
   if (!bill) return action;
+  if (!amountVisible) return `${action}（${bill.billCode}）`;
   if (isFinanceBillNameVisible(actor, tenant, bill)) return alert.summaryText;
 
   const prefix = `${isDelete ? '高敏操作：' : ''}账单 ${bill.billCode} (`;

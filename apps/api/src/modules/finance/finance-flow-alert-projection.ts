@@ -3,7 +3,7 @@ import type { AuditTodoAlert, Prisma } from '@mengine/database';
 import { redactMoney, type FieldRedactionActor } from '@mengine/domain-rules';
 import { buildFinanceBillScopeWhere, buildFinanceFlowScopeWhere } from '../../common/data-scope.helper';
 import type { TenantContext } from '../../common/tenant.context';
-import { flowRemarkBillSelect, loadFinanceBillAlertTitles, loadFinanceRedactionActor, resolveFinanceBillAmountVisible } from './finance-bill-redaction';
+import { flowRemarkBillSelect, loadFinanceBillAlertProjections, loadFinanceRedactionActor, resolveFinanceBillAmountVisible } from './finance-bill-redaction';
 import type { FinanceService } from './finance.service';
 import { stageReceiptsByFlow } from './landlord-stage-receipt';
 
@@ -63,18 +63,23 @@ export async function projectFinanceAuditAlerts(
   if (flows.length) actor ??= await loadFinanceRedactionActor(tx, tenant);
   const visibleFlows = actor ? flows.filter(f => finance.resolveFinanceFlowAmountVisible(actor, f)) : [];
   const byId = new Map(visibleFlows.map(f => [f.id, f]));
-  const [verified, billTitles] = await Promise.all([
+  const [verified, billProjections] = await Promise.all([
     actor && flowsWithVisibleBills(tx, tenant, actor, visibleFlows),
-    loadFinanceBillAlertTitles(tx, tenant, alerts, actor),
+    loadFinanceBillAlertProjections(tx, tenant, alerts, actor),
   ]);
   return alerts.map(alert => {
     const base = {
       id: alert.id, alertType: alert.alertType, severity: alert.severity, entityType: alert.entityType, entityId: alert.entityId,
       isAcknowledged: alert.isAcknowledged, createdAt: alert.createdAt.toISOString(),
     };
-    if (alert.alertType !== 'FLOW_REVERSED') return {
-      ...base, summaryText: billTitles.get(alert.id) ?? alert.summaryText, amountInvolved: redactMoney(alert.amountInvolved, true),
-    };
+    if (alert.alertType !== 'FLOW_REVERSED') {
+      const bill = billProjections.get(alert.id);
+      return {
+        ...base,
+        summaryText: bill?.summaryText ?? alert.summaryText,
+        amountInvolved: redactMoney(alert.amountInvolved, bill?.amountVisible ?? true),
+      };
+    }
     const flow = alert.entityType === 'FinanceFlowRecord' && byId.get(alert.entityId);
     if (!flow || !alert.amountInvolved?.eq(flow.tradeAmount)) return { ...base, ...hiddenReversal };
     const amountInvolved = redactMoney(flow.tradeAmount, true)!;
