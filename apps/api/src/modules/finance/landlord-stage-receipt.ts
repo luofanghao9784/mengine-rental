@@ -158,7 +158,7 @@ export function stageReversalTransferProvesCurrentStore(
   return since > paidAt && store === currentStore;
 }
 
-// 红冲必须配对同一事务的两条记录；未配对的事件仍留在链中，用于拒绝不完整的迁店证据。
+// 红冲要求同事务唯一配对。两条记录分别写入，时间用于排序，不用于证明同事务。
 async function stageReversalTransferSteps(tx: Tx, companyId: string, key: 'housingIds' | 'roomIds', assetId: string, since: Date) {
   const events = await tx.$queryRaw<StageTransferStep[]>(Prisma.sql`
     SELECT e.aggregate_id AS "toStore", e.created_at AS at, audit."fromStore"
@@ -175,8 +175,13 @@ async function stageReversalTransferSteps(tx: Tx, companyId: string, key: 'housi
       FROM financial_audit_logs a
       WHERE a.company_id = e.company_id AND a.entity_id = e.aggregate_id
         AND a.entity_type = 'StoreFront' AND a.action_code = 'HOUSING_TRANSFER_STORE'
-        AND a.xmin = e.xmin AND e.xmin::text::bigint > 2 AND a.created_at = e.created_at
-    ) audit ON e.payload->>'newStoreId' = e.aggregate_id::text
+        AND a.xmin = e.xmin AND e.xmin::text::bigint > 2
+    ) audit ON e.payload->>'newStoreId' = e.aggregate_id::text AND NOT EXISTS (
+      SELECT 1 FROM domain_outbox_events sibling
+      WHERE sibling.company_id = e.company_id AND sibling.aggregate_type = e.aggregate_type
+        AND sibling.aggregate_id = e.aggregate_id AND sibling.event_type = e.event_type
+        AND sibling.xmin = e.xmin AND sibling.id <> e.id
+    )
     WHERE e.company_id = ${companyId}::uuid AND e.aggregate_type = 'StoreFront' AND e.event_type = 'housing.store_transferred'
       AND (e.payload -> ${key}::text) @> jsonb_build_array(${assetId}::text) AND e.created_at >= ${since}
     ORDER BY e.created_at ASC`);
