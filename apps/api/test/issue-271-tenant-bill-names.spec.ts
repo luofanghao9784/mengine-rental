@@ -26,7 +26,8 @@ const authCodes = [
   AUTH_CODES.APPROVAL_AUDIT_ALERT_ACK,
 ];
 const roles = ['hidden', 'visible', 'roomSalesman'] as const;
-type Role = (typeof roles)[number];
+const amountRoles = ['amountVisible', 'amountHidden', 'depositHidden'] as const;
+type Role = (typeof roles)[number] | (typeof amountRoles)[number];
 type User = { token: string; memberId: string };
 type BillRef = { id: string; billCode: string; counterpartyName: string };
 type NamedRow = { id: string; counterpartyName: string };
@@ -109,7 +110,10 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         data: {
           companyId, roleCode: displayName, roleName: displayName, dataRange: 'COMPANY',
           corePermissions: corePermissions as unknown as Prisma.InputJsonValue,
-          fieldMaskingConfig: { viewTenantsName: role !== 'hidden', viewLeasePrice: true, viewHouseJoePrice: role === 'visible' },
+          fieldMaskingConfig: {
+            viewTenantsName: role !== 'hidden', viewLeasePrice: role !== 'amountHidden', viewHouseJoePrice: role === 'visible',
+            viewTenantsDepositMoney: role === 'amountVisible' || role === 'amountHidden',
+          },
         },
       });
       await tx.positionPermission.createMany({
@@ -151,7 +155,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
   async function addFlow(tx: TenantTxClient, bill: Awaited<ReturnType<typeof addBill>>, paymentMethodCode: string) {
     const id = randomUUID();
     flowIds.push(id);
-    const subject = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'RECEIVABLE' } });
+    const subject = await tx.feeSubject.findFirstOrThrow({ where: { tradeDirection: 'RECEIVABLE', subjectCode: 'rent' } });
     const item = await tx.financeBillItem.create({
       data: {
         companyId, billId: bill.id, billItemCode: bill.billCode, feeSubjectId: subject.id,
@@ -173,14 +177,15 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
   function addAlert(
     tx: TenantTxClient, bill: BillRef, alertType: 'BILL_AMOUNT_MODIFIED' | 'BILL_DELETED',
     targetRole: Role = alertType === 'BILL_DELETED' ? 'hidden' : 'visible',
+    amountInvolved: '80.00' | null = null,
   ) {
-    const note = `${label} ${bill.counterpartyName} / ${bill.counterpartyName.toUpperCase()}`;
+    const note = `${label} ${bill.counterpartyName} / ${bill.counterpartyName.toUpperCase()}，核对 ¥53.25`;
     const summaryText = alertType === 'BILL_DELETED'
       ? `高敏操作：账单 ${bill.billCode} (${bill.counterpartyName} ¥80.00) 已被删除作废，原因：${note}`
       : `账单 ${bill.billCode} (${bill.counterpartyName}) 应收金额由 ¥60.00 修改为 ¥80.00，备注：${note}`;
     return tx.auditTodoAlert.create({
       data: {
-        companyId, entityType: 'FinanceBill', entityId: bill.id, alertType, summaryText,
+        companyId, entityType: 'FinanceBill', entityId: bill.id, alertType, summaryText, amountInvolved,
         targetMemberId: users.get(targetRole)!.memberId,
       },
     });
@@ -202,6 +207,8 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       });
       const companyCore = normalizeCoreField3BizMatrix(rule.rulePayload, 'ALL_TRUE');
       companyCore.JOINT.tenantFields.tenantName = true;
+      companyCore.JOINT.tenantFields.leasePrice = true;
+      companyCore.JOINT.tenantFields.tenantDeposit = true;
       companyCore.WHOLE.tenantFields.tenantName = true;
       companyCore.CENTRALIZED.tenantFields.tenantName = true;
       companyCore.JOINT.salesmanSelfBypass = true;
@@ -285,7 +292,7 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
         await tx.housing.deleteMany({ where: { id: housingId } });
         await tx.storeFront.deleteMany({ where: { id: { in: [ledgerStoreId, reversalStoreId] } } });
         await tx.companyMember.deleteMany({ where: { userId: { in: userIds } } });
-        await tx.positionRole.deleteMany({ where: { roleCode: { in: roles.map((role) => `${label}-${role}`) } } });
+        await tx.positionRole.deleteMany({ where: { roleCode: { in: [...roles, ...amountRoles].map((role) => `${label}-${role}`) } } });
       });
       await prisma.runtime.userAccount.deleteMany({ where: { id: { in: userIds } } });
     } finally {
@@ -293,12 +300,12 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
     }
   });
 
-  function visibleName(role: Role, bill: BillRef) {
+  function visibleName(role: (typeof roles)[number], bill: BillRef) {
     const name = bill.counterpartyName;
     return role === 'visible' || (role === 'roomSalesman' && name.endsWith('-own')) ? name : maskPersonName(name);
   }
 
-  function expectNames(items: NamedRow[], role: Role, ...bills: BillRef[]) {
+  function expectNames(items: NamedRow[], role: (typeof roles)[number], ...bills: BillRef[]) {
     for (const bill of bills) {
       expect(items.find(({ id }) => id === bill.id), bill.billCode).toMatchObject({
         counterpartyName: visibleName(role, bill),
@@ -1031,4 +1038,94 @@ describe('#271 员工读取各出口时统一按房间业务员及姓名字段�
       }
     },
   );
+  describe('SKU-301 工作台与治理账单告警按读取人的金额权限展示', () => {
+    type Kind = 'price' | 'deleted' | 'deposit' | 'missing';
+    type Sample = { bill: BillRef; visible: Awaited<ReturnType<typeof addAlert>>; other: Awaited<ReturnType<typeof addAlert>> };
+    const samples = new Map<Kind, Sample>();
+    let admin: string;
+
+    beforeAll(async () => {
+      const password = process.env.E2E_SEED_PASSWORD!;
+      for (const role of amountRoles) {
+        await createUser(role, password);
+        await switchStore(users.get(role)!.token, storeId);
+      }
+      const login = await request('', '/auth/login', 'POST', { account: 'admin@demo.local', password, companyId });
+      expect(login.statusCode).toBe(200);
+      admin = login.json().data.tokens.accessToken;
+      expect(await read(admin, '/auth/me')).toMatchObject({ companyId, isSuperManager: true });
+      const day = new Date(Date.UTC(2027, 0, 28));
+      await prisma!.withTenant(companyId, async (tx) => {
+        const price = await addBill(tx, 'other', 'amount-price', 'MANUAL_ENTRY', day);
+        await tx.financeBill.update({ where: { id: price.id }, data: { receivableAmount: '125.00', debtAmount: '125.00' } });
+        const deleted = await addBill(tx, 'other', 'amount-deleted', 'MANUAL_ENTRY', day, { deletedAt: new Date() });
+        const deposit = await addBill(tx, 'other', 'amount-deposit', 'CONTRACT_CYCLE', day);
+        await tx.financeBill.update({ where: { id: deposit.id }, data: { billTerm: '1/2' } });
+        const missing = { ...price, id: randomUUID() };
+        billIds.push(missing.id);
+        for (const [kind, bill] of [['price', price], ['deleted', deleted], ['deposit', deposit], ['missing', missing]] as const) {
+          const type = kind === 'deleted' ? 'BILL_DELETED' : 'BILL_AMOUNT_MODIFIED';
+          const snapshot = kind === 'missing' ? null : '80.00';
+          const visible = await addAlert(tx, bill, type, 'amountVisible', snapshot);
+          const other = await addAlert(tx, bill, type, kind === 'deposit' ? 'depositHidden' : 'amountHidden', snapshot);
+          samples.set(kind, { bill, visible, other });
+        }
+      });
+    });
+
+    const otherRole = (kind: Kind) => kind === 'deposit' ? 'depositHidden' : 'amountHidden';
+
+    function hiddenTitle(kind: Kind, billCode: string) {
+      if (kind === 'missing') return '账单应收金额已修改';
+      if (kind === 'deleted') return `高敏操作：账单已被删除作废（${billCode}）`;
+      return `账单应收金额已修改（${billCode}）`;
+    }
+
+    async function readTodo(token: string, alert: Sample['visible']) {
+      const { todos } = await read(token, '/workbench/overview?role=finance');
+      const todo = [...todos.unread, ...todos.read].find(({ id }) => id === alert.id);
+      expect(todo).toMatchObject({ id: alert.id, typeLabel: alert.alertType, source: 'ALERT' });
+      return todo;
+    }
+
+    it.each(['price', 'deleted', 'deposit', 'missing'] satisfies Kind[])('工作台同告警 ID：%s 按岗位核对标题和金额', async (kind) => {
+      const { bill, visible } = samples.get(kind)!;
+      const { title, amount } = await readTodo(users.get('amountVisible')!.token, visible);
+      expect({ title, amount }).toEqual(kind === 'missing'
+        ? { title: hiddenTitle(kind, bill.billCode), amount: REDACTED_MONEY }
+        : { title: visible.summaryText, amount: '80.00' });
+      const restricted = await readTodo(users.get(otherRole(kind))!.token, visible);
+      expect({ title: restricted.title, amount: restricted.amount }).toEqual({
+        title: hiddenTitle(kind, bill.billCode), amount: REDACTED_MONEY,
+      });
+      const unrestricted = await readTodo(admin, visible);
+      expect({ title: unrestricted.title, amount: unrestricted.amount }).toEqual({
+        title: visible.summaryText, amount: kind === 'missing' ? null : '80.00',
+      });
+    });
+
+    it.each(['price', 'deleted', 'deposit', 'missing'] satisfies Kind[])('治理分收件人：%s 列表与确认共用权限且保留快照', async (kind) => {
+      const { bill, visible, other } = samples.get(kind)!;
+      const token = users.get(otherRole(kind))!.token;
+      const full = users.get('amountVisible')!.token;
+      for (const [reader, own, notOwn, amountVisible] of [[full, visible, other, kind !== 'missing'], [token, other, visible, false]] as const) {
+        const expected = {
+          id: own.id, alertType: own.alertType, entityType: 'FinanceBill', entityId: bill.id,
+          summaryText: amountVisible ? own.summaryText : hiddenTitle(kind, bill.billCode),
+          amountInvolved: amountVisible ? '80.00' : REDACTED_MONEY,
+        };
+        const alerts = await read(reader, '/audit-alerts');
+        expect(alerts.some(({ id }: { id: string }) => id === notOwn.id)).toBe(false);
+        expect(alerts.find(({ id }: { id: string }) => id === own.id)).toMatchObject(expected);
+        expect(await read(reader, `/audit-alerts/${own.id}/acknowledge`, 'POST')).toMatchObject({ ...expected, isAcknowledged: true });
+      }
+      const alerts = await read(admin, '/audit-alerts');
+      for (const fixture of [visible, other]) {
+        const raw = { summaryText: fixture.summaryText, amountInvolved: kind === 'missing' ? null : '80.00' };
+        expect(alerts.find(({ id }: { id: string }) => id === fixture.id)).toMatchObject(raw);
+        const stored = await prisma!.withTenant(companyId, (tx) => tx.auditTodoAlert.findUniqueOrThrow({ where: { id: fixture.id } }));
+        expect({ summaryText: stored.summaryText, amountInvolved: stored.amountInvolved?.toFixed(2) ?? null }).toEqual(raw);
+      }
+    });
+  });
 });
