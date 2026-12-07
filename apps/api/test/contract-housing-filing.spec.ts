@@ -226,6 +226,38 @@ afterAll(async () => {
 });
 
 describe('住建备案窄接口（真实路由 + 权限）', () => {
+  it('流水按最近优先分页，同刻按 ID 排序，不从其他合同接续', async () => {
+    const { housingId, roomId } = await createHousingWithRoom();
+    const contractId = await registerContract({ housingId, roomId });
+    const otherHouse = await createHousingWithRoom();
+    const otherId = await registerContract(otherHouse);
+    await setFlag('BOOLEAN', 'ON');
+    await seedFiling(contractId);
+    await seedFiling(otherId);
+    const ids = ['001', '002', '003', '004'].map((suffix) => `1f14fc24-600e-47e4-8b6b-450e627f3${suffix}`);
+    await db.withTenant(companyId, (tx) => tx.contractHousingFilingEvent.createMany({
+      data: ids.map((id, index) => ({
+        id, companyId, contractId: index === 3 ? otherId : contractId,
+        fromStatus: 'PENDING_ENTRY', toStatus: 'ENTERED', acceptedOn: new Date('2026-12-01'),
+        occurredAt: new Date(index === 0 ? '2026-12-01T15:30Z' : '2026-12-01T16:30Z'),
+      })),
+    }));
+    const first = await req('GET', `${url(contractId)}?pageSize=2`, { token: adminToken });
+    expect(first.status).toBe(200);
+    expect(first.body.data.events.map(({ id }: { id: string }) => id)).toEqual([ids[2], ids[1]]);
+    expect(first.body.data.hasMore).toBe(true);
+    expect(first.body.data.nextCursor).toBe(ids[1]);
+    const older = await req('GET', `${url(contractId)}?pageSize=2&cursor=${first.body.data.nextCursor}`, { token: adminToken });
+    expect(older.status).toBe(200);
+    expect(older.body.data.events.map(({ id }: { id: string }) => id)).toEqual([ids[0]]);
+    expect(older.body.data.hasMore).toBe(false);
+    expect(older.body.data.nextCursor).toBeNull();
+    const foreignCursor = await req('GET', `${url(contractId)}?pageSize=2&cursor=${ids[3]}`, { token: adminToken });
+    expect(foreignCursor.status).toBe(200);
+    expect(foreignCursor.body.data.events).toEqual([]);
+    expect(foreignCursor.body.data.nextCursor).toBeNull();
+  });
+
   it('开关关闭：读只回门禁结果，写 404，既有备案不泄露也不写', async () => {
     const { housingId, roomId } = await createHousingWithRoom();
     const contractId = await registerContract({ housingId, roomId });

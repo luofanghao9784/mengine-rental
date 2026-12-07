@@ -3415,9 +3415,9 @@ export class ContractService {
       const canModify = await isContractOperationalInScope(tx, tenant, contractId);
       const rows = await tx.contractHousingFilingEvent.findMany({
         where: key,
-        orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
         take: query.pageSize + 1,
-        ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+        ...(query.cursor ? { cursor: { id: query.cursor, ...key }, skip: 1 } : {}),
         select: {
           id: true, fromStatus: true, toStatus: true, finalReviewResult: true, note: true,
           acceptedOn: true, finalReviewedOn: true, occurredAt: true,

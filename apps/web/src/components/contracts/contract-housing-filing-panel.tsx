@@ -1,11 +1,12 @@
 'use client';
 
 import React, { useId, useLayoutEffect, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import type {
   HousingFilingAction,
   HousingFilingPatch,
   HousingFilingPatchResponse,
+  HousingFilingResult,
   HousingFilingView,
 } from '@mengine/contracts';
 import { ApiClientError, apiRequest } from '@/lib/api';
@@ -26,6 +27,15 @@ const ACTION_LABEL: Record<HousingFilingAction, string> = {
   TERMINATE_CONTRACT: '终止合同',
   RESUBMIT_MATERIALS: '补材料重报',
 };
+
+const RESULT_LABEL: Record<HousingFilingResult, string> = {
+  TERMINATE_CONTRACT: '终止合同',
+  RESUBMIT_MATERIALS: '补材料重报',
+};
+
+const SHANGHAI_DAY = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
 
 const ACTION_NEEDS_ACCEPTED_ON: HousingFilingAction[] = ['MARK_ENTERED', 'RESUBMIT_MATERIALS'];
 const ACTION_NEEDS_FINAL_ON: HousingFilingAction[] = ['MARK_FILED', 'REJECT_FINAL_REVIEW'];
@@ -77,9 +87,14 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
     return () => { active.current = false; };
   }, []);
 
-  const view = useQuery<HousingFilingView | null>({
+  const view = useInfiniteQuery<HousingFilingView, Error, InfiniteData<HousingFilingView, string | null>, typeof queryKey, string | null>({
     queryKey,
-    queryFn: async () => (await apiRequest<HousingFilingView>(endpoint, { sessionEpoch })).data,
+    initialPageParam: null,
+    getNextPageParam: (page) => page.hasMore ? page.nextCursor : null,
+    queryFn: async ({ pageParam }) => {
+      const path = pageParam ? `${endpoint}?${new URLSearchParams({ cursor: pageParam })}` : endpoint;
+      return (await apiRequest<HousingFilingView>(path, { sessionEpoch })).data;
+    },
     enabled: Boolean(contractId),
     gcTime: 0,
     retry: false,
@@ -113,15 +128,16 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
       setNotice(null);
       await queryClient.invalidateQueries({ queryKey, exact: true });
     },
-    onError: (error, payload) => {
+    onError: async (error, payload) => {
       if (!active.current) return;
       clearDraft();
       setNotice(null);
       if (error instanceof ApiClientError && error.status === 503 && error.code === 'HOUSING_FILING_RETRYABLE') {
         setFailure({ kind: 'retryable', payload });
       } else if (error instanceof ApiClientError && [401, 403, 404].includes(error.status)) {
-        queryClient.setQueryData(queryKey, null);
         setFailure({ kind: 'denied' });
+        await queryClient.cancelQueries({ queryKey, exact: true });
+        if (active.current) queryClient.setQueryData(queryKey, { pages: [], pageParams: [] });
       } else if (error instanceof ApiClientError && error.status === 409 && error.code === 'VERSION_CONFLICT') {
         setFailure({ kind: 'conflict' });
       } else {
@@ -131,9 +147,11 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
     onSettled: () => { submitting.current = false; },
   });
 
-  const filing = view.data?.filing ?? null;
-  const allowed = view.data?.allowedActions ?? [];
-  const writable = canEdit && !view.isError && view.data?.enabled === true && view.data.canModify && allowed.length > 0;
+  const firstPage = view.data?.pages[0];
+  const events = view.data?.pages.flatMap((page) => page.events) ?? [];
+  const filing = firstPage?.filing ?? null;
+  const allowed = firstPage?.allowedActions ?? [];
+  const writable = canEdit && !view.isError && firstPage?.enabled === true && firstPage.canModify && allowed.length > 0;
   const retryPayload = failure?.kind === 'retryable' && writable && filing?.version === failure.payload.expectedVersion &&
     allowed.includes(failure.payload.action) ? failure.payload : null;
   const send = (payload: HousingFilingPatch) => {
@@ -186,7 +204,7 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
       </div>
     );
   }
-  if (!view.data?.enabled) return null;
+  if (!firstPage?.enabled) return null;
 
   return (
     <section aria-label="住建备案" data-testid="housing-filing-panel" className="space-y-2 border-t border-[#e5eaf2] px-3 py-2">
@@ -209,7 +227,7 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
           </div>
           <div>
             <dt className="text-[#8b8fa3]">终审结果</dt>
-            <dd>{filing.finalReviewResult ?? '—'}</dd>
+            <dd>{filing.finalReviewResult ? RESULT_LABEL[filing.finalReviewResult] : '—'}</dd>
           </div>
           <div>
             <dt className="text-[#8b8fa3]">拒绝原因</dt>
@@ -322,16 +340,17 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
       )}
       {notice && <p className="text-[11.5px] text-[#8b8fa3]">{notice}</p>}
 
-      {view.data.events.length > 0 && (
+      {events.length > 0 && (
         <ol aria-label="备案流水" className="space-y-1 border-t border-dashed border-[#e5eaf2] pt-1.5 text-[11.5px] text-[#526077]">
-          {view.data.events.map((event) => (
+          {events.map((event) => (
             <li key={event.id} className="flex flex-wrap gap-x-2">
-              <span className="text-[#8b8fa3]">{event.occurredAt.slice(0, 10)}</span>
+              <time dateTime={event.occurredAt} className="text-[#8b8fa3]">{SHANGHAI_DAY.format(new Date(event.occurredAt))}</time>
               <span>
                 {STATUS_LABEL[event.fromStatus] ?? event.fromStatus} → {STATUS_LABEL[event.toStatus] ?? event.toStatus}
               </span>
               <span className="text-[#8b8fa3]">受理 {event.acceptedOn}</span>
               {event.finalReviewedOn && <span className="text-[#8b8fa3]">终审 {event.finalReviewedOn}</span>}
+              {event.finalReviewResult && <span>结果：{RESULT_LABEL[event.finalReviewResult]}</span>}
               {event.note && <span>原因 {event.note}</span>}
               <span className="text-[#8b8fa3]">
                 {event.operatorRemoved ? '操作人已移除' : event.operatorDisplayName ?? '—'}
@@ -340,8 +359,12 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
           ))}
         </ol>
       )}
-      {view.data.hasMore && (
-        <p className="text-[11px] text-[#8b8fa3]">仅显示最早的 {view.data.events.length} 条流水，可继续翻页查看。</p>
+      {view.hasNextPage && (
+        <button type="button" disabled={view.isFetching || submit.isPending}
+          className="mw-btn-secondary px-2 py-1 text-[11.5px]"
+          onClick={() => void view.fetchNextPage({ cancelRefetch: false })}>
+          {view.isFetchingNextPage ? '加载中' : '加载较早流水'}
+        </button>
       )}
     </section>
   );

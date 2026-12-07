@@ -147,6 +147,30 @@ describe('住建备案面板', () => {
     expect(container.querySelector('select[aria-label="备案操作"]')).toBeNull();
   });
 
+  it('流水以上海自然日展示解除结果，并以游标加载较早的记录', async () => {
+    const newest = {
+      id: '11111111-1111-4111-8111-111111111112', fromStatus: 'FINAL_REJECTED', toStatus: 'FINAL_REJECTED',
+      finalReviewResult: 'TERMINATE_CONTRACT', note: null, acceptedOn: '2026-12-01', finalReviewedOn: '2026-12-01',
+      occurredAt: '2026-12-01T16:30:00.000Z', operatorDisplayName: null, operatorRemoved: true,
+    } satisfies HousingFilingView['events'][number];
+    const older = {
+      ...newest, id: '11111111-1111-4111-8111-111111111111', fromStatus: 'PENDING_ENTRY', toStatus: 'ENTERED',
+      finalReviewResult: null, finalReviewedOn: null, occurredAt: '2026-12-01T15:30:00.000Z',
+    } satisfies HousingFilingView['events'][number];
+    apiRequest.mockResolvedValueOnce({ data: view({ events: [newest], hasMore: true, nextCursor: newest.id }) });
+    apiRequest.mockResolvedValueOnce({ data: view({ events: [older] }) });
+    await render('c-events', false);
+    expect(container.querySelector('ol li time')?.textContent).toBe('2026-12-02');
+    expect(Array.from(container.querySelectorAll('ol li span'), (item) => item.textContent)).toEqual([
+      '终审未通过 → 终审未通过', '受理 2026-12-01', '终审 2026-12-01', '结果：终止合同', '操作人已移除',
+    ]);
+    expect(apiRequest.mock.calls).toHaveLength(1);
+    await clickButton('加载较早流水');
+    expect(apiRequest).toHaveBeenNthCalledWith(2, `/api/v1/contracts/c-events/housing-filing?cursor=${newest.id}`, { sessionEpoch: 1 });
+    expect(Array.from(container.querySelectorAll('ol li time'), (item) => item.textContent)).toEqual(['2026-12-02', '2026-12-01']);
+    expect(button('加载较早流水')).toBeUndefined();
+  });
+
   it('提交登记受理时只发窄载荷并带当前版本；成功后按读接口刷新', async () => {
     apiRequest.mockResolvedValueOnce({ data: view() });
     apiRequest.mockResolvedValueOnce({ data: { status: 'ENTERED', version: 2 } });
