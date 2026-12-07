@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import type {
   HousingFilingAction,
@@ -100,6 +100,10 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
     retry: false,
   });
 
+  // 任一页（包括「加载较早流水」的后续页）返回关停，就是服务器最新的授权结论：
+  // 它必须取代首页给出的旧授权视图，不能因为首页曾经 enabled=true 就继续沿用。
+  const authorizationRevoked = (view.data?.pages ?? []).some((page) => page.enabled !== true);
+
   const clearDraft = () => {
     setAction('');
     setDraftVersion(null);
@@ -116,6 +120,18 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
     setFailure(null);
     setNotice(null);
   };
+
+  // 关停到达即丢草稿与手动重提资格：后续开关重新打开时也不得复用旧版本载荷。
+  useEffect(() => {
+    if (!authorizationRevoked) return;
+    setAction('');
+    setDraftVersion(null);
+    setAcceptedOn('');
+    setFinalReviewedOn('');
+    setReason('');
+    setFailure(null);
+    setNotice(null);
+  }, [authorizationRevoked]);
 
   const submit = useMutation({
     retry: false,
@@ -148,14 +164,15 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
   });
 
   const firstPage = view.data?.pages[0];
-  const events = view.data?.pages.flatMap((page) => page.events) ?? [];
+  const events = authorizationRevoked ? [] : view.data?.pages.flatMap((page) => page.events) ?? [];
   const filing = firstPage?.filing ?? null;
   const allowed = firstPage?.allowedActions ?? [];
-  const writable = canEdit && !view.isError && firstPage?.enabled === true && firstPage.canModify && allowed.length > 0;
+  const writable = canEdit && !authorizationRevoked && !view.isError && firstPage?.enabled === true &&
+    Boolean(firstPage.canModify) && allowed.length > 0;
   const retryPayload = failure?.kind === 'retryable' && writable && filing?.version === failure.payload.expectedVersion &&
     allowed.includes(failure.payload.action) ? failure.payload : null;
   const send = (payload: HousingFilingPatch) => {
-    if (!active.current || !writable || view.isFetching || submit.isPending || submitting.current ||
+    if (!active.current || authorizationRevoked || !writable || view.isFetching || submit.isPending || submitting.current ||
       filing?.version !== payload.expectedVersion || !allowed.includes(payload.action)) return;
     submitting.current = true;
     submit.mutate(payload);
@@ -204,7 +221,7 @@ function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelPr
       </div>
     );
   }
-  if (!firstPage?.enabled) return null;
+  if (authorizationRevoked || !firstPage?.enabled) return null;
 
   return (
     <section aria-label="住建备案" data-testid="housing-filing-panel" className="space-y-2 border-t border-[#e5eaf2] px-3 py-2">

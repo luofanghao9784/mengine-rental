@@ -147,6 +147,7 @@ async function mintStaff(input: {
   visibleStoreIds: string[];
   storeId?: string;
   dataRange?: 'STORE' | 'SELF';
+  primaryScopeMode?: 'ALL' | 'SELF_RELATED';
 }): Promise<string> {
   seq += 1;
   const catalog = await db.runtime.platformPermissionCatalog.findMany({
@@ -172,7 +173,7 @@ async function mintStaff(input: {
           create: {
             company: { connect: { id: companyId } },
             canSeeStoreIds: input.visibleStoreIds,
-            primaryScopeMode: 'ALL',
+            primaryScopeMode: input.primaryScopeMode ?? 'ALL',
           },
         },
       },
@@ -525,6 +526,48 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     expect(fullRangeWrite.body.data).toEqual({ status: 'ENTERED', version: 2 });
   });
 
+  it('双码可读但合同运营范围不通过：非空真实房间下 GET 200 / canModify=false，PATCH 404 零写入', async () => {
+    await setFlag('BOOLEAN', 'ON');
+    const { housingId, roomId } = await createHousingWithRoom();
+    const contractId = await registerContract({ housingId, roomId });
+    await seedFiling(contractId);
+    const outsider = await mintStaff({
+      label: 'OUTSCOPE', authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE],
+      visibleStoreIds: [DEMO_IDS.storePudong], primaryScopeMode: 'SELF_RELATED',
+    });
+    // 房间真实存在且未删除，就在该员工的可见门店内：读范围与双码都成立，只有运营范围不通过。
+    const room = await db.withTenant(companyId, (tx) => tx.room.findUniqueOrThrow({
+      where: { id: roomId }, select: { id: true, storeId: true, deletedAt: true },
+    }));
+    expect(room).toEqual({ id: roomId, storeId: DEMO_IDS.storePudong, deletedAt: null });
+    const detail = await req('GET', `/api/v1/contracts/${contractId}`, { token: outsider });
+    expect(detail.status).toBe(200);
+    const read = await req('GET', url(contractId), { token: outsider });
+    expect(read.status).toBe(200);
+    expect(read.body.data).toMatchObject({
+      enabled: true, canModify: false, allowedActions: [], filing: { status: 'PENDING_ENTRY', version: 1 },
+    });
+    expect(read.body.data.events).toEqual([]);
+    const write = await req('PATCH', url(contractId), {
+      token: outsider, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    });
+    expect(write.status).toBe(404);
+    expect(write.body).not.toHaveProperty('data');
+    const stored = await db.withTenant(companyId, (tx) =>
+      tx.contractHousingFiling.findUniqueOrThrow({ where: { companyId_contractId: { companyId, contractId } } }));
+    expect(stored).toMatchObject({ status: 'PENDING_ENTRY', version: 1 });
+    expect(await db.withTenant(companyId, (tx) => tx.contractHousingFilingEvent.count({ where: { contractId } }))).toBe(0);
+    // 对照：同一合同、同一时间在企业管理员下运营范围通过，证明差异只来自这道门本身。
+    const adminRead = await req('GET', url(contractId), { token: adminToken });
+    expect(adminRead.status).toBe(200);
+    expect(adminRead.body.data).toMatchObject({ canModify: true, allowedActions: ['MARK_ENTERED'] });
+    const adminWrite = await req('PATCH', url(contractId), {
+      token: adminToken, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    });
+    expect(adminWrite.status).toBe(200);
+    expect(adminWrite.body.data).toEqual({ status: 'ENTERED', version: 2 });
+  });
+
   it('跨企与软删合同统一 404，不泄露版本、状态或流水', async () => {
     const { housingId, roomId } = await createHousingWithRoom();
     const contractId = await registerContract({ housingId, roomId });
@@ -674,6 +717,93 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
         filing: { status: 'PENDING_ENTRY', version: 1 }, eventCount: 0,
       });
     });
+  });
+
+  it('真实 PATCH 终止备案后，房间入住、账单与退房退款单前后逐项无变化', async () => {
+    await setFlag('BOOLEAN', 'ON');
+    const room = await createHousingWithRoom();
+    const contractId = await registerContract(room);
+    await signContract(contractId);
+    const checkout = await req('POST', '/api/v1/wechat/checkout-requests', {
+      token: adminToken,
+      body: {
+        contractId, requestType: 'CHECKOUT', expectedDate: '2026-12-20', reason: '测试-勿用 298 退房退款登记',
+        refundAccountName: '测试-勿用 退款人', refundBankName: '测试-勿用 银行',
+        refundBranchName: '测试-勿用 支行', refundAccountNo: '6222020000000123',
+      },
+    });
+    expect(checkout.status, JSON.stringify(checkout.body)).toBe(201);
+    const snapshotBusiness = () => db.withTenant(companyId, async (tx) => {
+      const bills = await tx.financeBill.findMany({ where: { contractId }, orderBy: { id: 'asc' } });
+      return {
+        contract: await tx.contractTreaty.findUniqueOrThrow({ where: { id: contractId } }),
+        room: await tx.room.findUniqueOrThrow({ where: { id: room.roomId } }),
+        bills,
+        billItems: await tx.financeBillItem.findMany({ where: { billId: { in: bills.map((b) => b.id) } }, orderBy: { id: 'asc' } }),
+        deposits: await tx.roomDepositRecord.findMany({ where: { roomId: room.roomId }, orderBy: { id: 'asc' } }),
+        checkoutRequests: await tx.checkoutSubleaseRequest.findMany({ where: { contractId }, orderBy: { id: 'asc' } }),
+      };
+    });
+    try {
+      const before = await snapshotBusiness();
+      expect(before.room).toMatchObject({ leaseState: 'LEASED', activeContractId: contractId });
+      expect(before.bills.length).toBeGreaterThan(0);
+      expect(before.billItems.length).toBeGreaterThan(0);
+      expect(before.checkoutRequests).toHaveLength(1);
+      expect(before.checkoutRequests[0]).toMatchObject({
+        requestType: 'CHECKOUT', status: 'PENDING', refundAccountName: '测试-勿用 退款人', refundBankName: '测试-勿用 银行',
+      });
+      for (const [attempt, command] of [
+        [1, { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' }],
+        [2, { action: 'SUBMIT_FINAL_REVIEW', expectedVersion: 2 }],
+        [3, { action: 'REJECT_FINAL_REVIEW', expectedVersion: 3, finalReviewedOn: '2026-12-02' }],
+        [4, { action: 'TERMINATE_CONTRACT', expectedVersion: 4 }],
+      ] as const) {
+        const step = await req('PATCH', url(contractId), { token: adminToken, body: command });
+        expect(step.status, `备案第 ${attempt} 步：${JSON.stringify(step.body)}`).toBe(200);
+      }
+      expect(await snapshotBusiness()).toEqual(before);
+      const filing = await db.withTenant(companyId, (tx) =>
+        tx.contractHousingFiling.findUniqueOrThrow({ where: { companyId_contractId: { companyId, contractId } } }));
+      expect(filing).toMatchObject({ status: 'FINAL_REJECTED', finalReviewResult: 'TERMINATE_CONTRACT', version: 5 });
+      const events = await db.withTenant(companyId, (tx) =>
+        tx.contractHousingFilingEvent.findMany({ where: { contractId }, orderBy: { occurredAt: 'asc' } }));
+      expect(events.map((event) => `${event.fromStatus}>${event.toStatus}`))
+        .toEqual(['PENDING_ENTRY>ENTERED', 'ENTERED>FINAL_REVIEW', 'FINAL_REVIEW>FINAL_REJECTED', 'FINAL_REJECTED>FINAL_REJECTED']);
+    } finally {
+      await db.withTenant(companyId, (tx) => tx.checkoutSubleaseRequest.deleteMany({ where: { contractId } }));
+    }
+  });
+
+  it('开启企业内房东合同真签成功，但备案与流水均为零，窄接口一律 404', async () => {
+    await setFlag('BOOLEAN', 'ON');
+    const room = await createHousingWithRoom();
+    const created = await req('POST', '/api/v1/contracts', {
+      token: adminToken,
+      body: {
+        rentType: 'LANDLORD_PAYABLE', businessType: 'WHOLE', housingId: room.housingId,
+        counterpartyName: '测试-勿用 房东', counterpartyPhone: '13900000298',
+        contractStart: '2026-01-01', contractEnd: '2026-12-31', rentPrice: '1000.00',
+        depositMoney: '0.00', paymentMethodCode: 'monthly',
+      },
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const contractId = created.body.data.id as string;
+    createdContractIds.push(contractId);
+    const signed = await req('POST', `/api/v1/contracts/${contractId}/sign`, {
+      token: adminToken, body: { signMode: 'PAPER_UPLOAD', paperFileUrls: [] },
+    });
+    expect(signed.status, JSON.stringify(signed.body)).toBe(200);
+    expect(signed.body.data).toMatchObject({ rentType: 'LANDLORD_PAYABLE', signStatus: 'SIGNED' });
+    expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+    const read = await req('GET', url(contractId), { token: adminToken });
+    expect(read.status).toBe(404);
+    expect(read.body).not.toHaveProperty('data');
+    const write = await req('PATCH', url(contractId), {
+      token: adminToken, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    });
+    expect(write.status).toBe(404);
+    expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
   });
 });
 
@@ -899,6 +1029,29 @@ describe('住建备案同事务顺序（真实锁，不用测试钩子）', () =
       held.release();
       await Promise.allSettled([held.done, logout, pending]);
     }
+  });
+
+  it('合同软删先提交：已排队的合法 PATCH 统一拒绝，状态、版本与流水保持不变', async () => {
+    const t = await fixture();
+    const eventsBefore = await db.withTenant(companyId, (tx) =>
+      tx.contractHousingFilingEvent.findMany({ where: { contractId: t.contractId }, orderBy: { id: 'asc' } }));
+    expect(eventsBefore).toHaveLength(1);
+    expect(await t.stored()).toMatchObject({ status: 'ENTERED', version: 2 });
+    const settled = await commitWhilePatchWaits({
+      lock: (tx) => tx.$queryRaw`SELECT id FROM contract_treaties WHERE company_id = ${companyId}::uuid
+        AND id = ${t.contractId}::uuid FOR UPDATE`,
+      mutate: (tx) => tx.contractTreaty.update({ where: { id: t.contractId }, data: { deletedAt: new Date() } }),
+      patch: t.patch,
+    });
+    expect(settled.status).toBe(404);
+    expect(settled.body).not.toHaveProperty('data');
+    expect(await t.stored()).toMatchObject({ status: 'ENTERED', version: 2 });
+    const eventsAfter = await db.withTenant(companyId, (tx) =>
+      tx.contractHousingFilingEvent.findMany({ where: { contractId: t.contractId }, orderBy: { id: 'asc' } }));
+    expect(eventsAfter).toEqual(eventsBefore);
+    const staffRead = await req('GET', url(t.contractId), { token: t.operator });
+    expect(staffRead.status).toBe(404);
+    expect(staffRead.body).not.toHaveProperty('data');
   });
 
   it.each(['转店先', '备案先'] as const)('真实转店与备案：%s提交', async (order) => {

@@ -317,6 +317,42 @@ describe('住建备案面板', () => {
     expect(patchCalls()).toHaveLength(1);
   });
 
+  it('首页开启、次页收到关停：面板、旧流水与写入口立即消失，草稿和重提资格丢弃且零 PATCH', async () => {
+    const newest = {
+      id: '11111111-1111-4111-8111-111111111112', fromStatus: 'PENDING_ENTRY', toStatus: 'ENTERED',
+      finalReviewResult: null, note: null, acceptedOn: '2026-12-01', finalReviewedOn: null,
+      occurredAt: '2026-12-01T03:00:00.000Z', operatorDisplayName: null, operatorRemoved: true,
+    } satisfies HousingFilingView['events'][number];
+    apiRequest.mockResolvedValueOnce({ data: view({ events: [newest], hasMore: true, nextCursor: newest.id }) });
+    apiRequest.mockResolvedValueOnce({ data: view({ enabled: false, filing: null, canModify: false, allowedActions: [], events: [] }) });
+    await render('c-revoke-page');
+    expect(container.querySelector('[data-testid="housing-filing-panel"]')).not.toBeNull();
+    expect(container.querySelectorAll('ol li')).toHaveLength(1);
+    await enterDraft();
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="受理日"]')?.value).toBe('2026-12-01');
+
+    await clickButton('加载较早流水');
+
+    expect(container.querySelector('[data-testid="housing-filing-panel"]')).toBeNull();
+    expect(container.textContent).toBe('');
+    expect(patchCalls()).toHaveLength(0);
+
+    // 开关重新打开后不得复用被关停期间的草稿或手动重提资格。
+    apiRequest.mockResolvedValueOnce({ data: view() });
+    const tracked = queryClient.getQueryCache().getAll().filter((entry) => entry.queryKey[0] === 'contract-housing-filing');
+    expect(tracked).toHaveLength(1);
+    await act(async () => { await queryClient.refetchQueries({ queryKey: tracked[0]!.queryKey, exact: true }); });
+    await flush();
+    expect(container.querySelector('[data-testid="housing-filing-panel"]')).not.toBeNull();
+    expect(container.querySelectorAll('ol li')).toHaveLength(0);
+    expect(container.querySelector<HTMLSelectElement>('[aria-label="备案操作"]')?.value).toBe('');
+    expect(container.querySelector('input[aria-label="受理日"]')).toBeNull();
+    expect(button('手动重新提交')).toBeUndefined();
+    await clickButton('提交');
+    expect(container.textContent).toMatch(/请先选择操作并填写必填的备案时间/);
+    expect(patchCalls()).toHaveLength(0);
+  });
+
   it('切换合同清空已选操作与错误提示，旧合同状态不串到新合同', async () => {
     apiRequest.mockResolvedValueOnce({ data: view() });
     apiRequest.mockRejectedValueOnce(new ApiClientError(409, 'VERSION_CONFLICT', '版本冲突'));
