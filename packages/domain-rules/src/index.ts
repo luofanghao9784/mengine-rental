@@ -15,3 +15,4 @@ export * from './income-plan-kinds';
 export * from './income-plan';
 export * from './overdue-fee';
 export * from './technology-service-fee';
+export * from './contract-handover';
