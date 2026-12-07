@@ -5,6 +5,7 @@ import { buildFinanceBillScopeWhere, resolveAllowedStoreIds } from '../../common
 import { DomainHttpException } from '../../common/http-envelope';
 import type { TenantContext } from '../../common/tenant.context';
 import { flowRemarkBillSelect, type FinanceBillRedactionShape } from './finance-bill-redaction';
+import { financeFlowDayRange } from './finance-flow-day-range';
 import type { FinanceFlowListFilters } from './finance.service';
 
 type Tx = Prisma.TransactionClient;
@@ -372,11 +373,12 @@ export async function* stageCandidateWindows(tx: Tx, tenant: TenantContext, filt
     yield { range: {}, candidateFlowIds: [] };
     return;
   }
+  const dayRange = financeFlowDayRange(filters);
   const conditions = [
     Prisma.sql`f.company_id = ${tenant.companyId}::uuid`,
     Prisma.sql`f.store_id IN (${Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`))})`,
-    ...(filters.startDate ? [Prisma.sql`f.transaction_at >= ${filters.startDate + 'T00:00:00Z'}::timestamptz`] : []),
-    ...(filters.endDate ? [Prisma.sql`f.transaction_at <= ${filters.endDate + 'T23:59:59Z'}::timestamptz`] : []),
+    ...(dayRange?.gte ? [Prisma.sql`f.transaction_at >= ${dayRange.gte}::timestamptz`] : []),
+    ...(dayRange?.lt ? [Prisma.sql`f.transaction_at < ${dayRange.lt}::timestamptz`] : []),
     ...(filters.cashierStatus ? [Prisma.sql`f.cashier_status = ${filters.cashierStatus}::"FlowAuditStageStatus"`] : []),
     ...(filters.finalAuditStatus ? [Prisma.sql`f.final_audit_status = ${filters.finalAuditStatus}::"FlowAuditStageStatus"`] : []),
     ...(filters.ledgerStatus ? [Prisma.sql`f.ledger_status = ${filters.ledgerStatus}::"LedgerStatus"`] : []),

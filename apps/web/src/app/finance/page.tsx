@@ -20,7 +20,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { AUTH_CODES } from '@mengine/contracts';
+import { AUTH_CODES, formatReserveCustomerShanghaiDate, formatReserveCustomerShanghaiDateTime } from '@mengine/contracts';
 import { REDACTED_MONEY } from '@mengine/domain-rules/redacted-money';
 import { AppShell } from '@/components/app-shell';
 import { ArrearsTabPanel, ArrearsTabRoot, ArrearsTabSubTabs, ArrearsTabToolbar } from '@/components/finance/arrears-tab';
@@ -2330,7 +2330,7 @@ function FinanceContent() {
                               {f.sourceType ? BILL_SOURCE_LABELS[f.sourceType] || f.sourceType : f.natureCode === 'REVERSAL' ? '红冲调整' : '日常核销'}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">
-                              {String(f.transactionAt || '').slice(0, 10)}
+                              {formatReserveCustomerShanghaiDate(f.transactionAt)}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">
                               {f.billTradeDate || '—'}
@@ -2640,7 +2640,7 @@ function FinanceContent() {
                               ¥{it.allocatedAmount}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 font-mono text-[#4f5368]">
-                              {String(it.flow.transactionAt || '').slice(0, 16).replace('T', ' ')}
+                              {formatReserveCustomerShanghaiDateTime(it.flow.transactionAt)}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2">
                               <span className={finalB.className}>{finalB.label}</span>
@@ -3484,7 +3484,7 @@ function FinanceContent() {
                     </div>
                     <div className="flex justify-between">
                       <span>交易时间</span>
-                      <span className="font-mono text-[#191b2e]">{String(flowDetail.transactionAt || '').slice(0, 16).replace('T', ' ')}</span>
+                      <span className="font-mono text-[#191b2e]">{formatReserveCustomerShanghaiDateTime(flowDetail.transactionAt)}</span>
                     </div>
                   </div>
                 </div>

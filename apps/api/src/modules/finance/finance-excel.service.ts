@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { AUTH_CODES, ERROR_CODES, type WorkContextDto } from '@mengine/contracts';
+import { AUTH_CODES, ERROR_CODES, formatReserveCustomerShanghaiDate, type WorkContextDto } from '@mengine/contracts';
 import { Prisma, type EntrustPayoutOrder } from '@mengine/database';
 import { redactMoney, redactSettlementCommentNumbers, toDecimal, toMoneyStr, REDACTED_MONEY } from '@mengine/domain-rules';
 import {
@@ -204,6 +204,11 @@ function fmtDate(d: Date | null | undefined): string {
 
 function fmtDateTime(d: Date | null | undefined): string {
   return d ? d.toISOString().slice(0, 19).replace('T', ' ') : '';
+}
+
+/** 流水「入账日期」按上海业务日；账单 tradeDate 是日历日，仍用 fmtDate。 */
+function fmtShanghaiDate(d: Date | null | undefined): string {
+  return formatReserveCustomerShanghaiDate(d);
 }
 
 function flowMoneyCell(amount: Prisma.Decimal | string, amountVisible: boolean): number | string {
@@ -674,8 +679,8 @@ export class FinanceExcelService {
               bill?.room?.roomNumber || '',
               bill ? redactFinanceBillName(actor, tenant, bill) : '',
               bill ? formatBillSourceQft(bill.sourceType, bill.counterpartyType, bill.contract?.rentType) : '手动记账',
-              fmtDate(f.transactionAt),
-              fmtDate(bill?.tradeDate || f.transactionAt),
+              fmtShanghaiDate(f.transactionAt),
+              bill?.tradeDate ? fmtDate(bill.tradeDate) : fmtShanghaiDate(f.transactionAt),
               fmtDateTime(f.createdAt),
               f.auditor?.displayName || f.cashier?.displayName || '',
               fmtDate(item?.periodStart || bill?.billPeriodStart),
@@ -774,8 +779,8 @@ export class FinanceExcelService {
           firstBill
             ? formatBillSourceQft(firstBill.sourceType, firstBill.counterpartyType, firstBill.contract?.rentType)
             : '手动记账',
-          fmtDate(f.transactionAt),
-          fmtDate(firstBill?.tradeDate || f.transactionAt),
+          fmtShanghaiDate(f.transactionAt),
+          firstBill?.tradeDate ? fmtDate(firstBill.tradeDate) : fmtShanghaiDate(f.transactionAt),
           fmtDateTime(f.createdAt),
           f.auditor?.displayName || f.cashier?.displayName || '',
           isRecv ? '收入' : '支出',
