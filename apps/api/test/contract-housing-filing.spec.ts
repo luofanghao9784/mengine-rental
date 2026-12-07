@@ -775,6 +775,47 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     }
   });
 
+  it('开启企业内待签转租批准后真签成功，但备案与流水始终为零', async () => {
+    await setFlag('BOOLEAN', 'ON');
+    const parentId = await registerContract(await createHousingWithRoom());
+    const { version } = await signContract(parentId);
+    expect(await readFilingOnSign(parentId)).toMatchObject({ filing: { status: 'PENDING_ENTRY', version: 1 }, eventCount: 0 });
+
+    await withSignAuditGates({ tenantsBefore: true, tenantsAfter: false }, async () => {
+      const created = await req('POST', `/api/v1/contracts/${parentId}/sublease`, {
+        token: adminToken,
+        body: {
+          version, subleaseDate: '2026-11-01', newTenantName: '测试-勿用 待签转租人',
+          newTenantPhone: `138${Math.floor(Math.random() * 1e8).toString().padStart(8, '0')}`,
+        },
+      });
+      expect(created.status).toBe(200);
+      const contractId: string = created.body.data.id;
+      expect(typeof contractId).toBe('string');
+      expect(contractId).not.toBe(parentId);
+      createdContractIds.push(contractId);
+      const readContract = () => db.withTenant(companyId, (tx) => tx.contractTreaty.findUniqueOrThrow({
+        where: { id: contractId }, select: { signStatus: true, contractStatus: true, contractNature: true },
+      }));
+      expect(await readContract()).toEqual({ signStatus: 'PENDING_SIGN', contractStatus: 'PENDING_BEFORE_AUDIT', contractNature: 'SUBLEASE' });
+      expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+      const approval = await db.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({
+        where: { bizEntityId: contractId, bizScene: 'TENANT_BEFORE_SIGN', auditStatus: 'PENDING' },
+        select: { id: true, version: true },
+      }));
+      const approved = await req('POST', `/api/v1/approvals/${approval.id}/decision`, {
+        token: adminToken,
+        body: { decision: 'APPROVE', comment: '测试-勿用 转租审核通过', version: approval.version },
+      });
+      expect(approved.status).toBe(200);
+      expect(await readContract()).toEqual({ signStatus: 'PENDING_SIGN', contractStatus: 'TO_BE_SIGNED', contractNature: 'SUBLEASE' });
+      expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+      await signContract(contractId);
+      expect(await readContract()).toEqual({ signStatus: 'SIGNED', contractStatus: 'ACTIVE', contractNature: 'SUBLEASE' });
+      expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+    });
+  });
+
   it('开启企业内房东合同真签成功，但备案与流水均为零，窄接口一律 404', async () => {
     await setFlag('BOOLEAN', 'ON');
     const room = await createHousingWithRoom();

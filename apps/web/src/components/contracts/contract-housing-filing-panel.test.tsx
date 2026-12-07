@@ -353,6 +353,32 @@ describe('住建备案面板', () => {
     expect(patchCalls()).toHaveLength(0);
   });
 
+  it('次页关停后废弃已有的 503 原版本重提资格，重开同版本也不重发旧载荷', async () => {
+    const cursor = '11111111-1111-4111-8111-111111111112';
+    apiRequest.mockResolvedValueOnce({ data: view({ hasMore: true, nextCursor: cursor }) });
+    apiRequest.mockRejectedValueOnce(new ApiClientError(503, 'HOUSING_FILING_RETRYABLE', '备案繁忙'));
+    apiRequest.mockResolvedValueOnce({ data: view({ enabled: false, filing: null, canModify: false, allowedActions: [] }) });
+    await render('c-revoke-retry');
+    await enterDraft();
+    await clickButton('提交');
+    expect(button('手动重新提交')?.disabled).toBe(false);
+    expect(patchCalls()).toHaveLength(1);
+
+    await clickButton('加载较早流水');
+    expect(apiRequest).toHaveBeenNthCalledWith(3, `/api/v1/contracts/c-revoke-retry/housing-filing?cursor=${cursor}`, { sessionEpoch: 1 });
+    expect(container.querySelector('[data-testid="housing-filing-panel"]')).toBeNull();
+    expect(button('手动重新提交')).toBeUndefined();
+    expect(patchCalls()).toHaveLength(1);
+
+    apiRequest.mockResolvedValueOnce({ data: view() });
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['contract-housing-filing', 'c-revoke-retry'] }); });
+    await flush();
+    expect(container.querySelector('section header span')?.textContent).toBe('待录入 · 版本 1');
+    expect(container.querySelector<HTMLSelectElement>('[aria-label="备案操作"]')?.value).toBe('');
+    expect(button('手动重新提交')).toBeUndefined();
+    expect(patchCalls()).toHaveLength(1);
+  });
+
   it('切换合同清空已选操作与错误提示，旧合同状态不串到新合同', async () => {
     apiRequest.mockResolvedValueOnce({ data: view() });
     apiRequest.mockRejectedValueOnce(new ApiClientError(409, 'VERSION_CONFLICT', '版本冲突'));

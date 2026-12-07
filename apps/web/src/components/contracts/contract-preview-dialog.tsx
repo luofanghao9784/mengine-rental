@@ -89,7 +89,9 @@ export function ContractPreviewDialog({
             </div>
           )}
         </div>
-        {extraSlot}
+        {extraSlot && (
+          <div className="max-h-[60%] shrink-0 overflow-y-auto overscroll-contain">{extraSlot}</div>
+        )}
       </div>
     </div>
   );
