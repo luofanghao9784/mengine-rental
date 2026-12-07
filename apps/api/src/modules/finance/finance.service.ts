@@ -50,6 +50,7 @@ import { getEarnestUsedAmountInTx } from '../property/earnest-deposit.helper';
 import { assertExchangeItemsMutable, exchangeConfirmation, exchangeReview, verifyConfirmedPayment } from '../contract/exchange-deposit';
 import { signedAllocationForBillItem } from './finance-allocation-display';
 import { buildCheckoutSettlementFlowRemark } from './finance-checkout-remark';
+import { financeFlowDayRange } from './finance-flow-day-range';
 import { summarizeFinanceFlows } from './finance-flow-summary';
 import {
   activeStagePayments, activeStageReversalPayments, invalidStageSettlement, stageBillWhere, stageReceiptsByFlow, stageRemarkBillsByFlow,
@@ -654,6 +655,7 @@ export class FinanceService {
     actor: FieldRedactionActor,
     range: Prisma.FinanceFlowRecordWhereInput = {},
   ) {
+    const flowDayRange = financeFlowDayRange(filters);
     const flowScopeWhere = buildFinanceFlowScopeWhere(tenant);
     const natureWhere: Prisma.FinanceFlowRecordWhereInput =
       filters.natureCode === 'REVERSAL'
@@ -675,16 +677,7 @@ export class FinanceService {
         workStoreWhere(tenant, filters.storeId),
         ...(filters.tradeDirection ? [{ tradeDirection: filters.tradeDirection as Prisma.EnumTradeDirectionFilter }] : []),
         ...(filters.paymentMethodCode ? [{ paymentMethodCode: filters.paymentMethodCode }] : []),
-        ...(filters.startDate || filters.endDate
-          ? [
-              {
-                transactionAt: {
-                  ...(filters.startDate ? { gte: new Date(`${filters.startDate}T00:00:00Z`) } : {}),
-                  ...(filters.endDate ? { lte: new Date(`${filters.endDate}T23:59:59Z`) } : {}),
-                },
-              },
-            ]
-          : []),
+        ...(flowDayRange ? [{ transactionAt: flowDayRange }] : []),
       ],
     };
     const where = { AND: [commonWhere, flowScopeWhere] };

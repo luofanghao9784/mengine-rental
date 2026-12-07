@@ -646,6 +646,25 @@ describe('财务账单行与流水行「更多」菜单对齐全房通', () => {
     ]);
   });
 
+  it('流水账列表的入账日期按上海业务日显示：上海 00:30 不写成前一天', async () => {
+    flowCatalog = [fixtureFlow({ counterpartyName: '测试-勿用-上海日付款人', transactionAt: '2026-11-29T16:30:00.000Z' })];
+    await mount('flows');
+    const row = rowByText(host, '测试-勿用-上海日付款人');
+    expect(row.textContent).toContain('2026-11-30');
+    expect(row.textContent).not.toContain('2026-11-29');
+  });
+
+  it('未出纳明细的交易时间按上海业务日显示到分钟', async () => {
+    flowCatalog = [fixtureFlow({
+      counterpartyName: '测试-勿用-上海日付款人', transactionAt: '2026-11-29T16:30:00.000Z',
+      itemDetails: [{ subjectName: '房租', level1Code: 'income', level2Code: 'rent', allocatedAmount: '100.00', remark: null }],
+    })];
+    await mount('unposted');
+    await click(buttonByText(host, '明细'));
+    expect(host.textContent).toContain('2026-11-30 00:30');
+    expect(host.textContent).not.toContain('2026-11-29 16:30');
+  });
+
   it('账单行操作只有「查看」+「更多」，更多菜单 4 项文本与顺序精确', async () => {
     billCatalog = [fixtureBill(), fixtureBill({ id: 'bill-2', billCode: 'BILL-002', counterpartyName: '测试-勿用 李四' })];
     await mount('bills');

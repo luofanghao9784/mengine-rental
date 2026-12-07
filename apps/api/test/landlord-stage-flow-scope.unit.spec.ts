@@ -239,6 +239,19 @@ describe('分期原流按可见原单查权', () => {
     expect([result.total, result.items.map(r => r.id)]).toEqual([202, [f.first.id]]);
     expect(await f.service.getFlowListSummary(f.tenant, { keyword: '已付' })).toMatchObject({ totalCount: 202, expenseTotal: '4040.00' });
   });
+  it('受限候选 SQL 用上海业务日边界：起日 00:00 含、止日次日 00:00 不含', async () => {
+    const f = setup();
+    await f.service.listFlows(f.tenant, { startDate: '2032-01-02', endDate: '2032-01-02', keyword: f.first.serialNumber });
+    expect(f.tx.$queryRaw).toHaveBeenCalled();
+    const sql = f.tx.$queryRaw.mock.calls.at(-1)![0] as Prisma.Sql;
+    expect(sql.text).toContain('f.transaction_at >=');
+    expect(sql.text).toContain('f.transaction_at <');
+    // 上海 2032-01-02 00:00 = 2032-01-01T16:00Z；次日 00:00 = 2032-01-02T16:00Z。
+    expect(sql.values).toContainEqual(new Date('2032-01-01T16:00:00.000Z'));
+    expect(sql.values).toContainEqual(new Date('2032-01-02T16:00:00.000Z'));
+    expect(sql.text).not.toContain('T00:00:00Z');
+    expect(sql.text).not.toContain('T23:59:59Z');
+  });
   it('新增授权仍受日期、支付方式和出纳状态筛选', async () => {
     const f = setup();
     for (const filters of [{ startDate: '2032-01-02' }, { endDate: '2031-12-31' }, { paymentMethodCode: 'wechat_pay' }, { cashierStatus: 'APPROVED' }]) {
