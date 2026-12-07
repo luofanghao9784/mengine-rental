@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 import dotenv from 'dotenv';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -30,7 +31,7 @@ const createdMemberIds: string[] = [];
 let seq = 0;
 
 async function req(
-  method: 'GET' | 'PATCH' | 'POST',
+  method: 'GET' | 'PATCH' | 'POST' | 'PUT',
   target: string,
   opts?: { token?: string; body?: unknown },
 ) {
@@ -44,7 +45,7 @@ async function req(
     },
     payload: opts?.body ? JSON.stringify(opts.body) : undefined,
   });
-  return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : null };
+  return { status: res.statusCode, headers: res.headers, body: res.body ? JSON.parse(res.body) : null };
 }
 
 async function setFlag(valueType: string, flagValue: string) {
@@ -374,7 +375,9 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     await setFlag('BOOLEAN', 'ON');
 
     const viewer = await mintStaff({ label: 'VIEW', authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW], visibleStoreIds: [DEMO_IDS.storePudong] });
-    expect((await req('GET', url(contractId), { token: viewer })).status).toBe(200);
+    const viewerRead = await req('GET', url(contractId), { token: viewer });
+    expect(viewerRead.status).toBe(200);
+    expect(viewerRead.body.data).toMatchObject({ canModify: false, allowedActions: [], filing: { version: 1 } });
     const viewerWrite = await req('PATCH', url(contractId), {
       token: viewer,
       body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
@@ -416,7 +419,9 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
       label: 'NOROOM', authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE],
       visibleStoreIds: [DEMO_IDS.storePudong],
     });
-    expect((await req('GET', url(contractId), { token: operator })).status).toBe(200);
+    const operatorRead = await req('GET', url(contractId), { token: operator });
+    expect(operatorRead.status).toBe(200);
+    expect(operatorRead.body.data).toMatchObject({ canModify: false, allowedActions: [], filing: { version: 1 } });
     const write = await req('PATCH', url(contractId), {
       token: operator, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
     });
@@ -424,6 +429,14 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     const stored = await db.withTenant(companyId, (tx) =>
       tx.contractHousingFiling.findUniqueOrThrow({ where: { companyId_contractId: { companyId, contractId } } }));
     expect(stored).toMatchObject({ status: 'PENDING_ENTRY', version: 1 });
+    const fullRangeRead = await req('GET', url(contractId), { token: adminToken });
+    expect(fullRangeRead.status).toBe(200);
+    expect(fullRangeRead.body.data).toMatchObject({ canModify: true, allowedActions: ['MARK_ENTERED'] });
+    const fullRangeWrite = await req('PATCH', url(contractId), {
+      token: adminToken, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    });
+    expect(fullRangeWrite.status).toBe(200);
+    expect(fullRangeWrite.body.data).toEqual({ status: 'ENTERED', version: 2 });
   });
 
   it('跨企与软删合同统一 404，不泄露版本、状态或流水', async () => {
@@ -432,8 +445,27 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     await seedFiling(contractId);
     await setFlag('BOOLEAN', 'ON');
 
-    const crossCompany = await req('GET', url(contractId), { token: adminToken.replace(/.$/, 'x') });
-    expect([401, 404].includes(crossCompany.status), `实际 ${crossCompany.status}`).toBe(true);
+    const before = await req('GET', url(contractId), { token: adminToken });
+    expect(before.status).toBe(200);
+    const beta = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: seedPassword, companyId: DEMO_IDS.companyBeta },
+    });
+    expect(beta.status).toBe(200);
+    const betaToken: string = beta.body.data.tokens.accessToken;
+    const betaProfile = await req('GET', '/api/v1/auth/me', { token: betaToken });
+    expect(betaProfile.status).toBe(200);
+    expect(betaProfile.body.data.companyId).toBe(DEMO_IDS.companyBeta);
+    const crossRead = await req('GET', url(contractId), { token: betaToken });
+    expect(crossRead.status).toBe(404);
+    const crossWrite = await req('PATCH', url(contractId), {
+      token: betaToken, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    });
+    expect(crossWrite.status).toBe(404);
+    expect(crossRead.body).not.toHaveProperty('data');
+    expect(crossWrite.body).not.toHaveProperty('data');
+    const after = await req('GET', url(contractId), { token: adminToken });
+    expect(after.status).toBe(200);
+    expect(after.body.data).toEqual(before.body.data);
 
     await db.withTenant(companyId, (tx) =>
       tx.contractTreaty.update({ where: { id: contractId }, data: { deletedAt: new Date() } }));
@@ -475,32 +507,60 @@ describe('住建备案同事务顺序（真实锁，不用测试钩子）', () =
     await migrator.$disconnect();
   });
 
-  /**
-   * 先用独立事务拿到授权依赖行锁并保持，再发 PATCH 让它停在预检后的等待里，
-   * 然后在同一持锁事务内提交撤出/转店/关开关；PATCH 越过锁后只能用新语句复验。
-   * 提交发生在 PATCH 的 500ms 锁预算内，所以得到的是业务 404 而不是 503。
-   */
+  async function witnessBlocking(blockerPid: number): Promise<number> {
+    const deadline = Date.now() + 1_000;
+    do {
+      const [row] = await migrator.$queryRaw<{ pid: number }[]>`
+        SELECT pid FROM pg_stat_activity WHERE ${blockerPid}::int = ANY(pg_blocking_pids(pid)) ORDER BY pid LIMIT 1`;
+      if (row) return row.pid;
+      await pause(5);
+    } while (Date.now() < deadline);
+    throw new Error(`未观察到等待测试连接 ${blockerPid} 释放行锁的会话`);
+  }
+
+  async function holdRow(lock: (tx: Prisma.TransactionClient) => Promise<unknown>) {
+    let release!: () => void;
+    let ready!: (pid: number) => void;
+    const finish = new Promise<void>((resolve) => { release = resolve; });
+    const locked = new Promise<number>((resolve) => { ready = resolve; });
+    const done = migrator.$transaction(async (tx) => {
+      await lock(tx);
+      const [info] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      if (!info) throw new Error('隔离数据库没有返回持锁连接 PID');
+      ready(info.pid);
+      await finish;
+    });
+    const pid = await Promise.race([locked, done.then(() => { throw new Error('持锁事务提前结束'); })]);
+    return { pid, release, done };
+  }
+
   async function commitWhilePatchWaits(input: {
     lock: (tx: Prisma.TransactionClient) => Promise<unknown>;
     mutate: (tx: Prisma.TransactionClient) => Promise<unknown>;
     patch: () => Promise<{ status: number }>;
   }) {
-    let locked!: () => void;
-    let patchStarted!: () => void;
-    const lockReady = new Promise<void>((resolve) => { locked = resolve; });
-    const started = new Promise<void>((resolve) => { patchStarted = resolve; });
+    let signal!: (pid: number) => void;
+    let finish!: (write: boolean) => void;
+    const ready = new Promise<number>((resolve) => { signal = resolve; });
+    const ordered = new Promise<boolean>((resolve) => { finish = resolve; });
     const holder = migrator.$transaction(async (tx) => {
       await input.lock(tx);
-      locked();
-      await started;
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      await input.mutate(tx);
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 20_000 });
-    await lockReady;
+      const [row] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      if (!row) throw new Error('隔离数据库没有返回持锁连接 PID');
+      signal(row.pid);
+      if (await ordered) await input.mutate(tx);
+    });
+    const pid = await Promise.race([ready, holder.then(() => { throw new Error('持锁事务提前结束'); })]);
     const pending = input.patch();
-    patchStarted();
-    await holder;
-    return pending;
+    try {
+      await witnessBlocking(pid);
+      finish(true);
+      await holder;
+      return await pending;
+    } finally {
+      finish(false);
+      await Promise.allSettled([holder, pending]);
+    }
   }
 
   async function fixture() {
@@ -512,35 +572,134 @@ describe('住建备案同事务顺序（真实锁，不用测试钩子）', () =
       label: 'ORDER', authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE],
       visibleStoreIds: [DEMO_IDS.storePudong],
     });
-    const patch = () => req('PATCH', url(contractId), {
-      token: operator, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    const memberId = createdMemberIds.at(-1);
+    const positionId = createdPositionIds.at(-1);
+    if (!memberId || !positionId) throw new Error('缺少岗位测试夹具');
+    const entered = await req('PATCH', url(contractId), {
+      token: adminToken, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
     });
+    expect(entered.status).toBe(200);
+    const read = () => req('GET', url(contractId), { token: adminToken });
+    const previous = await read();
+    expect(previous.status).toBe(200);
+    expect(previous.body.data.events).toHaveLength(1);
+    const payload = { action: 'SUBMIT_FINAL_REVIEW', expectedVersion: 2 };
+    const patch = () => req('PATCH', url(contractId), { token: operator, body: payload });
     const stored = () => db.withTenant(companyId, (tx) =>
       tx.contractHousingFiling.findUniqueOrThrow({ where: { companyId_contractId: { companyId, contractId } } }));
-    return { contractId, patch, stored, operator };
+    return { housingId, roomId, contractId, patch, stored, operator, memberId, positionId, read, previous };
   }
 
-  it('转店先提交：预检通过后的旧 PATCH 在最终复验被新门店范围拒写入', async () => {
-    const { contractId, patch, stored } = await fixture();
-    const settled = await commitWhilePatchWaits({
-      lock: (tx) => tx.$queryRaw`SELECT id FROM contract_treaties WHERE id = ${contractId}::uuid FOR UPDATE`,
-      mutate: (tx) => tx.contractTreaty.update({ where: { id: contractId }, data: { storeId: DEMO_IDS.storeXuhui } }),
-      patch,
+  it.each(['转店先', '备案先'] as const)('真实转店与备案：%s提交', async (order) => {
+    const t = await fixture();
+    const prefix = await db.withTenant(companyId, (tx) => tx.storeFront.findUniqueOrThrow({
+      where: { id: DEMO_IDS.storeXuhui }, select: { houseCodePrefix: true },
+    }));
+    await db.withTenant(companyId, (tx) => tx.storeFront.update({
+      where: { id: DEMO_IDS.storeXuhui }, data: { houseCodePrefix: 'XH' },
+    }));
+    const workScope = await req('PUT', '/api/v1/auth/work-context', { token: adminToken, body: { mode: 'COMPANY' } });
+    expect(workScope.status).toBe(200);
+    const transfer = () => req('POST', '/api/v1/housings/transfer-store', {
+      token: adminToken, body: { transferType: 1, businessType: 'WHOLE', beforeStoreId: DEMO_IDS.storePudong,
+        afterStoreId: DEMO_IDS.storeXuhui, housingIds: [t.housingId] },
     });
-    expect(settled.status).toBe(404);
-    expect(await stored()).toMatchObject({ status: 'PENDING_ENTRY', version: 1 });
+    const held = await holdRow(order === '转店先'
+      ? (tx) => tx.$queryRaw`SELECT id FROM rooms WHERE id = ${t.roomId}::uuid FOR UPDATE`
+      : (tx) => tx.$queryRaw`SELECT id FROM contract_treaties WHERE id = ${t.contractId}::uuid FOR UPDATE`);
+    let pendingTransfer: ReturnType<typeof transfer> | undefined;
+    let pendingPatch: ReturnType<typeof t.patch> | undefined;
+    try {
+      if (order === '转店先') {
+        pendingTransfer = transfer();
+        const transferPid = await witnessBlocking(held.pid);
+        pendingPatch = t.patch();
+        await witnessBlocking(transferPid);
+      } else {
+        pendingPatch = t.patch();
+        const patchPid = await witnessBlocking(held.pid);
+        pendingTransfer = transfer();
+        await witnessBlocking(patchPid);
+      }
+      held.release();
+      const [moved, written] = await Promise.all([pendingTransfer, pendingPatch]);
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+      const target = await req('PUT', '/api/v1/auth/work-context', {
+        token: adminToken, body: { mode: 'STORE', storeId: DEMO_IDS.storeXuhui },
+      });
+      expect(target.status).toBe(200);
+      const after = await t.read();
+      expect(after.status).toBe(200);
+      if (order === '转店先') {
+        expect(written.status).toBe(404);
+        expect(written.body).not.toHaveProperty('data');
+        expect(after.body.data).toEqual(t.previous.body.data);
+      } else {
+        expect(written.status).toBe(200);
+        expect(written.body.data).toEqual({ status: 'FINAL_REVIEW', version: 3 });
+        expect(after.body.data.filing).toMatchObject({ status: 'FINAL_REVIEW', version: 3 });
+        expect(after.body.data.events).toHaveLength(2);
+        expect(after.body.data.events[1]).toEqual(t.previous.body.data.events[0]);
+        expect(after.body.data.events[0]).toMatchObject({ fromStatus: 'ENTERED', toStatus: 'FINAL_REVIEW' });
+      }
+      expect((await t.patch()).status).toBe(404);
+    } finally {
+      held.release();
+      await Promise.allSettled([held.done, pendingTransfer, pendingPatch]);
+      await req('PUT', '/api/v1/auth/work-context', { token: adminToken, body: { mode: 'COMPANY' } });
+      await db.withTenant(companyId, (tx) => tx.storeFront.update({ where: { id: DEMO_IDS.storeXuhui }, data: prefix }));
+    }
+  });
+
+  it.each([false, true])('HTTP 锁超预算后保持原记录；原版本重提（撤权=%s）', async (revoke) => {
+    const t = await fixture();
+    const held = await holdRow((tx) => tx.$queryRaw`SELECT id FROM contract_treaties WHERE id = ${t.contractId}::uuid FOR UPDATE`);
+    try {
+      const started = Date.now();
+      const pending = t.patch();
+      await witnessBlocking(held.pid);
+      const busy = await pending;
+      expect(Date.now() - started).toBeLessThan(2_500);
+      expect(busy.status).toBe(503);
+      expect(busy.body.error.code).toBe('HOUSING_FILING_RETRYABLE');
+      expect(busy.body.error.message).toBe('备案繁忙，本次未保存，请稍后手动重新提交');
+      expect(busy.body).not.toHaveProperty('data');
+      expect(busy.headers['retry-after']).toBeUndefined();
+      expect((await t.read()).body.data).toEqual(t.previous.body.data);
+    } finally {
+      held.release();
+      await held.done;
+    }
+    if (revoke) {
+      await db.withTenant(companyId, (tx) => tx.positionPermission.deleteMany({
+        where: { positionId: t.positionId, authCode: AUTH_CODES.CONTRACT_TREATY_CREATE },
+      }));
+    }
+    const explicit = await t.patch();
+    const after = await t.read();
+    expect(after.status).toBe(200);
+    if (revoke) {
+      expect(explicit.status).toBe(403);
+      expect(explicit.body).not.toHaveProperty('data');
+      expect(after.body.data).toEqual(t.previous.body.data);
+    } else {
+      expect(explicit.status).toBe(200);
+      expect(explicit.body.data).toEqual({ status: 'FINAL_REVIEW', version: 3 });
+      expect(after.body.data.filing).toMatchObject({ status: 'FINAL_REVIEW', version: 3 });
+      expect(after.body.data.events).toHaveLength(2);
+      expect(after.body.data.events[1]).toEqual(t.previous.body.data.events[0]);
+    }
   });
 
   it('成员调组撤出先提交：旧 PATCH 复验读新身份后拒写入', async () => {
-    const { patch, stored } = await fixture();
-    const memberId = createdMemberIds[createdMemberIds.length - 1];
+    const { patch, stored, memberId } = await fixture();
     const settled = await commitWhilePatchWaits({
       lock: (tx) => tx.$queryRaw`SELECT id FROM company_members WHERE id = ${memberId}::uuid FOR UPDATE`,
       mutate: (tx) => tx.companyMember.update({ where: { id: memberId }, data: { storeId: DEMO_IDS.storeXuhui } }),
       patch,
     });
     expect(settled.status).toBe(404);
-    expect(await stored()).toMatchObject({ status: 'PENDING_ENTRY', version: 1 });
+    expect(await stored()).toMatchObject({ status: 'ENTERED', version: 2 });
   });
 
   it('开关关闭先提交：旧 PATCH 复验读关后拒写入，备案原样保留', async () => {
@@ -553,6 +712,6 @@ describe('住建备案同事务顺序（真实锁，不用测试钩子）', () =
       patch,
     });
     expect(settled.status).toBe(404);
-    expect(await stored()).toMatchObject({ status: 'PENDING_ENTRY', version: 1 });
+    expect(await stored()).toMatchObject({ status: 'ENTERED', version: 2 });
   });
 });
