@@ -10,6 +10,7 @@ import { MwConfirmDialog } from '@/components/mw-confirm-dialog';
 import { MwSelect } from '@/components/mw-select';
 import { QftPagination } from '@/components/qft-pagination';
 import { apiDownloadFile, apiRequest } from '@/lib/api';
+import { ContractHousingFilingPanel } from './contract-housing-filing-panel';
 import { ContractRowActions } from './contract-row-actions';
 import { ContractPreviewDialog } from './contract-preview-dialog';
 import { ContractStatusHelpDialog } from './contract-status-help-dialog';
@@ -163,6 +164,7 @@ export function TenantContractList({
   canCheckout,
   canRenew,
   canEdit,
+  canView = false,
   onRegister,
   onSign,
   onCheckout,
@@ -177,6 +179,8 @@ export function TenantContractList({
   canCheckout: boolean;
   canRenew: boolean;
   canEdit: boolean;
+  /** 查看码：必须显式传入 true 才挂备案面板，避免无权或未知调用方触发窄读接口。 */
+  canView?: boolean;
   onRegister: () => void;
   onSign: (row: TenantContractRow) => void;
   onCheckout: (row: TenantContractRow) => void;
@@ -467,6 +471,11 @@ export function TenantContractList({
           fileUrl={previewRow.previewUrl}
           contractNo={previewRow.contractNo}
           onClose={() => setPreviewRow(null)}
+          extraSlot={
+            canView ? (
+              <ContractHousingFilingPanel key={previewRow.id} contractId={previewRow.id} canEdit={canEdit} />
+            ) : null
+          }
         />
       )}
       <ContractUploadDialog

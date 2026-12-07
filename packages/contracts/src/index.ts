@@ -6,6 +6,7 @@ export * from './rbac-catalog';
 export * from './schemas';
 export * from './schemas-arrears';
 export * from './schemas-patrol-plan';
+export * from './schemas-contract-housing-filing';
 export * from './schemas-reserve-housing';
 export * from './schemas-reserve-customer';
 export * from './reserve-customer-display';

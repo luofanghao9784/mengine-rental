@@ -393,6 +393,7 @@ function ContractsContent() {
                 canCheckout={hasPermission(AUTH_CODES.CONTRACT_TREATY_CHECKOUT)}
                 canRenew={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
                 canEdit={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
+                canView={hasPermission(AUTH_CODES.CONTRACT_TREATY_VIEW)}
                 onRegister={() => {
                   setModalError(null);
                   setTenantModalState({ open: true, mode: 'create' });
