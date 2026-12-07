@@ -657,6 +657,8 @@ model StoreFront {
   goodsWorkOrders         GoodsWorkOrder[]
   incomeExpenditurePlans  IncomeExpenditurePlan[]
 
+  contractHandovers ContractHandover[]
+
   @@unique([companyId, storeCode])
   @@index([companyId, cityId])
   @@map("store_fronts")
@@ -1205,6 +1207,8 @@ model Room {
   goodsWorkOrders          GoodsWorkOrder[]          @relation("GoodsOrderRoom")
   targetGoodsWorkOrders    GoodsWorkOrder[]          @relation("GoodsOrderTargetRoom")
 
+  contractHandovers ContractHandover[]
+
   @@index([companyId, storeId, businessType, leaseState])
   @@index([companyId, housingId])
   @@index([companyId, houseCode])
@@ -1229,6 +1233,8 @@ model RoomDeliveryAsset {
 
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   room    Room    @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  handoverItems ContractHandoverItem[]
 
   @@index([companyId, roomId])
   @@map("room_delivery_assets")
@@ -1583,6 +1589,9 @@ model ContractTreaty {
   checkoutSubleaseRequests CheckoutSubleaseRequest[]
   housingFiling            ContractHousingFiling?
 
+  handovers ContractHandover[]
+  checkoutDamageItems ContractCheckoutDamageItem[]
+
   @@unique([companyId, contractNo])
   @@unique([companyId, id])
   @@index([companyId, rentType, contractStatus])
@@ -1702,6 +1711,8 @@ model FeeSubject {
   children  FeeSubject[]      @relation("FeeSubjectTree")
   billItems FinanceBillItem[]
 
+  checkoutDamageItems ContractCheckoutDamageItem[]
+
   @@unique([companyId, groupCode, subjectCode])
   @@index([companyId, level, groupCode])
   @@map("fee_subjects")
@@ -1800,6 +1811,8 @@ model FinanceBill {
   collectionRecords FinanceCollectionRecord[]
   depositRecord     RoomDepositRecord?
 
+  checkoutDamageItems ContractCheckoutDamageItem[]
+
   @@unique([companyId, billCode])
   @@index([companyId, billStatus, tradeDirection, tradeDate])
   @@index([companyId, contractId])
@@ -1861,6 +1874,8 @@ model FinanceBillItem {
   currentRefundContract ContractTreaty?   @relation(fields: [companyId, currentRefundContractId], references: [companyId, id], onDelete: Restrict, onUpdate: Restrict)
   feeSubject      FeeSubject              @relation(fields: [feeSubjectId], references: [id])
   flowAllocations FinanceFlowAllocation[]
+
+  checkoutDamageItems ContractCheckoutDamageItem[]
 
   @@unique([companyId, billItemCode])
   @@index([companyId, billId])
@@ -2144,6 +2159,8 @@ model SmartDevice {
   butler        CompanyMember?     @relation("DeviceButler", fields: [butlerMemberId], references: [id])
   passwordAuths LockPasswordAuth[]
   meterRecords  IotMeterRecord[]
+
+  handoverReadings ContractHandoverMeterReading[]
 
   @@unique([companyId, brandNo, deviceSerialNo])
   @@index([companyId, deviceType, roomId])
@@ -3547,4 +3564,114 @@ model IncomeExpenditurePlanPeriod {
   @@index([companyId, planId], map: "income_expenditure_plan_periods_company_plan_idx")
   @@index([companyId, dueDate], map: "income_expenditure_plan_periods_company_due_idx")
   @@map("income_expenditure_plan_periods")
+}
+
+model ContractHandover {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId           String    @map("company_id") @db.Uuid
+  contractId          String    @unique @map("contract_id") @db.Uuid
+  roomId              String    @map("room_id") @db.Uuid
+  storeId             String    @map("store_id") @db.Uuid
+  status              String    @db.VarChar(16)
+  templateCode        String    @map("template_code") @db.VarChar(32)
+  handoverAt          DateTime? @map("handover_at") @db.Timestamptz(6)
+  lockState           String    @default("PENDING") @map("lock_state") @db.VarChar(16)
+  lockDeviceCount     Int       @default(0) @map("lock_device_count")
+  tenantConfirmName   String?   @map("tenant_confirm_name") @db.VarChar(80)
+  tenantConfirmAt     DateTime? @map("tenant_confirm_at") @db.Timestamptz(6)
+  operatorMemberId    String?   @map("operator_member_id") @db.Uuid
+  completedByMemberId String?   @map("completed_by_member_id") @db.Uuid
+  completedAt         DateTime? @map("completed_at") @db.Timestamptz(6)
+  reopenCount         Int       @default(0) @map("reopen_count")
+  remark              String?   @db.VarChar(255)
+  version             Int       @default(1)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  contract ContractTreaty               @relation(fields: [companyId, contractId], references: [companyId, id], onDelete: Restrict, onUpdate: Restrict, map: "handovers_contract_fkey")
+  room     Room                         @relation(fields: [roomId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  store    StoreFront                   @relation(fields: [storeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  items    ContractHandoverItem[]
+  readings ContractHandoverMeterReading[]
+
+  @@unique([companyId, id])
+  @@index([companyId, roomId], map: "contract_handovers_company_room_idx")
+  @@index([companyId, status], map: "contract_handovers_company_status_idx")
+  @@map("contract_handovers")
+}
+
+model ContractHandoverItem {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId         String    @map("company_id") @db.Uuid
+  handoverId        String    @map("handover_id") @db.Uuid
+  sourceKind        String    @map("source_kind") @db.VarChar(16)
+  sourceAssetId     String?   @map("source_asset_id") @db.Uuid
+  sourceKey         String    @map("source_key") @db.VarChar(120)
+  itemCode          String    @map("item_code") @db.VarChar(64)
+  itemName          String    @map("item_name") @db.VarChar(120)
+  sortOrder         Int       @map("sort_order")
+  expectedQuantity  Int       @map("expected_quantity")
+  confirmedQuantity Int?      @map("confirmed_quantity")
+  condition         String    @default("PENDING") @db.VarChar(16)
+  unitValue         Decimal?  @map("unit_value") @db.Decimal(14, 2)
+  remark            String?   @db.VarChar(255)
+  confirmedAt       DateTime? @map("confirmed_at") @db.Timestamptz(6)
+
+  handover    ContractHandover             @relation(fields: [companyId, handoverId], references: [companyId, id], onDelete: Cascade, onUpdate: Restrict, map: "handover_items_handover_fkey")
+  sourceAsset RoomDeliveryAsset?           @relation(fields: [sourceAssetId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  damageItems ContractCheckoutDamageItem[]
+
+  @@unique([handoverId, sourceKey])
+  @@unique([companyId, handoverId, id], map: "contract_handover_items_company_id_handover_id_id_key")
+  @@index([companyId, handoverId, sortOrder], map: "contract_handover_items_company_order_idx")
+  @@map("contract_handover_items")
+}
+
+model ContractHandoverMeterReading {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId  String   @map("company_id") @db.Uuid
+  handoverId String   @map("handover_id") @db.Uuid
+  deviceId   String   @map("device_id") @db.Uuid
+  reading    Decimal  @db.Decimal(14, 4)
+  source     String   @db.VarChar(16)
+  readAt     DateTime @map("read_at") @db.Timestamptz(6)
+
+  handover ContractHandover @relation(fields: [companyId, handoverId], references: [companyId, id], onDelete: Cascade, onUpdate: Restrict, map: "handover_meter_handover_fkey")
+  device   SmartDevice      @relation(fields: [deviceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([handoverId, deviceId])
+  @@index([companyId, handoverId], map: "contract_handover_meter_readings_company_handover_idx")
+  @@map("contract_handover_meter_readings")
+}
+
+model ContractCheckoutDamageItem {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId         String    @map("company_id") @db.Uuid
+  contractId        String    @map("contract_id") @db.Uuid
+  handoverId        String    @map("handover_id") @db.Uuid
+  handoverItemId    String    @map("handover_item_id") @db.Uuid
+  handoverVersion   Int       @map("handover_version")
+  quantity          Int
+  amount            Decimal   @db.Decimal(14, 2)
+  reason            String?   @db.VarChar(255)
+  unitValueSnapshot Decimal?  @map("unit_value_snapshot") @db.Decimal(14, 2)
+  feeSubjectId      String    @map("fee_subject_id") @db.Uuid
+  level1Code        String    @map("level1_code") @db.VarChar(32)
+  level2Code        String    @map("level2_code") @db.VarChar(64)
+  status            String    @db.VarChar(16)
+  settlementBillId  String?   @map("settlement_bill_id") @db.Uuid
+  financeBillItemId String?   @map("finance_bill_item_id") @db.Uuid
+  checkoutDate      DateTime? @map("checkout_date") @db.Date
+  createdByMemberId String?   @map("created_by_member_id") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  settledAt         DateTime? @map("settled_at") @db.Timestamptz(6)
+
+  contract      ContractTreaty       @relation(fields: [companyId, contractId], references: [companyId, id], onDelete: Restrict, onUpdate: Restrict, map: "handover_damage_contract_fkey")
+  handoverItem  ContractHandoverItem @relation(fields: [companyId, handoverId, handoverItemId], references: [companyId, handoverId, id], onDelete: Restrict, onUpdate: Restrict, map: "handover_damage_item_fkey")
+  feeSubject    FeeSubject           @relation(fields: [feeSubjectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  settlementBill FinanceBill?        @relation(fields: [settlementBillId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  financeBillItem FinanceBillItem?   @relation(fields: [financeBillItemId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  @@index([companyId, contractId, status], map: "contract_checkout_damage_items_company_contract_status_idx")
+  @@map("contract_checkout_damage_items")
 }
