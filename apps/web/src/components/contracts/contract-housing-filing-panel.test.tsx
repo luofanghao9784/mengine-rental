@@ -69,15 +69,37 @@ async function type(el: HTMLInputElement, value: string) {
   });
 }
 
-async function render(contractId: string, canEdit = true) {
+async function render(contractId: string, canEdit = true, authorizationKey = '测试-勿用 门店甲') {
   await act(async () => {
     root.render(
       <QueryClientProvider client={queryClient}>
-        <ContractHousingFilingPanel contractId={contractId} canEdit={canEdit} />
+        <ContractHousingFilingPanel contractId={contractId} canEdit={canEdit} authorizationKey={authorizationKey} sessionEpoch={1} />
       </QueryClientProvider>,
     );
   });
   await flush();
+}
+
+function button(label: string) {
+  return Array.from(container.querySelectorAll('button')).find((candidate) => candidate.textContent === label);
+}
+
+async function clickButton(label: string) {
+  await act(async () => button(label)?.click());
+  await flush();
+}
+
+function patchCalls() {
+  return apiRequest.mock.calls.filter(([, options]) => options?.method === 'PATCH');
+}
+
+async function enterDraft() {
+  const select = container.querySelector<HTMLSelectElement>('[aria-label="备案操作"]');
+  if (!select) throw new Error('缺少备案操作控件');
+  await choose(select, 'MARK_ENTERED');
+  const date = container.querySelector<HTMLInputElement>('[aria-label="受理日"]');
+  if (!date) throw new Error('缺少受理日控件');
+  await type(date, '2026-12-01');
 }
 
 beforeEach(() => {
@@ -146,6 +168,7 @@ describe('住建备案面板', () => {
 
     expect(apiRequest).toHaveBeenCalledWith('/api/v1/contracts/c-4/housing-filing', {
       method: 'PATCH',
+      sessionEpoch: 1,
       body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
     });
     expect(container.textContent).toMatch(/版本 2/);
@@ -154,7 +177,6 @@ describe('住建备案面板', () => {
   it('503 固定提示后只在用户点手动重新提交时用原版本重发，不自动重试', async () => {
     apiRequest.mockResolvedValueOnce({ data: view() });
     apiRequest.mockRejectedValueOnce(new ApiClientError(503, 'HOUSING_FILING_RETRYABLE', '备案繁忙'));
-    apiRequest.mockResolvedValueOnce({ data: view() });
     apiRequest.mockResolvedValueOnce({ data: { status: 'ENTERED', version: 2 } });
     apiRequest.mockResolvedValueOnce({ data: view({ filing: { ...enabledView.filing!, status: 'ENTERED', version: 2 } }) });
     await render('c-5');
@@ -178,39 +200,97 @@ describe('住建备案面板', () => {
     await flush();
     const afterRetry = apiRequest.mock.calls.filter(([, opts]) => (opts as { method?: string })?.method === 'PATCH');
     expect(afterRetry).toHaveLength(2);
-    expect(afterRetry[1]?.[1]).toEqual({ method: 'PATCH', body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' } });
+    expect(afterRetry[1]?.[1]).toEqual({ method: 'PATCH', sessionEpoch: 1, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' } });
+    expect(container.querySelector('section header span')?.textContent).toBe('已录入 · 版本 2');
   });
 
-  it('409 显示版本已变化并可刷新；未知失败只提示核对后刷新，不提供重发', async () => {
+  it.each([
+    [409, 'VERSION_CONFLICT', '备案版本已变化，请刷新后确认', '刷新'],
+    [500, 'INTERNAL_ERROR', '本次提交结果未知，请核对后再刷新，不要直接重发', '核对后刷新'],
+    [500, 'HOUSING_FILING_RETRYABLE', '本次提交结果未知，请核对后再刷新，不要直接重发', '核对后刷新'],
+  ] as const)('拒绝沿用旧草稿（HTTP %i / %s），刷新后须重新填写', async (status, code, message, refreshLabel) => {
     apiRequest.mockResolvedValueOnce({ data: view() });
-    apiRequest.mockRejectedValueOnce(new ApiClientError(409, 'VERSION_CONFLICT', '版本冲突'));
-    apiRequest.mockResolvedValueOnce({ data: view() });
+    apiRequest.mockRejectedValueOnce(new ApiClientError(status, code, message));
+    apiRequest.mockResolvedValue({ data: view({ filing: { ...enabledView.filing!, version: 2 } }) });
     await render('c-6');
-    const select = container.querySelector('select[aria-label="备案操作"]') as HTMLSelectElement;
-    await choose(select, 'MARK_ENTERED');
-    const date = container.querySelector('input[aria-label="受理日"]') as HTMLInputElement;
-    await type(date, '2026-12-01');
-    await act(async () => {
-      (Array.from(container.querySelectorAll('button')).find((btn) => btn.textContent === '提交') as HTMLButtonElement).click();
-    });
-    await flush();
-    expect(container.textContent).toMatch(/备案版本已变化，请刷新后确认/);
-    expect(Array.from(container.querySelectorAll('button')).some((btn) => btn.textContent === '手动重新提交')).toBe(false);
+    await enterDraft();
+    await clickButton('提交');
 
-    apiRequest.mockImplementation(async (_path: string, opts?: { method?: string }) => {
-      if (opts?.method === 'PATCH') throw new ApiClientError(500, 'INTERNAL_ERROR', 'boom');
-      return { data: view() };
-    });
-    await act(async () => {
-      (Array.from(container.querySelectorAll('button')).find((btn) => btn.textContent === '刷新') as HTMLButtonElement).click();
-    });
+    expect(container.querySelector('[role="alert"] p')?.textContent).toBe(message);
+    expect(button('手动重新提交')).toBeUndefined();
+    await clickButton('提交');
+    expect(patchCalls()).toHaveLength(1);
+
+    await clickButton(refreshLabel);
+    expect(container.querySelector('section header span')?.textContent).toBe('待录入 · 版本 2');
+    expect(container.querySelector<HTMLSelectElement>('[aria-label="备案操作"]')?.value).toBe('');
+    await clickButton('提交');
+    expect(patchCalls()).toHaveLength(1);
+    await enterDraft();
+    await clickButton('提交');
+    expect(patchCalls()).toHaveLength(2);
+    expect(patchCalls()[1]?.[1]?.body).toEqual({ action: 'MARK_ENTERED', expectedVersion: 2, acceptedOn: '2026-12-01' });
+  });
+
+  it('失去编辑权后不能重提此前的固定 503', async () => {
+    apiRequest.mockResolvedValueOnce({ data: view() });
+    apiRequest.mockRejectedValueOnce(new ApiClientError(503, 'HOUSING_FILING_RETRYABLE', '备案繁忙'));
+    apiRequest.mockResolvedValue({ data: view() });
+    await render('c-revoked');
+    await enterDraft();
+    await clickButton('提交');
+    expect(button('手动重新提交')?.disabled).toBe(false);
+    await render('c-revoked', false);
+    await clickButton('手动重新提交');
+    expect(button('手动重新提交')).toBeUndefined();
+    expect(patchCalls()).toHaveLength(1);
+  });
+
+  it('同合同切工作范围后独立读新视图，旧提交的晚到错误不能创建重提入口', async () => {
+    let rejectOld: (error: Error) => void = () => { throw new Error('旧请求尚未启动'); };
+    apiRequest.mockResolvedValueOnce({ data: view() });
+    apiRequest.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }));
+    apiRequest.mockResolvedValueOnce({ data: view({ filing: { ...enabledView.filing!, version: 3 } }) });
+    await render('c-same');
+    await enterDraft();
+    await clickButton('提交');
+    expect(patchCalls()).toHaveLength(1);
+
+    await render('c-same', true, '测试-勿用 门店乙');
+    expect(container.querySelector('section header span')?.textContent).toBe('待录入 · 版本 3');
+    expect(container.querySelector<HTMLSelectElement>('[aria-label="备案操作"]')?.value).toBe('');
+    await act(async () => rejectOld(new ApiClientError(503, 'HOUSING_FILING_RETRYABLE', '备案繁忙')));
     await flush();
-    await act(async () => {
-      (Array.from(container.querySelectorAll('button')).find((btn) => btn.textContent === '提交') as HTMLButtonElement).click();
-    });
+    await clickButton('手动重新提交');
+    expect(button('手动重新提交')).toBeUndefined();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(patchCalls()).toHaveLength(1);
+    expect(apiRequest.mock.calls).toHaveLength(3);
+  });
+
+  it('同合同切岗后丢弃上一上下文晚到的读取，不回显上一岗位版本', async () => {
+    let resolveOld: (response: { data: HousingFilingView }) => void = () => { throw new Error('旧查询尚未启动'); };
+    apiRequest.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+    apiRequest.mockResolvedValueOnce({ data: view({ filing: { ...enabledView.filing!, version: 3 } }) });
+    await render('c-same-read');
+    await render('c-same-read', true, '测试-勿用 岗位乙');
+    await act(async () => resolveOld({ data: view({ filing: { ...enabledView.filing!, version: 9 } }) }));
     await flush();
-    expect(container.textContent).toMatch(/本次提交结果未知，请核对后再刷新，不要直接重发/);
-    expect(Array.from(container.querySelectorAll('button')).some((btn) => btn.textContent === '手动重新提交')).toBe(false);
+    expect(container.querySelector('section header span')?.textContent).toBe('待录入 · 版本 3');
+    expect(apiRequest.mock.calls).toHaveLength(2);
+    expect(patchCalls()).toHaveLength(0);
+  });
+
+  it('服务端拒绝访问后立即移除之前已读的备案信息且不再提交', async () => {
+    apiRequest.mockResolvedValueOnce({ data: view() });
+    apiRequest.mockRejectedValueOnce(new ApiClientError(403, 'FORBIDDEN', '无权限'));
+    await render('c-denied');
+    await enterDraft();
+    await clickButton('提交');
+    expect(container.querySelector('[data-testid="housing-filing-panel"]')).toBeNull();
+    expect(button('手动重新提交')).toBeUndefined();
+    expect(container.querySelector('[role="alert"] p')?.textContent).toBe('备案信息不可访问，请确认权限后刷新');
+    expect(patchCalls()).toHaveLength(1);
   });
 
   it('切换合同清空已选操作与错误提示，旧合同状态不串到新合同', async () => {

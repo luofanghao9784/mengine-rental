@@ -106,7 +106,7 @@ function addOneYear(dateStr: string): string {
 }
 
 function ContractsContent() {
-  const { profile, hasPermission } = useAuth();
+  const { profile, hasPermission, sessionEpoch, switchingCompany } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
@@ -394,6 +394,14 @@ function ContractsContent() {
                 canRenew={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
                 canEdit={hasPermission(AUTH_CODES.CONTRACT_TREATY_CREATE)}
                 canView={hasPermission(AUTH_CODES.CONTRACT_TREATY_VIEW)}
+                housingFilingContext={profile && !switchingCompany ? {
+                  sessionEpoch,
+                  authorizationKey: JSON.stringify([
+                    profile.companyId, profile.memberId, profile.positionId, profile.groupId, profile.storeId,
+                    profile.isSuperManager, profile.dataRange, profile.workContext,
+                    profile.visibleRangePolicy, [...profile.authCodes].sort(),
+                  ]),
+                } : undefined}
                 onRegister={() => {
                   setModalError(null);
                   setTenantModalState({ open: true, mode: 'create' });

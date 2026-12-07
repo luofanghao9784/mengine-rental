@@ -165,6 +165,7 @@ export function TenantContractList({
   canRenew,
   canEdit,
   canView = false,
+  housingFilingContext,
   onRegister,
   onSign,
   onCheckout,
@@ -181,6 +182,7 @@ export function TenantContractList({
   canEdit: boolean;
   /** 查看码：必须显式传入 true 才挂备案面板，避免无权或未知调用方触发窄读接口。 */
   canView?: boolean;
+  housingFilingContext?: { sessionEpoch: number; authorizationKey: string };
   onRegister: () => void;
   onSign: (row: TenantContractRow) => void;
   onCheckout: (row: TenantContractRow) => void;
@@ -472,8 +474,8 @@ export function TenantContractList({
           contractNo={previewRow.contractNo}
           onClose={() => setPreviewRow(null)}
           extraSlot={
-            canView ? (
-              <ContractHousingFilingPanel key={previewRow.id} contractId={previewRow.id} canEdit={canEdit} />
+            canView && housingFilingContext ? (
+              <ContractHousingFilingPanel contractId={previewRow.id} canEdit={canEdit} {...housingFilingContext} />
             ) : null
           }
         />

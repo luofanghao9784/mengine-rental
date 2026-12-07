@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useId, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   HousingFilingAction,
@@ -37,6 +37,7 @@ const CONFLICT_MESSAGE = '备案版本已变化，请刷新后确认';
 type Failure =
   | { kind: 'retryable'; payload: HousingFilingPatch }
   | { kind: 'conflict' }
+  | { kind: 'denied' }
   | { kind: 'unknown' };
 
 /**
@@ -44,86 +45,106 @@ type Failure =
  * 关闭或无权时后端即不返回备案数据；写控件只在有编辑码且后端给出 `canModify` 与合法动作时出现。
  * 不做自动重试：固定 503 只能用户显式用原版本重提，未知结果先刷新核对。
  */
-export function ContractHousingFilingPanel({
-  contractId,
-  canEdit,
-}: {
+interface PanelProps {
   contractId: string;
   canEdit: boolean;
-}) {
+  authorizationKey: string;
+  sessionEpoch: number;
+}
+
+export function ContractHousingFilingPanel(props: PanelProps) {
+  return <ScopedHousingFilingPanel key={JSON.stringify([props.contractId, props.authorizationKey, props.sessionEpoch, props.canEdit])} {...props} />;
+}
+
+function ScopedHousingFilingPanel({ contractId, canEdit, sessionEpoch }: PanelProps) {
+  const instance = useId();
   const queryClient = useQueryClient();
-  const queryKey = useMemo(() => ['contract-housing-filing', contractId] as const, [contractId]);
+  const queryKey = ['contract-housing-filing', contractId, instance] as const;
+  const endpoint = `/api/v1/contracts/${contractId}/housing-filing`;
   const [action, setAction] = useState<HousingFilingAction | ''>('');
+  const [draftVersion, setDraftVersion] = useState<number | null>(null);
   const [acceptedOn, setAcceptedOn] = useState('');
   const [finalReviewedOn, setFinalReviewedOn] = useState('');
   const [reason, setReason] = useState('');
   const [failure, setFailure] = useState<Failure | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const activeContract = useRef(contractId);
+  const active = useRef(false);
+  const submitting = useRef(false);
 
-  const view = useQuery({
+  // 回到同一份合同也不复用上一个授权上下文的草稿、查询或回调。
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  const view = useQuery<HousingFilingView | null>({
     queryKey,
-    queryFn: async () => (await apiRequest<HousingFilingView>(`/api/v1/contracts/${contractId}/housing-filing`)).data,
+    queryFn: async () => (await apiRequest<HousingFilingView>(endpoint, { sessionEpoch })).data,
     enabled: Boolean(contractId),
+    gcTime: 0,
+    retry: false,
   });
 
-  // 换合同立即清空表单与失败状态，晚到响应不得污染新合同。
-  useEffect(() => {
-    activeContract.current = contractId;
+  const clearDraft = () => {
     setAction('');
+    setDraftVersion(null);
     setAcceptedOn('');
     setFinalReviewedOn('');
     setReason('');
-    setFailure(null);
-    setNotice(null);
-  }, [contractId]);
+  };
 
   const refresh = async () => {
+    if (!active.current || view.isFetching) return;
+    const result = await view.refetch();
+    if (!active.current || !result.isSuccess) return;
+    clearDraft();
     setFailure(null);
-    await queryClient.invalidateQueries({ queryKey });
+    setNotice(null);
   };
 
   const submit = useMutation({
+    retry: false,
     mutationFn: async (payload: HousingFilingPatch) =>
-      (
-        await apiRequest<HousingFilingPatchResponse>(`/api/v1/contracts/${contractId}/housing-filing`, {
-          method: 'PATCH',
-          body: payload,
-        })
-      ).data,
-    onSuccess: async (_result, payload) => {
-      if (activeContract.current !== contractId) return;
+      (await apiRequest<HousingFilingPatchResponse>(endpoint, { method: 'PATCH', body: payload, sessionEpoch })).data,
+    onSuccess: async () => {
+      if (!active.current) return;
+      clearDraft();
       setFailure(null);
       setNotice(null);
-      setAction('');
-      setAcceptedOn('');
-      setFinalReviewedOn('');
-      setReason('');
-      await queryClient.invalidateQueries({ queryKey });
-      void payload;
+      await queryClient.invalidateQueries({ queryKey, exact: true });
     },
-    onError: async (error, payload) => {
-      if (activeContract.current !== contractId) return;
-      if (error instanceof ApiClientError && error.code === 'HOUSING_FILING_RETRYABLE') {
+    onError: (error, payload) => {
+      if (!active.current) return;
+      clearDraft();
+      setNotice(null);
+      if (error instanceof ApiClientError && error.status === 503 && error.code === 'HOUSING_FILING_RETRYABLE') {
         setFailure({ kind: 'retryable', payload });
-        return;
-      }
-      if (error instanceof ApiClientError && error.code === 'VERSION_CONFLICT') {
+      } else if (error instanceof ApiClientError && [401, 403, 404].includes(error.status)) {
+        queryClient.setQueryData(queryKey, null);
+        setFailure({ kind: 'denied' });
+      } else if (error instanceof ApiClientError && error.status === 409 && error.code === 'VERSION_CONFLICT') {
         setFailure({ kind: 'conflict' });
       } else {
         setFailure({ kind: 'unknown' });
       }
-      setNotice(null);
-      await queryClient.invalidateQueries({ queryKey });
     },
+    onSettled: () => { submitting.current = false; },
   });
 
   const filing = view.data?.filing ?? null;
   const allowed = view.data?.allowedActions ?? [];
-  const writable = canEdit && Boolean(view.data?.canModify) && allowed.length > 0;
+  const writable = canEdit && !view.isError && view.data?.enabled === true && view.data.canModify && allowed.length > 0;
+  const retryPayload = failure?.kind === 'retryable' && writable && filing?.version === failure.payload.expectedVersion &&
+    allowed.includes(failure.payload.action) ? failure.payload : null;
+  const send = (payload: HousingFilingPatch) => {
+    if (!active.current || !writable || view.isFetching || submit.isPending || submitting.current ||
+      filing?.version !== payload.expectedVersion || !allowed.includes(payload.action)) return;
+    submitting.current = true;
+    submit.mutate(payload);
+  };
 
   const buildPayload = (): HousingFilingPatch | null => {
-    if (!filing || !action) return null;
+    if (!filing || !action || draftVersion !== filing.version || !allowed.includes(action)) return null;
     const expectedVersion = filing.version;
     if (ACTION_NEEDS_ACCEPTED_ON.includes(action)) {
       if (!acceptedOn) return null;
@@ -142,23 +163,27 @@ export function ContractHousingFilingPanel({
   };
 
   const onSubmit = () => {
+    if (failure) return;
     const payload = buildPayload();
     if (!payload) {
       setNotice('请先选择操作并填写必填的备案时间');
       return;
     }
     setNotice(null);
-    submit.mutate(payload);
+    send(payload);
   };
 
   if (view.isLoading) {
     return <p className="px-3 py-2 text-[12px] text-[#8b8fa3]">备案加载中</p>;
   }
-  if (view.isError) {
+  if (view.isError || failure?.kind === 'denied') {
     return (
-      <p role="alert" className="px-3 py-2 text-[12px] text-[#b42318]">
-        备案信息读取失败，请确认权限后重试
-      </p>
+      <div role="alert" className="space-y-1 px-3 py-2 text-[12px] text-[#b42318]">
+        <p>备案信息不可访问，请确认权限后刷新</p>
+        <button type="button" onClick={() => void refresh()} disabled={view.isFetching} className="mw-btn-secondary px-2 py-1 text-[11.5px]">
+          刷新
+        </button>
+      </div>
     );
   }
   if (!view.data?.enabled) return null;
@@ -195,14 +220,20 @@ export function ContractHousingFilingPanel({
         <p className="text-[11.5px] text-[#8b8fa3]">当前合同尚未建立备案记录，仅在签约成功后由系统建档。</p>
       )}
 
-      {writable && filing ? (
+      {writable && filing && !failure ? (
         <div className="space-y-1.5">
           <label className="flex items-center gap-2 text-[11.5px] text-[#526077]">
             操作
             <select
               aria-label="备案操作"
-              value={action}
-              onChange={(event) => setAction(event.target.value as HousingFilingAction | '')}
+              value={draftVersion === filing.version ? action : ''}
+              onChange={(event) => {
+                const next = allowed.find((item) => item === event.target.value);
+                clearDraft();
+                setAction(next ?? '');
+                setDraftVersion(next ? filing.version : null);
+                setNotice(null);
+              }}
               className="rounded-[6px] border border-[#dfe5ef] px-1.5 py-1 text-[11.5px]"
             >
               <option value="">请选择</option>
@@ -213,7 +244,7 @@ export function ContractHousingFilingPanel({
               ))}
             </select>
           </label>
-          {ACTION_NEEDS_ACCEPTED_ON.includes(action as HousingFilingAction) && (
+          {draftVersion === filing.version && action && ACTION_NEEDS_ACCEPTED_ON.includes(action) && (
             <label className="flex items-center gap-2 text-[11.5px] text-[#526077]">
               受理日
               <input
@@ -225,7 +256,7 @@ export function ContractHousingFilingPanel({
               />
             </label>
           )}
-          {ACTION_NEEDS_FINAL_ON.includes(action as HousingFilingAction) && (
+          {draftVersion === filing.version && action && ACTION_NEEDS_FINAL_ON.includes(action) && (
             <label className="flex items-center gap-2 text-[11.5px] text-[#526077]">
               终审日
               <input
@@ -237,7 +268,7 @@ export function ContractHousingFilingPanel({
               />
             </label>
           )}
-          {action === 'REJECT_FINAL_REVIEW' && (
+          {draftVersion === filing.version && action === 'REJECT_FINAL_REVIEW' && (
             <label className="flex items-center gap-2 text-[11.5px] text-[#526077]">
               拒绝原因
               <input
@@ -252,7 +283,7 @@ export function ContractHousingFilingPanel({
           <button
             type="button"
             onClick={onSubmit}
-            disabled={submit.isPending}
+            disabled={submit.isPending || view.isFetching}
             className="mw-btn-primary px-2.5 py-1 text-[11.5px] disabled:opacity-60"
           >
             {submit.isPending ? '提交中' : '提交'}
@@ -260,23 +291,23 @@ export function ContractHousingFilingPanel({
         </div>
       ) : null}
 
-      {failure?.kind === 'retryable' && (
+      {retryPayload && (
         <div role="alert" className="space-y-1 text-[11.5px] text-[#b54708]">
           <p>{RETRYABLE_MESSAGE}</p>
           <button
             type="button"
-            onClick={() => submit.mutate(failure.payload)}
-            disabled={submit.isPending}
+            onClick={() => send(retryPayload)}
+            disabled={submit.isPending || view.isFetching}
             className="mw-btn-secondary px-2 py-1 text-[11.5px]"
           >
             手动重新提交
           </button>
         </div>
       )}
-      {failure?.kind === 'conflict' && (
+      {(failure?.kind === 'conflict' || (failure?.kind === 'retryable' && !retryPayload)) && (
         <div role="alert" className="space-y-1 text-[11.5px] text-[#b54708]">
           <p>{CONFLICT_MESSAGE}</p>
-          <button type="button" onClick={() => void refresh()} className="mw-btn-secondary px-2 py-1 text-[11.5px]">
+          <button type="button" onClick={() => void refresh()} disabled={view.isFetching} className="mw-btn-secondary px-2 py-1 text-[11.5px]">
             刷新
           </button>
         </div>
@@ -284,7 +315,7 @@ export function ContractHousingFilingPanel({
       {failure?.kind === 'unknown' && (
         <div role="alert" className="space-y-1 text-[11.5px] text-[#b54708]">
           <p>{UNKNOWN_MESSAGE}</p>
-          <button type="button" onClick={() => void refresh()} className="mw-btn-secondary px-2 py-1 text-[11.5px]">
+          <button type="button" onClick={() => void refresh()} disabled={view.isFetching} className="mw-btn-secondary px-2 py-1 text-[11.5px]">
             核对后刷新
           </button>
         </div>
