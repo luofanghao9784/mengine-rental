@@ -1598,6 +1598,8 @@ model ContractHousingFiling {
   companyId         String                        @map("company_id") @db.Uuid
   contractId        String                        @map("contract_id") @db.Uuid
   status            ContractHousingFilingStatus  @default(PENDING_ENTRY)
+  acceptedOn        DateTime?                     @map("accepted_on") @db.Date
+  finalReviewedOn   DateTime?                     @map("final_reviewed_on") @db.Date
   filedAt           DateTime?                     @map("filed_at") @db.Timestamptz(6)
   finalReviewResult ContractHousingFilingResult?  @map("final_review_result")
   finalReviewReason String?                      @map("final_review_reason")
@@ -1620,6 +1622,8 @@ model ContractHousingFilingEvent {
   note              String?
   operatorCompanyId String?                      @map("operator_company_id") @db.Uuid
   operatorUserId    String?                      @map("operator_user_id") @db.Uuid
+  acceptedOn        DateTime                      @map("accepted_on") @db.Date
+  finalReviewedOn   DateTime?                     @map("final_reviewed_on") @db.Date
   occurredAt        DateTime                      @default(now()) @map("occurred_at") @db.Timestamptz(6)
 
   filing   ContractHousingFiling @relation(fields: [companyId, contractId], references: [companyId, contractId], onDelete: Cascade, onUpdate: Restrict, map: "housing_filing_events_filing_fkey")
