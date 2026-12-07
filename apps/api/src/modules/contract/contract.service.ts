@@ -3,7 +3,12 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import {
   AUTH_CODES,
   ERROR_CODES,
+  HOUSING_FILING_FLAG_KEY,
+  type HousingFilingSetting,
   isContactDisplayPlaceholder,
+  type HousingFilingPatch,
+  type HousingFilingQuery,
+  type HousingFilingView,
   landlordContractKindLabel,
   PriceUnitSchema,
   uuidSchema,
@@ -312,10 +317,23 @@ import { buildQftExcelBuffer } from '../../common/excel.util';
 import { DomainHttpException } from '../../common/http-envelope';
 import { appendAuditLog, appendOutboxEvent } from '../../common/outbox.service';
 import type { TenantContext } from '../../common/tenant.context';
+import {
+  loadActiveTenantSession,
+  loadTenantContext,
+  type AccessJwtPayload,
+} from '../../common/auth.guards';
 import { resolveAllowedStoreIds, workStoresInContext, workStoreWhere } from '../../common/work-context';
 import { TenantPrismaService } from '../../common/tenant-prisma.service';
 import { assertNoMaskedValue, assertOptionalUuid } from '../../common/zod-validation.pipe';
 import { assertHousingInScope } from '../property/property-registration.service';
+import {
+  allowedFilingActions,
+  commitHousingFiling,
+  ensureHousingFilingOnSign,
+  isHousingFilingEnabled,
+  type FilingAuthorization,
+  type HousingFilingCommand,
+} from './contract-housing-filing';
 import {
   assertLegacyTenantCheckoutBaseline,
   computeAccruedUnpaidBills,
@@ -625,6 +643,39 @@ function contractTabWhere(tab: ContractTabStatus, rentType: 'TENANT_RECEIVABLE' 
     ] : [],
   };
 }
+
+/** 备案业务日统一用 `date` 列存储，读回按 UTC 零点截成 `YYYY-MM-DD`。 */
+function dayText(value: Date | null): string | null {
+  return value ? value.toISOString().slice(0, 10) : null;
+}
+
+function filingNotFound() {
+  return new DomainHttpException(HttpStatus.NOT_FOUND, ERROR_CODES.NOT_FOUND, '备案不可访问');
+}
+
+const FILING_WRITE_CODES = [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE];
+
+function hasFilingWriteCodes(tenant: TenantContext): boolean {
+  return tenant.isSuperManager || FILING_WRITE_CODES.every((code) => tenant.authCodes.includes(code));
+}
+
+function sameFilingWorkSelection(previous: TenantContext, current: TenantContext): boolean {
+  const a = previous.workContextOptions?.context;
+  const b = current.workContextOptions?.context;
+  return a?.workScopeMode === b?.workScopeMode && a?.currentWorkStoreId === b?.currentWorkStoreId &&
+    a?.currentWorkCityId === b?.currentWorkCityId;
+}
+
+async function initializeFilingForSignedTenantContract(tx: Prisma.TransactionClient, contract: Pick<
+  Prisma.ContractTreatyGetPayload<Record<never, never>>, 'id' | 'companyId' | 'rentType' | 'contractNature' | 'signStatus'
+>): Promise<void> {
+  if (contract.rentType !== 'TENANT_RECEIVABLE' || contract.signStatus !== 'SIGNED') return;
+  if (contract.contractNature === 'NEW_SIGN' || contract.contractNature === 'RENEWAL' || contract.contractNature === 'ROOM_EXCHANGE') {
+    await ensureHousingFilingOnSign(tx, { companyId: contract.companyId, contractId: contract.id });
+  }
+}
+
+type FilingRoomBasis = { kind: 'company-range' } | { kind: 'room'; id: string; storeId: string; groupId: string | null };
 
 // 房源回收时也会软删除房间，历史合同仍沿用原有人员和门店可见范围。
 function contractRoomReadScope(tenant: TenantContext): Prisma.RoomWhereInput {
@@ -3345,6 +3396,7 @@ export class ContractService {
         await this.autoProvisionRoomIotOnSign(tx, tenant.companyId, c);
       }
 
+      await initializeFilingForSignedTenantContract(tx, signed);
       await enqueueContractSignAudit(tx, tenant, signed);
 
       await appendOutboxEvent(tx, tenant.companyId, 'ContractTreaty', c.id, 'contract.signed', {
@@ -3357,7 +3409,289 @@ export class ContractService {
     return this.getContractDetail(tenant, contractId);
   }
 
+  private assertCanManageHousingFiling(isSuperManager: boolean) {
+    if (!isSuperManager) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '仅企业管理员可管理住建备案开关');
+    }
+  }
+
+  async getHousingFilingSetting(tenant: TenantContext): Promise<HousingFilingSetting> {
+    this.assertCanManageHousingFiling(tenant.isSuperManager);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      return { enabled: await isHousingFilingEnabled(tx, tenant.companyId) };
+    });
+  }
+
+  async setHousingFilingSetting(tenant: TenantContext, { enabled }: HousingFilingSetting): Promise<HousingFilingSetting> {
+    this.assertCanManageHousingFiling(tenant.isSuperManager);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const position = await this.lockFilingPrincipal(tx, tenant);
+      this.assertCanManageHousingFiling(position.isSuperManager);
+      const key = { companyId: tenant.companyId, flagKey: HOUSING_FILING_FLAG_KEY };
+      const value = { flagValue: enabled ? 'ON' : 'OFF', valueType: 'BOOLEAN' };
+      const flag = await tx.companyFeatureFlag.upsert({
+        where: { companyId_flagKey: key }, create: { ...key, ...value }, update: value, select: { id: true },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId, entityType: 'CompanyFeatureFlag', entityId: flag.id,
+        actionCode: 'HOUSING_FILING_SETTING_CHANGED', actorMemberId: tenant.memberId, requestId: tenant.requestId,
+        afterState: { enabled },
+      });
+      return { enabled };
+    });
+  }
+
   /** 沿续约链向前遍历的上限（防环与超长链）。待与全房通核对是否有正式上限。 */
+  /**
+   * 住建备案只读窄接口。读范围复用合同详情口径；开关关闭时只回门禁结果，不回备案数据。
+   */
+  async getContractHousingFiling(
+    tenant: TenantContext,
+    contractId: string,
+    query: HousingFilingQuery,
+  ): Promise<HousingFilingView> {
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const contract = await this.loadFilingContract(tx, tenant, contractId);
+      if (!(await isHousingFilingEnabled(tx, tenant.companyId))) {
+        return { enabled: false, filing: null, canModify: false, allowedActions: [], events: [], hasMore: false, nextCursor: null };
+      }
+      const key = { companyId: tenant.companyId, contractId };
+      const filing = await tx.contractHousingFiling.findUnique({
+        where: { companyId_contractId: key },
+        select: {
+          status: true, version: true, acceptedOn: true, finalReviewedOn: true, filedAt: true,
+          finalReviewResult: true, finalReviewReason: true,
+        },
+      });
+      if (!filing) {
+        return { enabled: true, filing: null, canModify: false, allowedActions: [], events: [], hasMore: false, nextCursor: null };
+      }
+      const actions = allowedFilingActions(filing);
+      const canModify = actions.length > 0 && hasFilingWriteCodes(tenant) &&
+        await isContractOperationalInScope(tx, tenant, contractId) &&
+        Boolean(await this.selectFilingRoomBasis(tx, tenant, contract));
+      const rows = await tx.contractHousingFilingEvent.findMany({
+        where: key,
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        take: query.pageSize + 1,
+        ...(query.cursor ? { cursor: { id: query.cursor, ...key }, skip: 1 } : {}),
+        select: {
+          id: true, fromStatus: true, toStatus: true, finalReviewResult: true, note: true,
+          acceptedOn: true, finalReviewedOn: true, occurredAt: true,
+          operator: { select: { displayName: true } },
+        },
+      });
+      const page = rows.slice(0, query.pageSize);
+      return {
+        enabled: true,
+        filing: {
+          status: filing.status,
+          version: filing.version,
+          acceptedOn: dayText(filing.acceptedOn),
+          finalReviewedOn: dayText(filing.finalReviewedOn),
+          filedAt: filing.filedAt ? filing.filedAt.toISOString() : null,
+          finalReviewResult: filing.finalReviewResult,
+          finalReviewReason: filing.finalReviewReason,
+        },
+        canModify,
+        allowedActions: canModify ? actions : [],
+        events: page.map((row) => ({
+          id: row.id,
+          fromStatus: row.fromStatus,
+          toStatus: row.toStatus,
+          finalReviewResult: row.finalReviewResult,
+          note: row.note,
+          acceptedOn: dayText(row.acceptedOn) ?? '',
+          finalReviewedOn: dayText(row.finalReviewedOn),
+          occurredAt: row.occurredAt.toISOString(),
+          operatorDisplayName: row.operator?.displayName ?? null,
+          operatorRemoved: !row.operator,
+        })),
+        hasMore: rows.length > query.pageSize,
+        nextCursor: rows.length > query.pageSize ? (page[page.length - 1]?.id ?? null) : null,
+      };
+    });
+  }
+
+  /**
+   * 住建备案写入口。唯一写通道仍是第一段事务核心 `commitHousingFiling`；
+   * 本方法只做窄载荷到命令的转换，并把「同事务最终门禁」作为授权适配器传入。
+   */
+  async patchContractHousingFiling(
+    tenant: TenantContext,
+    contractId: string,
+    body: HousingFilingPatch,
+  ): Promise<{ status: string; version: number }> {
+    const command: HousingFilingCommand =
+      body.action === 'MARK_ENTERED' || body.action === 'RESUBMIT_MATERIALS'
+        ? { action: body.action, expectedVersion: body.expectedVersion, acceptedOn: body.acceptedOn }
+        : body.action === 'MARK_FILED'
+          ? { action: body.action, expectedVersion: body.expectedVersion, finalReviewedOn: body.finalReviewedOn }
+          : body.action === 'REJECT_FINAL_REVIEW'
+            ? { action: body.action, expectedVersion: body.expectedVersion, finalReviewedOn: body.finalReviewedOn, reason: body.reason }
+            : { action: body.action, expectedVersion: body.expectedVersion };
+    const projection = await commitHousingFiling(this.prisma, {
+      companyId: tenant.companyId,
+      contractId,
+      operatorUserId: tenant.userId,
+      command,
+      authorization: this.housingFilingAuthorization(tenant),
+    });
+    return { status: projection.status, version: projection.version };
+  }
+
+  /** 读范围与窄接口共用：他企、软删、房东合同与超范围一律统一 404。 */
+  private async loadFilingContract(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    contractId: string,
+  ) {
+    const contract = await tx.contractTreaty.findFirst({
+      where: { id: contractId, companyId: tenant.companyId, deletedAt: null },
+      select: {
+        id: true, rentType: true, storeId: true, roomId: true, housingId: true,
+        housing: { select: { deletedAt: true, storeId: true, groupId: true } },
+      },
+    });
+    if (!contract || contract.rentType !== 'TENANT_RECEIVABLE') throw filingNotFound();
+    await this.assertContractInScope(tx, tenant, contract);
+    return contract;
+  }
+
+  private async reloadFilingIdentity(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<TenantContext> {
+    const payload: AccessJwtPayload = {
+      sub: tenant.userId, cid: tenant.companyId, mid: tenant.memberId, sid: tenant.sessionId,
+    };
+    const session = await loadActiveTenantSession(tx, payload);
+    if (!session) throw filingNotFound();
+    const current = await loadTenantContext(tx, payload, session, tenant.requestId);
+    if (!current) throw filingNotFound();
+    if (!hasFilingWriteCodes(current)) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '缺少住建备案所需合同查看或编辑权限');
+    }
+    if (current.positionId !== tenant.positionId || !sameFilingWorkSelection(tenant, current)) throw filingNotFound();
+    return current;
+  }
+
+  private async lockFilingPrincipal(tx: Prisma.TransactionClient, tenant: TenantContext) {
+    const [account] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM public.user_accounts WHERE id = ${tenant.userId}::uuid AND status = 'ACTIVE' FOR SHARE`;
+    if (!account) throw filingNotFound();
+    const [session] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM public.refresh_sessions WHERE id = ${tenant.sessionId}::uuid AND user_id = ${tenant.userId}::uuid
+        AND current_company_id = ${tenant.companyId}::uuid AND revoked_at IS NULL AND expires_at > NOW() FOR SHARE`;
+    if (!session) throw filingNotFound();
+    const [member] = await tx.$queryRaw<{ positionId: string }[]>`
+      SELECT position_id AS "positionId" FROM public.company_members
+      WHERE company_id = ${tenant.companyId}::uuid AND id = ${tenant.memberId}::uuid AND user_id = ${tenant.userId}::uuid
+        AND is_disabled = false AND employment_status IN ('PROBATION', 'ACTIVE') FOR SHARE`;
+    if (!member) throw filingNotFound();
+    const [position] = await tx.$queryRaw<{ id: string; isSuperManager: boolean }[]>`
+      SELECT id, is_super_manager AS "isSuperManager" FROM public.position_roles WHERE company_id = ${tenant.companyId}::uuid
+        AND id = ${member.positionId}::uuid AND deleted_at IS NULL FOR SHARE`;
+    if (!position) throw filingNotFound();
+    return position;
+  }
+
+  private async lockFilingIdentity(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<void> {
+    const position = await this.lockFilingPrincipal(tx, tenant);
+    await tx.$queryRaw`
+      SELECT id FROM public.position_permissions WHERE company_id = ${tenant.companyId}::uuid
+        AND position_id = ${position.id}::uuid AND auth_code IN (${Prisma.join(FILING_WRITE_CODES)}) ORDER BY id FOR SHARE`;
+    // 岗位设置在同一事务先更新岗位，再替换授权码、upsert 范围策略；缺策略由已持岗位锁保护。
+    await tx.$queryRaw`
+      SELECT id FROM public.visible_range_policies WHERE company_id = ${tenant.companyId}::uuid
+        AND position_id = ${position.id}::uuid FOR SHARE`;
+    const [flag] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM public.company_feature_flags WHERE company_id = ${tenant.companyId}::uuid
+        AND flag_key = ${HOUSING_FILING_FLAG_KEY} FOR SHARE`;
+    if (!flag || !(await isHousingFilingEnabled(tx, tenant.companyId))) throw filingNotFound();
+  }
+
+  private housingFilingAuthorization(tenant: TenantContext): FilingAuthorization {
+    let dependencies: {
+      housingId: string; housingStoreId: string; contractRoomId: string | null; contractStoreId: string;
+      room: FilingRoomBasis;
+    } | undefined;
+    return {
+      lockDependencies: async (tx, target) => {
+        await this.lockFilingIdentity(tx, tenant);
+        const current = await this.reloadFilingIdentity(tx, tenant);
+        const contract = await this.loadFilingContract(tx, current, target.contractId);
+        const room = await this.selectFilingRoomBasis(tx, current, contract);
+        if (!room) throw filingNotFound();
+
+        // 仅锁本次身份、工作选择和目标资源涉及的门店/组；转店共享资源锁序为房源→房间→合同。
+        const storeIds = new Set([current.storeId, contract.storeId, contract.housing.storeId]);
+        const selectedStore = current.workContextOptions?.context.currentWorkStoreId;
+        if (selectedStore) storeIds.add(selectedStore);
+        if (room.kind === 'room') storeIds.add(room.storeId);
+        const stores = [...storeIds].map((id) => Prisma.sql`${id}::uuid`);
+        const lockedStores = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM public.store_fronts WHERE company_id = ${target.companyId}::uuid
+            AND id IN (${Prisma.join(stores)}) AND deleted_at IS NULL ORDER BY id FOR SHARE`;
+        if (lockedStores.length !== stores.length) throw filingNotFound();
+        const groupIds = new Set([
+          current.groupId, contract.housing.groupId, room.kind === 'room' ? room.groupId : null,
+          ...current.visibleRangePolicy.canSeeStoreGroupIds, ...current.visibleRangePolicy.otherStoreGroupIds,
+        ].filter((id) => uuidSchema.safeParse(id).success));
+        if (groupIds.size > 0) {
+          const groups = [...groupIds].map((id) => Prisma.sql`${id}::uuid`);
+          await tx.$queryRaw`
+            SELECT id FROM public.store_groups WHERE company_id = ${target.companyId}::uuid
+              AND store_id IN (${Prisma.join(stores)}) AND id IN (${Prisma.join(groups)}) ORDER BY id FOR SHARE`;
+        }
+        const [housing] = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM public.housings WHERE company_id = ${target.companyId}::uuid AND id = ${contract.housingId}::uuid
+            AND store_id = ${contract.housing.storeId}::uuid AND group_id IS NOT DISTINCT FROM ${contract.housing.groupId}::uuid FOR SHARE`;
+        if (!housing) throw filingNotFound();
+        if (room.kind === 'room') {
+          const [locked] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM public.rooms WHERE company_id = ${target.companyId}::uuid AND id = ${room.id}::uuid
+              AND store_id = ${room.storeId}::uuid AND housing_id = ${housing.id}::uuid
+              AND group_id IS NOT DISTINCT FROM ${room.groupId}::uuid AND deleted_at IS NULL FOR SHARE`;
+          if (!locked) throw filingNotFound();
+        }
+        dependencies = {
+          housingId: housing.id, housingStoreId: contract.housing.storeId,
+          contractRoomId: contract.roomId, contractStoreId: contract.storeId, room,
+        };
+      },
+      revalidate: async (tx, target) => {
+        if (!dependencies || !(await isHousingFilingEnabled(tx, target.companyId))) return false;
+        const current = await this.reloadFilingIdentity(tx, tenant);
+        const contract = await this.loadFilingContract(tx, current, target.contractId);
+        if (contract.housingId !== dependencies.housingId || contract.housing.storeId !== dependencies.housingStoreId ||
+            contract.roomId !== dependencies.contractRoomId || contract.storeId !== dependencies.contractStoreId) return false;
+        const savedRoom = dependencies.room;
+        const room = await this.selectFilingRoomBasis(tx, current, contract, savedRoom.kind === 'room' ? savedRoom.id : undefined);
+        if (!room || room.kind !== savedRoom.kind) return false;
+        if (savedRoom.kind === 'room' && (room.kind !== 'room' || room.storeId !== savedRoom.storeId || room.groupId !== savedRoom.groupId)) return false;
+        return isContractOperationalInScope(tx, current, target.contractId);
+      },
+    };
+  }
+
+  /** GET 只给真实可写提示；PATCH 复验时只接受已锁的同一房间，不换房也不以零房放行。 */
+  private async selectFilingRoomBasis(
+    tx: Prisma.TransactionClient,
+    tenant: TenantContext,
+    contract: { roomId: string | null; housingId: string },
+    lockedRoomId?: string,
+  ): Promise<FilingRoomBasis | null> {
+    if (!contract.roomId && isUnrestrictedScope(tenant)) return { kind: 'company-range' };
+    if (lockedRoomId && contract.roomId && lockedRoomId !== contract.roomId) return null;
+    const roomId = lockedRoomId ?? contract.roomId;
+    const room = await tx.room.findFirst({
+      where: { AND: [workStoreWhere(tenant), contractRoomReadScope(tenant), {
+        ...(roomId ? { id: roomId } : {}), companyId: tenant.companyId, housingId: contract.housingId, deletedAt: null,
+      }] },
+      select: { id: true, storeId: true, groupId: true },
+      orderBy: { id: 'asc' },
+    });
+    return room ? { kind: 'room', ...room } : null;
+  }
+
   static readonly RENEWAL_CHAIN_MAX_DEPTH = 50;
 
   private assertRenewMoneyNotMasked(input: { newRentPrice: string; newDepositMoney?: string }) {
@@ -3685,6 +4019,7 @@ export class ContractService {
         });
       }
 
+      await initializeFilingForSignedTenantContract(tx, renewed);
       await enqueueContractSignAudit(tx, tenant, renewed);
 
       await appendOutboxEvent(tx, tenant.companyId, 'ContractTreaty', renewed.id, 'contract.renewed', {
@@ -4923,6 +5258,7 @@ export class ContractService {
           housekeeperMemberId: tenant.memberId,
         },
       });
+      await initializeFilingForSignedTenantContract(tx, newContract);
       await enqueueContractSignAudit(tx, tenant, newContract);
 
       for (const s of stages) {

@@ -27,11 +27,14 @@ export function ContractPreviewDialog({
   fileUrl,
   contractNo,
   onClose,
+  extraSlot,
 }: {
   open: boolean;
   fileUrl?: string | null;
   contractNo?: string;
   onClose: () => void;
+  /** 租客专用插槽（住建备案面板）；不传时预览行为与原来一致。 */
+  extraSlot?: React.ReactNode;
 }) {
   if (!open) return null;
   return (
@@ -86,6 +89,9 @@ export function ContractPreviewDialog({
             </div>
           )}
         </div>
+        {extraSlot && (
+          <div className="max-h-[60%] shrink-0 overflow-y-auto overscroll-contain">{extraSlot}</div>
+        )}
       </div>
     </div>
   );

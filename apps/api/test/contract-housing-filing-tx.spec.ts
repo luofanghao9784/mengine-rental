@@ -8,7 +8,12 @@ import { DEMO_IDS } from '@mengine/database/scripts/seed-demo';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DomainHttpException } from '../src/common/http-envelope';
 import type { TenantPrismaService } from '../src/common/tenant-prisma.service';
-import { commitHousingFiling, type HousingFilingCommand } from '../src/modules/contract/contract-housing-filing';
+import {
+  commitHousingFiling,
+  ensureHousingFilingOnSign,
+  isHousingFilingEnabled,
+  type HousingFilingCommand,
+} from '../src/modules/contract/contract-housing-filing';
 
 const target = { companyId: DEMO_IDS.companyAlpha, contractId: DEMO_IDS.contractAlphaTenant1, operatorUserId: DEMO_IDS.userAdmin };
 const key = { companyId: target.companyId, contractId: target.contractId };
@@ -339,5 +344,70 @@ describe('住建备案事务核心（真实 PostgreSQL）', () => {
     };
     await expect(write(enter, allow, loseResponse)).rejects.toBe(unknown);
     expect(await snapshot()).toMatchObject({ row: { status: 'ENTERED', version: 2 }, events: [{ toStatus: 'ENTERED' }] });
+  });
+
+  describe('真签初始建档', () => {
+    const signKey = { companyId: target.companyId, contractId: otherContractId };
+
+    async function setFlag(valueType: string, flagValue: string) {
+      await primary.withTenant(target.companyId, (tx) =>
+        tx.companyFeatureFlag.upsert({
+          where: { companyId_flagKey: { companyId: target.companyId, flagKey: 'CONTRACT_HOUSING_FILING' } },
+          create: { companyId: target.companyId, flagKey: 'CONTRACT_HOUSING_FILING', valueType, flagValue },
+          update: { valueType, flagValue },
+        }),
+      );
+    }
+
+    async function signSnapshot() {
+      return primary.withTenant(target.companyId, async (tx) => ({
+        filing: await tx.contractHousingFiling.findUnique({ where: { companyId_contractId: signKey } }),
+        events: await tx.contractHousingFilingEvent.count({ where: signKey }),
+      }));
+    }
+
+    async function clear() {
+      await primary.withTenant(target.companyId, async (tx) => {
+        await tx.contractHousingFiling.deleteMany({ where: signKey });
+        await tx.companyFeatureFlag.deleteMany({
+          where: { companyId: target.companyId, flagKey: 'CONTRACT_HOUSING_FILING' },
+        });
+      });
+    }
+
+    beforeEach(clear);
+    afterEach(clear);
+
+    it('开关开：首次建档为待录入且不写流水；重复调用不覆写、不增流水', async () => {
+      await setFlag('BOOLEAN', 'ON');
+      expect(await primary.withTenant(target.companyId, (tx) =>
+        isHousingFilingEnabled(tx, target.companyId))).toBe(true);
+
+      const first = await primary.withTenant(target.companyId, (tx) =>
+        ensureHousingFilingOnSign(tx, { companyId: target.companyId, contractId: otherContractId }));
+      expect(first).toBe(true);
+      const afterFirst = await signSnapshot();
+      expect(afterFirst.filing).toMatchObject({ status: 'PENDING_ENTRY', version: 1, acceptedOn: null, finalReviewedOn: null });
+      expect(afterFirst.events).toBe(0);
+
+      const second = await primary.withTenant(target.companyId, (tx) =>
+        ensureHousingFilingOnSign(tx, { companyId: target.companyId, contractId: otherContractId }));
+      expect(second).toBe(false);
+      expect(await signSnapshot()).toEqual(afterFirst);
+    });
+
+    it('开关缺失、OFF 或异常值不建档', async () => {
+      for (const [valueType, flagValue] of [['BOOLEAN', 'OFF'], ['STRING', 'ON'], ['BOOLEAN', 'on'], ['BOOLEAN', 'YES']] as const) {
+        await setFlag(valueType, flagValue);
+        expect(await primary.withTenant(target.companyId, (tx) =>
+          ensureHousingFilingOnSign(tx, { companyId: target.companyId, contractId: otherContractId }))).toBe(false);
+        expect((await signSnapshot()).filing).toBeNull();
+      }
+      await primary.withTenant(target.companyId, (tx) =>
+        tx.companyFeatureFlag.deleteMany({ where: { companyId: target.companyId, flagKey: 'CONTRACT_HOUSING_FILING' } }));
+      expect(await primary.withTenant(target.companyId, (tx) =>
+        ensureHousingFilingOnSign(tx, { companyId: target.companyId, contractId: otherContractId }))).toBe(false);
+      expect((await signSnapshot()).filing).toBeNull();
+    });
   });
 });

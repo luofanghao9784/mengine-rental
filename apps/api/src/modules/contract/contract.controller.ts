@@ -10,8 +10,14 @@ import {
   CreateBlacklistRequestSchema,
   CreateCaChannelRequestSchema,
   CreateContractTemplateRequestSchema,
+  type HousingFilingPatch,
+  type HousingFilingQuery,
   CreateEnterpriseContractRequestSchema,
   ExchangeContractRequestSchema,
+  HousingFilingPatchSchema,
+  HousingFilingSettingSchema,
+  type HousingFilingSetting,
+  HousingFilingQuerySchema,
   CheckoutPreviewQuerySchema,
   ExecuteCheckoutRequestSchema,
   ExtendContractRequestSchema,
@@ -292,6 +298,45 @@ export class ContractController {
     @Body(new ZodValidationPipe(FlexibleContractBodySchema)) body: Record<string, unknown>,
   ) {
     return this.contractService.updateTenantContract(tenant, contractId, body);
+  }
+
+  @Get('tenant/settings/housing-filing')
+  getHousingFilingSetting(@CurrentTenant() tenant: TenantContext) {
+    return this.contractService.getHousingFilingSetting(tenant);
+  }
+
+  @Put('tenant/settings/housing-filing')
+  setHousingFilingSetting(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(HousingFilingSettingSchema)) body: HousingFilingSetting,
+  ) {
+    return this.contractService.setHousingFilingSetting(tenant, body);
+  }
+
+  /**
+   * 住建备案窄读接口：持查看码，读范围复用合同详情；开关关闭只回门禁结果。
+   */
+  @Get('contracts/:contractId/housing-filing')
+  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_VIEW)
+  getHousingFiling(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('contractId', ParseUUIDPipe) contractId: string,
+    @Query(new ZodValidationPipe(HousingFilingQuerySchema)) query: HousingFilingQuery,
+  ) {
+    return this.contractService.getContractHousingFiling(tenant, contractId, query);
+  }
+
+  /**
+   * 住建备案窄写接口：查看码与编辑码都需要；状态、版本、范围与开关均在事务内复验。
+   */
+  @Patch('contracts/:contractId/housing-filing')
+  @RequirePermission(AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE)
+  patchHousingFiling(
+    @CurrentTenant() tenant: TenantContext,
+    @Param('contractId', ParseUUIDPipe) contractId: string,
+    @Body(new ZodValidationPipe(HousingFilingPatchSchema)) body: HousingFilingPatch,
+  ) {
+    return this.contractService.patchContractHousingFiling(tenant, contractId, body);
   }
 
   @Post('contracts/:contractId/sign')

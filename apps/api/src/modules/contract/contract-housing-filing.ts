@@ -1,5 +1,5 @@
 import { HttpStatus } from '@nestjs/common';
-import { ERROR_CODES } from '@mengine/contracts';
+import { ERROR_CODES, HOUSING_FILING_FLAG_KEY, isHousingFilingFlagOn } from '@mengine/contracts';
 import {
   Prisma, type ContractHousingFiling, type ContractHousingFilingResult, type ContractHousingFilingStatus,
   type TenantTxClient,
@@ -7,7 +7,7 @@ import {
 import { DomainHttpException } from '../../common/http-envelope';
 import type { TenantPrismaService } from '../../common/tenant-prisma.service';
 
-type FilingAction =
+export type FilingAction =
   | { action: 'MARK_ENTERED'; acceptedOn: string }
   | { action: 'SUBMIT_FINAL_REVIEW' }
   | { action: 'MARK_FILED'; finalReviewedOn: string }
@@ -19,7 +19,7 @@ export type HousingFilingCommand = FilingAction & { expectedVersion: number };
 
 type FilingTarget = Readonly<{ companyId: string; contractId: string; operatorUserId: string }>;
 
-type FilingAuthorization = {
+export type FilingAuthorization = {
   /** 只用本事务；先锁授权依赖，再锁房源和范围依赖的房间（同表按 ID），核心随后锁合同。 */
   lockDependencies(tx: TenantTxClient, target: FilingTarget): Promise<void>;
   /** 所有依赖和合同已加锁。只用本事务的新语句复验，不能复用 guard 的授权快照。 */
@@ -27,8 +27,8 @@ type FilingAuthorization = {
 };
 
 type CommitInput = FilingTarget & { command: HousingFilingCommand; authorization?: FilingAuthorization };
-type FilingProjection = Pick<ContractHousingFiling, 'status' | 'version'>;
-type CurrentFiling = FilingProjection & Pick<ContractHousingFiling, 'finalReviewResult' | 'finalReviewReason' | 'acceptedOn' | 'finalReviewedOn'>;
+export type FilingProjection = Pick<ContractHousingFiling, 'status' | 'version'>;
+export type CurrentFiling = FilingProjection & Pick<ContractHousingFiling, 'finalReviewResult' | 'finalReviewReason' | 'acceptedOn' | 'finalReviewedOn'>;
 
 const transitions = {
   MARK_ENTERED: { from: 'PENDING_ENTRY', to: 'ENTERED' },
@@ -55,7 +55,8 @@ function invalidDates() {
   return new DomainHttpException(HttpStatus.BAD_REQUEST, ERROR_CODES.VALIDATION_ERROR, '备案业务日期无效');
 }
 
-function requiredBusinessDay(value: unknown): string {
+/** 纯函数：校验 `YYYY-MM-DD` 是真实日历日且不晚于当前上海自然日。 */
+export function requiredBusinessDay(value: unknown): string {
   if (typeof value !== 'string' || value.length !== 10 || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) {
     throw invalidDates();
   }
@@ -66,7 +67,8 @@ function requiredBusinessDay(value: unknown): string {
   return value;
 }
 
-function transition(current: CurrentFiling, command: HousingFilingCommand) {
+/** 纯函数：按当前行和命令算出目标状态、结果与业务日；非法边直接抛业务异常。 */
+export function transition(current: CurrentFiling, command: HousingFilingCommand) {
   const rule = transitions[command.action];
   if (!rule || current.status !== rule.from || current.finalReviewResult !== null) {
     throw new DomainHttpException(HttpStatus.CONFLICT, 'HOUSING_FILING_INVALID_TRANSITION', '当前进度不允许此备案操作');
@@ -124,6 +126,43 @@ async function writeFiling(tx: TenantTxClient, target: FilingTarget, command: Ho
             ${updated.status}::public."ContractHousingFilingStatus", ${next.eventResult}::public."ContractHousingFilingResult",
             ${next.note}, ${companyId}::uuid, ${operatorUserId}::uuid, ${next.acceptedOn}::date, ${next.finalReviewedOn}::date)`;
   return updated;
+}
+
+/**
+ * 企业开关的唯一解释：只接受公司行的 `BOOLEAN` / `ON`；缺失、`OFF` 或异常值一律关。
+ * 签约、读、写共用本函数，页面只用窄读接口返回的门禁结果，不再解析字符串。
+ */
+export async function isHousingFilingEnabled(tx: TenantTxClient, companyId: string): Promise<boolean> {
+  const flag = await tx.companyFeatureFlag.findFirst({
+    where: { companyId, flagKey: HOUSING_FILING_FLAG_KEY },
+    select: { valueType: true, flagValue: true },
+  });
+  return isHousingFilingFlagOn(flag);
+}
+
+/**
+ * 真签初始建档：同一签约事务内、开关打开时按唯一键「不存在才建」写一条 `PENDING_ENTRY`。
+ * 自动建档不是状态转换，不写流水、不伪造操作者；重复调用不覆写既有行。
+ */
+export async function ensureHousingFilingOnSign(
+  tx: TenantTxClient,
+  { companyId, contractId }: { companyId: string; contractId: string },
+): Promise<boolean> {
+  if (!(await isHousingFilingEnabled(tx, companyId))) return false;
+  const inserted = await tx.$queryRaw<{ id: string }[]>`
+    INSERT INTO public.contract_housing_filings (company_id, contract_id)
+    VALUES (${companyId}::uuid, ${contractId}::uuid)
+    ON CONFLICT (company_id, contract_id) DO NOTHING
+    RETURNING id`;
+  return inserted.length === 1;
+}
+
+/** 当前行允许的动作集，仅供展示与复验；最终仍由 transition 独立判定。 */
+export function allowedFilingActions(current: CurrentFiling): FilingAction['action'][] {
+  if (current.finalReviewResult !== null) return [];
+  return (Object.keys(transitions) as Array<FilingAction['action']>).filter(
+    (action) => transitions[action].from === current.status,
+  );
 }
 
 function isDatabaseLockAbort(error: unknown): error is Prisma.PrismaClientKnownRequestError {
