@@ -4,6 +4,7 @@ import {
   AUTH_CODES,
   ERROR_CODES,
   HOUSING_FILING_FLAG_KEY,
+  type HousingFilingSetting,
   isContactDisplayPlaceholder,
   type HousingFilingPatch,
   type HousingFilingQuery,
@@ -663,6 +664,15 @@ function sameFilingWorkSelection(previous: TenantContext, current: TenantContext
   const b = current.workContextOptions?.context;
   return a?.workScopeMode === b?.workScopeMode && a?.currentWorkStoreId === b?.currentWorkStoreId &&
     a?.currentWorkCityId === b?.currentWorkCityId;
+}
+
+async function initializeFilingForSignedTenantContract(tx: Prisma.TransactionClient, contract: Pick<
+  Prisma.ContractTreatyGetPayload<Record<never, never>>, 'id' | 'companyId' | 'rentType' | 'contractNature' | 'signStatus'
+>): Promise<void> {
+  if (contract.rentType !== 'TENANT_RECEIVABLE' || contract.signStatus !== 'SIGNED') return;
+  if (contract.contractNature === 'NEW_SIGN' || contract.contractNature === 'RENEWAL' || contract.contractNature === 'ROOM_EXCHANGE') {
+    await ensureHousingFilingOnSign(tx, { companyId: contract.companyId, contractId: contract.id });
+  }
 }
 
 type FilingRoomBasis = { kind: 'company-range' } | { kind: 'room'; id: string; storeId: string; groupId: string | null };
@@ -3386,11 +3396,7 @@ export class ContractService {
         await this.autoProvisionRoomIotOnSign(tx, tenant.companyId, c);
       }
 
-      // 真签成后同一事务内建档（仅租客合同且开关开才写）；重复签约不覆写既有行、不补流水。
-      if (c.rentType === 'TENANT_RECEIVABLE') {
-        await ensureHousingFilingOnSign(tx, { companyId: tenant.companyId, contractId: c.id });
-      }
-
+      await initializeFilingForSignedTenantContract(tx, signed);
       await enqueueContractSignAudit(tx, tenant, signed);
 
       await appendOutboxEvent(tx, tenant.companyId, 'ContractTreaty', c.id, 'contract.signed', {
@@ -3401,6 +3407,38 @@ export class ContractService {
     });
 
     return this.getContractDetail(tenant, contractId);
+  }
+
+  private assertCanManageHousingFiling(isSuperManager: boolean) {
+    if (!isSuperManager) {
+      throw new DomainHttpException(HttpStatus.FORBIDDEN, ERROR_CODES.FORBIDDEN, '仅企业管理员可管理住建备案开关');
+    }
+  }
+
+  async getHousingFilingSetting(tenant: TenantContext): Promise<HousingFilingSetting> {
+    this.assertCanManageHousingFiling(tenant.isSuperManager);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      return { enabled: await isHousingFilingEnabled(tx, tenant.companyId) };
+    });
+  }
+
+  async setHousingFilingSetting(tenant: TenantContext, { enabled }: HousingFilingSetting): Promise<HousingFilingSetting> {
+    this.assertCanManageHousingFiling(tenant.isSuperManager);
+    return this.prisma.withTenant(tenant.companyId, async (tx) => {
+      const position = await this.lockFilingPrincipal(tx, tenant);
+      this.assertCanManageHousingFiling(position.isSuperManager);
+      const key = { companyId: tenant.companyId, flagKey: HOUSING_FILING_FLAG_KEY };
+      const value = { flagValue: enabled ? 'ON' : 'OFF', valueType: 'BOOLEAN' };
+      const flag = await tx.companyFeatureFlag.upsert({
+        where: { companyId_flagKey: key }, create: { ...key, ...value }, update: value, select: { id: true },
+      });
+      await appendAuditLog(tx, {
+        companyId: tenant.companyId, entityType: 'CompanyFeatureFlag', entityId: flag.id,
+        actionCode: 'HOUSING_FILING_SETTING_CHANGED', actorMemberId: tenant.memberId, requestId: tenant.requestId,
+        afterState: { enabled },
+      });
+      return { enabled };
+    });
   }
 
   /** 沿续约链向前遍历的上限（防环与超长链）。待与全房通核对是否有正式上限。 */
@@ -3535,23 +3573,28 @@ export class ContractService {
     return current;
   }
 
-  private async lockFilingIdentity(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<void> {
+  private async lockFilingPrincipal(tx: Prisma.TransactionClient, tenant: TenantContext) {
     const [account] = await tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM public.user_accounts WHERE id = ${tenant.userId}::uuid AND status = 'ACTIVE' FOR SHARE`;
     if (!account) throw filingNotFound();
     const [session] = await tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM public.refresh_sessions WHERE id = ${tenant.sessionId}::uuid AND user_id = ${tenant.userId}::uuid
-        AND current_company_id = ${tenant.companyId}::uuid AND revoked_at IS NULL FOR SHARE`;
+        AND current_company_id = ${tenant.companyId}::uuid AND revoked_at IS NULL AND expires_at > NOW() FOR SHARE`;
     if (!session) throw filingNotFound();
     const [member] = await tx.$queryRaw<{ positionId: string }[]>`
       SELECT position_id AS "positionId" FROM public.company_members
       WHERE company_id = ${tenant.companyId}::uuid AND id = ${tenant.memberId}::uuid AND user_id = ${tenant.userId}::uuid
         AND is_disabled = false AND employment_status IN ('PROBATION', 'ACTIVE') FOR SHARE`;
     if (!member) throw filingNotFound();
-    const [position] = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM public.position_roles WHERE company_id = ${tenant.companyId}::uuid
+    const [position] = await tx.$queryRaw<{ id: string; isSuperManager: boolean }[]>`
+      SELECT id, is_super_manager AS "isSuperManager" FROM public.position_roles WHERE company_id = ${tenant.companyId}::uuid
         AND id = ${member.positionId}::uuid AND deleted_at IS NULL FOR SHARE`;
     if (!position) throw filingNotFound();
+    return position;
+  }
+
+  private async lockFilingIdentity(tx: Prisma.TransactionClient, tenant: TenantContext): Promise<void> {
+    const position = await this.lockFilingPrincipal(tx, tenant);
     await tx.$queryRaw`
       SELECT id FROM public.position_permissions WHERE company_id = ${tenant.companyId}::uuid
         AND position_id = ${position.id}::uuid AND auth_code IN (${Prisma.join(FILING_WRITE_CODES)}) ORDER BY id FOR SHARE`;
@@ -3976,6 +4019,7 @@ export class ContractService {
         });
       }
 
+      await initializeFilingForSignedTenantContract(tx, renewed);
       await enqueueContractSignAudit(tx, tenant, renewed);
 
       await appendOutboxEvent(tx, tenant.companyId, 'ContractTreaty', renewed.id, 'contract.renewed', {
@@ -5214,6 +5258,7 @@ export class ContractService {
           housekeeperMemberId: tenant.memberId,
         },
       });
+      await initializeFilingForSignedTenantContract(tx, newContract);
       await enqueueContractSignAudit(tx, tenant, newContract);
 
       for (const s of stages) {

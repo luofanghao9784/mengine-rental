@@ -109,8 +109,32 @@ async function signContract(contractId: string) {
     token: adminToken,
     body: { signMode: 'PAPER_UPLOAD', paperFileUrls: ['https://example.com/测试-勿用-298.pdf'] },
   });
-  expect(res.status, '真签').toBe(200);
+  expect(res.status, `真签：${JSON.stringify(res.body)}`).toBe(200);
   return res.body.data;
+}
+
+function readFilingOnSign(contractId: string) {
+  return db.withTenant(companyId, async (tx) => ({
+    filing: await tx.contractHousingFiling.findUnique({
+      where: { companyId_contractId: { companyId, contractId } },
+    }),
+    eventCount: await tx.contractHousingFilingEvent.count({ where: { contractId } }),
+  }));
+}
+
+async function withSignAuditGates(gates: { tenantsBefore: boolean; tenantsAfter: boolean }, run: () => Promise<void>) {
+  const where = { companyId_scopeType_scopeId_ruleDomain_ruleKey: {
+    companyId, scopeType: 'COMPANY', scopeId: companyId, ruleDomain: 'AUDIT_GATE', ruleKey: 'contract_gates',
+  } } satisfies Prisma.BusinessRuleConfigWhereUniqueInput;
+  const previous = await db.withTenant(companyId, (tx) => tx.businessRuleConfig.findUniqueOrThrow({ where }));
+  const update = (rulePayload: Prisma.InputJsonValue | typeof Prisma.JsonNull) => db.withTenant(companyId,
+    (tx) => tx.businessRuleConfig.update({ where, data: { rulePayload } }));
+  await update({ ...gates, housingBefore: false, housingAfter: false });
+  try {
+    await run();
+  } finally {
+    await update(previous.rulePayload ?? Prisma.JsonNull);
+  }
 }
 
 async function seedFiling(contractId: string) {
@@ -122,6 +146,7 @@ async function mintStaff(input: {
   authCodes: string[];
   visibleStoreIds: string[];
   storeId?: string;
+  dataRange?: 'STORE' | 'SELF';
 }): Promise<string> {
   seq += 1;
   const catalog = await db.runtime.platformPermissionCatalog.findMany({
@@ -135,7 +160,7 @@ async function mintStaff(input: {
         company: { connect: { id: companyId } },
         roleCode: `HF-${input.label}-${seq}`.slice(0, 64),
         roleName: `测试-勿用 备案${input.label}`,
-        dataRange: 'STORE',
+        dataRange: input.dataRange ?? 'STORE',
         permissions: {
           create: input.authCodes.map((authCode) => ({
             company: { connect: { id: companyId } },
@@ -257,6 +282,67 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     expect(foreignCursor.status).toBe(200);
     expect(foreignCursor.body.data.events).toEqual([]);
     expect(foreignCursor.body.data.nextCursor).toBeNull();
+  });
+
+  it('企业管理员只可变更本企业的备案开关，不回填存量', async () => {
+    await clearFlag();
+    const path = '/api/v1/tenant/settings/housing-filing';
+    const contractId = await registerContract(await createHousingWithRoom());
+    await signContract(contractId);
+    expect((await req('GET', path, { token: adminToken })).body.data).toEqual({ enabled: false });
+    const staff = await mintStaff({ label: 'RULES', authCodes: [AUTH_CODES.SYSTEM_RULES_MANAGE], visibleStoreIds: [DEMO_IDS.storePudong] });
+    expect((await req('GET', path, { token: staff })).status).toBe(403);
+    expect((await req('PUT', path, { token: staff, body: { enabled: true } })).status).toBe(403);
+    expect((await req('PUT', path, { token: adminToken, body: { enabled: true, companyId: DEMO_IDS.companyBeta } })).status).toBe(400);
+    expect((await req('GET', path, { token: adminToken })).body.data).toEqual({ enabled: false });
+
+    const beta = await req('POST', '/api/v1/auth/login', {
+      body: { account: 'admin@demo.local', password: seedPassword, companyId: DEMO_IDS.companyBeta },
+    });
+    expect(beta.status).toBe(200);
+    const betaToken: string = beta.body.data.tokens.accessToken;
+    const betaInitial = await req('GET', path, { token: betaToken });
+    expect(betaInitial.status).toBe(200);
+    const change = await req('PUT', path, { token: adminToken, body: { enabled: true } });
+    expect(change.status, JSON.stringify(change.body)).toBe(200);
+    expect(change.body.data).toEqual({ enabled: true });
+    expect((await req('GET', path, { token: betaToken })).body.data).toEqual(betaInitial.body.data);
+    const old = await req('GET', url(contractId), { token: adminToken });
+    expect(old.status).toBe(200);
+    expect(old.body.data).toEqual({ enabled: true, filing: null, canModify: false, allowedActions: [], events: [], hasMore: false, nextCursor: null });
+    const closed = await req('PUT', path, { token: adminToken, body: { enabled: false } });
+    expect(closed.status).toBe(200);
+    expect(closed.body.data).toEqual({ enabled: false });
+  });
+
+  it.each(['renew', 'exchange', 'sublease'] as const)('真实 %s 路径只对在范围内的真签建档', async (action) => {
+    await setFlag('BOOLEAN', 'ON');
+    const parentId = await registerContract(await createHousingWithRoom());
+    const { version } = await signContract(parentId);
+    const target = action === 'exchange' ? await createHousingWithRoom() : null;
+    const input = action === 'renew' ? { newContractEnd: '2027-02-28', newRentPrice: '1000.00' }
+      : action === 'exchange' ? { mode: 'ORIGINAL_TERMS', targetRoomId: target?.roomId, exchangeDate: '2026-11-01', newRentPrice: '1000.00', newDepositMoney: '0.00' }
+      : { subleaseDate: '2026-11-01', newTenantName: '测试-勿用 转租人', newTenantPhone: `138${Math.floor(Math.random() * 1e8).toString().padStart(8, '0')}` };
+    const child = await req('POST', `/api/v1/contracts/${parentId}/${action}`, { token: adminToken, body: { version, ...input } });
+    expect(child.status, JSON.stringify(child.body)).toBe(action === 'renew' ? 201 : 200);
+    const childId = child.body.data.id ?? child.body.data.contractId;
+    expect(typeof childId).toBe('string');
+    expect(childId).not.toBe(parentId);
+    createdContractIds.push(childId);
+    const stored = await db.withTenant(companyId, (tx) => tx.contractTreaty.findUniqueOrThrow({
+      where: { id: childId }, select: { signStatus: true, contractNature: true },
+    }));
+    expect(stored.signStatus).toBe('SIGNED');
+    const read = await req('GET', url(childId), { token: adminToken });
+    expect(read.status).toBe(200);
+    if (action === 'sublease') {
+      expect(stored.contractNature).toBe('SUBLEASE');
+      expect(read.body.data.filing).toBeNull();
+    } else {
+      expect(stored.contractNature).toBe(action === 'renew' ? 'RENEWAL' : 'ROOM_EXCHANGE');
+      expect(read.body.data.filing).toMatchObject({ status: 'PENDING_ENTRY', version: 1 });
+    }
+    expect(read.body.data.events).toEqual([]);
   });
 
   it('开关关闭：读只回门禁结果，写 404，既有备案不泄露也不写', async () => {
@@ -495,6 +581,100 @@ describe('住建备案窄接口（真实路由 + 权限）', () => {
     expect(await db.withTenant(companyId, (tx) =>
       tx.contractHousingFiling.findUnique({ where: { companyId_contractId: { companyId, contractId: offContract } } }))).toBeNull();
   });
+
+  it('租前审核通过也不建档；之后真签只建一条且重复请求不覆写', async () => {
+    await withSignAuditGates({ tenantsBefore: true, tenantsAfter: false }, async () => {
+      await setFlag('BOOLEAN', 'ON');
+      const contractId = await registerContract(await createHousingWithRoom());
+      const readContract = () => db.withTenant(companyId, (tx) => tx.contractTreaty.findUniqueOrThrow({
+        where: { id: contractId }, select: { signStatus: true, contractStatus: true },
+      }));
+      expect(await readContract()).toEqual({ signStatus: 'PENDING_SIGN', contractStatus: 'PENDING_BEFORE_AUDIT' });
+      expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+      const approval = await db.withTenant(companyId, (tx) => tx.approvalInstance.findFirstOrThrow({
+        where: { bizEntityId: contractId, bizScene: 'TENANT_BEFORE_SIGN', auditStatus: 'PENDING' },
+        select: { id: true, version: true },
+      }));
+      const approved = await req('POST', `/api/v1/approvals/${approval.id}/decision`, {
+        token: adminToken,
+        body: { decision: 'APPROVE', comment: '测试租前审核通过', version: approval.version },
+      });
+      expect(approved.status).toBe(200);
+      expect(await readContract()).toEqual({ signStatus: 'PENDING_SIGN', contractStatus: 'TO_BE_SIGNED' });
+      expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+      await signContract(contractId);
+      expect(await readContract()).toEqual({ signStatus: 'SIGNED', contractStatus: 'ACTIVE' });
+      const signed = await readFilingOnSign(contractId);
+      expect(signed).toMatchObject({ filing: { status: 'PENDING_ENTRY', version: 1 }, eventCount: 0 });
+      const duplicate = await req('POST', `/api/v1/contracts/${contractId}/sign`, {
+        token: adminToken, body: { signMode: 'PAPER_UPLOAD', paperFileUrls: [] },
+      });
+      expect(duplicate.status).toBe(409);
+      expect(await readFilingOnSign(contractId)).toEqual(signed);
+    });
+  });
+
+  it('签约后段审计在同事务读到备案后失败，合同、房间、备案、审批全部回滚', async () => {
+    await withSignAuditGates({ tenantsBefore: false, tenantsAfter: true }, async () => {
+      await setFlag('BOOLEAN', 'ON');
+      const room = await createHousingWithRoom();
+      const contractId = await registerContract(room);
+      const readSignSideEffects = () => db.withTenant(companyId, async (tx) => ({
+        contract: await tx.contractTreaty.findUniqueOrThrow({ where: { id: contractId } }),
+        room: await tx.room.findUniqueOrThrow({ where: { id: room.roomId } }),
+        approvals: await tx.approvalInstance.findMany({ where: { bizEntityId: contractId }, orderBy: { id: 'asc' } }),
+      }));
+      const before = await readSignSideEffects();
+      expect(before.contract).toMatchObject({ signStatus: 'PENDING_SIGN', contractStatus: 'TO_BE_SIGNED' });
+      expect(before.approvals).toEqual([]);
+      expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+      const migrator = createMigratorPrismaClient(process.env.MIGRATOR_DATABASE_URL);
+      try {
+        await migrator.$transaction(async (tx) => {
+          await tx.$executeRaw`CREATE FUNCTION public.sku298_fail_after_filing() RETURNS trigger
+            LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+            BEGIN
+              IF NEW.biz_entity_id = TG_ARGV[0]::uuid AND NEW.biz_scene = 'TENANT_AFTER_SIGN'
+                AND EXISTS (SELECT 1 FROM public.contract_housing_filings
+                    WHERE company_id = NEW.company_id AND contract_id = NEW.biz_entity_id)
+              THEN RAISE EXCEPTION 'SKU-298 test: force failure after filing'; END IF;
+              RETURN NEW;
+            END $$`;
+          const [trigger] = await tx.$queryRaw<{ ddl: string }[]>`SELECT format(
+            'CREATE TRIGGER sku298_fail_after_filing BEFORE INSERT ON public.approval_instances
+             FOR EACH ROW EXECUTE FUNCTION public.sku298_fail_after_filing(%L)', ${contractId}::text
+          ) AS ddl`;
+          if (!trigger) throw new Error('隔离数据库未生成测试触发器语句');
+          await tx.$executeRawUnsafe(trigger.ddl);
+        });
+        try {
+          const failed = await req('POST', `/api/v1/contracts/${contractId}/sign`, {
+            token: adminToken, body: { signMode: 'PAPER_UPLOAD', paperFileUrls: [] },
+          });
+          expect(failed.status).toBe(500);
+          expect(failed.body).not.toHaveProperty('data');
+          expect(await readSignSideEffects()).toEqual(before);
+          expect(await readFilingOnSign(contractId)).toEqual({ filing: null, eventCount: 0 });
+        } finally {
+          await migrator.$transaction(async (tx) => {
+            await tx.$executeRaw`DROP TRIGGER sku298_fail_after_filing ON public.approval_instances`;
+            await tx.$executeRaw`DROP FUNCTION public.sku298_fail_after_filing()`;
+          });
+        }
+      } finally {
+        await migrator.$disconnect();
+      }
+      await signContract(contractId);
+      const after = await readSignSideEffects();
+      expect(after.contract).toMatchObject({ signStatus: 'SIGNED', contractStatus: 'PENDING_AFTER_AUDIT' });
+      expect(after.room).toMatchObject({ leaseState: 'LEASED', activeContractId: contractId });
+      expect(after.approvals.map(({ bizScene, auditStatus }) => ({ bizScene, auditStatus })))
+        .toEqual([{ bizScene: 'TENANT_AFTER_SIGN', auditStatus: 'PENDING' }]);
+      expect(await readFilingOnSign(contractId)).toMatchObject({
+        filing: { status: 'PENDING_ENTRY', version: 1 }, eventCount: 0,
+      });
+    });
+  });
 });
 
 describe('住建备案同事务顺序（真实锁，不用测试钩子）', () => {
@@ -537,7 +717,7 @@ describe('住建备案同事务顺序（真实锁，不用测试钩子）', () =
   async function commitWhilePatchWaits(input: {
     lock: (tx: Prisma.TransactionClient) => Promise<unknown>;
     mutate: (tx: Prisma.TransactionClient) => Promise<unknown>;
-    patch: () => Promise<{ status: number }>;
+    patch: () => ReturnType<typeof req>;
   }) {
     let signal!: (pid: number) => void;
     let finish!: (write: boolean) => void;
@@ -589,6 +769,137 @@ describe('住建备案同事务顺序（真实锁，不用测试钩子）', () =
       tx.contractHousingFiling.findUniqueOrThrow({ where: { companyId_contractId: { companyId, contractId } } }));
     return { housingId, roomId, contractId, patch, stored, operator, memberId, positionId, read, previous };
   }
+
+  async function noRoomFixture() {
+    await setFlag('BOOLEAN', 'ON');
+    const { housingId, roomId } = await createHousingWithRoom();
+    const contractId = await registerContract({ housingId, roomId });
+    await seedFiling(contractId);
+    expect((await req('PATCH', url(contractId), {
+      token: adminToken, body: { action: 'MARK_ENTERED', expectedVersion: 1, acceptedOn: '2026-12-01' },
+    })).status).toBe(200);
+    const operator = await mintStaff({
+      label: 'SELFROOM', authCodes: [AUTH_CODES.CONTRACT_TREATY_VIEW, AUTH_CODES.CONTRACT_TREATY_CREATE],
+      visibleStoreIds: [DEMO_IDS.storePudong], dataRange: 'SELF',
+    });
+    const memberId = createdMemberIds.at(-1);
+    if (!memberId) throw new Error('缺少岗位测试夹具');
+    await db.withTenant(companyId, async (tx) => {
+      await tx.contractTreaty.update({ where: { id: contractId }, data: { roomId: null } });
+      await tx.room.updateMany({ where: { housingId }, data: { deletedAt: new Date() } });
+      await tx.housing.update({ where: { id: housingId }, data: { creatorMemberId: memberId } });
+    });
+    const staffRead = () => req('GET', url(contractId), { token: operator });
+    const before = await staffRead();
+    expect(before.status).toBe(200);
+    expect(before.body.data.filing).toMatchObject({ status: 'ENTERED', version: 2 });
+    expect(before.body.data.events).toHaveLength(1);
+    expect(before.body.data.canModify).toBe(false);
+    const previous = await req('GET', url(contractId), { token: adminToken });
+    expect(previous.status).toBe(200);
+    const patch = () => req('PATCH', url(contractId), {
+      token: operator, body: { action: 'SUBMIT_FINAL_REVIEW', expectedVersion: 2 },
+    });
+    const createRoom = (visible = false) => req('POST', '/api/v1/rooms', {
+      token: adminToken, body: { housingId, roomNumber: '测试-勿用 首房', pricingAmount: '1000.00',
+        ...(visible ? { salesmanMemberId: memberId } : {}) },
+    });
+    return { contractId, housingId, memberId, previous, staffRead, patch, createRoom };
+  }
+
+  it.each(['先拒后插', '先插后复验'] as const)('有限范围首间不可见房：%s 不改备案', async (order) => {
+    const t = await noRoomFixture();
+    const held = await holdRow(order === '先拒后插'
+      ? (tx) => tx.$queryRaw`SELECT id FROM housings WHERE id = ${t.housingId}::uuid FOR UPDATE`
+      : (tx) => tx.$queryRaw`SELECT id FROM company_members WHERE id = ${t.memberId}::uuid FOR UPDATE`);
+    let added: ReturnType<typeof t.createRoom> | undefined;
+    let patched: ReturnType<typeof t.patch> | undefined;
+    try {
+      if (order === '先拒后插') {
+        added = t.createRoom();
+        await witnessBlocking(held.pid);
+        patched = t.patch();
+        expect((await patched).status).toBe(404);
+        held.release();
+      } else {
+        patched = t.patch();
+        await witnessBlocking(held.pid);
+        added = t.createRoom();
+        expect((await added).status).toBe(201);
+        held.release();
+      }
+      const [created, rejected] = await Promise.all([added, patched]);
+      expect(created.status).toBe(201);
+      expect(rejected.status).toBe(404);
+      expect(rejected.body).not.toHaveProperty('data');
+      expect((await t.staffRead()).status).toBe(404);
+      const after = await req('GET', url(t.contractId), { token: adminToken });
+      expect(after.status).toBe(200);
+      expect(after.body.data).toEqual(t.previous.body.data);
+    } finally {
+      held.release();
+      await Promise.allSettled([held.done, added, patched]);
+    }
+  });
+
+  it('有限范围无 roomId 时可依据同一间可见活动房写入', async () => {
+    const t = await noRoomFixture();
+    expect((await t.createRoom(true)).status).toBe(201);
+    const before = await t.staffRead();
+    expect(before.status).toBe(200);
+    expect(before.body.data).toMatchObject({ canModify: true, allowedActions: ['SUBMIT_FINAL_REVIEW'] });
+    const updated = await t.patch();
+    expect(updated.status).toBe(200);
+    expect(updated.body.data).toEqual({ status: 'FINAL_REVIEW', version: 3 });
+    const after = await t.staffRead();
+    expect(after.status).toBe(200);
+    expect(after.body.data.events).toHaveLength(2);
+    expect(after.body.data.events[1]).toEqual(t.previous.body.data.events[0]);
+  });
+
+  it('同岗位撤编辑码先于等待中的 PATCH 提交，拒绝且不泄露版本和状态', async () => {
+    const t = await fixture();
+    const settled = await commitWhilePatchWaits({
+      lock: (tx) => tx.$queryRaw`SELECT id FROM position_permissions WHERE position_id = ${t.positionId}::uuid
+        AND auth_code = ${AUTH_CODES.CONTRACT_TREATY_CREATE} FOR UPDATE`,
+      mutate: (tx) => tx.positionPermission.deleteMany({ where: { positionId: t.positionId, authCode: AUTH_CODES.CONTRACT_TREATY_CREATE } }),
+      patch: t.patch,
+    });
+    expect(settled.status).toBe(403);
+    expect(settled.body).not.toHaveProperty('data');
+    const after = await t.read();
+    expect(after.status).toBe(200);
+    expect(after.body.data).toEqual(t.previous.body.data);
+  });
+
+  it('真实退出先于等待中的 PATCH 提交，拒绝且有权回读保持原样', async () => {
+    const t = await fixture();
+    const { userId } = await db.withTenant(companyId, (tx) => tx.companyMember.findUniqueOrThrow({
+      where: { id: t.memberId }, select: { userId: true },
+    }));
+    const session = await migrator.refreshSession.findFirstOrThrow({
+      where: { userId, currentCompanyId: companyId, revokedAt: null }, select: { id: true },
+    });
+    const held = await holdRow((tx) => tx.$queryRaw`SELECT id FROM refresh_sessions WHERE id = ${session.id}::uuid FOR UPDATE`);
+    const logout = req('POST', '/api/v1/auth/logout', { token: t.operator });
+    let pending: ReturnType<typeof t.patch> | undefined;
+    try {
+      const logoutPid = await witnessBlocking(held.pid);
+      pending = t.patch();
+      await witnessBlocking(logoutPid);
+      held.release();
+      expect((await logout).status).toBe(204);
+      const denied = await pending;
+      expect(denied.status).toBe(404);
+      expect(denied.body).not.toHaveProperty('data');
+      const after = await t.read();
+      expect(after.status).toBe(200);
+      expect(after.body.data).toEqual(t.previous.body.data);
+    } finally {
+      held.release();
+      await Promise.allSettled([held.done, logout, pending]);
+    }
+  });
 
   it.each(['转店先', '备案先'] as const)('真实转店与备案：%s提交', async (order) => {
     const t = await fixture();

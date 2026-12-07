@@ -15,6 +15,8 @@ import {
   CreateEnterpriseContractRequestSchema,
   ExchangeContractRequestSchema,
   HousingFilingPatchSchema,
+  HousingFilingSettingSchema,
+  type HousingFilingSetting,
   HousingFilingQuerySchema,
   CheckoutPreviewQuerySchema,
   ExecuteCheckoutRequestSchema,
@@ -296,6 +298,19 @@ export class ContractController {
     @Body(new ZodValidationPipe(FlexibleContractBodySchema)) body: Record<string, unknown>,
   ) {
     return this.contractService.updateTenantContract(tenant, contractId, body);
+  }
+
+  @Get('tenant/settings/housing-filing')
+  getHousingFilingSetting(@CurrentTenant() tenant: TenantContext) {
+    return this.contractService.getHousingFilingSetting(tenant);
+  }
+
+  @Put('tenant/settings/housing-filing')
+  setHousingFilingSetting(
+    @CurrentTenant() tenant: TenantContext,
+    @Body(new ZodValidationPipe(HousingFilingSettingSchema)) body: HousingFilingSetting,
+  ) {
+    return this.contractService.setHousingFilingSetting(tenant, body);
   }
 
   /**

@@ -10,6 +10,12 @@ import { z } from 'zod';
  */
 
 export const HOUSING_FILING_FLAG_KEY = 'CONTRACT_HOUSING_FILING';
+export const HousingFilingSettingSchema = z.object({ enabled: z.boolean() }).strict();
+export type HousingFilingSetting = z.infer<typeof HousingFilingSettingSchema>;
+
+export function isHousingFilingFlagOn(setting: { valueType: string; flagValue: string } | null | undefined): boolean {
+  return setting?.valueType === 'BOOLEAN' && setting.flagValue === 'ON';
+}
 
 export const HOUSING_FILING_STATUSES = [
   'PENDING_ENTRY',

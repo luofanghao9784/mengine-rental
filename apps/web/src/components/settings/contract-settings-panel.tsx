@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { AUTH_CODES } from '@mengine/contracts';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AUTH_CODES, type HousingFilingSetting } from '@mengine/contracts';
 import { useAuth } from '@/components/auth-provider';
 import { apiRequest } from '@/lib/api';
 import { QUOTA_LABELS } from '@/lib/labels';
@@ -169,8 +169,51 @@ function FormSubjectCell({ subjectName }: { subjectName: string | null }) {
   );
 }
 
+const HOUSING_FILING_SETTING = '/api/v1/tenant/settings/housing-filing';
+
+function HousingFilingSettingControl({ companyId, sessionEpoch }: { companyId: string; sessionEpoch: number }) {
+  const client = useQueryClient();
+  const queryKey = ['housing-filing-setting', companyId, sessionEpoch] as const;
+  const setting = useQuery({
+    queryKey,
+    queryFn: async () => (await apiRequest<HousingFilingSetting>(HOUSING_FILING_SETTING, { sessionEpoch })).data,
+    retry: false,
+  });
+  const save = useMutation({
+    mutationFn: async (enabled: boolean) => (await apiRequest<HousingFilingSetting>(HOUSING_FILING_SETTING, {
+      method: 'PUT', body: { enabled }, sessionEpoch,
+    })).data,
+    onSuccess: (value) => { client.setQueryData(queryKey, value); },
+    retry: false,
+  });
+  const enabled = setting.data?.enabled;
+  return (
+    <section aria-label="住建备案设置" className="space-y-2 border-b border-[#e5eaf2] pb-3">
+      <h2 className="text-[13.5px] font-semibold">住建备案</h2>
+      <p className="text-[12px] text-[#526077]">开关作用于本企业。启用只对之后符合条件的签约自动建档，不补历史；停用不删除已有备案。</p>
+      {setting.isLoading && <p role="status">读取住建备案设置中</p>}
+      {setting.isError && <p role="alert">无法读取住建备案设置</p>}
+      {enabled !== undefined && !setting.isError && (
+        <div className="flex items-center gap-3">
+          <span role="status">{enabled ? '已启用' : '已停用'}</span>
+          <button type="button" className="mw-btn-secondary" disabled={save.isPending || setting.isFetching || save.isError}
+            onClick={() => save.mutate(!enabled)}>{enabled ? '停用住建备案' : '启用住建备案'}</button>
+        </div>
+      )}
+      {save.isError && (
+        <div role="alert">
+          <p>未能确认设置结果，请刷新核对</p>
+          <button type="button" className="mw-btn-secondary" disabled={setting.isFetching} onClick={async () => {
+            if ((await setting.refetch()).isSuccess) save.reset();
+          }}>核对开关状态</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ContractSettingsPanel() {
-  const { hasPermission } = useAuth();
+  const { hasPermission, profile, sessionEpoch, switchingCompany } = useAuth();
   const canManage = hasPermission(AUTH_CODES.SYSTEM_RULES_MANAGE);
 
   const [mainTab, setMainTab] = useState<MainTabId>('templates');
@@ -273,6 +316,9 @@ export function ContractSettingsPanel() {
 
   return (
     <div className="space-y-3">
+      {profile?.isSuperManager && !switchingCompany && (
+        <HousingFilingSettingControl key={`${profile.companyId}:${sessionEpoch}`} companyId={profile.companyId} sessionEpoch={sessionEpoch} />
+      )}
       <div className="flex items-center justify-between gap-3 border-b border-[#e5eaf2]">
         <div className="flex gap-6">
           {MAIN_TABS.map((tab) => (

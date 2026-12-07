@@ -30,6 +30,8 @@ import {
 
 const apiRequest = vi.hoisted(() => vi.fn());
 const hasPermission = vi.hoisted(() => vi.fn(() => true));
+const auth = vi.hoisted(() => ({ isSuperManager: true }));
+const filingSettingPath = '/api/v1/tenant/settings/housing-filing';
 
 vi.mock('@/lib/api', () => ({
   apiRequest,
@@ -38,7 +40,9 @@ vi.mock('@/lib/api', () => ({
 vi.mock('@/components/auth-provider', () => ({
   useAuth: () => ({
     hasPermission,
-    profile: { companyId: 'company-a', isSuperManager: true },
+    profile: { companyId: 'company-a', isSuperManager: auth.isSuperManager },
+    sessionEpoch: 17,
+    switchingCompany: false,
   }),
 }));
 
@@ -146,6 +150,53 @@ describe('合同设置面板', () => {
     apiRequest.mockReset();
     hasPermission.mockReset();
     hasPermission.mockReturnValue(true);
+    auth.isSuperManager = true;
+  });
+
+  it('普通岗位即使可管理规则也没有住建备案开关，不请求设置接口', async () => {
+    mockApi();
+    auth.isSuperManager = false;
+    ({ container, root } = renderPanel());
+    await settle();
+    expect(container.querySelector('[aria-label="住建备案设置"]')).toBeNull();
+    expect(apiRequest.mock.calls.filter(([target]) => target === filingSettingPath)).toEqual([]);
+  });
+
+  it('管理员开关写入失败时不可重发，核对最新状态后才可继续操作', async () => {
+    let persisted = false;
+    apiRequest.mockImplementation(async (target, options) => {
+      if (target !== filingSettingPath) return { data: [] };
+      if (options?.method === 'PUT') {
+        persisted = true;
+        throw new Error('测试：服务端响应未到达');
+      }
+      return { data: { enabled: persisted } };
+    });
+    ({ container, root } = renderPanel());
+    await settle();
+    const control = container.querySelector('[aria-label="住建备案设置"]');
+    if (!control) throw new Error('管理员设置入口未渲染');
+    const click = (name: string) => {
+      const button = buttonByText(control, name);
+      if (!button) throw new Error(`设置按钮不存在：${name}`);
+      act(() => button.click());
+    };
+    const requests = () => apiRequest.mock.calls.filter(([target]) => target === filingSettingPath);
+    expect(control.querySelector('[role="status"]')?.textContent).toBe('已停用');
+    click('启用住建备案');
+    await settle();
+    expect(buttonByText(control, '启用住建备案')?.disabled).toBe(true);
+    click('启用住建备案');
+    await settle();
+    expect(requests()).toEqual([
+      [filingSettingPath, { sessionEpoch: 17 }],
+      [filingSettingPath, { method: 'PUT', body: { enabled: true }, sessionEpoch: 17 }],
+    ]);
+    click('核对开关状态');
+    await settle();
+    expect(requests().slice(2)).toEqual([[filingSettingPath, { sessionEpoch: 17 }]]);
+    expect(control.querySelector('[role="status"]')?.textContent).toBe('已启用');
+    expect(buttonByText(control, '停用住建备案')?.disabled).toBe(false);
   });
 
   it('页头、新增功能气泡、电子合同模板筛选/列/提示与预览盖章形态', async () => {

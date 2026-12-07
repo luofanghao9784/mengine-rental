@@ -1,5 +1,5 @@
 import { HttpStatus } from '@nestjs/common';
-import { ERROR_CODES, HOUSING_FILING_FLAG_KEY } from '@mengine/contracts';
+import { ERROR_CODES, HOUSING_FILING_FLAG_KEY, isHousingFilingFlagOn } from '@mengine/contracts';
 import {
   Prisma, type ContractHousingFiling, type ContractHousingFilingResult, type ContractHousingFilingStatus,
   type TenantTxClient,
@@ -137,7 +137,7 @@ export async function isHousingFilingEnabled(tx: TenantTxClient, companyId: stri
     where: { companyId, flagKey: HOUSING_FILING_FLAG_KEY },
     select: { valueType: true, flagValue: true },
   });
-  return flag?.valueType === 'BOOLEAN' && flag.flagValue === 'ON';
+  return isHousingFilingFlagOn(flag);
 }
 
 /**
